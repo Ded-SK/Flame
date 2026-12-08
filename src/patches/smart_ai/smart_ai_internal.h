@@ -854,6 +854,7 @@ namespace patch::smart_ai::detail {
 
         bool fairSightAttempted = false;
         uint32_t lastFairSightTick = 0;
+        uint32_t lastChokeSightTick = 0;
         int fairSightSectorIdx = 0;
         uint8_t strictScoutRing = 0;
         uint8_t strictScoutRingStalls = 0;
@@ -1820,6 +1821,7 @@ namespace patch::smart_ai::detail {
                                  std::vector<uint8_t> &grid, int &outW, int &outH);
     bool isGridCellVisible(const std::vector<uint8_t> &grid, int w, int h, int x, int y);
     bool isTileExplored(const PlayerTactics &tactics, int x, int y);
+    int countUnexploredNear(const PlayerTactics &tactics, int cx, int cy, int radius);
     bool isTileRememberedNear(const std::vector<PlayerTactics::DiscoveredTile> &list,
                                int x, int y, int maxRadius);
     void rememberTileAnchor(std::vector<PlayerTactics::DiscoveredTile> &list,

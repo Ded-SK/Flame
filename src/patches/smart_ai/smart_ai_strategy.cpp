@@ -1914,20 +1914,25 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
     tactics->scoutingAttempted = true;
     tactics->lastScoutingTick = tick;
 
-    // Option A: Honest Sight of Evil (no tile owner peeking).
+    // Option A: Honest Sight of Evil (v15.5b: skip after RevealMap, skip already-visible tiles,
+    // and require genuine dark fog >= 14 tiles for exploration targets so zero mana is wasted!).
     int sightCd = scoutingSightCooldownTicks();
-    if (cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
+    if (!tactics->revealMapSpecialActive
+        && cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
         && (!tactics->fairSightAttempted || tick < tactics->lastFairSightTick
             || (int32_t) (tick - tactics->lastFairSightTick) >= sightCd)) {
+        int sx = candidates[0].targetX;
+        int sy = candidates[0].targetY;
+        bool isQuietContact = (candidates[0].kindName && std::strcmp(candidates[0].kindName, "QuietContact") == 0);
+        bool sightWorthwhile = !isGridCellVisible(visGrid, visW, visH, sx, sy)
+                               && (isQuietContact || countUnexploredNear(*tactics, sx, sy, 4) >= 14);
         int mana = cp->cplayer->mana;
         int maxMana = std::max(1, cp->cplayer->maxMana);
         const char *sightArbReason = nullptr;
         int minSightMana = smartManaArbitrage()
                            ? std::max(10000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
                            : 10000;
-        if (mana >= minSightMana && (int64_t) mana * 100 >= (int64_t) maxMana * 25) {
-            int sx = candidates[0].targetX;
-            int sy = candidates[0].targetY;
+        if (sightWorthwhile && mana >= minSightMana && (int64_t) mana * 100 >= (int64_t) maxMana * 25) {
             dk2::Vec3i svec = {(sx << 12) + 2048, (sy << 12) + 2048, 0};
             if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
                 invalidateTickCaches(cp);

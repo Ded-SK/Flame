@@ -139,6 +139,25 @@ namespace patch::smart_ai::detail {
         return idx < tactics.exploredGrid.size() && tactics.exploredGrid[idx] != 0;
     }
 
+    int countUnexploredNear(const PlayerTactics &tactics, int cx, int cy, int radius) {
+        if (tactics.revealMapSpecialActive) return 0;
+        if (tactics.exploredW <= 0 || tactics.exploredH <= 0 || tactics.exploredGrid.empty()) {
+            return (2 * radius + 1) * (2 * radius + 1);
+        }
+        int x0 = std::max(2, cx - radius);
+        int y0 = std::max(2, cy - radius);
+        int x1 = std::min(tactics.exploredW - 3, cx + radius);
+        int y1 = std::min(tactics.exploredH - 3, cy + radius);
+        int unexp = 0;
+        for (int y = y0; y <= y1; ++y) {
+            const uint8_t *row = &tactics.exploredGrid[(size_t) y * (size_t) tactics.exploredW];
+            for (int x = x0; x <= x1; ++x) {
+                if (row[x] == 0u) ++unexp;
+            }
+        }
+        return unexp;
+    }
+
     bool isTileRememberedNear(const std::vector<PlayerTactics::DiscoveredTile> &list,
                                int x, int y, int maxRadius) {
         for (const PlayerTactics::DiscoveredTile &dt : list) {
@@ -2727,6 +2746,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;
+    // v15.5b: If RevealMap special is active, the entire map is already revealed — never burn SightOfEvil mana!
+    if (tactics->revealMapSpecialActive) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
     int mana = cp->cplayer->mana;
@@ -2757,25 +2778,30 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     int h = cp->world->v_getCMapHeight_508FB0();
     if (w <= 6 || h <= 6) return tendancySpeedLeft;
 
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
     int targetX = -1;
     int targetY = -1;
     const char *sightTargetKind = "Sector";
     int sightValue = 0;
 
-    // Priority 1: re-scout a quiet enemy contact point where vision expired
-    // (v13.7b: enforce a 900-tick per-contact cooldown after scouting so SightOfEvil
-    // advances into unexplored sectors instead of oscillating between two stale tiles).
+    // Priority 1: re-scout a genuinely dark, quiet enemy contact point where live vision expired
+    // (v15.5b: NEVER cast SightOfEvil onto a contact point that is ALREADY visible in visGrid!).
     uint32_t bestAge = 0;
     int scoutedContactIdx = -1;
     for (int i = 0; i < 16; ++i) {
         const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
         if (!mem.seen) continue;
         if (mem.lastSightScoutTick != 0u && tick >= mem.lastSightScoutTick
-            && (tick - mem.lastSightScoutTick) < 900u) {
+            && (tick - mem.lastSightScoutTick) < 1200u) {
             continue;
         }
         uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
-        if (age >= 240u && age > bestAge && (mem.lastContactX || mem.lastContactY)) {
+        if (age >= 420u && age > bestAge && (mem.lastContactX || mem.lastContactY)) {
+            if (isGridCellVisible(visGrid, visW, visH, (int) mem.lastContactX, (int) mem.lastContactY)) {
+                continue;  // already seeing this spot live!
+            }
             if (tactics->sameSightTargetStreak >= 2u
                 && mem.lastContactX == tactics->lastSightTargetX
                 && mem.lastContactY == tactics->lastSightTargetY) {
@@ -2786,17 +2812,20 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             targetX = (int) mem.lastContactX;
             targetY = (int) mem.lastContactY;
             sightTargetKind = "StaleContact";
-            sightValue = (age >= 360u) ? 130 : 110;
+            sightValue = (age >= 600u) ? 130 : 110;
         }
     }
 
     // Priority 2 (v9 proactive): forward-scout unscouted static briefing POIs
-    // (Portal/ManaVault/NeutralRoom) or outer approach ahead of top chokepoint.
+    // (Portal/ManaVault/NeutralRoom) or outer approach ahead of top chokepoint ONLY if genuinely unexplored!
     dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    bool usedChokeApproach = false;
     if (targetX < 0 && smartProactiveStrategy() && heart) {
         int bestPoiScore = INT32_MIN;
         for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
             if (poi.scouted || poi.kind == 4u || isPoiOnCooldown(poi, tick)) continue;
+            if (isGridCellVisible(visGrid, visW, visH, (int) poi.x, (int) poi.y)) continue;
+            if (countUnexploredNear(*tactics, (int) poi.x, (int) poi.y, 4) < 12) continue;
             int dx = (int) poi.x - (int) heart->x;
             int dy = (int) poi.y - (int) heart->y;
             int weight = (poi.kind == 1u) ? 4000 : (poi.kind == 3u) ? 3000 : 2000;
@@ -2813,21 +2842,29 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                  && (countSeenEnemyContacts(*tactics) == 0
                                      || (tactics->fairSightSectorIdx & 1) == 0
                                      || tactics->sameSightTargetStreak >= 1u));
-        if (targetX < 0 && !deepBlindModePre && !tactics->chokepoints.empty()) {
+        bool chokeSightReady = (tactics->lastChokeSightTick == 0u || tick < tactics->lastChokeSightTick
+                                || (tick - tactics->lastChokeSightTick) >= 1800u);
+        if (targetX < 0 && !deepBlindModePre && chokeSightReady && !tactics->chokepoints.empty()) {
             const PlayerTactics::ChokepointTile &topChoke = tactics->chokepoints[0];
             int cdx = (int) topChoke.x - (int) heart->x;
             int cdy = (int) topChoke.y - (int) heart->y;
             int mag = std::max(1, std::max(std::abs(cdx), std::abs(cdy)));
-            targetX = std::clamp((int) topChoke.x + (cdx * 8) / mag, 2, w - 3);
-            targetY = std::clamp((int) topChoke.y + (cdy * 8) / mag, 2, h - 3);
-            sightTargetKind = "ChokeApproach";
-            sightValue = 95;
+            int candX = std::clamp((int) topChoke.x + (cdx * 8) / mag, 2, w - 3);
+            int candY = std::clamp((int) topChoke.y + (cdy * 8) / mag, 2, h - 3);
+            // v15.5b: ONLY cast ChokeApproach if the target is NOT currently visible AND uncovers >= 14 dark tiles!
+            if (!isGridCellVisible(visGrid, visW, visH, candX, candY)
+                && countUnexploredNear(*tactics, candX, candY, 4) >= 14) {
+                targetX = candX;
+                targetY = candY;
+                sightTargetKind = "ChokeApproach";
+                sightValue = 95;
+                usedChokeApproach = true;
+            }
         }
     }
 
-    // Priority 3: project outward from Heart / frontier in rotating 8 sectors without reading enemy tiles.
-    // v15.0 Phase 3 (Progressive Deep Sight, Safety Contract #7): when blind after tick 2400 with >=40% mana,
-    // rotate 3 progressive rings (20%, 42%, 68% of map span), clamped to [3, w-4]/[3, h-4] and skipping explored tiles.
+    // Priority 3: project outward from Heart in rotating 8 sectors — STRICTLY targeting genuine unexplored fog!
+    // v15.5b: NEVER cast onto already-explored sectors (zero fallback waste once map is revealed!).
     if (targetX < 0 || targetY < 0) {
         if (!heart) return tendancySpeedLeft;
         static const int kSectorDirs[8][2] = {
@@ -2844,8 +2881,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             static const int kDeepPct[3] = {20, 42, 68};
             int startRing = tactics->fairSightDeepRingIdx % 3u;
             tactics->fairSightDeepRingIdx = (uint8_t) ((startRing + 1) % 3);
-            bool foundUnexplored = false;
-            for (int ro = 0; ro < 3 && !foundUnexplored; ++ro) {
+            int bestUnexp = 0;
+            for (int ro = 0; ro < 3; ++ro) {
                 int rPct = kDeepPct[(startRing + ro) % 3];
                 int stepDist = std::clamp((maxDim * rPct) / 100, 12, std::max(12, maxDim - 6));
                 for (int si = 0; si < 8; ++si) {
@@ -2853,38 +2890,48 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                     int cx = std::clamp((int) heart->x + kSectorDirs[sec][0] * stepDist, 3, std::max(3, w - 4));
                     int cy = std::clamp((int) heart->y + kSectorDirs[sec][1] * stepDist, 3, std::max(3, h - 4));
                     if (std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y)) < 8) continue;
-                    if (!isTileExplored(*tactics, cx, cy)) {
+                    if (isGridCellVisible(visGrid, visW, visH, cx, cy)) continue;
+                    int unexp = countUnexploredNear(*tactics, cx, cy, 4);
+                    if (unexp >= 16 && unexp > bestUnexp) {
+                        bestUnexp = unexp;
                         targetX = cx;
                         targetY = cy;
-                        foundUnexplored = true;
                         sightTargetKind = (rPct >= 60) ? "DeepSector68" : ((rPct >= 40) ? "DeepSector42" : "DeepSector20");
                         sightValue = 105;
-                        break;
                     }
                 }
+                if (bestUnexp >= 36) break;
             }
-            if (!foundUnexplored) {
-                int stepDist = std::clamp((maxDim * kDeepPct[startRing]) / 100, 12, std::max(12, maxDim - 6));
-                targetX = std::clamp((int) heart->x + kSectorDirs[baseSec][0] * stepDist, 3, std::max(3, w - 4));
-                targetY = std::clamp((int) heart->y + kSectorDirs[baseSec][1] * stepDist, 3, std::max(3, h - 4));
-                sightTargetKind = "DeepSector";
-                sightValue = 95;
+            if (targetX < 0) {
+                return tendancySpeedLeft;  // All sectors already explored — save mana!
             }
         } else {
-            int dx = kSectorDirs[baseSec][0];
-            int dy = kSectorDirs[baseSec][1];
             int stepDist = smartOperationalPlanner()
                            ? std::clamp(maxDim / 5, 12, 26)
                            : 12;
-            targetX = std::clamp((int) heart->x + dx * stepDist, 3, std::max(3, w - 4));
-            targetY = std::clamp((int) heart->y + dy * stepDist, 3, std::max(3, h - 4));
+            int bestUnexp = 0;
+            for (int si = 0; si < 8; ++si) {
+                int sec = (baseSec + si * 3) & 7;
+                int cx = std::clamp((int) heart->x + kSectorDirs[sec][0] * stepDist, 3, std::max(3, w - 4));
+                int cy = std::clamp((int) heart->y + kSectorDirs[sec][1] * stepDist, 3, std::max(3, h - 4));
+                if (std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y)) < 8) continue;
+                if (isGridCellVisible(visGrid, visW, visH, cx, cy)) continue;
+                int unexp = countUnexploredNear(*tactics, cx, cy, 4);
+                if (unexp >= 16 && unexp > bestUnexp) {
+                    bestUnexp = unexp;
+                    targetX = cx;
+                    targetY = cy;
+                }
+            }
+            if (targetX < 0) {
+                return tendancySpeedLeft;  // Nothing unexplored in nearby sectors — save mana!
+            }
             bool flankReconOrBlind = (countSeenEnemyContacts(*tactics) == 0)
                                      || (smartTacticalPatterns()
                                          && tactics->activePattern == PlayerTactics::TacticalPattern::FlankRecon)
-                                     || (smartTimingPressure() && tick >= 2400u && preManaPct >= 45
-                                         && !isTileExplored(*tactics, targetX, targetY));
+                                     || (smartTimingPressure() && tick >= 2400u && preManaPct >= 45);
             sightTargetKind = "Sector";
-            sightValue = flankReconOrBlind ? 95 : 35;
+            sightValue = flankReconOrBlind ? 95 : 70;
         }
     }
 
@@ -2914,6 +2961,9 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         updateFairVisibilityAndMemory(cp);
         if (scoutedContactIdx >= 0 && scoutedContactIdx < 16) {
             tactics->enemyMemory[scoutedContactIdx].lastSightScoutTick = tick;
+        }
+        if (usedChokeApproach) {
+            tactics->lastChokeSightTick = tick;
         }
         if ((uint16_t) targetX == tactics->lastSightTargetX
             && (uint16_t) targetY == tactics->lastSightTargetY) {
