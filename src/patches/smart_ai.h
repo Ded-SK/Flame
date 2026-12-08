@@ -938,6 +938,14 @@ namespace patch::smart_ai {
     char tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     /**
+     * v15.0 Phase 4 (Utility Action Bus, Safety Contract #6):
+     * Evaluates O(1) urgency (0..1000) for all 12 peaceful subsystems using per-tick
+     * caches and cooldowns, sorts descending, and executes with fallback while budgetLeft > 0
+     * so lower subsystems (Graveyard, Bridges, ForwardTreasury, Closer, Scouting) never starve.
+     */
+    char dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char budgetLeft);
+
+    /**
      * Peacetime roster quality sculpting: when at/near Portal creature cap with
      * core tech rooms online, legally dismisses 1 weak early filler (lvl 1-2
      * Firefly/Goblin/excess Troll) into own Entrance so Portal slots refill with

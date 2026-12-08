@@ -3425,6 +3425,139 @@ void patch::smart_ai::tickHumanPlayerTelemetry(dk2::CWorld *world) {
 }
 
 // ============================================================================
-// v10: Straggler Punish, Self-Preserve Recall & Loose Gold Pickup
+// v15.0 Phase 4: Unified Utility Action Bus (Safety Contract #6)
 // ============================================================================
+
+char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char budgetLeft) {
+    if (budgetLeft <= 0 || !enabled() || !cp || !cp->cplayer || !cp->world) return budgetLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return budgetLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    int money = cp->cplayer->money;
+    int maxMana = std::max(1, cp->cplayer->maxMana);
+    int manaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / maxMana), 0, 100);
+    bool combatNow = hasRealCombatImpl(cp) || tactics->siegeAlarmActive;
+    const SituationAssessment &sit = tactics->situation;
+
+    // Strictly O(1) cached room inventory & economy stats (populated once per tick).
+    RoomInventory inv;
+    collectRoomInventory(cp, inv);
+
+    struct BusEntry {
+        int urgency = 0;
+        int tieOrder = 0;
+        char (*fn)(dk2::MyComputerPlayer *, char) = nullptr;
+    };
+    BusEntry entries[12];
+    int count = 0;
+
+    auto add = [&](int urgency, char (*fn)(dk2::MyComputerPlayer *, char)) {
+        if (urgency > 0 && count < 12) {
+            entries[count].urgency = urgency;
+            entries[count].tieOrder = count;
+            entries[count].fn = fn;
+            ++count;
+        }
+    };
+
+    // 1. ArenaCare: urgent combat evacuation from CombatPit (960), pit healing (880), or general low-hp evac (620)
+    if (smartArenaTactics()) {
+        int u = (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
+                ? (combatNow ? 960 : 880)
+                : 620;
+        add(u, &tickArenaCare);
+    }
+
+    // 2. ResourceManagement: emergency imp/gold crisis (930) > peace heal/CreateGold (780)
+    if (smartResourceManagement()) {
+        int imps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+        bool crisis = (imps < emergencyImpMin())
+                      || (emergencyCreateGoldBelow() > 0 && money < emergencyCreateGoldBelow());
+        int u = crisis ? 930 : ((manaPct >= 50 || sit.avgHpPct < 80) ? 780 : 640);
+        add(u, &tickSmartResourceManagement);
+    }
+
+    // 3. RoleMicro: idle Library/Workshop (860) > Temple mana recovery (810) > routine micro (660)
+    if (smartRoleMicro()) {
+        bool emptyLib = (inv.library.rooms > 0 && sit.pendingResearchCount > 0 && sit.activeResearchers == 0);
+        bool emptyWksp = (inv.workshop.rooms > 0 && sit.manufactureQueue > 0 && sit.activeManufacturers == 0);
+        int u = (emptyLib || emptyWksp) ? 860 : ((inv.temple.rooms > 0 && manaPct < 45) ? 810 : 660);
+        add(u, &tickSmartRoleMicro);
+    }
+
+    // 4. ChokepointDefense: wide breaches / unfortified chokes (820) > routine traps (720)
+    if (smartChokepointDefense() && !tactics->chokepoints.empty()) {
+        bool urgentFort = (tactics->wideBreachCount > 0)
+                          || (sit.valid && sit.chokepointCount > 0
+                              && tactics->lastDoorAlertTick + 300u > tick);
+        add(urgentFort ? 820 : 720, &tickSmartChokepointDefense);
+    }
+
+    // 5. Scouting: blind map / low gold priority (790) so FaceOff & exploration never starve
+    if (smartScouting()) {
+        bool needExplore = (sit.observedEnemyContacts == 0) || (money < 3000) || (tactics->goldStallRecoveries > 0);
+        add(needExplore ? 790 : 600, &tickSmartScouting);
+    }
+
+    // 6. BridgeBuilder: water/lava expansion & gold bridges (760)
+    if (smartBridgeBuilder() && tick >= 900u) {
+        add(760, &tickSmartBridgeBuilder);
+    }
+
+    // 7. GraveyardVampires: haul corpses before decay (740, strictly above LooseGold!)
+    if (smartGraveyardVampires() && inv.graveyard.rooms > 0) {
+        add(740, &tickSmartGraveyardVampires);
+    }
+
+    // 8. ForwardTreasury: forward depot near distant gold veins (710)
+    if (smartForwardTreasury() && inv.treasury.rooms < 3 && money >= 2000) {
+        add(710, &tickSmartForwardTreasury);
+    }
+
+    // 9. OffensiveCloser: flanking breach toward fortified enemy base (700)
+    if (smartOffensiveCloser() && tick >= 3600u) {
+        int u = (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 730 : 700;
+        add(u, &tickSmartOffensiveCloser);
+    }
+
+    // 10. ManaTileFocus: capture nearby neutral mana vaults (680 when mana hungry, else 540)
+    if (manaTileFocus()) {
+        add((manaPct < 55 || sit.netManaPerSec < 350) ? 680 : 540, &tickManaTileFocus);
+    }
+
+    // 11. RosterCulling: trim weak fillers once army nears cap (560)
+    if (smartRosterCulling()) {
+        int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
+        if (!sit.valid || sit.combatCount >= std::max(12, maxCap - 6)) {
+            add(560, &tickSmartRosterCulling);
+        }
+    }
+
+    // 12. LooseGoldPickup: emergency when broke (690), otherwise low-priority cleanup (380)
+    //     so it never starves Graveyard, Bridges, ForwardTreasury, Closer or Scouting.
+    if (smartLooseGoldPickup()) {
+        add((money < 2500) ? 690 : 380, &tickLooseGoldPickup);
+    }
+
+    // Sort descending by urgency (stable via tieOrder)
+    for (int i = 1; i < count; ++i) {
+        BusEntry key = entries[i];
+        int j = i - 1;
+        while (j >= 0 && (entries[j].urgency < key.urgency
+                          || (entries[j].urgency == key.urgency && entries[j].tieOrder > key.tieOrder))) {
+            entries[j + 1] = entries[j];
+            --j;
+        }
+        entries[j + 1] = key;
+    }
+
+    // Safety Contract #6: iterate with fallback until budgetLeft is consumed or all candidates tried.
+    for (int i = 0; i < count && budgetLeft > 0; ++i) {
+        budgetLeft = entries[i].fn(cp, budgetLeft);
+    }
+    return budgetLeft;
+}
 

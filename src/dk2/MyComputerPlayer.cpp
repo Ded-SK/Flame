@@ -906,53 +906,8 @@ int dk2::MyComputerPlayer::tick() {
                         && this->tendancySpeed >= 2 && !patch::smart_ai::hasRealCombat(this)) ? 1 : 0;
     if ((int) tendancySpeedLeft > macroReserve) {
         char budgetLeft = (char) ((int) tendancySpeedLeft - macroReserve);
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()) {
-            budgetLeft = (char) patch::smart_ai::tickArenaCare(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartResourceManagement()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartResourceManagement(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartRoleMicro()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartRoleMicro(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartChokepointDefense()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartChokepointDefense(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartBridgeBuilder()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartBridgeBuilder(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartLooseGoldPickup()) {
-            budgetLeft = (char) patch::smart_ai::tickLooseGoldPickup(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartRosterCulling()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartRosterCulling(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::manaTileFocus()) {
-            budgetLeft = (char) patch::smart_ai::tickManaTileFocus(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartGraveyardVampires()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartGraveyardVampires(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartForwardTreasury()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartForwardTreasury(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartOffensiveCloser()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartOffensiveCloser(
-                    this, budgetLeft);
-        }
-        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartScouting()) {
-            budgetLeft = (char) patch::smart_ai::tickSmartScouting(
-                    this, budgetLeft);
+        if (budgetLeft && patch::smart_ai::enabled()) {
+            budgetLeft = (char) patch::smart_ai::dispatchPeacefulUtilityBus(this, budgetLeft);
         }
 
         if (budgetLeft) {
