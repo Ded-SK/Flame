@@ -1609,13 +1609,14 @@ namespace patch::smart_ai::detail {
         bool deferTemple = (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy())
                            && !hasCoreRoomsBeforeTemple(cp, inv) && stats.unhappyCount < 3;
         bool arenaFirst = patch::smart_ai::smartArenaFirstEconomy();
+        bool libReady = hasLibraryOrUnavailable(cp, inv);
 
         switch (tactics.activeDoctrine) {
         case PlayerTactics::Doctrine::ArcaneResearch:
             if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 200;
-            else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && arenaFirst && inv.library.rooms > 0) s += 160;
+            else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && arenaFirst && libReady) s += 160;
             else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple && gold >= 48000) s += 160;
-            else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && inv.library.rooms > 0) s += 110;
+            else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && libReady) s += 110;
             else if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0) s += 115;
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 75;
             break;
@@ -1624,11 +1625,11 @@ namespace patch::smart_ai::detail {
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 135;
             else if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 105;
             else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
-                     && (inv.workshop.rooms > 0 || (arenaFirst && inv.library.rooms > 0))) s += (arenaFirst ? 150 : 115);
+                     && (inv.workshop.rooms > 0 || (arenaFirst && libReady))) s += (arenaFirst ? 150 : 115);
             break;
         case PlayerTactics::Doctrine::EarlyPressure:
             if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
-                && (arenaFirst ? (inv.library.rooms > 0 || inv.training.rooms > 0) : (inv.training.rooms > 0))) {
+                && (arenaFirst ? (libReady || inv.training.rooms > 0) : (inv.training.rooms > 0))) {
                 s += 170;
             } else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 205;
             else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && stats.combatCount >= 5) s += 120;
@@ -1638,7 +1639,7 @@ namespace patch::smart_ai::detail {
         case PlayerTactics::Doctrine::EconomyBoom:
             if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 95;
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 70;
-            else if (roomType == CRoom_typeId_CombatPit && arenaFirst && inv.combatPit.rooms == 0 && inv.library.rooms > 0) s += 80;
+            else if (roomType == CRoom_typeId_CombatPit && arenaFirst && inv.combatPit.rooms == 0 && libReady) s += 80;
             else if (roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_CombatPit
                      || roomType == CRoom_typeId_Casino || roomType == CRoom_typeId_Graveyard) {
                 s -= (gold < 8000 || tactics.paydayTight) ? 90 : 25;
@@ -1648,7 +1649,7 @@ namespace patch::smart_ai::detail {
         default:
             if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 140;
             else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
-                     && (arenaFirst ? inv.library.rooms > 0 : inv.training.rooms > 0)) s += (arenaFirst ? 150 : 95);
+                     && (arenaFirst ? libReady : inv.training.rooms > 0)) s += (arenaFirst ? 150 : 95);
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 130;
             else if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) s += 115;
             else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple
@@ -1673,7 +1674,7 @@ namespace patch::smart_ai::detail {
                     s += 80;
                 } else if (roomType == CRoom_typeId_Casino || roomType == CRoom_typeId_Graveyard
                            || (roomType == CRoom_typeId_CombatPit
-                               && !(patch::smart_ai::smartArenaMastery() && inv.combatPit.rooms == 0 && inv.library.rooms > 0))) {
+                               && !(patch::smart_ai::smartArenaMastery() && inv.combatPit.rooms == 0 && libReady))) {
                     s -= 50;
                 }
                 break;
@@ -2838,7 +2839,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         bool allowSecondPit = false;
         if (hasExisting && smartArenaRotation() && roomTy == CRoom_typeId_CombatPit
             && preInv.combatPit.rooms == 1 && preInv.combatPit.slabs < 16
-            && preStats.combatCount >= 12 && preInv.library.rooms > 0
+            && preStats.combatCount >= 12 && hasLibraryOrUnavailable(cp, preInv)
             && (preInv.workshop.rooms > 0 || money >= 16000)
             && !paydayTight) {
             allowSecondPit = true;
@@ -2968,7 +2969,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                   || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0);
         int midTechBuffer = std::max((preStats.totalWage * wagePct) / 100,
                                      (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500);
-        bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && preInv.library.rooms > 0
+        bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && hasLibraryOrUnavailable(cp, preInv)
                            && allowMidPaydayExit && preStats.ticksToPayday > 500
                            && (tactics->goldNetPer300Ticks >= 0 || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
                            && (isCoreTechRoom
@@ -4469,12 +4470,23 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 int emReserve = spellMinMana();
                 bool blockedByDiscipline = false;
                 const char *discReason = nullptr;
+                // v15.0 Phase 2 (Bilekeep / veinless maps): if no gold has been mined by tick 900
+                // and treasury is nearly empty, relax CreateGold mana discipline floor to 15% so AI survives.
+                bool veinlessEmergency = (curGold < 1000 && cp->cplayer->statictics.goldMined == 0 && tick >= 900u);
+                if (veinlessEmergency) {
+                    emReserve = std::min(emReserve, (int) ((int64_t) cgMaxMana * 15 / 100));
+                }
                 if (cgMinManaPct > 0) {
                     int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
                     int postPct = (int) ((int64_t) std::max(0, cgCurMana - estCost) * 100 / cgMaxMana);
                     if (fighting) {
                         blockedByDiscipline = true;
                         discReason = "active-combat";
+                    } else if (veinlessEmergency) {
+                        if (postPct < 15) {
+                            blockedByDiscipline = true;
+                            discReason = "veinless-mana-floor";
+                        }
                     } else if (cgHornyReady && cgEnemyPressure && (cgCurMana - estCost) < summonHornyMinMana()) {
                         blockedByDiscipline = true;
                         discReason = "preserve-horny";
@@ -4485,7 +4497,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                         blockedByDiscipline = true;
                         discReason = "mana-floor";
                     }
-                    if (!blockedByDiscipline && cgArmyWage >= 3500) {
+                    if (!blockedByDiscipline && !veinlessEmergency && cgArmyWage >= 3500) {
                         emReserve = std::max(emReserve, (int) ((int64_t) cgMaxMana * cgMinManaPct / 100));
                     }
                 }
@@ -5261,7 +5273,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     RoomInventory inv;
     collectPlayerRoomInventory(cp->world, cp->cplayer, inv);
     // Only cull once tech rooms exist that actually attract stronger replacements (Warlock/Mistress/etc.).
-    if (inv.library.rooms <= 0 || (inv.combatPit.rooms <= 0 && inv.training.rooms <= 0)) {
+    if (!hasLibraryOrUnavailable(cp, inv) || (inv.combatPit.rooms <= 0 && inv.training.rooms <= 0)) {
         return tendancySpeedLeft;
     }
 

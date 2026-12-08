@@ -274,8 +274,8 @@ namespace patch::smart_ai::detail {
         std::vector<int16_t> dist((size_t) cellCount, -1);
         std::deque<int> dq;
 
-        for (int y = 2; y < h - 2; ++y) {
-            for (int x = 2; x < w - 2; ++x) {
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
                 dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
                 if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
                 dk2::MyTerrainDataObj *ownTd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
@@ -337,7 +337,7 @@ namespace patch::smart_ai::detail {
             for (int d = 0; d < 4; ++d) {
                 int nx = cx + kDirs[d][0];
                 int ny = cy + kDirs[d][1];
-                if (nx < 2 || ny < 2 || nx >= w - 2 || ny >= h - 2) continue;
+                if (nx < 1 || ny < 1 || nx >= w - 1 || ny >= h - 1) continue;
                 if (respectDigDanger && isTileInDigDangerZone(*tactics, nx, ny, digTick, 7)) {
                     continue;
                 }
@@ -531,6 +531,7 @@ namespace patch::smart_ai::detail {
             {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
         };
 
+        uint32_t tick = cp->world ? cp->world->getGameTick() : 0u;
         int baseSec = tactics.fairSightSectorIdx & 7;
         tactics.fairSightSectorIdx = (baseSec + 1) & 7;
         int startRing = tactics.strictScoutRing & 3;
@@ -550,6 +551,7 @@ namespace patch::smart_ai::detail {
             int stepDist = ringDists[ringIdx];
             for (int si = 0; si < 8 && count < maxOut; ++si) {
                 int sec = (baseSec + si * 3) & 7;
+                if (tactics.scoutSectorCooldownUntil[sec] > tick) continue;
                 int sx = std::clamp((int) heart->x + kSec[sec][0] * stepDist, 2, std::max(3, visW - 3));
                 int sy = std::clamp((int) heart->y + kSec[sec][1] * stepDist, 2, std::max(3, visH - 3));
                 if (std::max(std::abs(sx - (int) heart->x), std::abs(sy - (int) heart->y)) < 4) continue;
@@ -561,6 +563,7 @@ namespace patch::smart_ai::detail {
                 outTargets[count].x = sx;
                 outTargets[count].y = sy;
                 outTargets[count].kindName = kRingNames[ringIdx];
+                outTargets[count].sectorIdx = sec;
                 ++count;
             }
             if (count > 0) {
@@ -2054,6 +2057,15 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
             task = getTask(cp);
         }
         if (task == 0) {
+            // v15.0 Phase 2 (Safety Contract #4): Direct 3x3 Room Placer when vanilla Task 1 fails.
+            // Strictly called inside runFairRoomPlanningCall at task == 0 before carving/cooldown.
+            if (tryBuildPlannedRoomDirectly(cp, *tactics, plannedRoom, planTick)) {
+                tactics->roomBuildFailCount[plannedRoom] = 0;
+                tactics->roomBuildCooldownUntil[plannedRoom] = 0;
+                cp->flags &= ~MCPF_NextRoomToBuildSet;
+                cp->currentRoomToBuild = 0;
+                return;
+            }
             if (tactics->roomBuildFailCount[plannedRoom] < 250u) {
                 ++tactics->roomBuildFailCount[plannedRoom];
             }

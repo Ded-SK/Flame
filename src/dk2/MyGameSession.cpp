@@ -30,7 +30,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
         if (!result)
             return result;
     }
-    if (!a2_isNeedBlt) {
+    if (!a2_isNeedBlt && !patch::ai_sandbox::enabled()) {
         if (CCommunicationInterface *communication = this->pCommunication) {
             if (!communication->v_f38())
                 return 1;
@@ -274,6 +274,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
             }
         }
         if (this->pWorld->v_sub_509850()) {
+            patch::ai_sandbox::onSessionStopped(this->pWorld);
             try_level = -1;
             for_each_destruct<GameAction, true>(actions.actionArr, 16);
             return 0;

@@ -1248,6 +1248,22 @@ void patch::smart_ai::apply(dk2::MyComputerPlayer *cp) {
                     | (spells & MCPF2_UseKeeperSpells);
     }
 
+    // v15.0 Phase 2 (Safety Contract #8): normalize numeric thresholds across stock aiLevel (0..7)
+    // so low/eccentric map aiLevels (e.g. aiLevel=1) do not throttle imps, CTA duration, or Sight of Evil.
+    if (newImps < 10u) newImps = 10u;
+    if (keeperSpells < 0 && (newFlags2 & MCPF2_UseKeeperSpells) < 4u) {
+        newFlags2 = (newFlags2 & ~MCPF2_UseKeeperSpells) | 5u;
+    }
+    if ((newFlags2 & MCPF2_UseSightOfEvil) == 0u) {
+        newFlags2 |= (1u << 20);
+    }
+    if (cp->removeCallToArmsAfter < 360u) {
+        cp->removeCallToArmsAfter = 360u;
+    }
+    if (cp->defaultRoomSize < 9u) {
+        cp->defaultRoomSize = 9u;
+    }
+
     cp->tendancySpeed = newSpeed;
     cp->maximumImps = newImps;
     cp->tilesPerImpRatio = newArea;

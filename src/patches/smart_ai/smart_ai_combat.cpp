@@ -3006,7 +3006,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         PlayerEconomyStats geoStats = computePlayerEconomyStats(cp->world, cp->cplayer);
         RoomInventory geoInv;
         collectPlayerRoomInventory(cp->world, cp->cplayer, geoInv);
-        if (wkspBudgetGuard && geoInv.library.rooms > 0 && geoInv.workshop.rooms == 0
+        if (wkspBudgetGuard && hasLibraryOrUnavailable(cp, geoInv) && geoInv.workshop.rooms == 0
             && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
             && cp->cplayer->money < 14000) {
             holdForFirstWorkshop = true;
@@ -3472,6 +3472,16 @@ void patch::smart_ai::noteTaskTimeout(dk2::MyComputerPlayer *cp, int prevTask) {
         rt = (int) (cp->nextRoomToBuild & 0x7Fu);
     }
     if (rt > 0 && rt < 32 && (prevTask == 1 || prevTask == 2 || prevTask == 3 || prevTask == 7)) {
+        // v15.0 Phase 2 (GreatDivide / open maps): try Direct 3x3 Room Placer on repeated build timeout.
+        if ((prevTask == 1 || prevTask == 2 || prevTask == 3)
+            && tactics->roomBuildFailCount[rt] >= 1u
+            && tryBuildPlannedRoomDirectly(cp, *tactics, rt, tick)) {
+            tactics->roomBuildFailCount[rt] = 0;
+            tactics->roomBuildCooldownUntil[rt] = 0;
+            cp->currentRoomToBuild = 0;
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            return;
+        }
         if (tactics->roomBuildFailCount[rt] < 250u) ++tactics->roomBuildFailCount[rt];
         tactics->roomBuildCooldownUntil[rt] = tick + 450u;
     }
@@ -3724,7 +3734,7 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[1] >= 12) return tendancySpeedLeft;
     RoomInventory closerInv;
     collectRoomInventory(cp, closerInv);
-    if (closerInv.library.rooms <= 0) return tendancySpeedLeft;
+    if (!hasLibraryOrUnavailable(cp, closerInv)) return tendancySpeedLeft;
     if (closerInv.workshop.rooms <= 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
         && !isRoomBuildDisabled(cp, CRoom_typeId_Workshop)) {
         return tendancySpeedLeft;
@@ -4054,7 +4064,7 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
 
     RoomInventory inv;
     collectRoomInventory(cp, inv);
-    if (inv.library.rooms <= 0 || inv.treasury.rooms >= 3) return tendancySpeedLeft;
+    if (!hasLibraryOrUnavailable(cp, inv) || inv.treasury.rooms >= 3) return tendancySpeedLeft;
     if (shouldHoldGoldForLibrary(cp)) return tendancySpeedLeft;
     if (smartWorkshopBudgetGuard() && inv.workshop.rooms == 0
         && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
@@ -4341,9 +4351,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int bridgeArmy = countLivingCombatCreatures(cp);
     // Do not open water/lava bridges into unexplored/Hero/enemy shores before AI has a real defense force
     // (gold veins allowed earlier once >= 6 fighters exist, or if money < 3000).
-    bool allowExpansionBridges = (bridgeInv.library.rooms > 0 && bridgeArmy >= 10);
+    bool allowExpansionBridges = (hasLibraryOrUnavailable(cp, bridgeInv) && bridgeArmy >= 10);
     bool allowGoldBridges = (bridgeArmy >= 6 || cp->cplayer->money < 3000);
     if (!allowExpansionBridges && !allowGoldBridges) return tendancySpeedLeft;
+    // v15.0 Phase 2 (Alcatraz / Islands): allow spanning wide 10..14 tile straits once midgame army & gold allow.
+    int maxBridgeRay = (allowExpansionBridges && bridgeArmy >= 12 && cp->cplayer->money >= minCost * 4 + 2000) ? 14 : 9;
 
     tactics->lastBridgeBuildTick = tick;
 
@@ -4444,7 +4456,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 int span = 0;
                 int landX = -1, landY = -1;
                 bool validSpan = true;
-                for (int step = 0; step < 9; ++step) {
+                for (int step = 0; step < maxBridgeRay; ++step) {
                     int px = sx + dx * step;
                     int py = sy + dy * step;
                     if (px < 2 || py < 2 || px >= mapW - 2 || py >= mapH - 2) {
@@ -4455,6 +4467,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                      || isTileExplored(*tactics, px, py);
                     if (!tileKnown) {
                         // Allow spanning up to 5 tiles into fog from an active bridge frontier
+                        // (wider 10..14 tile straits require visible opposite shore to avoid blind bridge spam).
                         if (step >= 1 && step <= 5) {
                             landX = px;
                             landY = py;
@@ -4484,7 +4497,9 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 int bType = hasLava ? CRoom_typeId__StoneBridge
                                     : (canWood ? CRoom_typeId_WoodenBridge : CRoom_typeId__StoneBridge);
                 int bCost = (bType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
-                if (cp->cplayer->money < bCost * std::min(span, 3) + 800) continue;
+                int minMoneyNeeded = (span > 9) ? (bCost * 4 + 2000) : (bCost * std::min(span, 3) + 800);
+                if (cp->cplayer->money < minMoneyNeeded) continue;
+                if (span > 9 && (!allowExpansionBridges || bridgeArmy < 12)) continue;
 
                 int shoreValue = 0;
                 const char *reason = "shore";
@@ -4557,7 +4572,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (parallelBridge && !fromExistingBridge) continue;
 
-                int score = shoreValue + (fromExistingBridge ? 300 : 0) - span * 75;
+                int score = shoreValue + (fromExistingBridge ? 450 : 0) - span * (span > 9 ? 55 : 75);
                 if (score > bestScore) {
                     bestScore = score;
                     bestStartX = sx;

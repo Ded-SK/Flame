@@ -393,6 +393,7 @@ namespace patch::smart_ai::detail {
         int x = 0;
         int y = 0;
         const char *kindName = "Sector";
+        int sectorIdx = -1;
     };
 
     struct TunedPlayer {
@@ -489,6 +490,14 @@ namespace patch::smart_ai::detail {
         int crooked3x3Rooms = 0;
     };
 
+    // v15.0 Phase 2: universal Library check for maps where Library is disabled/unavailable
+    inline bool hasLibraryOrUnavailable(dk2::MyComputerPlayer *cp, const RoomInventory &inv) {
+        if (inv.library.rooms > 0) return true;
+        if (!cp || !cp->cplayer) return false;
+        return cp->cplayer->fun_4BAB20(CRoom_typeId_Library) != 3
+               || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Library);
+    }
+
     struct PlayerEconomyStats {
         int totalWage = 0;
         int ticksToPayday = 0;
@@ -560,6 +569,7 @@ namespace patch::smart_ai::detail {
         int activeDigTasks = 0;
         int activeGoldTasks = 0;
         bool impTasksStalled = false;
+        bool libraryUnavailable = false;
         int baseIndex = 50;
 
         // Combat & operational index
@@ -867,6 +877,10 @@ namespace patch::smart_ai::detail {
         uint16_t lastScoutTargetX = 0;
         uint16_t lastScoutTargetY = 0;
         uint8_t sameScoutDropStreak = 0;
+        uint32_t scoutSectorCooldownUntil[8] = {};
+        uint8_t lastScoutSectorIdx = 255u;
+        uint8_t sameSectorZeroAreaStreak = 0;
+        int lastScoutSectorArea = -1;
 
         uint16_t lastProspectX = 0;
         uint16_t lastProspectY = 0;
@@ -1752,6 +1766,8 @@ namespace patch::smart_ai::detail {
     bool isFastScoutCreature(const dk2::CCreature *c);
     bool isSolidOrBlockedTile(dk2::CWorld *world, int x, int y);
     void refreshChokepoints(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    bool tryBuildPlannedRoomDirectly(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     int roomType, uint32_t tick);
     bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                      int roomType, uint32_t tick);
     void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);

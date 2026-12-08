@@ -122,7 +122,8 @@ namespace patch::smart_ai::detail {
             if (inv.treasury.rooms > 0) ++funcCore;
             if (inv.lair.rooms > 0) ++funcCore;
             if (inv.hatchery.rooms > 0) ++funcCore;
-            if (inv.library.functionalRooms > 0 || inv.library.rooms > 0) ++funcCore;
+            bool libUnavail = (sit && sit->valid && sit->libraryUnavailable);
+            if (inv.library.functionalRooms > 0 || inv.library.rooms > 0 || libUnavail) ++funcCore;
             if (inv.training.functionalRooms > 0) ++funcCore;
             if (inv.workshop.functionalRooms > 0) ++funcCore;
             if (inv.prison.functionalRooms > 0) ++funcCore;
@@ -130,6 +131,8 @@ namespace patch::smart_ai::detail {
             if (inv.temple.functionalRooms > 0) ++funcCore;
 
             int devScore = funcCore * 10;
+            // v15.0 Phase 2: maps without Library never earn resTotal bonuses; compensate +30 so AI transitions to Midgame/Lategame.
+            if (libUnavail) devScore += 30;
             if (stats.combatCount >= 6) devScore += 20;
             if (stats.combatCount >= 12) devScore += 20;
             if (stats.avgLevelTenths >= 35) devScore += 15;
@@ -258,12 +261,13 @@ namespace patch::smart_ai::detail {
             s.activeGoldTasks = (int) cp->cplayer->taskStack->numberInTaskList[2];
         }
         s.impTasksStalled = tactics.impTasksStalled;
+        s.libraryUnavailable = (outInv.library.rooms == 0 && hasLibraryOrUnavailable(cp, outInv));
 
         int coreScore = 0;
         if (outInv.treasury.rooms > 0) coreScore += 10;
         if (outInv.lair.rooms > 0) coreScore += 10;
         if (outInv.hatchery.rooms > 0) coreScore += 10;
-        if (outInv.library.functionalRooms > 0) coreScore += 10;
+        if (outInv.library.functionalRooms > 0 || s.libraryUnavailable) coreScore += 10;
         if (outInv.training.functionalRooms > 0) coreScore += 10;
         if (outInv.workshop.functionalRooms > 0) coreScore += 8;
         if (outInv.prison.functionalRooms > 0) coreScore += 7;
@@ -868,6 +872,173 @@ namespace patch::smart_ai::detail {
                   });
     }
 
+    // v15.0 Phase 2 (Safety Contract #4): Universal Direct 3x3 Room Placer.
+    // Strictly called inside runFairRoomPlanningCall() when vanilla Task 1 (fun_4FC690) fails
+    // on open/irregular dungeon layouts (e.g. GoldRush, GreatDivide). Never builds on chokepoints,
+    // aborts cleanly if tile 0 fails so no 1x1 stub is ever left behind.
+    bool tryBuildPlannedRoomDirectly(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     int roomType, uint32_t tick) {
+        if (!cp || !cp->cplayer || !cp->world) return false;
+        if (roomType <= 0 || roomType >= 32) return false;
+        if (roomType == CRoom_typeId_DungeonHeart || roomType == CRoom_typeId_Entrance
+            || roomType == CRoom_typeId_WoodenBridge || roomType == CRoom_typeId__StoneBridge
+            || roomType == 25) {
+            return false;
+        }
+        if (cp->cplayer->fun_4BAB20(roomType) != 3
+            || patch::smart_ai::isRoomBuildDisabled(cp, roomType)) {
+            return false;
+        }
+        // Never build a duplicate room via Direct Placer when one of this type already exists.
+        dk2::CRoom *existingRoom = nullptr;
+        if (cp->cplayer->findRoomOfType((char) roomType, &existingRoom) != 0 && existingRoom
+            && !existingRoom->destroyed && !existingRoom->beingDeleted) {
+            return false;
+        }
+
+        int slabCost = roomSlabCost(cp->world, roomType);
+        if (slabCost <= 0) return false;
+        if (cp->cplayer->money < slabCost * 9) return false;
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (mapW <= 8 || mapH <= 8) return false;
+
+        int anchorX = 0;
+        int anchorY = 0;
+        if (roomType == CRoom_typeId_TortureRoom) {
+            dk2::CRoom *prison = nullptr;
+            if (cp->cplayer->findRoomOfType(CRoom_typeId_Prison, &prison) != 0 && prison
+                && !prison->destroyed && !prison->beingDeleted) {
+                anchorX = (int) prison->centrePos.x;
+                anchorY = (int) prison->centrePos.y;
+            }
+        }
+        if (anchorX == 0 && anchorY == 0) {
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (!heart) return false;
+            anchorX = (int) heart->x;
+            anchorY = (int) heart->y;
+        }
+
+        HotPoint hotPoints[16];
+        int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+        auto isOnOrAdjacentChokepoint = [&](int tx, int ty) -> bool {
+            for (const PlayerTactics::ChokepointTile &ct : tactics.chokepoints) {
+                if (std::abs((int) ct.x - tx) <= 1 && std::abs((int) ct.y - ty) <= 1) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto isEmptyOwnFloor = [&](int tx, int ty) -> bool {
+            if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) return false;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+            if (!me) return false;
+            if ((me->_playerIdFFF & 0x0FFFu) != myTag) return false;
+            if ((me->_roomIdFFF & 0x0FFFu) != 0) return false;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+            if (!isTerrainWalkableFloor(td)) return false;
+            if (me->sub_454110()) return false;
+            if (isOnOrAdjacentChokepoint(tx, ty)) return false;
+            return true;
+        };
+
+        int bestCx = -1;
+        int bestCy = -1;
+        int bestScore = INT32_MIN;
+        static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+        const int scanR = 22;
+        int yMin = std::max(3, anchorY - scanR);
+        int yMax = std::min(mapH - 4, anchorY + scanR);
+        int xMin = std::max(3, anchorX - scanR);
+        int xMax = std::min(mapW - 4, anchorX + scanR);
+
+        for (int cy = yMin; cy <= yMax; ++cy) {
+            for (int cx = xMin; cx <= xMax; ++cx) {
+                int dist = std::max(std::abs(cx - anchorX), std::abs(cy - anchorY));
+                if (dist < 4) continue;
+                if (hotCount > 0 && isTileNearAnyHotPoint((uint16_t) cx, (uint16_t) cy, hotPoints, hotCount, 5)) {
+                    continue;
+                }
+
+                bool ok3x3 = true;
+                for (int dy = -1; dy <= 1 && ok3x3; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (!isEmptyOwnFloor(cx + dx, cy + dy)) {
+                            ok3x3 = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok3x3) continue;
+
+                // Score: prefer close to heart/anchor and tucked against walls or existing rooms
+                // rather than blocking central main corridors.
+                int wallOrRoomAdj = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx != -1 && dx != 1 && dy != -1 && dy != 1) continue;
+                        for (int d = 0; d < 4; ++d) {
+                            int nx = cx + dx + kDirs[d][0];
+                            int ny = cy + dy + kDirs[d][1];
+                            if (nx >= cx - 1 && nx <= cx + 1 && ny >= cy - 1 && ny <= cy + 1) continue;
+                            dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                            if (!nme) continue;
+                            if ((nme->_roomIdFFF & 0x0FFFu) != 0) {
+                                wallOrRoomAdj += 2;
+                            } else {
+                                dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                                if (!isTerrainWalkableFloor(ntd)) {
+                                    wallOrRoomAdj += 3;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                int score = 300 - dist * 10 + wallOrRoomAdj * 4;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestCx = cx;
+                    bestCy = cy;
+                }
+            }
+        }
+
+        if (bestCx < 0 || bestCy < 0) return false;
+
+        int built = 0;
+        int goldBefore = cp->cplayer->money;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int tx = bestCx + dx;
+                int ty = bestCy + dy;
+                if (cp->cplayer->money < slabCost) break;
+                int res = cp->cplayer->fun_4C5B40((uint32_t) tx, (uint32_t) ty, roomType, 0, 0);
+                if (!res) {
+                    if (built == 0) {
+                        // First slab failed: abort cleanly without leaving a 1x1 stub.
+                        return false;
+                    }
+                    continue;
+                }
+                ++built;
+            }
+        }
+        if (built <= 0) return false;
+
+        invalidateTickCaches(cp);
+        aiLog("[smart_ai] direct-room-placer: player=%d tick=%u built room=%d(%s) slabs=%d/9 at (%d,%d) gold=%d->%d",
+              (int) myTag, tick, roomType, friendlyRoomName(roomType),
+              built, bestCx, bestCy, goldBefore, cp->cplayer->money);
+        return true;
+    }
+
     bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                      int roomType, uint32_t tick) {
         if (!cp || !cp->cplayer || !cp->world) return false;
@@ -944,7 +1115,7 @@ namespace patch::smart_ai::detail {
                         }
                     }
                 }
-                if (!validPocket || digNeeded < 3 || digNeeded > 9) continue;
+                if (!validPocket || digNeeded < 1 || digNeeded > 9) continue;
 
                 // Ensure at least one orthogonal edge touches owned passable territory so imps can dig immediately.
                 bool touchesOwnedFloor = false;
@@ -1638,6 +1809,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
         int targetY = 0;
         const char *kindName = "Poi";
         int priority = INT32_MIN;
+        int sectorIdx = -1;
     };
     ScoutCandidate candidates[6];
     int candCount = 0;
@@ -1695,6 +1867,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                 candidates[candCount].targetX = fogTargets[fi].x;
                 candidates[candCount].targetY = fogTargets[fi].y;
                 candidates[candCount].kindName = fogTargets[fi].kindName;
+                candidates[candCount].sectorIdx = fogTargets[fi].sectorIdx;
                 ++candCount;
             }
         } else {
@@ -1712,6 +1885,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             for (int pass = 0; pass < 2 && candCount < 4; ++pass) {
                 for (int si = 0; si < 8 && candCount < 4; ++si) {
                     int sec = (baseSec + si * 3) & 7;
+                    if (tactics->scoutSectorCooldownUntil[sec] > tick) continue;
                     int sx = std::clamp((int) heart->x + kSec[sec][0] * stepDist, 2, std::max(3, visW - 3));
                     int sy = std::clamp((int) heart->y + kSec[sec][1] * stepDist, 2, std::max(3, visH - 3));
                     if (std::max(std::abs(sx - (int) heart->x), std::abs(sy - (int) heart->y)) < 4) continue;
@@ -1730,6 +1904,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                     candidates[candCount].targetX = sx;
                     candidates[candCount].targetY = sy;
                     candidates[candCount].kindName = "Sector";
+                    candidates[candCount].sectorIdx = sec;
                     ++candCount;
                 }
             }
@@ -1930,6 +2105,28 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             int tagged = dispatchDigCorridorToward(cp, targetX, targetY, corridorTiles, digX, digY, frontierDistSq);
             uint16_t clampedDist = (uint16_t) std::min(frontierDistSq, 0xFFFE);
             if (tagged > 0) {
+                // v15.0 Phase 2 (Hotheart anti-stall): if a sector dig repeats twice with <=1 area growth,
+                // put that sector on a 1200-tick cooldown and move to the next sector / bridge.
+                if (!selectedPoi && cand.sectorIdx >= 0 && cand.sectorIdx < 8) {
+                    int curArea = (int) cp->cplayer->dungeonArea;
+                    if (tactics->lastScoutSectorIdx == (uint8_t) cand.sectorIdx
+                        && tactics->lastScoutSectorArea >= 0
+                        && curArea <= tactics->lastScoutSectorArea + 1) {
+                        if (tactics->sameSectorZeroAreaStreak < 255u) ++tactics->sameSectorZeroAreaStreak;
+                        if (tactics->sameSectorZeroAreaStreak >= 2u) {
+                            tactics->scoutSectorCooldownUntil[cand.sectorIdx] = tick + 1200u;
+                            tactics->sameSectorZeroAreaStreak = 0u;
+                            tactics->lastScoutSectorIdx = 255u;
+                            aiLog("[smart_ai] smart-scouting: player=%d tick=%u cooling stalled sector=%d for 1200t (area=%d)",
+                                  (int) myTag, tick, cand.sectorIdx, curArea);
+                            continue;
+                        }
+                    } else {
+                        tactics->lastScoutSectorIdx = (uint8_t) cand.sectorIdx;
+                        tactics->lastScoutSectorArea = curArea;
+                        tactics->sameSectorZeroAreaStreak = 1u;
+                    }
+                }
                 if (selectedPoi) {
                     if (selectedPoi->lastBestDistSq == 0xFFFFu || clampedDist < selectedPoi->lastBestDistSq) {
                         selectedPoi->lastBestDistSq = clampedDist;
@@ -1945,6 +2142,11 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                 return (char) (tendancySpeedLeft - 1);
             }
 
+            if (!selectedPoi && cand.sectorIdx >= 0 && cand.sectorIdx < 8) {
+                tactics->scoutSectorCooldownUntil[cand.sectorIdx] = tick + 1200u;
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u cooling unreachable sector=%d for 1200t",
+                      (int) myTag, tick, cand.sectorIdx);
+            }
             if (selectedPoi) {
                 bool progressed = (selectedPoi->lastBestDistSq == 0xFFFFu && clampedDist < 0xFFFEu)
                                   || (clampedDist < selectedPoi->lastBestDistSq);

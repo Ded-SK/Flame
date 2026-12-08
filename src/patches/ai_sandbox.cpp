@@ -80,6 +80,11 @@ namespace {
         "Output JSONL file path for sandbox match results\n",
         "sandbox/sandbox_results.jsonl"
     );
+    flame_config::define_flame_option<bool> o_sandbox_fair_payment_all(
+        "flame:sandbox:fair-payment-all", flame_config::OG_Config,
+        "Enforce fair room payment for vanilla AI Keepers as well during symmetric sandbox tests\n",
+        false
+    );
 
     struct TrackedKeeper {
         uint16_t tagId = 0;
@@ -420,6 +425,10 @@ bool patch::ai_sandbox::enabled() {
 
 bool patch::ai_sandbox::skipIntro() {
     return o_skip_intro.get() || o_sandbox_enabled.get();
+}
+
+bool patch::ai_sandbox::fairPaymentAll() {
+    return o_sandbox_enabled.get() && o_sandbox_fair_payment_all.get();
 }
 
 int patch::ai_sandbox::fastForwardTicks() {

@@ -14,6 +14,7 @@
 #include "tools/bug_hunter.h"
 #include "patches/micro_patches.h"
 #include "patches/smart_ai.h"
+#include "patches/ai_sandbox.h"
 #include "dk2_functions.h"
 #include "dk2_memory.h"
 
@@ -286,6 +287,10 @@ int dk2::CPlayer::fun_4C5B40(
             patch::smart_ai::noteFairRoomPaymentShortfall(
                     this->pComputerPlayer, a4_roomTypeId, moneyCost,
                     (uint32_t) (this->money > 0 ? this->money : 0));
+        } else if (patch::smart_ai::isActiveComputerPlayer(this)
+                   && patch::ai_sandbox::enabled()
+                   && patch::ai_sandbox::fairPaymentAll()) {
+            // Symmetric sandbox test: vanilla AI must also pay full room cost.
         } else {
             freeFlag = 1;
         }

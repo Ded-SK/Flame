@@ -13,6 +13,7 @@ namespace patch::ai_sandbox {
 
     bool enabled();
     bool skipIntro();
+    bool fairPaymentAll();
     int fastForwardTicks();
     int maxMatchTicks();
 
