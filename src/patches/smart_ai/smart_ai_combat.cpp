@@ -618,6 +618,16 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
              enemy && enemyCandidates.size() < 32;
              enemy = (dk2::CCreature *) dk2::sceneObjects[enemy->fC_playerNodeY]) {
             if (enemy->f3C_health <= 0 || !enemy->creatureData) continue;
+            // v15.2b fix (caught live on NeonDuel!): never cast combat spells at unconscious (0xD8)
+            // enemies or our own captured prisoners inside our Prison / TortureRoom!
+            if (enemy->cstate.currentStateId == 0xD8 || enemy->cstate.currentStateId == 0x4C) continue;
+            if (isValidRoomTag(enemy->roomId)) {
+                const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[enemy->roomId];
+                if (er && er->playerId == cp->cplayer->f0_tagId
+                    && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                    continue;
+                }
+            }
 
             bool nearFight = false;
             int ex = (int) (enemy->f16_pos.x >> 12);
@@ -2266,7 +2276,15 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
             bool ecValidFlags = ecIsUnconscious
                                 ? ((ec->stateFlags & 0x00000001u) == 0 && !other->hasThingInHand(ec->f0_tagId))
                                 : ((ec->stateFlags & 0x00200001u) == 0);
-            if (ec->creatureData && ec->f3C_health > 0 && ecValidFlags) {
+            bool ecInOwnCaptiveRoom = (ec->cstate.currentStateId == 0x4C);
+            if (!ecInOwnCaptiveRoom && isValidRoomTag(ec->roomId)) {
+                const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
+                if (er && er->playerId == myTag
+                    && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                    ecInOwnCaptiveRoom = true;
+                }
+            }
+            if (ec->creatureData && ec->f3C_health > 0 && ecValidFlags && !ecInOwnCaptiveRoom) {
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
