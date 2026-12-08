@@ -4436,6 +4436,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                             tactics->lastEmergencyImpTick = tick;
                             int manaBefore = cp->cplayer->mana;
                             if (cp->cplayer->fun_4BBD30(kSpellCreateImp, &pos, nullptr)) {
+                                invalidateTickCaches(cp);
                                 recordImpSpawnTick(*tactics, tick);
                                 --tendancySpeedLeft;
                                 aiLog("[smart_ai] smart-resource: emergency-imp player=%d tick=%u imps=%d/%d "
@@ -4540,6 +4541,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                         tactics->lastCreateGoldTick = tick;
                         int manaBefore = cp->cplayer->mana;
                         if (cp->cplayer->fun_4BBD30(kSpellCreateGold, &pos, nullptr)) {
+                            invalidateTickCaches(cp);
                             ++tactics->createGoldCastCount;
                             tactics->createGoldManaSpent += std::max(0, manaBefore - cp->cplayer->mana);
                             --tendancySpeedLeft;
@@ -4798,6 +4800,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         tactics->lastCreateGoldTick = tick;
         int manaBefore = cp->cplayer->mana;
         if (cp->cplayer->fun_4BBD30(kSpellCreateGold, &pos, nullptr)) {
+            invalidateTickCaches(cp);
             ++tactics->createGoldCastCount;
             tactics->createGoldManaSpent += std::max(0, manaBefore - cp->cplayer->mana);
             --tendancySpeedLeft;

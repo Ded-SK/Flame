@@ -1327,6 +1327,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     int manaBefore = cp->cplayer->mana;
     int castOk = cp->cplayer->fun_4BBD30(kSpellSummonHorny, &summonPos, nullptr);
     if (castOk) {
+        invalidateTickCaches(cp);
         aiLog("[smart_ai] summon-horny: player=%d tick=%u summoned at %d,%d "
               "(anchor=%d,%d maxThreat=%d fighting=%d cost=%d mana=%d->%d)",
               cp->cplayer->f0_tagId, tick,
@@ -4390,10 +4391,18 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     collectRoomInventory(cp, bridgeInv);
     int bridgeArmy = countLivingCombatCreatures(cp);
     // Do not open water/lava bridges into unexplored/Hero/enemy shores before AI has a real defense force
-    // (gold veins allowed earlier once >= 6 fighters exist, or if money < 3000).
-    bool allowExpansionBridges = (hasLibraryOrUnavailable(cp, bridgeInv) && bridgeArmy >= 10);
-    bool allowGoldBridges = (bridgeArmy >= 6 || cp->cplayer->money < 3000);
+    // (v15.1b: require Library/unavailable + >=6 fighters for gold bridges, or true famine <2000g after t=1800,
+    // so AI never bridges its undefended base wide open on minute 1 as on Frosty S1).
+    bool libReady = hasLibraryOrUnavailable(cp, bridgeInv);
+    bool allowExpansionBridges = (libReady && bridgeArmy >= 10);
+    bool allowGoldBridges = (libReady && bridgeArmy >= 6)
+                            || (bridgeArmy >= 4 && cp->cplayer->money < 2000 && tick >= 1800u);
     if (!allowExpansionBridges && !allowGoldBridges) return tendancySpeedLeft;
+    // v15.1: throttle starting brand-new bridges (600t, or 1200t once >=14 slabs built) while still
+    // completing any partially-built bridge (fromExistingBridge) every 90 ticks.
+    uint32_t newBridgeCd = (tactics->bridgesBuiltSlabs >= 14) ? 1200u : 600u;
+    bool canStartNewBridge = (tactics->lastNewBridgeStartTick == 0u || tick < tactics->lastNewBridgeStartTick
+                              || (tick - tactics->lastNewBridgeStartTick) >= newBridgeCd);
     // v15.0 Phase 2 (Alcatraz / Islands): allow spanning wide 10..14 tile straits once midgame army & gold allow.
     int maxBridgeRay = (allowExpansionBridges && bridgeArmy >= 12 && cp->cplayer->money >= minCost * 4 + 2000) ? 14 : 9;
 
@@ -4413,6 +4422,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int bestSpan = 0;
     int bestBridgeType = 0;
     int bestScore = INT32_MIN;
+    bool bestFromExisting = false;
     const char *bestReason = "land";
 
     // v15.0 Phase 1: bounding-box acceleration around own rooms, creatures and Heart
@@ -4471,6 +4481,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     fromExistingBridge = true;
                 }
             }
+            if (!fromExistingBridge && !canStartNewBridge) continue;
 
             for (int d = 0; d < 4; ++d) {
                 int dx = kDirs[d][0];
@@ -4621,6 +4632,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     bestDy = dy;
                     bestSpan = span;
                     bestBridgeType = bType;
+                    bestFromExisting = fromExistingBridge;
                     bestReason = reason;
                 }
             }
@@ -4647,6 +4659,9 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     }
     if (built > 0) {
         invalidateTickCaches(cp);
+        if (!bestFromExisting) {
+            tactics->lastNewBridgeStartTick = tick;
+        }
         tactics->bridgesBuiltSlabs += built;
         aiLog("[smart_ai] smart-bridge-builder: player=%d tick=%u built %d/%d %s slab(s) from (%d,%d) dir=(%d,%d) target=%s (total=%d)",
               (int) myTag, tick, built, bestSpan,

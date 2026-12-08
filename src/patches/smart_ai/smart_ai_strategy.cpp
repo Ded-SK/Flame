@@ -1930,6 +1930,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             int sy = candidates[0].targetY;
             dk2::Vec3i svec = {(sx << 12) + 2048, (sy << 12) + 2048, 0};
             if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
+                invalidateTickCaches(cp);
                 tactics->fairSightAttempted = true;
                 tactics->lastFairSightTick = tick;
                 PlayerTactics::SightReveal &slot = tactics->sightReveals[tactics->sightRevealNext & 7u];
@@ -3489,7 +3490,9 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 4. ChokepointDefense: wide breaches / unfortified chokes (820) > routine traps (720)
-    if (smartChokepointDefense() && !tactics->chokepoints.empty()) {
+    if (smartChokepointDefense() && !tactics->chokepoints.empty()
+        && (!tactics->chokeAttempted || tick < tactics->lastChokeTick
+            || (int32_t) (tick - tactics->lastChokeTick) >= chokepointIntervalTicks())) {
         bool urgentFort = (tactics->wideBreachCount > 0)
                           || (sit.valid && sit.chokepointCount > 0
                               && tactics->lastDoorAlertTick + 300u > tick);
@@ -3497,13 +3500,17 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 5. Scouting: blind map / low gold priority (790) so FaceOff & exploration never starve
-    if (smartScouting()) {
+    if (smartScouting()
+        && (!tactics->scoutingAttempted || tick < tactics->lastScoutingTick
+            || (int32_t) (tick - tactics->lastScoutingTick) >= scoutingIntervalTicks())) {
         bool needExplore = (sit.observedEnemyContacts == 0) || (money < 3000) || (tactics->goldStallRecoveries > 0);
         add(needExplore ? 790 : 600, &tickSmartScouting);
     }
 
     // 6. BridgeBuilder: water/lava expansion & gold bridges (760)
-    if (smartBridgeBuilder() && tick >= 900u) {
+    if (smartBridgeBuilder() && tick >= 900u
+        && (tactics->lastBridgeBuildTick == 0u || tick < tactics->lastBridgeBuildTick
+            || (tick - tactics->lastBridgeBuildTick) >= 90u)) {
         add(760, &tickSmartBridgeBuilder);
     }
 
@@ -3513,12 +3520,16 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 8. ForwardTreasury: forward depot near distant gold veins (710)
-    if (smartForwardTreasury() && inv.treasury.rooms < 3 && money >= 2000) {
+    if (smartForwardTreasury() && inv.treasury.rooms < 3 && money >= 2000
+        && (tactics->lastForwardTreasuryTick == 0u || tick < tactics->lastForwardTreasuryTick
+            || (tick - tactics->lastForwardTreasuryTick) >= 360u)) {
         add(710, &tickSmartForwardTreasury);
     }
 
     // 9. OffensiveCloser: flanking breach toward fortified enemy base (700)
-    if (smartOffensiveCloser() && tick >= 3600u) {
+    if (smartOffensiveCloser() && tick >= 3600u
+        && (tactics->lastFlankDigTick == 0u || tick < tactics->lastFlankDigTick
+            || (tick - tactics->lastFlankDigTick) >= 360u)) {
         int u = (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 730 : 700;
         add(u, &tickSmartOffensiveCloser);
     }

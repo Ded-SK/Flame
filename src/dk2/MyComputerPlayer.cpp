@@ -996,7 +996,10 @@ int dk2::MyComputerPlayer::tick() {
                 int attackStarted = (patch::smart_ai::enabled() && patch::smart_ai::fairVisionAttacks())
                                     ? patch::smart_ai::planFairAttack(this)
                                     : this->fun_4FAEF0();
-                if (!attackStarted && (this->flagsFFFF & 1) != 0) {
+                // v15.1b fix: if planFairAttack only flagged playersAttackedFlags (leaving task==0)
+                // without starting a breach dig (task==7), never starve room planning/construction!
+                if ((!attackStarted || (patch::smart_ai::enabled() && getTask(this) == 0))
+                    && (this->flagsFFFF & 1) != 0) {
                     patch::smart_ai::prepareRoomBuildSize(this);
                     patch::smart_ai::runFairRoomPlanningCall(this);
                 }

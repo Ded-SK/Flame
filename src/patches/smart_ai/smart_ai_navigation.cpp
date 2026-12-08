@@ -2016,6 +2016,7 @@ void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
                             0
                         };
                         if (cp->cplayer->fun_4BBD30(kSpellCreateGold, &vec, nullptr)) {
+                            invalidateTickCaches(cp);
                             if (shouldLogThrottled(tactics->fairGoldLogSet, tactics->lastFairGoldLogTick, tick, 300u)) {
                                 aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u cast CreateGold fallback at heart (%u,%u)",
                                       (int) cp->cplayer->f0_tagId, tick, (unsigned) heart->x, (unsigned) heart->y);
@@ -2169,6 +2170,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
 
     if (smartMacroStrategy() && tactics->macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
         return 0;
+    }
+    // v15.1b: finish core Library (when available on map) before committing to offensive attacks.
+    {
+        RoomInventory atkInv;
+        collectRoomInventory(cp, atkInv);
+        if (!hasLibraryOrUnavailable(cp, atkInv)) return 0;
     }
 
     uint32_t tick = cp->world->getGameTick();
@@ -2561,6 +2568,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     tactics->lastFairSightTick = tick;
 
     if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &vec, nullptr)) {
+        invalidateTickCaches(cp);
         PlayerTactics::SightReveal &slot = tactics->sightReveals[tactics->sightRevealNext & 7u];
         tactics->sightRevealNext = (tactics->sightRevealNext + 1u) & 7u;
         slot.x = (uint16_t) targetX;
@@ -2693,6 +2701,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     if (!cp->cplayer->fun_4BBD30(kSpellCallToArms, &pos, nullptr)) {
         return tendancySpeedLeft;
     }
+    invalidateTickCaches(cp);
 
     uint32_t tick = cp->world->getGameTick();
     cp->callToArmsPos = pos;
@@ -2724,10 +2733,19 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     }
     uint32_t tick = cp->world->getGameTick();
 
-    // v15.0 Phase 3 (Safety Contract #2): verify the real world CallToArms flag object still exists
-    // (engine can auto-remove CPlayer::callToArmsTag on mana depletion while local counter > 0).
+    int activeDuration = (tactics && tactics->fairCtaStartTick >= 0)
+                         ? ((int) tick - tactics->fairCtaStartTick)
+                         : 0;
+    int totalActiveCtaTicks = (tactics && tactics->fairCtaTotalOriginTick >= 0)
+                              ? ((int) tick - tactics->fairCtaTotalOriginTick)
+                              : activeDuration;
+
+    // v15.1 fix (eliminates 117 same-tick CTA self-cancels!):
+    // fun_4BBD30 queues a GameAction, so CPlayer::callToArmsTag becomes non-zero only after
+    // CWorld processes the action. Verify world flag existence strictly once activeDuration >= 3.
     uint16_t liveCtaTag = cp->cplayer->callToArmsTag;
-    if (liveCtaTag == 0 || liveCtaTag >= 4096u || !dk2::sceneObjectsPresent[liveCtaTag]) {
+    bool liveCtaExists = (liveCtaTag > 0u && liveCtaTag < 4096u && dk2::sceneObjectsPresent[liveCtaTag]);
+    if (activeDuration >= 3 && !liveCtaExists) {
         cancelCallToArmsClean(cp);
         if (tactics) {
             resetFairCtaState(*tactics);
@@ -2750,15 +2768,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
     }
 
-    int activeDuration = (tactics && tactics->fairCtaStartTick >= 0)
-                         ? ((int) tick - tactics->fairCtaStartTick)
-                         : 0;
-    int totalActiveCtaTicks = (tactics && tactics->fairCtaTotalOriginTick >= 0)
-                              ? ((int) tick - tactics->fairCtaTotalOriginTick)
-                              : activeDuration;
-
-    // v15.0 Phase 3: extend active winning offensive CTA so assault never aborts mid-battle by timer-expired.
-    if (tactics && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+    // v15.0 Phase 3 / v15.1 (Safety Contract #2): extend active winning offensive CTA only when real flag exists.
+    if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && cp->callToArmsCounter <= 25
         && ownNear >= 4 && visibleEnemiesNear > 0
         && tactics->situation.avgHpPct >= 55
@@ -2910,6 +2921,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         if (nextX >= 0 && nextY >= 0) {
                             dk2::Vec3i nextPos = {(nextX << 12) + 2048, (nextY << 12) + 2048, 0};
                             if (cp->cplayer->fun_4BBD30(kSpellCallToArms, &nextPos, nullptr)) {
+                                invalidateTickCaches(cp);
                                 cp->callToArmsPos = nextPos;
                                 cp->callToArmsCounter = (int) cp->removeCallToArmsAfter;
                                 tactics->fairCtaNoEnemySinceTick = -1;

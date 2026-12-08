@@ -1333,6 +1333,7 @@ namespace patch::smart_ai::detail {
 
         // v14.1 state: proactive fair bridge building
         uint32_t lastBridgeBuildTick = 0;
+        uint32_t lastNewBridgeStartTick = 0;
         int bridgesBuiltSlabs = 0;
 
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
