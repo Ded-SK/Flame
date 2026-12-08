@@ -1027,13 +1027,17 @@ namespace patch::smart_ai::detail {
     void cancelCallToArmsClean(dk2::MyComputerPlayer *cp) {
         if (!cp || !cp->world || !cp->cplayer) return;
         cp->flags &= ~MCPF_CallToArmsInUse;
-        dk2::GameAction act{};
-        act.data1 = cp->cplayer->callToArmsTag;
-        act.data2 = 0;
-        act.data3 = 0;
-        act.actionKind = 0x3F;
-        act.playerTagId = cp->cplayer->f0_tagId;
-        cp->world->callActionHandler(&act);
+        uint16_t ctaTag = cp->cplayer->callToArmsTag;
+        // v15.0 Phase 3B crash fix (0x00512DD6 addr=0x17B): never dispatch action 0x3F with tag=0 / missing object!
+        if (ctaTag > 0u && ctaTag < 4096u && dk2::sceneObjectsPresent[ctaTag]) {
+            dk2::GameAction act{};
+            act.data1 = ctaTag;
+            act.data2 = 0;
+            act.data3 = 0;
+            act.actionKind = 0x3F;
+            act.playerTagId = cp->cplayer->f0_tagId;
+            cp->world->callActionHandler(&act);
+        }
         cp->cannotAttackCounter = ((uint32_t) cp->waitBeforeAttackingAgain) << 2;
     }
 
@@ -1192,6 +1196,7 @@ namespace patch::smart_ai::detail {
         tactics.fairCtaIsDefense = false;
         tactics.fairCtaNoEnemySinceTick = -1;
         tactics.fairCtaStartTick = -1;
+        tactics.fairCtaTotalOriginTick = -1;
         tactics.rollingCtaAdvances = 0;
     }
 
@@ -2241,8 +2246,9 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         if (smartTacticalPatterns()) {
             if (tactics->activePattern == PlayerTactics::TacticalPattern::ActivePressure) {
                 reqSuperiority = std::max(100, reqSuperiority - 5);
-            } else if (tactics->activePattern == PlayerTactics::TacticalPattern::RegroupRecover
-                       || tactics->activePattern == PlayerTactics::TacticalPattern::ResourcePush) {
+            } else if ((tactics->activePattern == PlayerTactics::TacticalPattern::RegroupRecover
+                        || tactics->activePattern == PlayerTactics::TacticalPattern::ResourcePush)
+                       && tactics->activeOpPlan != PlayerTactics::OpPlan::PressAdvantage) {
                 if (cp->enemyBreaches[idx].tunnelsLeft == 0) {
                     reqSuperiority = std::max(reqSuperiority, 140);
                 }
@@ -2392,10 +2398,10 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     }
     const char *sightArbReason = nullptr;
     int minSightMana = smartManaArbitrage()
-                       ? std::max(10000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
+                       ? std::max(15000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
                        : (smartProactiveStrategy()
-                          ? std::max(10000, proactiveSkirmishManaReserve() + 5000)
-                          : 10000);
+                          ? std::max(15000, proactiveSkirmishManaReserve() + 5000)
+                          : 15000);
     if (mana < minSightMana || (int64_t) mana * 100 < (int64_t) maxMana * 25) {
         if (smartManaArbitrage() && mana >= 10000
             && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
@@ -2462,7 +2468,11 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 sightValue = (poi.kind == 1u || poi.kind == 3u) ? 115 : 90;
             }
         }
-        if (targetX < 0 && !tactics->chokepoints.empty()) {
+        bool deepBlindModePre = (tick >= 2400u && preManaPct >= 40
+                                 && (countSeenEnemyContacts(*tactics) == 0
+                                     || (tactics->fairSightSectorIdx & 1) == 0
+                                     || tactics->sameSightTargetStreak >= 1u));
+        if (targetX < 0 && !deepBlindModePre && !tactics->chokepoints.empty()) {
             const PlayerTactics::ChokepointTile &topChoke = tactics->chokepoints[0];
             int cdx = (int) topChoke.x - (int) heart->x;
             int cdy = (int) topChoke.y - (int) heart->y;
@@ -2475,28 +2485,66 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     }
 
     // Priority 3: project outward from Heart / frontier in rotating 8 sectors without reading enemy tiles.
+    // v15.0 Phase 3 (Progressive Deep Sight, Safety Contract #7): when blind after tick 2400 with >=40% mana,
+    // rotate 3 progressive rings (20%, 42%, 68% of map span), clamped to [3, w-4]/[3, h-4] and skipping explored tiles.
     if (targetX < 0 || targetY < 0) {
         if (!heart) return tendancySpeedLeft;
         static const int kSectorDirs[8][2] = {
             {1, 0}, {1, 1}, {0, 1}, {-1, 1},
             {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
         };
-        int sec = tactics->fairSightSectorIdx & 7;
-        tactics->fairSightSectorIdx = (sec + 1) & 7;
-        int dx = kSectorDirs[sec][0];
-        int dy = kSectorDirs[sec][1];
-        int stepDist = smartOperationalPlanner()
-                       ? std::clamp(std::max(w, h) / 5, 12, 26)
-                       : 12;
-        targetX = std::clamp((int) heart->x + dx * stepDist, 2, w - 3);
-        targetY = std::clamp((int) heart->y + dy * stepDist, 2, h - 3);
-        bool flankReconOrBlind = (countSeenEnemyContacts(*tactics) == 0)
-                                 || (smartTacticalPatterns()
-                                     && tactics->activePattern == PlayerTactics::TacticalPattern::FlankRecon)
-                                 || (smartTimingPressure() && tick >= 2400u && preManaPct >= 45
-                                     && !isTileExplored(*tactics, targetX, targetY));
-        sightTargetKind = "Sector";
-        sightValue = flankReconOrBlind ? 95 : 35;
+        int maxDim = std::max(w, h);
+        bool deepBlindMode = (tick >= 2400u && preManaPct >= 40
+                              && (countSeenEnemyContacts(*tactics) == 0
+                                  || !hasRealCombatImpl(cp)));
+        int baseSec = tactics->fairSightSectorIdx & 7;
+        tactics->fairSightSectorIdx = (baseSec + 1) & 7;
+        if (deepBlindMode) {
+            static const int kDeepPct[3] = {20, 42, 68};
+            int startRing = tactics->fairSightDeepRingIdx % 3u;
+            tactics->fairSightDeepRingIdx = (uint8_t) ((startRing + 1) % 3);
+            bool foundUnexplored = false;
+            for (int ro = 0; ro < 3 && !foundUnexplored; ++ro) {
+                int rPct = kDeepPct[(startRing + ro) % 3];
+                int stepDist = std::clamp((maxDim * rPct) / 100, 12, std::max(12, maxDim - 6));
+                for (int si = 0; si < 8; ++si) {
+                    int sec = (baseSec + si * 3) & 7;
+                    int cx = std::clamp((int) heart->x + kSectorDirs[sec][0] * stepDist, 3, std::max(3, w - 4));
+                    int cy = std::clamp((int) heart->y + kSectorDirs[sec][1] * stepDist, 3, std::max(3, h - 4));
+                    if (std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y)) < 8) continue;
+                    if (!isTileExplored(*tactics, cx, cy)) {
+                        targetX = cx;
+                        targetY = cy;
+                        foundUnexplored = true;
+                        sightTargetKind = (rPct >= 60) ? "DeepSector68" : ((rPct >= 40) ? "DeepSector42" : "DeepSector20");
+                        sightValue = 105;
+                        break;
+                    }
+                }
+            }
+            if (!foundUnexplored) {
+                int stepDist = std::clamp((maxDim * kDeepPct[startRing]) / 100, 12, std::max(12, maxDim - 6));
+                targetX = std::clamp((int) heart->x + kSectorDirs[baseSec][0] * stepDist, 3, std::max(3, w - 4));
+                targetY = std::clamp((int) heart->y + kSectorDirs[baseSec][1] * stepDist, 3, std::max(3, h - 4));
+                sightTargetKind = "DeepSector";
+                sightValue = 95;
+            }
+        } else {
+            int dx = kSectorDirs[baseSec][0];
+            int dy = kSectorDirs[baseSec][1];
+            int stepDist = smartOperationalPlanner()
+                           ? std::clamp(maxDim / 5, 12, 26)
+                           : 12;
+            targetX = std::clamp((int) heart->x + dx * stepDist, 3, std::max(3, w - 4));
+            targetY = std::clamp((int) heart->y + dy * stepDist, 3, std::max(3, h - 4));
+            bool flankReconOrBlind = (countSeenEnemyContacts(*tactics) == 0)
+                                     || (smartTacticalPatterns()
+                                         && tactics->activePattern == PlayerTactics::TacticalPattern::FlankRecon)
+                                     || (smartTimingPressure() && tick >= 2400u && preManaPct >= 45
+                                         && !isTileExplored(*tactics, targetX, targetY));
+            sightTargetKind = "Sector";
+            sightValue = flankReconOrBlind ? 95 : 35;
+        }
     }
 
     int manaPctSight = std::clamp((int) ((int64_t) mana * 100 / std::max(1, maxMana)), 0, 100);
@@ -2653,6 +2701,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     tactics->fairCtaActive = true;
     tactics->fairCtaIsDefense = isDefense;
     tactics->fairCtaStartTick = (int) tick;
+    tactics->fairCtaTotalOriginTick = (int) tick;
     tactics->fairCtaNoEnemySinceTick = -1;
     tactics->fairCtaStartLosses = tactics->totalArmyLosses;
     tactics->rollingCtaAdvances = 0;
@@ -2675,11 +2724,14 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     }
     uint32_t tick = cp->world->getGameTick();
 
-    if (cp->callToArmsCounter <= 0) {
+    // v15.0 Phase 3 (Safety Contract #2): verify the real world CallToArms flag object still exists
+    // (engine can auto-remove CPlayer::callToArmsTag on mana depletion while local counter > 0).
+    uint16_t liveCtaTag = cp->cplayer->callToArmsTag;
+    if (liveCtaTag == 0 || liveCtaTag >= 4096u || !dk2::sceneObjectsPresent[liveCtaTag]) {
         cancelCallToArmsClean(cp);
         if (tactics) {
             resetFairCtaState(*tactics);
-            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired)",
+            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=flag-gone-in-world)",
                   (int) cp->cplayer->f0_tagId, tick);
         }
         return 1;
@@ -2698,10 +2750,37 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
     }
 
-    const char *cancelReason = nullptr;
     int activeDuration = (tactics && tactics->fairCtaStartTick >= 0)
                          ? ((int) tick - tactics->fairCtaStartTick)
                          : 0;
+    int totalActiveCtaTicks = (tactics && tactics->fairCtaTotalOriginTick >= 0)
+                              ? ((int) tick - tactics->fairCtaTotalOriginTick)
+                              : activeDuration;
+
+    // v15.0 Phase 3: extend active winning offensive CTA so assault never aborts mid-battle by timer-expired.
+    if (tactics && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+        && cp->callToArmsCounter <= 25
+        && ownNear >= 4 && visibleEnemiesNear > 0
+        && tactics->situation.avgHpPct >= 55
+        && totalActiveCtaTicks < 1200
+        && cp->cplayer->mana >= 4000) {
+        cp->callToArmsCounter = std::max<int>(cp->callToArmsCounter, 180);
+        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u extended offensive CTA -> %d (own=%d visEnemies=%d avgHp=%d%% total=%d)",
+              (int) cp->cplayer->f0_tagId, tick, (int) cp->callToArmsCounter,
+              ownNear, visibleEnemiesNear, tactics->situation.avgHpPct, totalActiveCtaTicks);
+    }
+
+    if (cp->callToArmsCounter <= 0) {
+        cancelCallToArmsClean(cp);
+        if (tactics) {
+            resetFairCtaState(*tactics);
+            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired)",
+                  (int) cp->cplayer->f0_tagId, tick);
+        }
+        return 1;
+    }
+
+    const char *cancelReason = nullptr;
 
     if (ownNear > 0 && visibleEnemiesNear == 0) {
         if (tactics) {

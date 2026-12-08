@@ -1887,6 +1887,14 @@ namespace patch::smart_ai::detail {
             && ownPower * 100 >= std::max(300, maxObsPower) * 105) {
             scores[1] = std::max(scores[1], 96);
         }
+        // v15.0 Phase 3 (Kill-Switch Dominance): when army clearly dominates, force PressAdvantage
+        // regardless of cash/payday tightness so winning games finish in an early KO.
+        int killsTotalDom = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled);
+        if (anyKnownTarget && !heartThreat && stats.combatCount >= 14 && stats.avgHpPercent >= 72
+            && (killsTotalDom >= tactics.totalArmyLosses + 10
+                || ownPower * 100 >= std::max(300, maxObsPower) * 150)) {
+            scores[1] = std::max(scores[1], 110);
+        }
         // 2: FlankProbe
         scores[2] = 20;
         if (stats.combatCount >= 5 && stats.avgHpPercent >= 70 && !tactics.paydayTight) {
@@ -3847,10 +3855,16 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     int lowHpThreshold = arenaLowHpPercent();
     bool arenaRotCare = smartArenaRotation();
     int evacCutoff = arenaRotCare ? std::max(25, lowHpThreshold) : lowHpThreshold;
-    // Hybrid Arena care: avoid wasting extra Heal on Arena units above the real danger band.
-    int proactiveHealCutoff = arenaRotCare
-                              ? std::max(evacCutoff, 30)
-                              : (smartArenaFirstEconomy() ? std::max(lowHpThreshold, 40) : lowHpThreshold);
+    // v15.0 Phase 3: revive arena-care: heal by raising CombatPit proactive heal window to 50% HP
+    // when mana >= 45%, keeping trainees fighting in the Pit up to lvl 6-8 without interrupting XP.
+    int careManaPct = (cp->cplayer->maxMana > 0)
+                      ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
+                      : 0;
+    int proactiveHealCutoff = (careManaPct >= 45)
+                              ? std::max(evacCutoff, 50)
+                              : (arenaRotCare
+                                 ? std::max(evacCutoff, 35)
+                                 : (smartArenaFirstEconomy() ? std::max(lowHpThreshold, 40) : lowHpThreshold));
     dk2::CCreature *bestVictim = nullptr;
     int bestVictimHp = 101;
     int bestVictimPriority = -1;
@@ -4128,8 +4142,13 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
         }
 
         if (c->cstate.currentStateId != 0xD8) continue;
-        if (c->beingDragged != 0) continue;
-        if ((c->stateFlags & 0x00200001u) != 0) continue;  // CreatureDying | InHand
+        // v15.0 Phase 3C (verified from live 0xD8 stateFlags=0x10280022):
+        // bit 0x00200000 is the Unconscious flag itself (always set on 0xD8!), while
+        // bit 0x00000001 is CreatureDying (Safety Contract #1: MUST keep!). Use hasThingInHand for InHand.
+        if (c->beingDragged != 0 || (c->stateFlags & 0x00000001u) != 0
+            || cp->cplayer->hasThingInHand(c->f0_tagId)) {
+            continue;
+        }
         if (wasTagOnCooldown(tactics->rescueTargetCooldowns,
                              (int) (sizeof(tactics->rescueTargetCooldowns) / sizeof(tactics->rescueTargetCooldowns[0])),
                              c->f0_tagId, tick, (uint32_t) rescueCd)) {
@@ -4198,18 +4217,19 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
     for (const UnconsciousTarget &tgt : targets) {
         if (movesDone >= maxMoves || tendancySpeedLeft <= 0) break;
 
-        // Skip if an own healthy worker is already within 2 tiles tending the target.
-        bool impNearby = false;
+        // v15.0 Phase 3 (Safety Contract #1): skip only if an imp is already dragging this exact target
+        // (do not cancel rescue just because a busy imp walked within 2 tiles).
+        bool alreadyDragged = false;
         for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
              c;
              c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
             if (!isWorker(c) || c->f3C_health <= 0 || c->cstate.currentStateId == 0xD8) continue;
-            if (isNearTile(c, tgt.tileX, tgt.tileY, 2)) {
-                impNearby = true;
+            if (c->draggingId == tgt.creature->f0_tagId) {
+                alreadyDragged = true;
                 break;
             }
         }
-        if (impNearby) continue;
+        if (alreadyDragged) continue;
 
         dk2::CCreature *bestImp = nullptr;
         int bestDistSq = INT32_MAX;
@@ -5297,7 +5317,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41) ++crafterCount;
     }
 
-    int minArmyToCull = earlySculpt ? 10 : std::max(14, maxCap - 1);
+    // v15.0 Phase 3 (proven Batch 7 & 8): keep CombatPit filler filter, but only cull once army is large.
+    int minArmyToCull = earlySculpt ? std::max(14, maxCap - 4) : std::max(14, maxCap - 1);
     if (livingCombat < minArmyToCull) {
         return tendancySpeedLeft;
     }

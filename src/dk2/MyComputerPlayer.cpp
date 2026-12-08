@@ -714,6 +714,12 @@ int dk2::MyComputerPlayer::tick() {
                 if (careBudget > 0 && patch::smart_ai::smartArenaTactics()) {
                     careBudget = (char) patch::smart_ai::tickArenaCare(this, careBudget);
                 }
+                if (careBudget > 0 && patch::smart_ai::unconsciousRescue()) {
+                    careBudget = (char) patch::smart_ai::tickUnconsciousRescue(this, careBudget);
+                }
+                if (careBudget > 0 && patch::smart_ai::smartPrisonerHaul()) {
+                    careBudget = (char) patch::smart_ai::tickSmartPrisonerHaul(this, careBudget);
+                }
                 if (careBudget > 0 && patch::smart_ai::smartChokepointDefense()) {
                     careBudget = (char) patch::smart_ai::tickFortificationAlerts(this, careBudget);
                 }
@@ -736,6 +742,12 @@ int dk2::MyComputerPlayer::tick() {
                 }
                 if (siegeBudget > 0 && patch::smart_ai::smartArenaTactics()) {
                     siegeBudget = (char) patch::smart_ai::tickArenaCare(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::unconsciousRescue()) {
+                    siegeBudget = (char) patch::smart_ai::tickUnconsciousRescue(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::smartPrisonerHaul()) {
+                    siegeBudget = (char) patch::smart_ai::tickSmartPrisonerHaul(this, siegeBudget);
                 }
                 if (siegeBudget > 0 && patch::smart_ai::smartChokepointDefense()) {
                     siegeBudget = (char) patch::smart_ai::tickFortificationAlerts(this, siegeBudget);

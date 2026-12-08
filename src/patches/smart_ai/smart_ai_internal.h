@@ -832,6 +832,8 @@ namespace patch::smart_ai::detail {
         int fairCtaTargetEnemyIdx = -1;
         bool fairCtaActive = false;
         int fairCtaStartTick = -1;
+        int fairCtaTotalOriginTick = -1;
+        uint8_t fairSightDeepRingIdx = 0;
         int fairCtaNoEnemySinceTick = -1;
         bool fairAttackLogSet = false;
         uint32_t lastFairAttackLogTick = 0;

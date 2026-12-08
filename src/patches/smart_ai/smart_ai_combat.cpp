@@ -724,6 +724,13 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     int minReserve = smartManaArbitrage()
                      ? computeArbitratedManaReserve(cp, tactics, ManaConsumer::CombatSpell, nullptr)
                      : spellMinMana();
+    int infernoReserve = std::min(minReserve, 10000);
+    // v15.0 Phase 3 (proven Batch 6 & 8): keep at least 15k / 20% mana buffer for single-target combat spells
+    // when Heart is not in danger so Heal, Inferno and offensive CallToArms always stay funded.
+    if (!tactics->situation.heartInDanger && cp->cplayer->maxMana > 0) {
+        int secondaryFloor = std::min(15000, (int) ((int64_t) cp->cplayer->maxMana * 20 / 100));
+        minReserve = std::max(minReserve, secondaryFloor);
+    }
     int healReserve = smartManaArbitrage()
                       ? computeArbitratedManaReserve(cp, tactics, ManaConsumer::EmergencyHeal, nullptr)
                       : 0;
@@ -763,7 +770,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         }
 
         auto calcManaPenalty = [&](int spellId, int cost) -> int {
-            int pen = (manaPct < 45 || netMana < 15) ? (cost / 50) : (cost / 160);
+            // v15.0 Phase 3: cap high-cost spell penalty (previously cost/50 = -1000 killed Inferno).
+            int pen = (manaPct < 35 || netMana < 15)
+                      ? std::min(480, cost / 100)
+                      : std::min(320, cost / 180);
             if (protectCreateGold && spellId != kSpellHeal
                 && (playerManaBefore - cost) < (cgCost + minReserve)) {
                 pen += 120;
@@ -853,13 +863,15 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
 
         if (!enemyCandidates.empty() && !emergencyHealOnly) {
             addSpellOption(
-                kSpellInferno, minReserve, enemyCandidates,
+                kSpellInferno, infernoReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
                     if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
                     if (c.allyCluster >= c.nearbyEnemies + 1) return INT32_MIN;
-                    int crowdBonus = (healFirstEco && c.nearbyEnemies >= 4) ? 180 : 0;
-                    return c.nearbyEnemies * 150 + c.level * 25 + (c.nearChoke ? 60 : 0)
-                           + crowdBonus - c.allyCluster * 95 + offenseMod - manaPen;
+                    int effPen = (c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen;
+                    int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
+                    int rangedBonus = (c.role == DropRole::RangedOrMagic) ? 60 : 0;
+                    return c.nearbyEnemies * 220 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
+                           + crowdBonus - c.allyCluster * 95 + offenseMod - effPen;
                 },
                 "aoe-cluster");
 
@@ -2244,7 +2256,11 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
              ec && cGuard < 512;
              ++cGuard) {
             uint16_t nextCTag = ec->fC_playerNodeY;
-            if (ec->creatureData && ec->f3C_health > 0 && (ec->stateFlags & 0x00200001u) == 0) {
+            bool ecIsUnconscious = (ec->cstate.currentStateId == 0xD8);
+            bool ecValidFlags = ecIsUnconscious
+                                ? ((ec->stateFlags & 0x00000001u) == 0 && !other->hasThingInHand(ec->f0_tagId))
+                                : ((ec->stateFlags & 0x00200001u) == 0);
+            if (ec->creatureData && ec->f3C_health > 0 && ecValidFlags) {
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
@@ -3760,6 +3776,28 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     }
     if (bestTargetX < 0 || bestTargetY < 0) return tendancySpeedLeft;
 
+    // v15.0 Phase 3 (proven Batch 7 & 8): only spend imp tasks on flanking tunnels when the direct
+    // assault route is actually blocked or the opponent is fortified (TurtleFortifier / doors/traps).
+    bool hasBlockedCta = false;
+    for (int bi = 0; bi < 8; ++bi) {
+        if (tactics->ctaBlockedTargets[bi].used && tactics->ctaBlockedTargets[bi].expireTick > tick) {
+            hasBlockedCta = true;
+            break;
+        }
+    }
+    bool noActiveCtaAndReady = ((cp->flags & MCPF_CallToArmsInUse) == 0)
+                               && (living >= 14 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage);
+    bool directBlockedOrFortified = hasBlockedCta
+                                    || hasExploredBarrier(cp->world, tactics,
+                                                          (int) heart->x, (int) heart->y,
+                                                          bestTargetX, bestTargetY)
+                                    || (tactics->opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier)
+                                    || (tactics->observedEnemyFortCount > 0)
+                                    || noActiveCtaAndReady;
+    if (!directBlockedOrFortified) {
+        return tendancySpeedLeft;
+    }
+
     int mapW = (int) cp->world->cmap.width;
     int mapH = (int) cp->world->cmap.height;
     int dx = bestTargetX - (int) heart->x;
@@ -4241,7 +4279,8 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
             if ((ec->creatureData->flags & 0x4000) != 0) continue;
             if (ec->cstate.currentStateId != 0xD8) continue;  // Unconscious
             if (ec->beingDragged != 0) continue;
-            if ((ec->stateFlags & 0x00200001u) != 0) continue;  // InHand | CreatureDying
+            // v15.0 Phase 3C: bit 0x00200000 is Unconscious (always 1 on 0xD8); keep 0x00000001 (CreatureDying)!
+            if ((ec->stateFlags & 0x00000001u) != 0 || other->hasThingInHand(ec->f0_tagId)) continue;
             if (wasTagOnCooldown(tactics->prisonerHaulCooldowns, 12, ec->f0_tagId, tick, 240u)) continue;
 
             if (isValidRoomTag(ec->roomId)) {
@@ -4273,11 +4312,12 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     }
     if (!bestPrisoner) return tendancySpeedLeft;
 
+    // v15.0 Phase 3 (Safety Contract #1): skip only if an imp is already dragging this exact prisoner.
     for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
          c;
          c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
         if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
-            && isNearTile(c, bestX, bestY, 2)) {
+            && c->draggingId == bestPrisoner->f0_tagId) {
             return tendancySpeedLeft;
         }
     }
