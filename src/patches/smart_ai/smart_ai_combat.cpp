@@ -610,6 +610,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     }
 
     std::vector<SpellCandidate> enemyCandidates;
+    int activeTurncoats = 0;
     for (int p = 0; p < enemyPlayerCount; ++p) {
         dk2::CPlayer *enemyPlayer = enemyPlayers[p];
         if (!enemyPlayer) continue;
@@ -618,9 +619,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
              enemy && enemyCandidates.size() < 32;
              enemy = (dk2::CCreature *) dk2::sceneObjects[enemy->fC_playerNodeY]) {
             if (enemy->f3C_health <= 0 || !enemy->creatureData) continue;
-            // v15.2b fix (caught live on NeonDuel!): never cast combat spells at unconscious (0xD8)
-            // enemies or our own captured prisoners inside our Prison / TortureRoom!
+            // v15.2b: never cast combat spells at unconscious (0xD8) enemies or own prisoners!
             if (enemy->cstate.currentStateId == 0xD8 || enemy->cstate.currentStateId == 0x4C) continue;
+            // v15.5: never nuke/sabotage an already-turncoated ally-for-now or waste mana on a defenseless Chicken!
+            if (enemy->turncoatTimer != 0) {
+                ++activeTurncoats;
+                continue;
+            }
+            if (enemy->chickenTimer != 0) continue;
             if (isValidRoomTag(enemy->roomId)) {
                 const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[enemy->roomId];
                 if (er && er->playerId == cp->cplayer->f0_tagId
@@ -903,36 +909,88 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             }
 
             if (spellAllowTurncoat()) {
+                // v15.5 Virtuoso Turncoat (20k mana): protect Heal mana reserve (>= 18k except Heart siege),
+                // check real DKII.EXE immunity flags (0x4200), require healthy elite inside an enemy pack (>= 3)
+                // so the traitor causes maximum friendly-fire chaos and cannot be picked up by its Keeper!
+                int turncoatReserve = tactics->situation.heartInDanger
+                                      ? minReserve
+                                      : std::max(minReserve, 18000);
                 int oppBias = (fairOpponentProfiling()
                                && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
                                    || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                               ? 45 : 0;
-                addSpellOption(
-                    kSpellTurncoat, minReserve, enemyCandidates,
-                    [&](const SpellCandidate &c, int manaPen) -> int {
-                        if (c.creature->turncoatTimer != 0 || (c.creature->creatureData->flags & 0x4000) != 0) {
-                            return INT32_MIN;
-                        }
-                        if (c.hpPercent < 45 || c.level < 3 || c.nearbyEnemies < 2) return INT32_MIN;
-                        return c.level * 55 + c.nearbyEnemies * 65 + c.hpPercent * 2 + offenseMod + oppBias - manaPen;
-                    },
-                    "high-value-turncoat");
+                bool allowTurncoatNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
+                                        && (combatManaPct >= 40 || tactics->situation.heartInDanger);
+                if (allowTurncoatNow) {
+                    int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 15000;
+                    int tcMinMana = std::max(turncoatReserve, 20000 + tcPostFloor);
+                    addSpellOption(
+                        kSpellTurncoat, tcMinMana, enemyCandidates,
+                        [&](const SpellCandidate &c, int manaPen) -> int {
+                            if (isCreatureImmuneToTurncoat(c.creature)) return INT32_MIN;
+                            bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
+                            int minCluster = heartClutch ? 2 : 3;
+                            if (c.hpPercent < 60 || c.nearbyEnemies < minCluster) return INT32_MIN;
+                            if (c.level < 3 || (c.level < 4 && c.combatScore < 260)) return INT32_MIN;
+                            if (wantPrisonCapture && c.onOwnTile && c.nearbyEnemies <= 2 && !heartClutch) {
+                                return INT32_MIN;  // don't spend 20k turning a lone capturable invader
+                            }
+                            int stackPen = (activeTurncoats >= 2) ? 240 : (activeTurncoats == 1 ? 90 : 0);
+                            int hpBonus = (c.hpPercent >= 80) ? 80 : 20;
+                            int roleBonus = (c.role == DropRole::Melee) ? 45 : 35;
+                            int chokeBonus = c.nearChoke ? 55 : 0;
+                            int clutchBonus = heartClutch ? 140 : 0;
+                            return c.level * 70 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 85
+                                   + hpBonus + roleBonus + chokeBonus + clutchBonus
+                                   + offenseMod + oppBias - manaPen - stackPen;
+                        },
+                        "chaos-elite-turncoat");
+                }
             }
 
-            int chBias = (fairOpponentProfiling()
-                          && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
-                              || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
-                         ? 45 : 0;
-            addSpellOption(
-                kSpellChicken, minReserve, enemyCandidates,
-                [&](const SpellCandidate &c, int manaPen) -> int {
-                    if (c.creature->chickenTimer != 0 || (c.creature->creatureData->flags & 0x4000) != 0) {
-                        return INT32_MIN;
-                    }
-                    if (c.hpPercent < 40 || c.level < 3) return INT32_MIN;
-                    return c.level * 50 + c.combatScore / 2 + c.hpPercent + offenseMod + chBias - manaPen;
-                },
-                "disable-elite");
+            {
+                // v15.5 Virtuoso Chicken (10k mana): check real DKII.EXE immunity flags (0x24008),
+                // protect Heal reserve (>= 12k except Heart siege), and REQUIRE actionable follow-through
+                // (allies nearby to slaughter the defenseless chicken, uncontested lvl 5+ backline caster,
+                // or clutch Heart-defense disable — ZERO allyClust=0 mana waste!).
+                int chickenReserve = tactics->situation.heartInDanger
+                                     ? minReserve
+                                     : std::max(minReserve, 12000);
+                int chBias = (fairOpponentProfiling()
+                              && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
+                                  || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
+                             ? 45 : 0;
+                bool allowChickenNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger);
+                if (allowChickenNow) {
+                    int chPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
+                    int chMinMana = std::max(chickenReserve, 10000 + chPostFloor);
+                    addSpellOption(
+                        kSpellChicken, chMinMana, enemyCandidates,
+                        [&](const SpellCandidate &c, int manaPen) -> int {
+                            if (isCreatureImmuneToChicken(c.creature)) return INT32_MIN;
+                            if (c.hpPercent < 45) return INT32_MIN;  // finish wounded targets with 4k Thunderbolt
+                            if (c.level < 3 || (c.level < 4 && c.combatScore < 240)) return INT32_MIN;
+                            bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
+                            bool backlineShut = (c.role == DropRole::RangedOrMagic && c.level >= 5
+                                                 && c.attackersOnTarget == 0 && !healCandidates.empty());
+                            if (c.allyCluster == 0 && !heartClutch && !backlineShut) {
+                                return INT32_MIN;  // never chicken an enemy with nobody nearby to kill it
+                            }
+                            if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 55 && !heartClutch) {
+                                return INT32_MIN;  // knock out with Thunderbolt for Prison capture instead!
+                            }
+                            int fullHpBonus = (c.hpPercent >= 75) ? 95 : 30;
+                            int killSetupBonus = std::min(c.allyCluster, 4) * 75
+                                                 + (c.attackersOnTarget >= 1 ? 65 : 0);
+                            int backlineBonus = backlineShut ? 65 : 0;
+                            int clutchBonus = heartClutch ? 130 : 0;
+                            int mobPen = (c.nearbyEnemies >= 6 && c.allyCluster <= 1) ? 140 : 0;
+                            return c.level * 65 + c.combatScore / 2 + fullHpBonus + killSetupBonus
+                                   + backlineBonus + clutchBonus + offenseMod + chBias - manaPen - mobPen;
+                        },
+                        "surgical-chicken-kill");
+                }
+            }
 
             addSpellOption(
                 kSpellThunderbolt, minReserve, enemyCandidates,
@@ -2280,7 +2338,9 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
             bool ecValidFlags = ecIsUnconscious
                                 ? ((ec->stateFlags & 0x00000001u) == 0 && !other->hasThingInHand(ec->f0_tagId))
                                 : ((ec->stateFlags & 0x00200001u) == 0);
-            bool ecInOwnCaptiveRoom = (ec->cstate.currentStateId == 0x4C);
+            bool ecInOwnCaptiveRoom = (ec->cstate.currentStateId == 0x4C)
+                                      || (ec->turncoatTimer != 0)
+                                      || (ec->chickenTimer != 0);
             if (!ecInOwnCaptiveRoom && isValidRoomTag(ec->roomId)) {
                 const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
                 if (er && er->playerId == myTag
@@ -2478,16 +2538,21 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
     const char *availReason = "unknown";
     int chosenSpell = 0;
     bool preferBoltForCapture = captureSeriesMode && bestTarget->onOwnTile && !bestTarget->worker;
+    bool canChickenStraggler = !bestTarget->worker
+                               && !isCreatureImmuneToChicken(bestTarget->creature)
+                               && bestTarget->level >= 4 && bestTarget->hpPct >= 60
+                               && countOwnCombatNearTile(cp, bestTarget->tx, bestTarget->ty, 5) > 0;
+    int chickenStragReserve = std::max(minReserve, 12000);
     if (preferBoltForCapture
         && canPlayerCastSpellNow(cp, kSpellThunderbolt, minReserve, spellCost, availReason)) {
         chosenSpell = kSpellThunderbolt;
-    } else if (smartSpellValue() && !bestTarget->worker && bestTarget->level >= 5 && bestTarget->hpPct >= 55
-        && canPlayerCastSpellNow(cp, kSpellChicken, minReserve, spellCost, availReason)) {
+    } else if (smartSpellValue() && canChickenStraggler && bestTarget->level >= 5
+        && canPlayerCastSpellNow(cp, kSpellChicken, chickenStragReserve, spellCost, availReason)) {
         chosenSpell = kSpellChicken;
     } else if (canPlayerCastSpellNow(cp, kSpellThunderbolt, minReserve, spellCost, availReason)) {
         chosenSpell = kSpellThunderbolt;
-    } else if (!bestTarget->worker && bestTarget->level >= 3 && bestTarget->hpPct > 35
-               && canPlayerCastSpellNow(cp, kSpellChicken, minReserve, spellCost, availReason)) {
+    } else if (canChickenStraggler
+               && canPlayerCastSpellNow(cp, kSpellChicken, chickenStragReserve, spellCost, availReason)) {
         chosenSpell = kSpellChicken;
     }
 

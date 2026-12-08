@@ -543,6 +543,20 @@ namespace patch::smart_ai::detail {
         }
     }
 
+    // v15.5: Verified DKII.EXE immunity checks for Chicken (CShot::sub_4AE2A0 + sub_517AB0)
+    // and Turncoat (CShot::sub_4AE550 + CCreature::sub_48B8A0).
+    inline bool isCreatureImmuneToChicken(const dk2::CCreature *c) {
+        if (!c || !c->creatureData) return true;
+        if ((c->creatureData->flags & 0x00024008u) != 0) return true;
+        return (c->chickenTimer != 0 || c->turncoatTimer != 0);
+    }
+
+    inline bool isCreatureImmuneToTurncoat(const dk2::CCreature *c) {
+        if (!c || !c->creatureData) return true;
+        if ((c->creatureData->flags & 0x00004200u) != 0) return true;
+        return (c->turncoatTimer != 0 || c->chickenTimer != 0);
+    }
+
     struct PlayerEconomyStats {
         int totalWage = 0;
         int ticksToPayday = 0;
