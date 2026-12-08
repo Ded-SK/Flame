@@ -250,6 +250,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                 g_MySound_ptr->v_fun_5674F0();
                 CSpeechSystem_instance.SetMusicVolume(this->inMenu == 0);
                 if (!v26) {
+                    patch::ai_sandbox::onSessionStopped(this->pWorld);
                     try_level = -1;
                     for_each_destruct<GameAction, true>(actions.actionArr, 16);
                     return 0;
@@ -290,6 +291,9 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
         try_level = -1;
         for_each_destruct<GameAction, true>(actions.actionArr, 16);
 
+        if (patch::ai_sandbox::enabled() && this->pWorld && this->inMenu) {
+            patch::ai_sandbox::onSessionStopped(this->pWorld);
+        }
         if (patch::ai_sandbox::enabled() && this->pWorld && !this->inMenu) {
             int ffTicks = patch::ai_sandbox::fastForwardTicks();
             GameActionCtx ffActions;
@@ -297,6 +301,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
             for_each_construct<GameAction, true>(ffActions.actionArr, 16);
             for (int ff = 0; ff < ffTicks; ++ff) {
                 if (!this->pWorld->v_tick(&ffActions)) {
+                    patch::ai_sandbox::onSessionStopped(this->pWorld);
                     for_each_destruct<GameAction, true>(ffActions.actionArr, 16);
                     return 0;
                 }

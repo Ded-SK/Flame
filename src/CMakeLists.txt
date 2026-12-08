@@ -155,7 +155,12 @@ add_library(${TARGET} SHARED
         patches/replace_mouse_dinput_to_user32.cpp
         patches/use_wheel_to_zoom.cpp
         patches/micro_patches.cpp
-        patches/smart_ai.cpp
+        patches/smart_ai/smart_ai_config.cpp
+        patches/smart_ai/smart_ai_core.cpp
+        patches/smart_ai/smart_ai_combat.cpp
+        patches/smart_ai/smart_ai_economy.cpp
+        patches/smart_ai/smart_ai_navigation.cpp
+        patches/smart_ai/smart_ai_strategy.cpp
         patches/game_version_patch.cpp
         patches/logging.cpp
         patches/inspect_tools.cpp

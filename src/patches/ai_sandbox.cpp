@@ -584,6 +584,25 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
     }
 }
 
+void patch::ai_sandbox::onSessionStopped(dk2::CWorld *world) {
+    if (!enabled() || !world || g_sb.matchFinished || !g_sb.matchInitialized) return;
+    uint32_t tick = world->getGameTick();
+    if (tick < 60u) return;
+    // Update alive flags before recording (e.g. when local ME player died in a 3p/4p match
+    // and DK2 halted the session with the defeat screen).
+    for (TrackedKeeper &tk : g_sb.keepers) {
+        if (!tk.alive) continue;
+        dk2::CPlayer *p = (tk.tagId > 0 && tk.tagId < 4096u && dk2::sceneObjectsPresent[tk.tagId])
+                          ? (dk2::CPlayer *) dk2::sceneObjects[tk.tagId]
+                          : nullptr;
+        if (!hasLivingHeart(p)) {
+            tk.alive = false;
+            tk.eliminatedTick = tick;
+        }
+    }
+    writeMatchResultAndExit(world, tick, false);
+}
+
 bool patch::ai_sandbox::isCurrentPlayerForcedVanilla() {
     return g_forcedVanillaEval;
 }

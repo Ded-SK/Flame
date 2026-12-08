@@ -1021,7 +1021,7 @@ int dk2::MyComputerPlayer::tick() {
             tendancySpeedLeft = this->fun_5003A0(tendancySpeedLeft);
         }
     }
-    while (tendancySpeedLeft) {
+    for (int taskLoopGuard = 0; tendancySpeedLeft && taskLoopGuard < 16; ++taskLoopGuard) {
         int prevRoomTask = getTask(this);
         switch (prevRoomTask) {
             case 0: {

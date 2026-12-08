@@ -32,6 +32,7 @@ namespace patch::ai_sandbox {
      * + exits cleanly when <= 1 Keeper remains or maxMatchTicks is reached.
      */
     void onWorldTick(dk2::CWorld *world);
+    void onSessionStopped(dk2::CWorld *world);
 
     /**
      * Per-player A/B evaluation helper: returns true while executing a player

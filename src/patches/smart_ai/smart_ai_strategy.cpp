@@ -1,0 +1,3228 @@
+#include "smart_ai_internal.h"
+
+using namespace patch::smart_ai::detail;
+
+namespace patch::smart_ai::detail {
+
+    void telemetryLog(const char *format, ...) {
+        const std::string &path = o_player_telemetry_log.get();
+        if (path.empty()) return;
+        char msg[2048];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(msg, sizeof(msg), format, args);
+        va_end(args);
+        std::ofstream ofs(path.c_str(), std::ios::out | std::ios::app);
+        if (!ofs) return;
+        ofs << msg << '\n';
+    }
+
+    const char *macroPhaseName(PlayerTactics::MacroPhase phase) {
+        switch (phase) {
+        case PlayerTactics::MacroPhase::Opening: return "Opening";
+        case PlayerTactics::MacroPhase::Midgame: return "Midgame";
+        case PlayerTactics::MacroPhase::Lategame: return "Lategame";
+        case PlayerTactics::MacroPhase::UnderSiege: return "UnderSiege";
+        }
+        return "Opening";
+    }
+
+    const char *focusKindName(PlayerTactics::FocusKind kind) {
+        switch (kind) {
+        case PlayerTactics::FocusKind::Train: return "Train";
+        case PlayerTactics::FocusKind::Research: return "Research";
+        case PlayerTactics::FocusKind::Scout: return "Scout";
+        case PlayerTactics::FocusKind::Economy: return "Economy";
+        case PlayerTactics::FocusKind::Defense: return "Defense";
+        default: return "None";
+        }
+    }
+
+    int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player) {
+        if (!world || !player) return 0;
+        if (world->recearchOrder.opened != 0 && world->recearchOrder.items != 0
+            && world->recearchOrder.numberOfUsedItems > 0) {
+            dk2::CRoom *existingLib = nullptr;
+            bool hasLib = (player->findRoomOfType(CRoom_typeId_Library, &existingLib) != 0);
+            if (hasLib && player->researchPoint == 0) {
+                return 0;
+            }
+            int count = 0;
+            int total = world->recearchOrder.numberOfUsedItems;
+            for (int idx = 1; idx <= total; ++idx) {
+                if (player->fun_4C30F0(idx) != 0) ++count;
+            }
+            if (count == 0 && player->researchPoint > 0 && player->researchPoint <= total) {
+                count = 1; // active spell upgrade in progress (base spell state == 3)
+            }
+            return count;
+        }
+        int count = 0;
+        int maxSpells = world->v_getAvailableSpellCount();
+        for (int i = 1; i <= maxSpells; ++i) {
+            if (player->fun_4BAFA0((uint8_t) i) == 2) ++count;
+        }
+        int maxRooms = world->v_getAvailableRoomsCount();
+        for (int i = 1; i <= maxRooms; ++i) {
+            if (player->fun_4BAB20((uint8_t) i) == 2) ++count;
+        }
+        return count;
+    }
+
+    void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
+                              uint32_t &sampleTick, int &netPer300Ticks) {
+        if (!init || tick < sampleTick) {
+            init = true;
+            sampleMoney = curMoney;
+            sampleTick = tick;
+            netPer300Ticks = 0;
+        } else if ((tick - sampleTick) >= 150u) {
+            int dt = (int) (tick - sampleTick);
+            int deltaPer300 = ((curMoney - sampleMoney) * 300) / std::max(1, dt);
+            netPer300Ticks = (netPer300Ticks + deltaPer300) / 2;
+            sampleMoney = curMoney;
+            sampleTick = tick;
+        }
+    }
+
+    void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,
+                                 uint32_t &windowTick, int &baseMined, int &baseSpent,
+                                 int &outMinedWindow, int &outSpentWindow) {
+        if (!init || tick < windowTick || curMined < baseMined || curSpent < baseSpent) {
+            init = true;
+            windowTick = tick;
+            baseMined = curMined;
+            baseSpent = curSpent;
+            outMinedWindow = 0;
+            outSpentWindow = 0;
+            return;
+        }
+        if ((tick - windowTick) >= 300u) {
+            int dt = (int) (tick - windowTick);
+            int dm = std::max(0, curMined - baseMined);
+            int ds = std::max(0, curSpent - baseSpent);
+            outMinedWindow = (dm * 300) / std::max(1, dt);
+            outSpentWindow = (ds * 300) / std::max(1, dt);
+            baseMined = curMined;
+            baseSpent = curSpent;
+            windowTick = tick;
+        }
+    }
+
+    PlayerTactics::MacroPhase classifyMacroPhase(uint32_t tick, const PlayerEconomyStats &stats,
+                                                   const RoomInventory &inv, bool underSiege,
+                                                   const SituationAssessment *sit,
+                                                   int researchedTotal, int goldMinedWindow) {
+        if (underSiege) return PlayerTactics::MacroPhase::UnderSiege;
+        if (patch::smart_ai::smartSituationModel() && ((sit && sit->valid) || researchedTotal > 0 || goldMinedWindow > 0)) {
+            int resTotal = (sit && sit->valid) ? sit->researchedTotal : researchedTotal;
+            int minedWin = (sit && sit->valid) ? sit->goldMinedWindow : goldMinedWindow;
+            int area = (sit && sit->valid) ? sit->dungeonArea : stats.dungeonArea;
+            int funcCore = 0;
+            if (inv.treasury.rooms > 0) ++funcCore;
+            if (inv.lair.rooms > 0) ++funcCore;
+            if (inv.hatchery.rooms > 0) ++funcCore;
+            if (inv.library.functionalRooms > 0 || inv.library.rooms > 0) ++funcCore;
+            if (inv.training.functionalRooms > 0) ++funcCore;
+            if (inv.workshop.functionalRooms > 0) ++funcCore;
+            if (inv.prison.functionalRooms > 0) ++funcCore;
+            if (inv.combatPit.functionalRooms > 0) ++funcCore;
+            if (inv.temple.functionalRooms > 0) ++funcCore;
+
+            int devScore = funcCore * 10;
+            if (stats.combatCount >= 6) devScore += 20;
+            if (stats.combatCount >= 12) devScore += 20;
+            if (stats.avgLevelTenths >= 35) devScore += 15;
+            if (stats.avgLevelTenths >= 50) devScore += 15;
+            if (resTotal >= 3) devScore += 15;
+            if (resTotal >= 6) devScore += 15;
+            if (area >= 80) devScore += 10;
+            if (area >= 160) devScore += 10;
+            if (minedWin >= 6000) devScore += 10;
+
+            if (devScore < 45 || (inv.treasury.rooms + inv.lair.rooms + inv.hatchery.rooms < 2 && stats.combatCount < 4)) {
+                return PlayerTactics::MacroPhase::Opening;
+            }
+            if (devScore >= 95 || (stats.combatCount >= 14 && stats.avgLevelTenths >= 45)
+                || (tick >= 12000u && devScore >= 70)) {
+                return PlayerTactics::MacroPhase::Lategame;
+            }
+            return PlayerTactics::MacroPhase::Midgame;
+        }
+        if (tick < 3600u || stats.combatCount < 6
+            || inv.treasury.rooms == 0 || inv.lair.rooms == 0
+            || inv.hatchery.rooms == 0 || inv.training.rooms == 0) {
+            return PlayerTactics::MacroPhase::Opening;
+        }
+        if (tick >= 10800u || stats.combatCount >= 14 || stats.avgLevelTenths >= 50) {
+            return PlayerTactics::MacroPhase::Lategame;
+        }
+        return PlayerTactics::MacroPhase::Midgame;
+    }
+
+    void computeSituationAssessment(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                    PlayerEconomyStats &outStats, RoomInventory &outInv) {
+        outStats = PlayerEconomyStats();
+        outInv = RoomInventory();
+        if (!cp || !cp->cplayer || !cp->world) return;
+
+        if (patch::smart_ai::smartSituationModel() && !g_aiState.situationModelInitLogged) {
+            g_aiState.situationModelInitLogged = true;
+            aiLog("[smart_ai] smart-situation-model enabled: unified honest SituationAssessment & hybrid phase active");
+        }
+
+        outStats = computePlayerEconomyStats(cp->world, cp->cplayer);
+        collectPlayerRoomInventory(cp->world, cp->cplayer, outInv);
+
+        int curMoney = cp->cplayer->money;
+        updateGoldFlowSample(curMoney, tick, tactics.goldFlowInit, tactics.goldFlowSampleMoney,
+                             tactics.goldFlowSampleTick, tactics.goldNetPer300Ticks);
+        int minedTot = std::max(0, cp->cplayer->statictics.goldMined);
+        int spentTot = std::max(0, cp->cplayer->statictics.moneySpent);
+        updateRollingStatWindow(minedTot, spentTot, tick, tactics.statWindowInit, tactics.statWindowTick,
+                                tactics.statWindowBaseMined, tactics.statWindowBaseSpent,
+                                tactics.goldMinedWindow, tactics.moneySpentWindow);
+
+        SituationAssessment &s = tactics.situation;
+        s = SituationAssessment();
+        s.valid = true;
+        s.tick = tick;
+
+        // Economy & mana
+        s.gold = curMoney;
+        s.goldNetPer300 = tactics.goldNetPer300Ticks;
+        s.goldMinedWindow = tactics.goldMinedWindow;
+        s.moneySpentWindow = tactics.moneySpentWindow;
+        s.goldMinedTotal = minedTot;
+        s.moneySpentTotal = spentTot;
+        s.ticksToPayday = outStats.ticksToPayday;
+        s.totalWage = outStats.totalWage;
+        int reqPay = (outStats.totalWage * patch::smart_ai::paydayBufferMultiplierPercent()) / 100;
+        if (outStats.totalWage <= 0) {
+            s.paydayCoveragePct = 200;
+            s.paydayRiskIndex = 0;
+        } else {
+            int den = std::max(1, reqPay);
+            s.paydayCoveragePct = std::clamp((int) ((int64_t) std::max(0, curMoney) * 100 / den), 0, 300);
+            int deficitPct = std::max(0, 100 - s.paydayCoveragePct);
+            int urgency = (outStats.ticksToPayday <= 600) ? 100
+                          : (outStats.ticksToPayday <= 1200) ? 75
+                          : (outStats.ticksToPayday <= 2400) ? 45 : 25;
+            s.paydayRiskIndex = std::clamp((deficitPct * urgency) / 100, 0, 100);
+            if (tactics.goldNetPer300Ticks < 0 && s.paydayCoveragePct < 120) {
+                s.paydayRiskIndex = std::clamp(s.paydayRiskIndex + 15, 0, 100);
+            }
+        }
+
+        s.mana = cp->cplayer->mana;
+        s.maxMana = std::max(1, cp->cplayer->maxMana);
+        s.manaPct = std::clamp((int) ((int64_t) s.mana * 100 / s.maxMana), 0, 100);
+        s.netManaPerSec = cp->cplayer->fun_4C1770();
+        s.manaReserve = effectiveManaReserve(cp);
+        int eco = 25;
+        eco += std::clamp(curMoney / 400, 0, 30);
+        eco += std::clamp((tactics.goldNetPer300Ticks + 1500) / 150, -15, 20);
+        eco += std::clamp(s.manaPct / 4, 0, 20);
+        eco += (s.netManaPerSec >= 30) ? 5 : ((s.netManaPerSec < 0) ? -10 : 0);
+        eco -= (s.paydayRiskIndex * 35) / 100;
+        s.economyIndex = std::clamp(eco, 0, 100);
+
+        // Base & logistics
+        s.dungeonArea = outStats.dungeonArea;
+        s.totalRooms = outInv.totalRooms;
+        s.totalSlabs = outInv.totalSlabs;
+        s.functional3x3Rooms = outInv.functional3x3Rooms;
+        s.crooked3x3Rooms = outInv.crooked3x3Rooms;
+        s.lairUsed = outInv.lair.used;
+        s.lairCap = outInv.lair.capacity;
+        s.prisonUsed = outInv.prison.used;
+        s.prisonCap = outInv.prison.capacity;
+        s.researchedTotal = std::max(0, cp->cplayer->statictics.numberOfThingsResearched);
+        s.pendingResearchCount = countPendingResearch(cp->world, cp->cplayer);
+        s.activeResearchers = outStats.researchingCount;
+        s.manufacturedTotal = std::max(0, cp->cplayer->statictics.itemsManufactured);
+        s.manufactureQueue = std::max(0, (int) cp->cplayer->manufactures.numberOfUsedItems);
+        s.activeManufacturers = outStats.manufacturingCount;
+        s.chokepointCount = (int) tactics.chokepoints.size();
+        for (int i = 0; i < 4; ++i) {
+            if (cp->goldDeposits[i].f4 > 0 || cp->goldDeposits[i].x != 0 || cp->goldDeposits[i].y != 0) {
+                ++s.knownGoldDeposits;
+                s.goldReachable = true;
+            }
+        }
+        for (const PlayerTactics::StaticPoi &poi : tactics.briefingPois) {
+            if (poi.kind == 4u && !poi.scouted) ++s.knownGoldDeposits;
+        }
+        if (cp->cplayer->taskStack) {
+            s.activeDigTasks = (int) cp->cplayer->taskStack->numberInTaskList[1];
+            s.activeGoldTasks = (int) cp->cplayer->taskStack->numberInTaskList[2];
+        }
+        s.impTasksStalled = tactics.impTasksStalled;
+
+        int coreScore = 0;
+        if (outInv.treasury.rooms > 0) coreScore += 10;
+        if (outInv.lair.rooms > 0) coreScore += 10;
+        if (outInv.hatchery.rooms > 0) coreScore += 10;
+        if (outInv.library.functionalRooms > 0) coreScore += 10;
+        if (outInv.training.functionalRooms > 0) coreScore += 10;
+        if (outInv.workshop.functionalRooms > 0) coreScore += 8;
+        if (outInv.prison.functionalRooms > 0) coreScore += 7;
+        if (outInv.combatPit.functionalRooms > 0) coreScore += 8;
+        if (outInv.temple.functionalRooms > 0) coreScore += 7;
+        int baseSc = coreScore + std::clamp(s.dungeonArea / 12, 0, 15) + (s.goldReachable ? 5 : 0);
+        baseSc -= std::min(25, s.crooked3x3Rooms * 8);
+        if (s.impTasksStalled) baseSc -= 10;
+        s.baseIndex = std::clamp(baseSc, 0, 100);
+
+        // Combat & operational
+        s.impCount = outStats.impCount;
+        s.combatCount = outStats.combatCount;
+        s.meleeCount = outStats.meleeCount;
+        s.rangedOnlyCount = outStats.rangedOnlyCount;
+        s.magicCount = outStats.magicCount;
+        s.avgLevelTenths = outStats.avgLevelTenths;
+        s.maxLevel = outStats.maxLevel;
+        s.avgHpPct = outStats.avgHpPercent;
+        s.idleCombatCount = outStats.idleCombatCount;
+        s.unhappyCount = outStats.unhappyCount;
+        s.unconsciousCount = outStats.unconsciousCount;
+        s.fightingCount = outStats.fightingCount;
+        s.recentLosses = std::max(0, tactics.totalArmyLosses - tactics.lossWindowBaseLosses);
+        s.killsTotal = std::max(0, cp->cplayer->statictics.enemyCreaturesKilled);
+        s.convertedTotal = std::max(0, cp->cplayer->statictics.creaturesConverted);
+
+        for (int i = 0; i < 16; ++i) {
+            if (tactics.enemyMemory[i].seen) {
+                ++s.observedEnemyContacts;
+                s.maxObservedEnemyPower = std::max(s.maxObservedEnemyPower, tactics.enemyMemory[i].observedPower);
+            }
+        }
+        for (uint32_t t : tactics.observedAttackTicks) {
+            if (t > 0u && tick >= t && (tick - t) <= 2400u) ++s.recentAttackCount;
+        }
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (heart) {
+            HotPoint hotPoints[16];
+            int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+            if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 8)) {
+                s.heartInDanger = true;
+            }
+        }
+        s.fightActive = hasRealCombatImpl(cp)
+                        || outStats.fightingCount > 0;
+        if (patch::smart_ai::smartSiegeDefense() && tactics.siegeAlarmActive
+            && std::strcmp(tactics.siegeAlarmReason, "heart-damaged") == 0) {
+            s.heartInDanger = true;
+        }
+        s.postSkirmishActive = isPostSkirmishWindowActive(&tactics, tick);
+        s.pressureLevel = tactics.adaptedPressureLevel;
+
+        int cbt = std::clamp(s.combatCount * 4, 0, 40)
+                  + std::clamp(s.avgLevelTenths / 2, 0, 25)
+                  + std::clamp(s.avgHpPct / 4, 0, 25)
+                  + ((s.meleeCount >= 2 && (s.rangedOnlyCount + s.magicCount) >= 2) ? 10 : 0);
+        cbt -= std::min(20, s.unhappyCount * 4 + s.unconsciousCount * 3);
+        cbt -= std::min(20, s.recentLosses * 4);
+        if (s.heartInDanger) cbt -= 15;
+        s.combatIndex = std::clamp(cbt, 0, 100);
+    }
+
+    uint32_t hashDecisionStrings(const char *a, const char *b, const char *c) {
+        uint32_t h = 2166136261u;
+        const char *parts[3] = {a ? a : "", b ? b : "", c ? c : ""};
+        for (const char *p : parts) {
+            while (*p) {
+                h ^= (uint8_t) *p++;
+                h *= 16777619u;
+            }
+            h ^= '|';
+            h *= 16777619u;
+        }
+        return h;
+    }
+
+    void logAiDecision(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick,
+                       const char *domain, const char *chosen, const char *alts, const char *reason) {
+        if (!patch::smart_ai::aiTelemetrySnapshots() || !cp || !cp->cplayer) return;
+        uint32_t sig = hashDecisionStrings(domain, chosen, reason);
+        if (tactics) {
+            if (patch::smart_ai::smartContextLogging()) {
+                uint32_t dHash = hashDecisionStrings(domain, "", "");
+                PlayerTactics::DecisionDomainSlot *slot = nullptr;
+                int oldestIdx = 0;
+                for (int i = 0; i < 8; ++i) {
+                    if (tactics->decisionSlots[i].used && tactics->decisionSlots[i].domainHash == dHash) {
+                        slot = &tactics->decisionSlots[i];
+                        break;
+                    }
+                    if (!tactics->decisionSlots[i].used) {
+                        slot = &tactics->decisionSlots[i];
+                        break;
+                    }
+                    if (tactics->decisionSlots[i].lastTick < tactics->decisionSlots[oldestIdx].lastTick) {
+                        oldestIdx = i;
+                    }
+                }
+                if (!slot) slot = &tactics->decisionSlots[oldestIdx];
+                bool changed = (!slot->used || slot->domainHash != dHash || sig != slot->lastSig);
+                uint32_t minGap = changed ? 30u : 300u;
+                if (slot->used && slot->domainHash == dHash && tick >= slot->lastTick
+                    && (tick - slot->lastTick) < minGap) {
+                    return;
+                }
+                slot->used = true;
+                slot->domainHash = dHash;
+                slot->lastTick = tick;
+                slot->lastSig = sig;
+            } else {
+                bool changed = (sig != tactics->lastDecisionSig);
+                uint32_t minGap = changed ? 30u : 300u;
+                if (tactics->decisionLogSet && tick >= tactics->lastDecisionLogTick
+                    && (tick - tactics->lastDecisionLogTick) < minGap) {
+                    return;
+                }
+                tactics->decisionLogSet = true;
+                tactics->lastDecisionLogTick = tick;
+                tactics->lastDecisionSig = sig;
+            }
+        }
+        const SituationAssessment *s = (tactics && tactics->situation.valid) ? &tactics->situation : nullptr;
+        const char *pat = (tactics && patch::smart_ai::smartTacticalPatterns())
+                          ? tacticalPatternName(tactics->activePattern)
+                          : "Default";
+        const char *sty = (tactics && patch::smart_ai::smartTacticalPatterns())
+                          ? styleBiasName(tactics->styleBias)
+                          : "Default";
+        const char *opp = (tactics && patch::smart_ai::fairOpponentProfiling())
+                          ? opponentProfileName(tactics->opponentProfile)
+                          : "Default";
+        aiLog("[smart_ai] DECISION tick=%u player=%u domain=%s chosen=%s alts=[%s] reason=%s "
+              "pat=%s(%s) opp=%s idx=(eco=%d base=%d cbt=%d payRisk=%d)",
+              tick, (unsigned) cp->cplayer->f0_tagId,
+              domain ? domain : "none",
+              chosen ? chosen : "none",
+              alts ? alts : "",
+              reason ? reason : "none",
+              pat, sty, opp,
+              s ? s->economyIndex : -1, s ? s->baseIndex : -1,
+              s ? s->combatIndex : -1, s ? s->paydayRiskIndex : -1);
+    }
+
+    void tickContextTelemetryEvents(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                    const PlayerEconomyStats &stats, const RoomInventory &inv,
+                                    uint32_t tick) {
+        if (!patch::smart_ai::smartContextLogging() || !patch::smart_ai::aiTelemetrySnapshots()) return;
+        if (!cp || !cp->cplayer) return;
+        if (!g_aiState.contextLoggingInitLogged) {
+            g_aiState.contextLoggingInitLogged = true;
+            aiLog("[smart_ai] smart-context-logging enabled: per-domain DECISION & CONTEXT_EVENT watchers active");
+        }
+
+        const SituationAssessment &s = tactics.situation;
+        const char *docStr = patch::smart_ai::smartDoctrinePlanner() ? doctrineName(tactics.activeDoctrine) : "Default";
+        const char *opStr = patch::smart_ai::smartOperationalPlanner() ? opPlanName(tactics.activeOpPlan) : "Default";
+        const char *patStr = patch::smart_ai::smartTacticalPatterns() ? tacticalPatternName(tactics.activePattern) : "Default";
+
+        int maxThreat = 0;
+        for (int i = 0; i < 3; ++i) {
+            maxThreat = std::max(maxThreat, (int) cp->respondToAttack[i]._threatLevel);
+        }
+        bool threatSpike = (maxThreat > 0 && tactics.prevContextThreat == 0)
+                           || (maxThreat >= tactics.prevContextThreat + 200);
+        if (threatSpike && (tactics.lastThreatSpikeTick == 0u || tick < tactics.lastThreatSpikeTick
+                            || (tick - tactics.lastThreatSpikeTick) >= 90u)) {
+            tactics.lastThreatSpikeTick = tick;
+            aiLog("[smart_ai] CONTEXT_EVENT tick=%u player=%u type=THREAT_SPIKE threat=%d->%d "
+                  "doc=%s op=%s pat=%s gold=%d mana=%d%% army=%d",
+                  tick, (unsigned) cp->cplayer->f0_tagId, tactics.prevContextThreat, maxThreat,
+                  docStr, opStr, patStr, cp->cplayer->money, s.manaPct, stats.combatCount);
+        }
+        tactics.prevContextThreat = maxThreat;
+
+        bool paydayRiskNow = (s.valid && s.paydayRiskIndex >= 60);
+        bool paydayClearNow = (s.valid && s.paydayRiskIndex < 25);
+        if ((paydayRiskNow && !tactics.prevContextPaydayRisk)
+            || (paydayClearNow && tactics.prevContextPaydayRisk)) {
+            if (tactics.lastPaydayEventTick == 0u || tick < tactics.lastPaydayEventTick
+                || (tick - tactics.lastPaydayEventTick) >= 180u) {
+                tactics.lastPaydayEventTick = tick;
+                aiLog("[smart_ai] CONTEXT_EVENT tick=%u player=%u type=%s payRisk=%d paydayIn=%d wage=%d gold=%d flow=%d",
+                      tick, (unsigned) cp->cplayer->f0_tagId,
+                      paydayRiskNow ? "PAYDAY_RISK" : "PAYDAY_SAFE",
+                      s.paydayRiskIndex, s.ticksToPayday, s.totalWage, cp->cplayer->money, s.goldNetPer300);
+            }
+            tactics.prevContextPaydayRisk = paydayRiskNow;
+        }
+
+        bool goldLowNow = (cp->cplayer->money < 2000);
+        bool goldRecoveredNow = (cp->cplayer->money >= 4500);
+        if ((goldLowNow && !tactics.prevContextGoldLow)
+            || (goldRecoveredNow && tactics.prevContextGoldLow)) {
+            if (tactics.lastGoldEventTick == 0u || tick < tactics.lastGoldEventTick
+                || (tick - tactics.lastGoldEventTick) >= 180u) {
+                tactics.lastGoldEventTick = tick;
+                aiLog("[smart_ai] CONTEXT_EVENT tick=%u player=%u type=%s gold=%d flow=%d doc=%s pat=%s rooms=%d",
+                      tick, (unsigned) cp->cplayer->f0_tagId,
+                      goldLowNow ? "GOLD_COLLAPSE" : "GOLD_RECOVERED",
+                      cp->cplayer->money, s.goldNetPer300, docStr, patStr, inv.totalRooms);
+            }
+            tactics.prevContextGoldLow = goldLowNow;
+        }
+
+        if (tactics.lastFocusKind != PlayerTactics::FocusKind::None
+            && tactics.lastFocusKind != tactics.prevLoggedFocus) {
+            if (tactics.lastFocusShiftTick == 0u || tick < tactics.lastFocusShiftTick
+                || (tick - tactics.lastFocusShiftTick) >= 120u) {
+                tactics.lastFocusShiftTick = tick;
+                aiLog("[smart_ai] CONTEXT_EVENT tick=%u player=%u type=FOCUS_SHIFT %s->%s doc=%s pat=%s",
+                      tick, (unsigned) cp->cplayer->f0_tagId,
+                      focusKindName(tactics.prevLoggedFocus), focusKindName(tactics.lastFocusKind),
+                      docStr, patStr);
+            }
+            tactics.prevLoggedFocus = tactics.lastFocusKind;
+        }
+    }
+
+    void emitAiTelemetrySnapshot(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick) {
+        if (!patch::smart_ai::aiTelemetrySnapshots() || !cp || !cp->cplayer) return;
+        if (!g_aiState.aiTelemetryInitLogged) {
+            g_aiState.aiTelemetryInitLogged = true;
+            aiLog("[smart_ai] ai-telemetry-snapshots enabled: interval=%d ticks situationModel=%d",
+                  patch::smart_ai::aiTelemetryIntervalTicks(), (int) patch::smart_ai::smartSituationModel());
+        }
+        int interval = patch::smart_ai::aiTelemetryIntervalTicks();
+        if (tactics.aiSnapshotLogged && tick >= tactics.lastAiSnapshotTick
+            && (int32_t) (tick - tactics.lastAiSnapshotTick) < interval) {
+            return;
+        }
+        tactics.aiSnapshotLogged = true;
+        tactics.lastAiSnapshotTick = tick;
+
+        const SituationAssessment &s = tactics.situation;
+        const char *doctrine = patch::smart_ai::smartDoctrinePlanner()
+                               ? doctrineName(tactics.activeDoctrine)
+                               : (patch::smart_ai::smartContextualStrategy()
+                                  ? contextualStrategyModeName(tactics.roomStrategyMode)
+                                  : "Default");
+        const char *opPlan = patch::smart_ai::smartOperationalPlanner()
+                             ? opPlanName(tactics.activeOpPlan)
+                             : "Default";
+        const char *pattern = patch::smart_ai::smartTacticalPatterns()
+                              ? tacticalPatternName(tactics.activePattern)
+                              : "Default";
+        const char *style = patch::smart_ai::smartTacticalPatterns()
+                            ? styleBiasName(tactics.styleBias)
+                            : "Default";
+        const char *tempo = patch::smart_ai::smartProactiveStrategy()
+                            ? tempoStateName(tactics.tempoState)
+                            : "Default";
+        const char *oppProf = patch::smart_ai::fairOpponentProfiling()
+                              ? opponentProfileName(tactics.opponentProfile)
+                              : "Default";
+        const char *oppErr = (patch::smart_ai::smartOutcomeReflection() && tactics.outcome.lastErrorTag)
+                             ? tactics.outcome.lastErrorTag
+                             : "none";
+        aiLog("[smart_ai] AI_SNAPSHOT tick=%u player=%u phase=%s tempo=%s doctrine=%s opPlan=%s pattern=%s style=%s opp=%s(%d) err=%s conf=(%d/%d/%d) focus=%s "
+              "idx=(eco=%d base=%d cbt=%d payRisk=%d press=%d) "
+              "gold=%d flow=%d minedWin=%d spentWin=%d minedTot=%d spentTot=%d "
+              "paydayIn=%d wage=%d cov=%d%% tight=%d/%d "
+              "mana=%d/%d(%d%%) netMana=%d resv=%d area=%d imps=%d "
+              "tasks=(dig=%d gold=%d stall=%d) "
+              "army=%d(M=%d R=%d Mag=%d avgLv=%.1f maxLv=%d avgHp=%d%% idle=%d unhap=%d unc=%d fight=%d loss=%d kills=%d conv=%d) "
+              "rooms=%d(slabs=%d func3x3=%d crook3x3=%d T=%d L=%d(%d/%d) H=%d Tr=%d Lib=%d W=%d P=%d(%d/%d) To=%d Pi=%d Te=%d) "
+              "tech=(res=%d pend=%d rsch=%d mfg=%d q=%d craft=%d) "
+              "def=(d=%d t=%d chokes=%d) contacts=%d(maxPwr=%d atk=%d)",
+              tick, (unsigned) cp->cplayer->f0_tagId,
+              macroPhaseName(tactics.macroPhase), tempo, doctrine, opPlan, pattern, style,
+              oppProf, tactics.opponentConfidence, oppErr,
+              tactics.outcome.confEconomy, tactics.outcome.confCombat, tactics.outcome.confBuild,
+              focusKindName(tactics.lastFocusKind),
+              s.economyIndex, s.baseIndex, s.combatIndex, s.paydayRiskIndex, s.pressureLevel,
+              s.gold, s.goldNetPer300, s.goldMinedWindow, s.moneySpentWindow, s.goldMinedTotal, s.moneySpentTotal,
+              s.ticksToPayday, s.totalWage, s.paydayCoveragePct,
+              (int) tactics.paydayTight, (int) tactics.proactiveCashTight,
+              s.mana, s.maxMana, s.manaPct, s.netManaPerSec, s.manaReserve,
+              s.dungeonArea, stats.impCount,
+              s.activeDigTasks, s.activeGoldTasks, (int) s.impTasksStalled,
+              stats.combatCount, stats.meleeCount, stats.rangedOnlyCount, stats.magicCount,
+              stats.avgLevelTenths / 10.0, stats.maxLevel, stats.avgHpPercent,
+              stats.idleCombatCount, stats.unhappyCount, stats.unconsciousCount,
+              stats.fightingCount, tactics.totalArmyLosses, s.killsTotal, s.convertedTotal,
+              inv.totalRooms, inv.totalSlabs, inv.functional3x3Rooms, inv.crooked3x3Rooms,
+              inv.treasury.rooms, inv.lair.rooms, inv.lair.used, inv.lair.capacity,
+              inv.hatchery.rooms, inv.training.rooms, inv.library.rooms, inv.workshop.rooms,
+              inv.prison.rooms, inv.prison.used, inv.prison.capacity,
+              inv.torture.rooms, inv.combatPit.rooms, inv.temple.rooms,
+              s.researchedTotal, s.pendingResearchCount, s.activeResearchers,
+              s.manufacturedTotal, s.manufactureQueue, s.activeManufacturers,
+              stats.doorCount, stats.trapCount, s.chokepointCount,
+              s.observedEnemyContacts, s.maxObservedEnemyPower, s.recentAttackCount);
+    }
+
+    /**
+     * v13.5 honest periodic match analytics layer (strictly zero maphack):
+     * diagnoses real AI bottlenecks every 1800 ticks (or on UnderSiege alert)
+     * across training avgLv lag, 500 mana/s regen cap gap, dig-queue stalls,
+     * Create Gold mana burn, hand-hold watchdog, Portal cap vs Lair beds,
+     * Workshop/fortification coverage and Prison->Torture conversions.
+     */
+    void emitMatchAnalyticsSummary(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick) {
+        if (!patch::smart_ai::matchAnalyticsSummary() || !cp || !cp->cplayer) return;
+        bool underSiegeNow = (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege);
+        uint32_t interval = underSiegeNow ? 900u : 1800u;
+        if (tactics.matchAnalyticsLogged && tick >= tactics.lastMatchAnalyticsTick
+            && (tick - tactics.lastMatchAnalyticsTick) < interval) {
+            return;
+        }
+        tactics.matchAnalyticsLogged = true;
+        tactics.lastMatchAnalyticsTick = tick;
+
+        const SituationAssessment &s = tactics.situation;
+        int maxManaCap = (int) cp->cplayer->maxManaGainPerSecond;
+        int manaCapGap = (maxManaCap > 0) ? std::max(0, maxManaCap - s.netManaPerSec) : 0;
+        int maxPortalCap = (int) cp->cplayer->maxCreatures;
+        int avgLvGapTenths = std::max(0, stats.maxLevel * 10 - stats.avgLevelTenths);
+
+        // Identify the primary honest bottleneck for post-match tuning.
+        const char *bottleneck = "balanced";
+        if (tactics.impTasksStalled || s.activeDigTasks >= 12) {
+            bottleneck = "dig-queue-stall";
+        } else if (tick >= 3600u && stats.combatCount >= 10 && stats.avgLevelTenths < 25) {
+            bottleneck = "novice-training-lag";
+        } else if (tick >= 3600u && manaCapGap >= 100) {
+            bottleneck = "mana-cap-area-gap";
+        } else if (tactics.createGoldManaSpent >= 90000 && s.manaPct < 35) {
+            bottleneck = "create-gold-mana-burn";
+        } else if (tick >= 4500u && inv.workshop.rooms == 0) {
+            bottleneck = "missing-workshop";
+        } else if (tick >= 5400u && inv.workshop.rooms > 0 && stats.doorCount + stats.trapCount == 0) {
+            bottleneck = "zero-fortifications";
+        } else if (tactics.handMaxHoldTicks > 2u || tactics.handForcedReleases >= 5) {
+            bottleneck = "hand-hold-stuck";
+        } else if (inv.lair.capacity > 0 && stats.combatCount >= inv.lair.capacity) {
+            bottleneck = "lair-bed-cap";
+        }
+
+        aiLog("[smart_ai] MATCH_ANALYTICS tick=%u player=%u phase=%s bottleneck=%s "
+              "army=%d/%d(avgLv=%.1f maxLv=%d lvGap=%.1f rot=%d cull=%d loss=%d kills=%d conv=%d) "
+              "mana=%d%% net=%d/%d(gap=%d area=%d imps=%d/%u) "
+              "dig=(list1=%d list2=%d pruned=%d stall=%d) "
+              "createGold=(casts=%d manaSpent=%d) "
+              "hand=(inHand=%u maxHold=%ut forced=%d) "
+              "base=(L=%d/%d Tr=%d Pi=%d Lib=%d W=%d P=%d To=%d d=%d t=%d br=%d)",
+              tick, (unsigned) cp->cplayer->f0_tagId, macroPhaseName(tactics.macroPhase), bottleneck,
+              stats.combatCount, maxPortalCap,
+              stats.avgLevelTenths / 10.0, stats.maxLevel, avgLvGapTenths / 10.0,
+              tactics.arenaNoviceRotations, tactics.rosterCullCount,
+              tactics.totalArmyLosses, s.killsTotal, s.convertedTotal,
+              s.manaPct, s.netManaPerSec, maxManaCap, manaCapGap, s.dungeonArea,
+              stats.impCount, (unsigned) cp->maximumImps,
+              s.activeDigTasks, s.activeGoldTasks, tactics.staleDigTasksCleared, (int) s.impTasksStalled,
+              tactics.createGoldCastCount, tactics.createGoldManaSpent,
+              (unsigned) cp->cplayer->thingsInHand_count, (unsigned) tactics.handMaxHoldTicks,
+              tactics.handForcedReleases,
+              inv.lair.used, inv.lair.capacity, inv.training.rooms, inv.combatPit.rooms,
+              inv.library.rooms, inv.workshop.rooms, inv.prison.rooms, inv.torture.rooms,
+              stats.doorCount, stats.trapCount, tactics.wideBreachCount);
+    }
+
+    bool isFastScoutCreature(const dk2::CCreature *c) {
+        if (!c || !c->creatureData) return false;
+        // Real CCreature_typeId values from entities_type.h:
+        // Firefly(12/32), DarkElf(6/36), Rogue(24/40), Goblin(7/33).
+        // Never send Troll(10/35), BileDemon(3/41), Warlock(5/34), Mistress(4/38), or Skeleton(9/37).
+        if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41
+            || c->typeId == 5 || c->typeId == 34 || c->typeId == 4 || c->typeId == 38) {
+            return false;
+        }
+        return c->typeId == 12 || c->typeId == 32
+               || c->typeId == 6 || c->typeId == 36
+               || c->typeId == 24 || c->typeId == 40
+               || c->typeId == 7 || c->typeId == 33;
+    }
+
+    bool isSolidOrBlockedTile(dk2::CWorld *world, int x, int y) {
+        if (!world || !world->v_testCoordsInBounds_509090((uint32_t) x, (uint32_t) y)) return true;
+        dk2::MyMapElement *me = world->v_getMapElem(x, y);
+        if (!me) return true;
+        dk2::MyTerrainDataObj *td = world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+        return !isTerrainWalkableFloor(td);
+    }
+
+    void refreshChokepoints(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return;
+        int curArea = (int) cp->cplayer->dungeonArea;
+        bool areaGrew = (std::abs(curArea - tactics.lastChokeRefreshArea) >= 40);
+        if (tactics.lastChokepointScanTick != 0 && tick >= tactics.lastChokepointScanTick) {
+            uint32_t age = tick - tactics.lastChokepointScanTick;
+            if (!areaGrew && age < 300u && !tactics.chokepoints.empty()) {
+                return;
+            }
+            if (areaGrew && age < 120u && !tactics.chokepoints.empty()) {
+                return;
+            }
+        }
+        tactics.lastChokepointScanTick = tick;
+        tactics.lastChokeRefreshArea = curArea;
+        tactics.chokepoints.clear();
+        tactics.wideBreachCount = 0;
+
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return;
+
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 4 || h <= 4) return;
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        dk2::CRoom *critRooms[16] = {};
+        int critRoomCount = 0;
+        {
+            uint16_t rt = cp->cplayer->roomList;
+            for (int guard = 0; guard < 256 && isValidRoomTag(rt) && critRoomCount < 16; ++guard) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rt];
+                if (!rm) break;
+                if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag
+                    && (rm->typeId == kRoomTreasury || rm->typeId == kRoomLibrary || rm->typeId == CRoom_typeId_DungeonHeart)) {
+                    critRooms[critRoomCount++] = rm;
+                }
+                if (rm->playerRoomListNodeY == rt) break;
+                rt = rm->playerRoomListNodeY;
+            }
+        }
+        int scanR = patch::smart_ai::smartOperationalPlanner()
+                    ? computeScaledBaseScanRadius(cp->world, cp->cplayer)
+                    : 24;
+        int maxDistCap = std::max(22, scanR - 2);
+        int minX = std::max(2, (int) heart->x - scanR);
+        int maxX = std::min(w - 3, (int) heart->x + scanR);
+        int minY = std::max(2, (int) heart->y - scanR);
+        int maxY = std::min(h - 3, (int) heart->y + scanR);
+
+        for (int y = minY; y <= maxY; ++y) {
+            for (int x = minX; x <= maxX; ++x) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me || (me->_playerIdFFF & 0x0FFF) != myTag) continue;
+                if ((me->_roomIdFFF & 0x0FFFu) != 0) continue;
+                if (isSolidOrBlockedTile(cp->world, x, y)) continue;
+
+                int dist = std::max(std::abs(x - (int) heart->x), std::abs(y - (int) heart->y));
+                if (dist < 4 || dist > maxDistCap) continue;
+
+                bool wallW = isSolidOrBlockedTile(cp->world, x - 1, y);
+                bool wallE = isSolidOrBlockedTile(cp->world, x + 1, y);
+                bool wallN = isSolidOrBlockedTile(cp->world, x, y - 1);
+                bool wallS = isSolidOrBlockedTile(cp->world, x, y + 1);
+                bool openW = !wallW;
+                bool openE = !wallE;
+                bool openN = !wallN;
+                bool openS = !wallS;
+
+                int score = 0;
+                int8_t axisX = 0;
+                int8_t axisY = 0;
+                uint8_t width = 1;
+                // 1-tile corridor N-S or E-W
+                if (wallW && wallE && openN && openS) {
+                    score = 100 + dist * 2;
+                    axisY = 1;
+                } else if (wallN && wallS && openW && openE) {
+                    score = 100 + dist * 2;
+                    axisX = 1;
+                } else if (wallW && openE && isSolidOrBlockedTile(cp->world, x + 2, y) && openN && openS) {
+                    // 2-tile corridor along Y
+                    score = 60 + dist * 2;
+                    axisY = 1;
+                    width = 2;
+                } else if (wallN && openS && isSolidOrBlockedTile(cp->world, x, y + 2) && openW && openE) {
+                    // 2-tile corridor along X
+                    score = 60 + dist * 2;
+                    axisX = 1;
+                    width = 2;
+                } else if (patch::smart_ai::smartBreachDetection()) {
+                    // v13.6: Detect wider 3-tile corridors and open perimeter breaches
+                    // where own claimed floor meets unowned/neutral/enemy walkable floor.
+                    if (wallW && openE && !isSolidOrBlockedTile(cp->world, x + 2, y)
+                        && isSolidOrBlockedTile(cp->world, x + 3, y) && openN && openS) {
+                        score = 52 + dist * 2;
+                        axisY = 1;
+                        width = 3;
+                    } else if (wallN && openS && !isSolidOrBlockedTile(cp->world, x, y + 2)
+                               && isSolidOrBlockedTile(cp->world, x, y + 3) && openW && openE) {
+                        score = 52 + dist * 2;
+                        axisX = 1;
+                        width = 3;
+                    } else if (tick >= 1800u || curArea >= 120 || tactics.situation.observedEnemyContacts > 0) {
+                        static const int kBDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                        bool touchesForeignOpen = false;
+                        int bxDir = 0, byDir = 0;
+                        for (int bd = 0; bd < 4; ++bd) {
+                            int nx = x + kBDirs[bd][0];
+                            int ny = y + kBDirs[bd][1];
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) nx, (uint32_t) ny)) continue;
+                            dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                            if (!nme) continue;
+                            uint16_t nOwner = (uint16_t) (nme->_playerIdFFF & 0x0FFFu);
+                            if (nOwner == myTag) continue;
+                            dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                            if (isTerrainWalkableFloor(ntd)) {
+                                touchesForeignOpen = true;
+                                bxDir = kBDirs[bd][0];
+                                byDir = kBDirs[bd][1];
+                                break;
+                            }
+                        }
+                        if (touchesForeignOpen) {
+                            score = 72 + dist * 2;
+                            axisX = (int8_t) (bxDir != 0 ? 1 : 0);
+                            axisY = (int8_t) (byDir != 0 ? 1 : 0);
+                            width = 4;
+                            ++tactics.wideBreachCount;
+                        }
+                    }
+                }
+                if (score <= 0) continue;
+
+                int fwd = 0;
+                int bwd = 0;
+                for (int step = 1; step <= 4; ++step) {
+                    if (!isSolidOrBlockedTile(cp->world, x + axisX * step, y + axisY * step)) ++fwd;
+                    else break;
+                }
+                for (int step = 1; step <= 4; ++step) {
+                    if (!isSolidOrBlockedTile(cp->world, x - axisX * step, y - axisY * step)) ++bwd;
+                    else break;
+                }
+                uint8_t corridorRun = (uint8_t) std::min(255, 1 + fwd + bwd);
+
+                bool facingEnemy = false;
+                if (patch::smart_ai::smartProactiveStrategy() || patch::smart_ai::smartTopologyFortify()) {
+                    for (int ei = 0; ei < 16; ++ei) {
+                        const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[ei];
+                        if (!mem.seen || (!mem.lastContactX && !mem.lastContactY)) continue;
+                        int cx = mem.lastContactX ? (int) mem.lastContactX : (int) mem.discoveredRoomX;
+                        int cy = mem.lastContactY ? (int) mem.lastContactY : (int) mem.discoveredRoomY;
+                        int64_t dot = (int64_t) (x - (int) heart->x) * (cx - (int) heart->x)
+                                      + (int64_t) (y - (int) heart->y) * (cy - (int) heart->y);
+                        if (dot > 0) {
+                            facingEnemy = true;
+                            score += 60;
+                            break;
+                        }
+                    }
+                }
+
+                bool nearCritRoom = (dist <= 8);
+                if (!nearCritRoom) {
+                    for (int ci = 0; ci < critRoomCount; ++ci) {
+                        const dk2::CRoom *rm = critRooms[ci];
+                        if (std::max(std::abs(x - (int) rm->centrePos.x),
+                                     std::abs(y - (int) rm->centrePos.y)) <= 6) {
+                            nearCritRoom = true;
+                            break;
+                        }
+                    }
+                }
+
+                uint8_t role = 0;  // FlankPath
+                if (facingEnemy && dist <= 18) {
+                    role = 1;  // MainHeartApproach
+                    score += 120;
+                } else if (nearCritRoom && width < 4) {
+                    role = 2;  // CriticalRoomGuard
+                    score += 90;
+                } else if (width == 1 && corridorRun >= 3) {
+                    role = 3;  // NarrowBottleneck
+                    score += 60;
+                }
+
+                bool merged = false;
+                for (PlayerTactics::ChokepointTile &existing : tactics.chokepoints) {
+                    if (std::max(std::abs(x - (int) existing.x), std::abs(y - (int) existing.y)) <= 2) {
+                        if (score > existing.score) {
+                            existing.x = (uint16_t) x;
+                            existing.y = (uint16_t) y;
+                            existing.axisX = axisX;
+                            existing.axisY = axisY;
+                            existing.score = score;
+                            existing.role = role;
+                            existing.width = width;
+                            existing.corridorRun = corridorRun;
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged && tactics.chokepoints.size() < 48u) {
+                    tactics.chokepoints.push_back({(uint16_t) x, (uint16_t) y, axisX, axisY,
+                                                   score, role, width, corridorRun});
+                }
+            }
+        }
+
+        std::sort(tactics.chokepoints.begin(), tactics.chokepoints.end(),
+                  [](const PlayerTactics::ChokepointTile &a, const PlayerTactics::ChokepointTile &b) {
+                      return a.score > b.score;
+                  });
+    }
+
+    bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     int roomType, uint32_t tick) {
+        if (!cp || !cp->cplayer || !cp->world) return false;
+        if (tactics.lastRoomPocketCarveTick != 0u && tick >= tactics.lastRoomPocketCarveTick
+            && (tick - tactics.lastRoomPocketCarveTick) < 180u) {
+            return false;
+        }
+        if (!cp->cplayer->taskStack || cp->cplayer->taskStack->numberOfFreeTasks <= 24) {
+            return false;
+        }
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (mapW <= 8 || mapH <= 8) return false;
+
+        int anchorX = 0;
+        int anchorY = 0;
+        if (roomType == CRoom_typeId_TortureRoom) {
+            dk2::CRoom *prison = nullptr;
+            if (cp->cplayer->findRoomOfType(CRoom_typeId_Prison, &prison) != 0 && prison
+                && !prison->destroyed && !prison->beingDeleted) {
+                anchorX = (int) prison->centrePos.x;
+                anchorY = (int) prison->centrePos.y;
+            }
+        }
+        if (anchorX == 0 && anchorY == 0) {
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (!heart) return false;
+            anchorX = (int) heart->x;
+            anchorY = (int) heart->y;
+        }
+
+        HotPoint hotPoints[16];
+        int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+        int bestCx = -1;
+        int bestCy = -1;
+        int bestScore = INT32_MIN;
+        static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+        for (int cy = std::max(3, anchorY - 14); cy <= std::min(mapH - 4, anchorY + 14); ++cy) {
+            for (int cx = std::max(3, anchorX - 14); cx <= std::min(mapW - 4, anchorX + 14); ++cx) {
+                int dist = std::max(std::abs(cx - anchorX), std::abs(cy - anchorY));
+                if (dist < 4) continue;
+                if (hotCount > 0 && isTileNearAnyHotPoint((uint16_t) cx, (uint16_t) cy, hotPoints, hotCount, 5)) {
+                    continue;
+                }
+
+                bool validPocket = true;
+                int digNeeded = 0;
+                for (int dy = -1; dy <= 1 && validPocket; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int tx = cx + dx;
+                        int ty = cy + dy;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                        if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) {
+                            validPocket = false;
+                            break;
+                        }
+                        bool canCarveTile = isTileDiggableForPlayer(
+                                cp->world, myTag, tx, ty, mapW, mapH,
+                                !isProtectedChokeWall(&tactics, tx, ty));
+                        if (canCarveTile) {
+                            ++digNeeded;
+                        } else {
+                            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                            bool passableEmptyOwned = isTerrainWalkableFloor(td)
+                                                      && ((me->_playerIdFFF & 0x0FFFu) == myTag);
+                            if (!passableEmptyOwned) {
+                                validPocket = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!validPocket || digNeeded < 3 || digNeeded > 9) continue;
+
+                // Ensure at least one orthogonal edge touches owned passable territory so imps can dig immediately.
+                bool touchesOwnedFloor = false;
+                for (int dy = -1; dy <= 1 && !touchesOwnedFloor; ++dy) {
+                    for (int dx = -1; dx <= 1 && !touchesOwnedFloor; ++dx) {
+                        for (int d = 0; d < 4; ++d) {
+                            int nx = cx + dx + kDirs[d][0];
+                            int ny = cy + dy + kDirs[d][1];
+                            if (nx >= cx - 1 && nx <= cx + 1 && ny >= cy - 1 && ny <= cy + 1) continue;
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) nx, (uint32_t) ny)) continue;
+                            dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                            if (!nme || (nme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                            dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                            if (isTerrainWalkableFloor(ntd)) {
+                                touchesOwnedFloor = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!touchesOwnedFloor) continue;
+
+                int score = 1000 - dist * 25 - digNeeded * 15;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestCx = cx;
+                    bestCy = cy;
+                }
+            }
+        }
+
+        if (bestCx < 0) return false;
+
+        int dug = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (cp->cplayer->taskStack->numberOfFreeTasks <= 16) break;
+                int tx = bestCx + dx;
+                int ty = bestCy + dy;
+                if (!isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH,
+                                             !isProtectedChokeWall(&tactics, tx, ty))
+                    || hasTileDigTask(cp->cplayer, tx, ty)) {
+                    continue;
+                }
+                uint32_t packed = ((uint32_t) (uint16_t) ty << 16) | (uint16_t) tx;
+                dk2::GameAction act{};
+                act.data1 = packed;
+                act.data2 = packed;
+                act.data3 = 0;
+                act.actionKind = 40;
+                act.playerTagId = myTag;
+                if (cp->world->callActionHandler(&act) != 0) ++dug;
+            }
+        }
+        if (dug > 0) {
+            tactics.lastRoomPocketCarveTick = tick;
+            aiLog("[smart_ai] room-pocket-carve: player=%d tick=%u room=%d(%s) center=(%d,%d) dug=%d",
+                  (int) myTag, tick, roomType, friendlyRoomName(roomType), bestCx, bestCy, dug);
+            return true;
+        }
+        return false;
+    }
+
+    void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
+        if (tactics.mapBriefingDone || !cp || !cp->world || !cp->cplayer) return;
+        if (!patch::smart_ai::smartScouting() && !patch::smart_ai::smartChokepointDefense()
+            && !patch::smart_ai::smartMacroStrategy()
+            && !patch::smart_ai::fairVisionGold() && !patch::smart_ai::fairVisionRooms()) {
+            return;
+        }
+        tactics.mapBriefingDone = true;
+        tactics.briefingPois.clear();
+
+        uint32_t tick = cp->world->getGameTick();
+        refreshChokepoints(cp, tactics, tick);
+        if (!patch::smart_ai::fairStaticMapBriefing()) {
+            aiLog("[smart_ai] map-briefing: player=%d tick=%u mode=strict-fog chokes=%d (static POIs disabled)",
+                  (int) cp->cplayer->f0_tagId, tick, (int) tactics.chokepoints.size());
+            return;
+        }
+
+        int portals = 0;
+        int neutralRooms = 0;
+        int manaVaults = 0;
+        int goldHints = 0;
+
+        auto addPoi = [&](int x, int y, uint8_t kind, int dedupR) {
+            for (const PlayerTactics::StaticPoi &p : tactics.briefingPois) {
+                if (p.kind == kind && std::max(std::abs(x - (int) p.x), std::abs(y - (int) p.y)) <= dedupR) {
+                    return false;
+                }
+            }
+            if (tactics.briefingPois.size() >= 64u) return false;
+            PlayerTactics::StaticPoi poi;
+            poi.x = (uint16_t) x;
+            poi.y = (uint16_t) y;
+            poi.kind = kind;
+            tactics.briefingPois.push_back(poi);
+            return true;
+        };
+
+        // 1. Static neutral rooms and portals.
+        dk2::CRoom *rooms = cp->world->rooms.CRoom_arr_p;
+        int limit = (int) patch::override_max_room_count::getLimit() * 7;
+        uint16_t neutralId = dk2::g_neutralPlayerId;
+        if (rooms) {
+            for (int i = 0; i < limit; ++i) {
+                const dk2::CRoom *r = &rooms[i];
+                if (r->f0_tagId == 0 || r->typeId == 0 || r->destroyed || r->beingDeleted) continue;
+                if (r->playerId != neutralId) continue;
+                bool isPortal = (r->typeId == CRoom_typeId_Entrance || r->typeId == 25u);
+                if (addPoi((int) r->centrePos.x, (int) r->centrePos.y, isPortal ? 1u : 2u, 3)) {
+                    if (isPortal) ++portals;
+                    else ++neutralRooms;
+                }
+            }
+        }
+
+        // 2. Static Mana Vaults and gold-seam regions (exploration hints only).
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me) continue;
+                if (me->arr6DA4A8_idx == kTerrainNeutralManaVault) {
+                    if (addPoi(x, y, 3u, 4)) ++manaVaults;
+                } else {
+                    dk2::MyTerrainDataObj *td = cp->world->v_sub_509450(x, y);
+                    if (td && td->f185 > 0) {
+                        if (addPoi(x, y, 4u, 8)) ++goldHints;
+                    }
+                }
+            }
+        }
+
+        aiLog("[smart_ai] map-briefing: player=%d tick=%u portals=%d neutralRooms=%d manaVaults=%d goldHints=%d chokes=%d",
+              (int) cp->cplayer->f0_tagId, tick, portals, neutralRooms, manaVaults, goldHints,
+              (int) tactics.chokepoints.size());
+    }
+
+    void updateMacroStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                             const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv) {
+        if (!patch::smart_ai::smartMacroStrategy() || !cp || !cp->cplayer || !cp->world) return;
+        if (!g_aiState.macroStrategyInitLogged) {
+            g_aiState.macroStrategyInitLogged = true;
+            aiLog("[smart_ai] smart-macro-strategy enabled: bufferMult=%d%% protectWindow=%d ticks",
+                  patch::smart_ai::paydayBufferMultiplierPercent(),
+                  patch::smart_ai::paydayProtectWindowTicks());
+        }
+
+        PlayerEconomyStats localStats;
+        const PlayerEconomyStats &stats = cachedStats
+                                          ? *cachedStats
+                                          : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
+        RoomInventory localInv;
+        if (!cachedInv) collectPlayerRoomInventory(cp->world, cp->cplayer, localInv);
+        const RoomInventory &inv = cachedInv ? *cachedInv : localInv;
+
+        int window = patch::smart_ai::paydayProtectWindowTicks();
+        int mult = patch::smart_ai::paydayBufferMultiplierPercent();
+        int buffer = 0;
+        if (patch::smart_ai::smartPaydayRoomBudget()) {
+            if (stats.ticksToPayday <= std::min(750, window)) {
+                buffer = (stats.totalWage * mult) / 100;
+            } else if (stats.ticksToPayday <= window) {
+                buffer = (stats.totalWage * 65) / 100;
+            } else {
+                // Align with selectSmartNextRoom(): outside Payday window keep a 35% safety
+                // floor instead of prematurely freezing Training/Workshop/room growth.
+                buffer = (stats.totalWage * 35) / 100;
+            }
+        } else {
+            buffer = (stats.ticksToPayday <= window)
+                     ? (stats.totalWage * mult) / 100
+                     : (stats.totalWage * 50) / 100;
+        }
+
+        tactics.totalArmyWage = stats.totalWage;
+        tactics.ticksToPayday = stats.ticksToPayday;
+        tactics.paydayProtectedBuffer = buffer;
+        tactics.paydayTight = (stats.totalWage > 0 && cp->cplayer->money < buffer);
+        tactics.unhappyCount = stats.unhappyCount;
+        int lairDemand = std::max(inv.lair.used, stats.combatCount);
+        int targetLairSlabs = (lairDemand >= 12) ? 25 : ((lairDemand >= 6) ? 16 : 9);
+        tactics.needLairOrHatchery = (inv.lair.rooms == 0
+                                      || (inv.lair.capacity > 0 && lairDemand + 1 >= inv.lair.capacity)
+                                      || (patch::smart_ai::smartPaydayRoomBudget() && inv.lair.slabs < targetLairSlabs)
+                                      || inv.hatchery.rooms == 0);
+
+        if (patch::smart_ai::smartChokepointDefense() || patch::smart_ai::smartTopologyFortify()) {
+            int curArea = (int) cp->cplayer->dungeonArea;
+            bool areaGrew = (std::abs(curArea - tactics.lastChokeRefreshArea) >= 40);
+            bool chokeDue = (tactics.lastChokepointScanTick == 0u || tick < tactics.lastChokepointScanTick)
+                            || (tactics.chokepoints.empty() && curArea >= 70 && (tick - tactics.lastChokepointScanTick) >= 240u)
+                            || (areaGrew && (tick - tactics.lastChokepointScanTick) >= 180u)
+                            || ((tick - tactics.lastChokepointScanTick) >= 600u);
+            if (chokeDue) {
+                refreshChokepoints(cp, tactics, tick);
+            }
+        }
+
+        bool underSiege = false;
+        if (tactics.situation.valid && tactics.situation.tick == tick) {
+            underSiege = tactics.situation.heartInDanger;
+        } else {
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (heart) {
+                HotPoint hotPoints[16];
+                int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+                if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 8)) {
+                    underSiege = true;
+                }
+            }
+        }
+
+        PlayerTactics::MacroPhase prevPhase = tactics.macroPhase;
+        PlayerTactics::MacroPhase nextPhase = classifyMacroPhase(
+            tick, stats, inv, underSiege,
+            tactics.situation.valid ? &tactics.situation : nullptr,
+            cp->cplayer->statictics.numberOfThingsResearched,
+            tactics.goldMinedWindow);
+        tactics.macroPhase = nextPhase;
+
+        if (tactics.paydayTight && cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[2] == 0) {
+            cp->fun_4FD590();
+        }
+
+        if (nextPhase != prevPhase
+            || shouldLogThrottled(tactics.macroLogSet, tactics.lastMacroLogTick, tick, 600u)) {
+            aiLog("[smart_ai] smart-macro-strategy: player=%d tick=%u phase=%s gold=%d mana=%d/%d netMana=%d "
+                  "paydayIn=%d wage=%d buf=%d tight=%d imps=%d army=%d avgLv=%.1f maxLv=%d comp=%d/%d avgHp=%d%% "
+                  "unhappy=%d losses=%d goldFlow=%d needLairHatch=%d "
+                  "rooms=%d(T=%d L=%d H=%d Tr=%d Lib=%d W=%d P=%d To=%d Pi=%d Te=%d) d/t=%d/%d tempo=%s",
+                  (int) cp->cplayer->f0_tagId, tick, macroPhaseName(nextPhase),
+                  cp->cplayer->money, cp->cplayer->mana, cp->cplayer->maxMana, cp->cplayer->fun_4C1770(),
+                  stats.ticksToPayday, stats.totalWage, buffer,
+                  (int) tactics.paydayTight, stats.impCount, stats.combatCount,
+                  stats.avgLevelTenths / 10.0, stats.maxLevel,
+                  stats.meleeCount, stats.rangedCount, stats.avgHpPercent,
+                  stats.unhappyCount, tactics.totalArmyLosses, tactics.goldNetPer300Ticks,
+                  (int) tactics.needLairOrHatchery,
+                  inv.totalRooms, inv.treasury.rooms, inv.lair.rooms, inv.hatchery.rooms,
+                  inv.training.rooms, inv.library.rooms, inv.workshop.rooms,
+                  inv.prison.rooms, inv.torture.rooms, inv.combatPit.rooms, inv.temple.rooms,
+                  stats.doorCount, stats.trapCount, tempoStateName(tactics.tempoState));
+        }
+    }
+
+    void updateProactiveState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                              const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv) {
+        if (!cp || !cp->cplayer || !cp->world) return;
+
+        PlayerEconomyStats localStats;
+        const PlayerEconomyStats &stats = cachedStats
+                                          ? *cachedStats
+                                          : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
+        RoomInventory localInv;
+        if (!cachedInv) collectPlayerRoomInventory(cp->world, cp->cplayer, localInv);
+        const RoomInventory &inv = cachedInv ? *cachedInv : localInv;
+        checkAndLogRoomMilestones(false, cp->cplayer->f0_tagId, tick, inv, tactics.loggedRoomMilestonesMask);
+
+        int curMoney = cp->cplayer->money;
+        updateGoldFlowSample(curMoney, tick, tactics.goldFlowInit, tactics.goldFlowSampleMoney,
+                             tactics.goldFlowSampleTick, tactics.goldNetPer300Ticks);
+
+        if (tactics.pendingPortalDismissals > 0 && tick > tactics.pendingPortalDismissalUntilTick) {
+            tactics.pendingPortalDismissals = 0;
+        }
+        if (tactics.prevCombatCount >= 0 && stats.combatCount < tactics.prevCombatCount) {
+            int drop = tactics.prevCombatCount - stats.combatCount;
+            if (tactics.pendingPortalDismissals > 0 && !hasRealCombatImpl(cp)) {
+                int excused = std::min(drop, tactics.pendingPortalDismissals);
+                tactics.pendingPortalDismissals -= excused;
+                drop -= excused;
+            }
+            if (drop > 0) {
+                tactics.totalArmyLosses += drop;
+            }
+        }
+        tactics.prevCombatCount = stats.combatCount;
+
+        if (tactics.rollingArmyPeakTick == 0u || tick < tactics.rollingArmyPeakTick
+            || (tick - tactics.rollingArmyPeakTick) >= 300u
+            || stats.combatCount > tactics.rollingArmyPeak) {
+            tactics.rollingArmyPeak = stats.combatCount;
+            tactics.rollingArmyPeakTick = tick;
+        }
+
+        updateStaleTaskAudit(cp, tactics, tick);
+        updatePostSkirmishState(cp, tactics, stats, tick);
+        updateFairCombatAdaptation(cp, tactics, tick);
+
+        if (!patch::smart_ai::smartProactiveStrategy()) return;
+
+        if (!g_aiState.proactiveInitLogged) {
+            g_aiState.proactiveInitLogged = true;
+            aiLog("[smart_ai] smart-proactive-strategy enabled: manaReserve=%d minArmy=%d minAvgHp=%d%% chokeGarrison=%d recoveryTicks=%d",
+                  patch::smart_ai::proactiveSkirmishManaReserve(),
+                  patch::smart_ai::proactivePowerWindowMinArmy(),
+                  patch::smart_ai::proactivePowerWindowMinAvgHp(),
+                  patch::smart_ai::proactiveChokeGarrisonMax(),
+                  patch::smart_ai::proactiveRecoveryTicks());
+        }
+
+        int lookaheadWindow = patch::smart_ai::paydayProtectWindowTicks() + 600;
+        int requiredPayday = (stats.totalWage * patch::smart_ai::paydayBufferMultiplierPercent()) / 100;
+        int projTicks = std::min(stats.ticksToPayday, lookaheadWindow);
+        int projectedGold = curMoney + (tactics.goldNetPer300Ticks * projTicks) / 300;
+        bool manaArbReleaseCashTight = patch::smart_ai::smartManaArbitrage()
+                                       && requiredPayday > 0
+                                       && curMoney >= (requiredPayday * 75) / 100
+                                       && tactics.goldNetPer300Ticks > 0
+                                       && stats.ticksToPayday > 600;
+        if (stats.totalWage > 0 && !manaArbReleaseCashTight
+            && (tactics.paydayTight || (stats.ticksToPayday <= lookaheadWindow && projectedGold < requiredPayday))) {
+            tactics.proactiveCashTight = true;
+            tactics.proactiveGoldBuffer = std::max(tactics.paydayProtectedBuffer, requiredPayday);
+            tactics.paydayProtectedBuffer = std::max(tactics.paydayProtectedBuffer, tactics.proactiveGoldBuffer);
+            if ((cp->flagsFFFF & 2) != 0 && cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[2] == 0) {
+                cp->fun_4FD590();
+            }
+        } else {
+            tactics.proactiveCashTight = false;
+            tactics.proactiveGoldBuffer = tactics.paydayProtectedBuffer;
+        }
+
+        int lossTrigger = std::max(3, tactics.rollingArmyPeak / 4);
+        if (stats.combatCount > 0
+            && ((tactics.rollingArmyPeak >= 4 && (tactics.rollingArmyPeak - stats.combatCount) >= lossTrigger)
+                || stats.avgHpPercent < 60)) {
+            tactics.recoveryUntilTick = tick + (uint32_t) patch::smart_ai::proactiveRecoveryTicks();
+            tactics.rollingArmyPeak = stats.combatCount;
+            tactics.rollingArmyPeakTick = tick;
+        }
+
+        bool inRecovery = (tactics.recoveryUntilTick != 0u && tick < tactics.recoveryUntilTick
+                           && (tactics.recoveryUntilTick - tick) < 100000u);
+        bool hasHealSpell = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3);
+        bool hasManaSupport = (cp->cplayer->mana >= patch::smart_ai::proactiveSkirmishManaReserve());
+        int minArmy = patch::smart_ai::proactivePowerWindowMinArmy();
+        bool compBalanced = (stats.meleeCount >= 2 && stats.rangedCount >= 1)
+                            || stats.combatCount >= (minArmy + 3)
+                            || stats.avgLevelTenths >= 30;
+        bool armyReady = (stats.combatCount >= minArmy)
+                         && (stats.healthyCount * 100 >= std::max(1, stats.combatCount) * 75)
+                         && (stats.avgHpPercent >= patch::smart_ai::proactivePowerWindowMinAvgHp())
+                         && compBalanced;
+        bool ecoReady = !tactics.paydayTight && !tactics.proactiveCashTight && (!hasHealSpell || hasManaSupport);
+
+        PlayerTactics::TempoState prevTempo = tactics.tempoState;
+        PlayerTactics::TempoState nextTempo = PlayerTactics::TempoState::Building;
+        if (inRecovery || tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
+            nextTempo = PlayerTactics::TempoState::Recovering;
+        } else if (armyReady && ecoReady) {
+            nextTempo = PlayerTactics::TempoState::PowerWindow;
+        }
+        tactics.tempoState = nextTempo;
+
+        if (nextTempo != prevTempo
+            || shouldLogThrottled(tactics.proactiveLogSet, tactics.lastProactiveLogTick, tick, 600u)) {
+            aiLog("[smart_ai] smart-proactive: player=%d tick=%u tempo=%s army=%d(M=%d R=%d healthy=%d avgHp=%d%% avgLv=%.1f losses=%d) "
+                  "goldFlow=%d/300t cashTight=%d manaSupport=%d",
+                  (int) cp->cplayer->f0_tagId, tick, tempoStateName(nextTempo),
+                  stats.combatCount, stats.meleeCount, stats.rangedCount,
+                  stats.healthyCount, stats.avgHpPercent, stats.avgLevelTenths / 10.0,
+                  tactics.totalArmyLosses, tactics.goldNetPer300Ticks,
+                  (int) tactics.proactiveCashTight, (int) hasManaSupport);
+        }
+    }
+
+    void tickGoldStallWatchdog(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!patch::smart_ai::enabled() || !patch::smart_ai::goldStallWatchdog()) return;
+        if (!cp || !cp->cplayer || !cp->world || !cp->cplayer->taskStack) return;
+
+        if (!g_aiState.goldStallInitLogged) {
+            g_aiState.goldStallInitLogged = true;
+            aiLog("[smart_ai] gold-stall-watchdog enabled: belowGold=%d stallTicks=%d libReserve=%d",
+                  patch::smart_ai::goldStallBelowGold(), patch::smart_ai::goldStallTicks(),
+                  patch::smart_ai::libraryReserveGold());
+        }
+
+        int curMoney = cp->cplayer->money;
+        bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold()) || tactics.paydayTight;
+        if (!tactics.goldWatchInitialized || tick < tactics.goldWatchLastIncreaseTick) {
+            tactics.goldWatchInitialized = true;
+            tactics.goldWatchLastMoney = curMoney;
+            tactics.goldWatchLastIncreaseTick = tick;
+            return;
+        }
+        if (curMoney > tactics.goldWatchLastMoney || !goldLow) {
+            tactics.goldWatchLastMoney = curMoney;
+            tactics.goldWatchLastIncreaseTick = tick;
+            return;
+        }
+        tactics.goldWatchLastMoney = curMoney;
+
+        int stallWindow = patch::smart_ai::goldStallTicks();
+        if ((int32_t) (tick - tactics.goldWatchLastIncreaseTick) < stallWindow) return;
+        if (tactics.lastGoldStallRecoveryTick != 0 && tick >= tactics.lastGoldStallRecoveryTick
+            && (int32_t) (tick - tactics.lastGoldStallRecoveryTick) < stallWindow) {
+            return;
+        }
+
+        uint16_t beforeTasks = cp->cplayer->taskStack->numberInTaskList[2];
+        int cleared = 0;
+        if (beforeTasks > 0) {
+            std::vector<uint32_t> packedCoords;
+            packedCoords.reserve(std::min<size_t>(beforeTasks, 128u));
+            dk2::MyTask task{};
+            if (cp->cplayer->taskStack->getTaskByListHeadIdx(2u, (char *) &task)) {
+                for (int guard = 0; guard < 500; ++guard) {
+                    uint32_t packed = ((uint32_t) task.positionY << 16) | (uint32_t) task.positionX;
+                    packedCoords.push_back(packed);
+                    if (!cp->cplayer->taskStack->getTaskByIdx(task.id, &task)) break;
+                }
+            }
+            for (uint32_t packed : packedCoords) {
+                dk2::GameAction act{};
+                act.data1 = packed;
+                act.data2 = packed;
+                act.data3 = 0;
+                act.actionKind = 41;
+                act.playerTagId = cp->cplayer->f0_tagId;
+                if (cp->world->callActionHandler(&act) != 0) {
+                    ++cleared;
+                }
+            }
+        }
+
+        cp->fun_501C10();
+        tactics.goldProspectAttempted = false;
+        if ((cp->flagsFFFF & 2) != 0) {
+            cp->fun_4FD590();
+        }
+        uint16_t afterTasks = cp->cplayer->taskStack->numberInTaskList[2];
+        int guidedTagged = 0;
+        int guidedX = -1;
+        int guidedY = -1;
+        int guidedTargetX = -1;
+        int guidedTargetY = -1;
+        int guidedDistSq = INT32_MAX;
+        bool prospectDispatched = false;
+
+        if (afterTasks == 0) {
+            if (patch::smart_ai::smartDigLogistics() && tactics.outcome.consecutiveDigStalls >= 2
+                && tryDispatchProspectDig(cp, tactics, tick)) {
+                tactics.lastGoldStallRecoveryTick = tick;
+                tactics.goldWatchLastIncreaseTick = tick;
+                ++tactics.goldStallRecoveries;
+                return;
+            }
+            struct GoldSeamTarget {
+                int x = 0;
+                int y = 0;
+                int score = INT32_MAX;
+            };
+            GoldSeamTarget cands[20];
+            int candCount = 0;
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            bool canBridge = playerCanBuildBridge(cp->cplayer);
+
+            int wVis = 0;
+            int hVis = 0;
+            (void) getFairVisibilityGrid(cp, tactics, 3, 5, wVis, hVis);
+            bool strictFogNoBriefing = patch::smart_ai::fairVisionGold() && !patch::smart_ai::fairStaticMapBriefing();
+            auto pushGoldTarget = [&](int gx, int gy, int penalty) {
+                if (gx <= 1 || gy <= 1) return;
+                uint16_t packedTag = (uint16_t) ((gy << 8) | (gx & 0xFF));
+                if (wasTagOnCooldown(tactics.goldStallBlockedCoords, 12, packedTag, tick, 1800u)) {
+                    return;
+                }
+                if (strictFogNoBriefing && !isTileExplored(tactics, gx, gy)) {
+                    return;
+                }
+                if (!patch::smart_ai::fairVisionGold() || isTileExplored(tactics, gx, gy)) {
+                    if (!goldHintHasRemainingGold(cp->world, gx, gy, 3)) return;
+                }
+                for (int i = 0; i < candCount; ++i) {
+                    if (std::max(std::abs(cands[i].x - gx), std::abs(cands[i].y - gy)) <= 3) return;
+                }
+                if (candCount >= 20) return;
+                int dSq = heart ? ((gx - (int) heart->x) * (gx - (int) heart->x)
+                                   + (gy - (int) heart->y) * (gy - (int) heart->y)) : 0;
+                if (heart && !canBridge && hasExploredBarrier(cp->world, &tactics, (int) heart->x, (int) heart->y, gx, gy)) {
+                    dSq += 4000;
+                }
+                cands[candCount++] = {gx, gy, dSq + penalty};
+            };
+
+            for (int di = 0; di < 4; ++di) {
+                if (cp->goldDeposits[di].x || cp->goldDeposits[di].y) {
+                    pushGoldTarget((int) cp->goldDeposits[di].x, (int) cp->goldDeposits[di].y, 0);
+                }
+            }
+            if (patch::smart_ai::fairStaticMapBriefing()) {
+                for (const PlayerTactics::StaticPoi &poi : tactics.briefingPois) {
+                    if (poi.kind == 4u && !poi.scouted && !isPoiOnCooldown(poi, tick)) {
+                        pushGoldTarget((int) poi.x, (int) poi.y, 100);
+                    }
+                }
+            }
+
+            std::sort(cands, cands + candCount,
+                      [](const GoldSeamTarget &a, const GoldSeamTarget &b) { return a.score < b.score; });
+
+            for (int ci = 0; ci < candCount && ci < 4; ++ci) {
+                int sx = -1;
+                int sy = -1;
+                int fDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, cands[ci].x, cands[ci].y, 8, sx, sy, fDistSq);
+                if (tagged > 0) {
+                    bool sameTarget = (cands[ci].x == (int) tactics.goldStallTargetX
+                                       && cands[ci].y == (int) tactics.goldStallTargetY);
+                    if (sameTarget && fDistSq >= tactics.goldStallBestDistSq) {
+                        uint16_t packedTag = (uint16_t) ((cands[ci].y << 8) | (cands[ci].x & 0xFF));
+                        recordTagCooldown(tactics.goldStallBlockedCoords, 12,
+                                          tactics.goldStallBlockedNext, packedTag, tick, false);
+                        continue;
+                    }
+                    guidedTagged = tagged;
+                    guidedX = sx;
+                    guidedY = sy;
+                    guidedTargetX = cands[ci].x;
+                    guidedTargetY = cands[ci].y;
+                    guidedDistSq = fDistSq;
+                    tactics.goldStallTargetX = (uint16_t) cands[ci].x;
+                    tactics.goldStallTargetY = (uint16_t) cands[ci].y;
+                    tactics.goldStallBestDistSq = sameTarget
+                                                  ? std::min(tactics.goldStallBestDistSq, fDistSq)
+                                                  : fDistSq;
+                    break;
+                } else {
+                    uint16_t packedTag = (uint16_t) ((cands[ci].y << 8) | (cands[ci].x & 0xFF));
+                    recordTagCooldown(tactics.goldStallBlockedCoords, 12,
+                                      tactics.goldStallBlockedNext, packedTag, tick, false);
+                }
+            }
+
+            if (guidedTagged == 0) {
+                if (patch::smart_ai::smartDigQueueCleanup()
+                    && tactics.impTasksStalled
+                    && cp->cplayer->taskStack->numberInTaskList[1] >= 12u) {
+                    int prunedL1 = pruneStaleDigTasksList1(cp, tactics, tick, true);
+                    if (prunedL1 == 0) {
+                        prunedL1 = pruneStaleDigTasksList1(cp, tactics, tick, false);
+                    }
+                    if (prunedL1 > 0) {
+                        cleared += prunedL1;
+                    }
+                }
+                if (patch::smart_ai::strictFogDeepExploration()) {
+                    tactics.goldProspectAttempted = false;
+                }
+                prospectDispatched = tryDispatchProspectDig(cp, tactics, tick);
+            }
+            afterTasks = cp->cplayer->taskStack->numberInTaskList[2];
+        }
+
+        tactics.lastGoldStallRecoveryTick = tick;
+        tactics.goldWatchLastIncreaseTick = tick;
+        ++tactics.goldStallRecoveries;
+
+        if (guidedTagged > 0) {
+            aiLog("[smart_ai] gold-stall-watchdog: player=%d tick=%u guided-dig %d tile(s) at (%d,%d) "
+                  "-> deposit(%d,%d) frontierDistSq=%d (gold=%d tight=%d recoveries=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, guidedTagged, guidedX, guidedY,
+                  guidedTargetX, guidedTargetY, guidedDistSq,
+                  curMoney, (int) tactics.paydayTight, tactics.goldStallRecoveries);
+        } else if (prospectDispatched) {
+            uint16_t digTasks = cp->cplayer->taskStack ? cp->cplayer->taskStack->numberInTaskList[1] : 0;
+            aiLog("[smart_ai] gold-stall-watchdog: player=%d tick=%u prospect-dig "
+                  "(gold=%d tight=%d ring=%u target=(%d,%d) digTasks=%u recoveries=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, curMoney, (int) tactics.paydayTight,
+                  (unsigned) tactics.strictScoutRing, tactics.lastDigTargetX, tactics.lastDigTargetY,
+                  (unsigned) digTasks, tactics.goldStallRecoveries);
+        } else {
+            aiLog("[smart_ai] gold-stall-watchdog: player=%d tick=%u recovered stall "
+                  "(gold=%d tight=%d clearedTasks=%d before=%u after=%u nearestDeposit=(%u,%u) recoveries=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, curMoney, (int) tactics.paydayTight,
+                  cleared, (unsigned) beforeTasks, (unsigned) afterTasks,
+                  (unsigned) cp->goldDeposits[0].x, (unsigned) cp->goldDeposits[0].y,
+                  tactics.goldStallRecoveries);
+        }
+    }
+
+    void tickMacroMoodCare(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!patch::smart_ai::smartMacroStrategy() || !cp || !cp->cplayer || !cp->world) return;
+        if (tactics.unhappyCount <= 0) return;
+        if (hasRealCombatImpl(cp)) return;
+        if (tactics.lastMoodCareTick != 0 && tick >= tactics.lastMoodCareTick
+            && (tick - tactics.lastMoodCareTick) < 180u) {
+            return;
+        }
+        tactics.lastMoodCareTick = tick;
+
+        HotPoint hotPoints[16];
+        int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+        dk2::CRoom *temple = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &temple) == 0 || !temple || !roomHasFreeSpot(temple)
+            || !isRoomSafeForNonCombat(cp, temple, hotPoints, hotCount, tick)) {
+            return;
+        }
+
+        dk2::CCreature *unhappy = nullptr;
+        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             c;
+             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
+            if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+            if (c->isInBattleFlag != 0 || c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 76) continue;
+            if ((c->stateFlags & 0x00208001u) != 0) continue;
+            if (patch::smart_ai::isCreatureInCombatPit(c)) continue;
+            if (c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
+            if (c->roomId == temple->f0_tagId) continue;
+            if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) {
+                unhappy = c;
+                break;
+            }
+        }
+        if (!unhappy) return;
+
+        uint16_t dx = 0;
+        uint16_t dy = 0;
+        if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, unhappy, temple, dx, dy)
+            && safeMoveCreatureToTile(cp, unhappy, dx, dy, "macro-mood-temple")) {
+            aiLog("[smart_ai] smart-macro-strategy: mood care player=%d tick=%u tag=%d -> Temple(%u,%u)",
+                  (int) cp->cplayer->f0_tagId, tick, (int) unhappy->f0_tagId, (unsigned) dx, (unsigned) dy);
+        }
+    }
+
+}  // namespace patch::smart_ai::detail
+
+char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !smartScouting() || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+    runStaticMapBriefing(cp, *tactics);
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.scoutingInitLogged) {
+        g_aiState.scoutingInitLogged = true;
+        aiLog("[smart_ai] smart-scouting enabled: interval=%d ticks sightCooldown=%d ticks",
+              scoutingIntervalTicks(), scoutingSightCooldownTicks());
+    }
+
+    if (hasRealCombatImpl(cp)) return tendancySpeedLeft;
+    if (smartMacroStrategy() && tactics->macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
+        return tendancySpeedLeft;
+    }
+    if (isPostSkirmishWindowActive(tactics, tick)) {
+        return tendancySpeedLeft;
+    }
+    const char *altScoutFocus = nullptr;
+    if (shouldYieldFocusForRotation(cp, *tactics, PlayerTactics::FocusKind::Scout, tick, altScoutFocus)) {
+        if (shouldLogThrottled(tactics->antiStagLogSet, tactics->lastAntiStagLogTick, tick, 480u)) {
+            aiLog("[smart_ai] anti-stagnation: player=%d tick=%u rotating focus from Scout (streak=%u) -> %s",
+                  (int) cp->cplayer->f0_tagId, tick, (unsigned) tactics->sameFocusStreak, altScoutFocus);
+        }
+        tactics->lastFocusKind = PlayerTactics::FocusKind::None;
+        tactics->sameFocusStreak = 0;
+        return tendancySpeedLeft;
+    }
+
+    int interval = scoutingIntervalTicks();
+    if (tactics->scoutingAttempted && tick >= tactics->lastScoutingTick
+        && (int32_t) (tick - tactics->lastScoutingTick) < interval) {
+        return tendancySpeedLeft;
+    }
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    for (PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
+        if (!poi.scouted && isGridCellVisible(visGrid, visW, visH, (int) poi.x, (int) poi.y)) {
+            poi.scouted = true;
+        }
+    }
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    struct ScoutCandidate {
+        PlayerTactics::StaticPoi *poi = nullptr;
+        int targetX = 0;
+        int targetY = 0;
+        const char *kindName = "Poi";
+        int priority = INT32_MIN;
+    };
+    ScoutCandidate candidates[6];
+    int candCount = 0;
+
+    for (PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
+        if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
+        int weight = (poi.kind == 1) ? 4000 : (poi.kind == 3) ? 3000 : (poi.kind == 2) ? 2000 : 1000;
+        int dx = (int) poi.x - (int) heart->x;
+        int dy = (int) poi.y - (int) heart->y;
+        int prio = weight - (dx * dx + dy * dy) - (int) poi.failCount * 400;
+
+        int ins = std::min(candCount, 5);
+        while (ins > 0 && prio > candidates[ins - 1].priority) {
+            if (ins < 6) candidates[ins] = candidates[ins - 1];
+            --ins;
+        }
+        if (candCount < 6 || ins < 5) {
+            candidates[ins].poi = &poi;
+            candidates[ins].targetX = (int) poi.x;
+            candidates[ins].targetY = (int) poi.y;
+            candidates[ins].kindName = (poi.kind == 1) ? "Portal" : (poi.kind == 3) ? "ManaVault"
+                                       : (poi.kind == 2) ? "NeutralRoom" : "GoldHint";
+            candidates[ins].priority = prio;
+            if (candCount < 6) ++candCount;
+        }
+    }
+
+    if (candCount == 0) {
+        int targetX = -1;
+        int targetY = -1;
+        const char *targetKind = nullptr;
+        uint32_t bestAge = 0;
+        for (int i = 0; i < 16; ++i) {
+            const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
+            if (!mem.seen) continue;
+            uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
+            if (age >= 300u && age > bestAge && (mem.lastContactX || mem.lastContactY)) {
+                bestAge = age;
+                targetX = (int) mem.lastContactX;
+                targetY = (int) mem.lastContactY;
+                targetKind = "QuietContact";
+            }
+        }
+        if (targetX >= 0) {
+            candidates[0].poi = nullptr;
+            candidates[0].targetX = targetX;
+            candidates[0].targetY = targetY;
+            candidates[0].kindName = targetKind;
+            candCount = 1;
+        } else if (strictFogDeepExploration() && !fairStaticMapBriefing()) {
+            StrictFogTarget fogTargets[4];
+            int fCount = collectStrictFogSectorTargets(cp, *tactics, 4, fogTargets);
+            for (int fi = 0; fi < fCount && candCount < 4; ++fi) {
+                candidates[candCount].poi = nullptr;
+                candidates[candCount].targetX = fogTargets[fi].x;
+                candidates[candCount].targetY = fogTargets[fi].y;
+                candidates[candCount].kindName = fogTargets[fi].kindName;
+                ++candCount;
+            }
+        } else {
+            static const int kSec[8][2] = {
+                {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+                {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
+            };
+            int baseSec = tactics->fairSightSectorIdx & 7;
+            tactics->fairSightSectorIdx = (baseSec + 1) & 7;
+            int stepDist = smartOperationalPlanner()
+                           ? std::clamp(std::max(visW, visH) / 4, 18, 32)
+                           : 18;
+            // Generate up to 4 sector directions (prioritizing unexplored directions) so strict-fog
+            // exploration does not stall on one map edge.
+            for (int pass = 0; pass < 2 && candCount < 4; ++pass) {
+                for (int si = 0; si < 8 && candCount < 4; ++si) {
+                    int sec = (baseSec + si * 3) & 7;
+                    int sx = std::clamp((int) heart->x + kSec[sec][0] * stepDist, 2, std::max(3, visW - 3));
+                    int sy = std::clamp((int) heart->y + kSec[sec][1] * stepDist, 2, std::max(3, visH - 3));
+                    if (std::max(std::abs(sx - (int) heart->x), std::abs(sy - (int) heart->y)) < 4) continue;
+                    bool alreadyExplored = isTileExplored(*tactics, sx, sy);
+                    if ((pass == 0 && alreadyExplored) || (pass == 1 && !alreadyExplored)) continue;
+                    bool dup = false;
+                    for (int ci = 0; ci < candCount; ++ci) {
+                        if (std::max(std::abs(candidates[ci].targetX - sx),
+                                     std::abs(candidates[ci].targetY - sy)) <= 4) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    candidates[candCount].poi = nullptr;
+                    candidates[candCount].targetX = sx;
+                    candidates[candCount].targetY = sy;
+                    candidates[candCount].kindName = "Sector";
+                    ++candCount;
+                }
+            }
+        }
+    }
+
+    tactics->scoutingAttempted = true;
+    tactics->lastScoutingTick = tick;
+
+    // Option A: Honest Sight of Evil (no tile owner peeking).
+    int sightCd = scoutingSightCooldownTicks();
+    if (cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
+        && (!tactics->fairSightAttempted || tick < tactics->lastFairSightTick
+            || (int32_t) (tick - tactics->lastFairSightTick) >= sightCd)) {
+        int mana = cp->cplayer->mana;
+        int maxMana = std::max(1, cp->cplayer->maxMana);
+        const char *sightArbReason = nullptr;
+        int minSightMana = smartManaArbitrage()
+                           ? std::max(10000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
+                           : 10000;
+        if (mana >= minSightMana && (int64_t) mana * 100 >= (int64_t) maxMana * 25) {
+            int sx = candidates[0].targetX;
+            int sy = candidates[0].targetY;
+            dk2::Vec3i svec = {(sx << 12) + 2048, (sy << 12) + 2048, 0};
+            if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
+                tactics->fairSightAttempted = true;
+                tactics->lastFairSightTick = tick;
+                PlayerTactics::SightReveal &slot = tactics->sightReveals[tactics->sightRevealNext & 7u];
+                tactics->sightRevealNext = (tactics->sightRevealNext + 1u) & 7u;
+                slot.x = (uint16_t) sx;
+                slot.y = (uint16_t) sy;
+                slot.expireTick = tick + 360u;
+                slot.used = true;
+                tactics->fairVisibilityUpdated = false;
+                invalidateFairVisibilityCache(*tactics);
+                updateFairVisibilityAndMemory(cp);
+                recordFocusAction(*tactics, PlayerTactics::FocusKind::Scout, tick);
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u sight-of-evil (%d,%d) target=%s",
+                      (int) cp->cplayer->f0_tagId, tick, sx, sy, candidates[0].kindName);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        } else if (smartManaArbitrage() && mana >= 10000
+                   && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
+            aiLog("[smart_ai] mana-arbitrage: player=%d tick=%u consumer=%s held reserve=%d mana=%d cost=0 reason=%s",
+                  (int) cp->cplayer->f0_tagId, tick, manaConsumerName(ManaConsumer::SightOfEvil),
+                  minSightMana, mana, sightArbReason ? sightArbReason : "reserve");
+        }
+    }
+
+    // Option B: Pick an idle fast scout or spare imp if available.
+    // Never pull Troll/BileDemon/Warlock/Mistress/Skeleton or creatures busy in Library/Workshop/CombatPit.
+    int impCount = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+    bool hasRes = playerHasPendingResearch(cp);
+    dk2::CCreature *bestScout = nullptr;
+    int bestScoutScore = INT32_MIN;
+    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         c;
+         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        if (!c->creatureData || c->f3C_health <= 0) continue;
+        if (!c->_belongsTo((int16_t) cp->cplayer->f0_tagId)) continue;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+        if (c->isInBattleFlag != 0 || c->carryingId != 0 || c->draggingId != 0) continue;
+        if ((c->stateFlags & 0x00208001u) != 0) continue;
+        if (isCreatureInCombatPit(c)) continue;
+        if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+            || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) {
+            continue;
+        }
+        if (creatureHealthPercent(c) < 80) continue;
+        if (isWoundedRecoveryActive(cp, c)) continue;
+        if (wasTagOnCooldown(tactics->scoutCooldowns, 8, c->f0_tagId, tick, 600u)) continue;
+
+        bool worker = isWorker(c);
+        if (worker && (impCount < 6 || c->cstate.sub_478A20() != 5)) continue;
+        if (!worker) {
+            if (!isFastScoutCreature(c)) continue;
+            if (isValidRoomTag(c->roomId)) {
+                const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                if (r && (r->typeId == kRoomLibrary || r->typeId == kRoomWorkshop)) continue;
+            }
+            if (hasRes && creatureHasJob(c, 3u)) continue;
+        }
+
+        int score = worker ? 300 : 1000;
+        if (c->cstate.sub_478A20() == 5) score += 200;
+        if (!bestScout || score > bestScoutScore) {
+            bestScout = c;
+            bestScoutScore = score;
+        }
+    }
+
+    HotPoint hotPoints[16];
+    int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int steps = 16;
+    for (int ci = 0; ci < candCount; ++ci) {
+        ScoutCandidate &cand = candidates[ci];
+        int targetX = cand.targetX;
+        int targetY = cand.targetY;
+        const char *targetKind = cand.kindName;
+        PlayerTactics::StaticPoi *selectedPoi = cand.poi;
+
+        uint16_t dropX = 0;
+        uint16_t dropY = 0;
+        bool foundFrontier = false;
+        for (int s = 0; s <= steps && !foundFrontier; ++s) {
+            int px = targetX + (((int) heart->x - targetX) * s) / steps;
+            int py = targetY + (((int) heart->y - targetY) * s) / steps;
+            if (px < 1 || py < 1 || px >= visW - 1 || py >= visH - 1) continue;
+            if (bestScout) {
+                if (findValidDropTileAroundPoint(cp->world, myTag, bestScout,
+                                                 (uint16_t) px, (uint16_t) py, 1, dropX, dropY)) {
+                    // Strictly enforce own claimed & explored territory so Imps are never
+                    // dropped onto unclaimed neutral dirt across the Fog of War.
+                    dk2::MyMapElement *dme = cp->world->v_getMapElem((int) dropX, (int) dropY);
+                    bool ownExplored = dme && ((dme->_playerIdFFF & 0x0FFFu) == myTag)
+                                       && isTileExplored(*tactics, (int) dropX, (int) dropY);
+                    if (ownExplored
+                        && (!smartAntiStagnation()
+                            || !isTileNearAnyHotPoint(dropX, dropY, hotPoints, hotCount, 4))) {
+                        foundFrontier = true;
+                    }
+                }
+            } else {
+                for (int r = 0; r <= 1 && !foundFrontier; ++r) {
+                    for (int dy = -r; dy <= r && !foundFrontier; ++dy) {
+                        for (int dx = -r; dx <= r; ++dx) {
+                            int fx = px + dx;
+                            int fy = py + dy;
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) fx, (uint32_t) fy)) continue;
+                            dk2::MyMapElement *fme = cp->world->v_getMapElem(fx, fy);
+                            if (!fme || (fme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                            dk2::MyTerrainDataObj *ftd = cp->world->v_f70_508DD0_getTerrainDataObj(fme->arr6DA4A8_idx);
+                            if (isTerrainWalkableFloor(ftd)) {
+                                if (smartAntiStagnation()
+                                    && isTileNearAnyHotPoint((uint16_t) fx, (uint16_t) fy, hotPoints, hotCount, 4)) {
+                                    continue;
+                                }
+                                dropX = (uint16_t) fx;
+                                dropY = (uint16_t) fy;
+                                foundFrontier = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!foundFrontier) continue;
+
+        bool barrierAhead = hasExploredBarrier(cp->world, tactics, (int) dropX, (int) dropY, targetX, targetY);
+        int deltaX = targetX - (int) dropX;
+        int deltaY = targetY - (int) dropY;
+        int chebDist = std::max(std::abs(deltaX), std::abs(deltaY));
+        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        bool isGoldHintPoi = (selectedPoi && selectedPoi->kind == 4u);
+
+        if (barrierAhead && (isGoldHintPoi || !canBridge)) {
+            if (selectedPoi) {
+                if (isGoldHintPoi && selectedPoi->failCount < 2u) {
+                    selectedPoi->failCount = 2u;
+                } else if (selectedPoi->failCount < 255u) {
+                    ++selectedPoi->failCount;
+                }
+                uint32_t cd = computePoiBackoffTicks(selectedPoi->failCount);
+                selectedPoi->cooldownUntilTick = tick + cd;
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u skipping barrier POI (%d,%d %s) cooldown=%u",
+                      (int) myTag, tick, targetX, targetY, targetKind, cd);
+            }
+            continue;
+        }
+
+        bool pathBlocked = false;
+        int probeSteps = std::min(5, chebDist);
+        for (int ps = 1; ps <= probeSteps; ++ps) {
+            int sx = (int) dropX + (deltaX * ps) / std::max(1, chebDist);
+            int sy = (int) dropY + (deltaY * ps) / std::max(1, chebDist);
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) {
+                pathBlocked = true;
+                break;
+            }
+            dk2::MyMapElement *sme = cp->world->v_getMapElem(sx, sy);
+            dk2::MyTerrainDataObj *stdObj = sme ? cp->world->v_f70_508DD0_getTerrainDataObj(sme->arr6DA4A8_idx) : nullptr;
+            if (!isTerrainWalkableFloor(stdObj)) {
+                pathBlocked = true;
+                break;
+            }
+        }
+
+        if (pathBlocked) {
+            int digX = -1;
+            int digY = -1;
+            int frontierDistSq = INT32_MAX;
+            int corridorTiles = strictFogDeepExploration()
+                                ? ((cp->cplayer->money < 3000 || tactics->goldStallRecoveries > 0) ? 8 : 6)
+                                : 5;
+            int tagged = dispatchDigCorridorToward(cp, targetX, targetY, corridorTiles, digX, digY, frontierDistSq);
+            uint16_t clampedDist = (uint16_t) std::min(frontierDistSq, 0xFFFE);
+            if (tagged > 0) {
+                if (selectedPoi) {
+                    if (selectedPoi->lastBestDistSq == 0xFFFFu || clampedDist < selectedPoi->lastBestDistSq) {
+                        selectedPoi->lastBestDistSq = clampedDist;
+                        selectedPoi->failCount = 0;
+                    } else if (selectedPoi->failCount < 255) {
+                        ++selectedPoi->failCount;
+                    }
+                }
+                tactics->sameScoutDropStreak = 0;
+                tactics->strictScoutRingStalls = 0;
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u dig-corridor %d tile(s) at (%d,%d) toward (%d,%d %s)",
+                      (int) myTag, tick, tagged, digX, digY, targetX, targetY, targetKind);
+                return (char) (tendancySpeedLeft - 1);
+            }
+
+            if (selectedPoi) {
+                bool progressed = (selectedPoi->lastBestDistSq == 0xFFFFu && clampedDist < 0xFFFEu)
+                                  || (clampedDist < selectedPoi->lastBestDistSq);
+                if (progressed) {
+                    selectedPoi->lastBestDistSq = clampedDist;
+                    selectedPoi->failCount = 0;
+                    return tendancySpeedLeft;
+                }
+                if (selectedPoi->failCount < 255) ++selectedPoi->failCount;
+                if (selectedPoi->failCount >= 2 || selectedPoi->lastBestDistSq != 0xFFFFu) {
+                    uint32_t cd = computePoiBackoffTicks(selectedPoi->failCount);
+                    selectedPoi->cooldownUntilTick = tick + cd;
+                    aiLog("[smart_ai] smart-scouting: player=%d tick=%u rotating blocked POI (%d,%d %s) cooldown=%u",
+                          (int) myTag, tick, targetX, targetY, targetKind, cd);
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if (!bestScout) continue;
+        if (isGoldHintPoi && !isWorker(bestScout) && chebDist > 8) {
+            if (selectedPoi) {
+                if (selectedPoi->failCount < 255) ++selectedPoi->failCount;
+                selectedPoi->cooldownUntilTick = tick + computePoiBackoffTicks(selectedPoi->failCount);
+            }
+            continue;
+        }
+
+        if (dropX == tactics->lastScoutDropX && dropY == tactics->lastScoutDropY
+            && targetX == (int) tactics->lastScoutTargetX && targetY == (int) tactics->lastScoutTargetY) {
+            if (tactics->sameScoutDropStreak < 255) ++tactics->sameScoutDropStreak;
+            if (tactics->sameScoutDropStreak >= 2) {
+                uint32_t cd = 1200u;
+                if (selectedPoi) {
+                    if (selectedPoi->failCount < 255) ++selectedPoi->failCount;
+                    cd = computePoiBackoffTicks(selectedPoi->failCount);
+                    selectedPoi->cooldownUntilTick = tick + cd;
+                }
+                tactics->sameScoutDropStreak = 0;
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u rotating stalled drop frontier(%u,%u) target=(%d,%d %s) cooldown=%u",
+                      (int) myTag, tick, (unsigned) dropX, (unsigned) dropY, targetX, targetY, targetKind, cd);
+                continue;
+            }
+        } else {
+            tactics->sameScoutDropStreak = 1;
+            tactics->lastScoutDropX = dropX;
+            tactics->lastScoutDropY = dropY;
+            tactics->lastScoutTargetX = (uint16_t) targetX;
+            tactics->lastScoutTargetY = (uint16_t) targetY;
+        }
+
+        bool moved = safeMoveCreatureToTile(cp, bestScout, dropX, dropY, "smart-scouting");
+        recordTagCooldown(tactics->scoutCooldowns, 8, tactics->scoutCooldownNext, bestScout->f0_tagId, tick, moved);
+        if (moved) {
+            tactics->strictScoutRingStalls = 0;
+            recordFocusAction(*tactics, PlayerTactics::FocusKind::Scout, tick);
+            aiLog("[smart_ai] smart-scouting: player=%d tick=%u unit tag=%d(type=%u) -> frontier(%u,%u) target=(%d,%d %s)",
+                  (int) myTag, tick, (int) bestScout->f0_tagId, (unsigned) bestScout->typeId,
+                  (unsigned) dropX, (unsigned) dropY, targetX, targetY, targetKind);
+            return (char) (tendancySpeedLeft - 1);
+        }
+    }
+    if (strictFogDeepExploration() && !fairStaticMapBriefing() && candCount > 0 && !candidates[0].poi) {
+        if (tactics->strictScoutRingStalls < 255u) ++tactics->strictScoutRingStalls;
+        if (tactics->strictScoutRingStalls >= 1u) {
+            tactics->strictScoutRing = (uint8_t) ((tactics->strictScoutRing + 1u) & 3u);
+            tactics->strictScoutRingStalls = 0;
+        }
+    }
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !smartChokepointDefense() || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    uint16_t myTag = cp->cplayer->f0_tagId;
+
+    // 1A: Reinforce owned doors that actually lost HP since last check or have visible enemies nearby.
+    if (tick >= tactics->lastDoorAlertTick && (tick - tactics->lastDoorAlertTick) >= 90u) {
+        int visW = 0;
+        int visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+        PlayerTactics::TrackedDoorHealth newDoors[64] = {};
+        int newDoorCount = 0;
+        dk2::CDoor *alertDoor = nullptr;
+        uint16_t alertDoorX = 0;
+        uint16_t alertDoorY = 0;
+        bool alertWasDrop = false;
+        int alertBestHpPct = 101;
+
+        uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+        for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
+            dk2::CDoor *door = (dk2::CDoor *) getSceneObjectSafe(dTag);
+            if (!door) break;
+            uint16_t nextTag = door->fC_playerNodeY;
+            if (door->blueprint == 0 && door->typeData && door->f3C_health > 0) {
+                int maxHp = std::max(1, (int) door->typeData->health);
+                int curHp = door->f3C_health;
+                if (newDoorCount < 64) {
+                    newDoors[newDoorCount].tag = door->f0_tagId;
+                    newDoors[newDoorCount].health = curHp;
+                    ++newDoorCount;
+                }
+                bool foundPrev = false;
+                int prevHp = curHp;
+                for (int pi = 0; pi < tactics->trackedDoorCount; ++pi) {
+                    if (tactics->trackedDoors[pi].tag == door->f0_tagId) {
+                        foundPrev = true;
+                        prevHp = tactics->trackedDoors[pi].health;
+                        break;
+                    }
+                }
+                bool hpDropped = (foundPrev && curHp < prevHp);
+                bool damaged = (curHp < maxHp);
+                if (hpDropped || damaged) {
+                    uint16_t dx = (uint16_t) (door->f16_pos.x >> 12);
+                    uint16_t dy = (uint16_t) (door->f16_pos.y >> 12);
+                    bool enemyNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) dx, (int) dy, 5) > 0;
+                    if (hpDropped || enemyNear) {
+                        int hpPct = (curHp * 100) / maxHp;
+                        if (!alertDoor || (hpDropped && !alertWasDrop)
+                            || (hpDropped == alertWasDrop && hpPct < alertBestHpPct)) {
+                            alertDoor = door;
+                            alertDoorX = dx;
+                            alertDoorY = dy;
+                            alertWasDrop = hpDropped;
+                            alertBestHpPct = hpPct;
+                        }
+                    }
+                }
+            }
+            if (nextTag == dTag) break;
+            dTag = nextTag;
+        }
+        for (int i = 0; i < newDoorCount; ++i) {
+            tactics->trackedDoors[i] = newDoors[i];
+        }
+        tactics->trackedDoorCount = newDoorCount;
+
+        if (alertDoor && alertDoor->typeData) {
+            int reinforced = 0;
+            for (int tries = 0; tries < 2 && tendancySpeedLeft > 0; ++tries) {
+                dk2::CCreature *bestDef = nullptr;
+                int bestScore = INT32_MIN;
+                for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+                     c;
+                     c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                    if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+                    if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                    if ((c->stateFlags & 0x00208001u) != 0) continue;
+                    if (isCreatureInCombatPit(c)) continue;
+                    if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+                        || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) {
+                        continue;
+                    }
+                    if (c->isInBattleFlag != 0 || creatureHealthPercent(c) < 40) continue;
+                    if (isNearTile(c, alertDoorX, alertDoorY, 3)) continue;
+                    if (isWoundedRecoveryActive(cp, c)) continue;
+                    int score = creatureCombatScore(c) - distanceToThreatSq(c, alertDoorX, alertDoorY);
+                    if (!bestDef || score > bestScore) {
+                        bestDef = c;
+                        bestScore = score;
+                    }
+                }
+                if (!bestDef) break;
+                uint16_t dropX = 0;
+                uint16_t dropY = 0;
+                if (!findValidDropTileAroundPoint(cp->world, myTag, bestDef, alertDoorX, alertDoorY, 2, dropX, dropY)) {
+                    break;
+                }
+                if (safeMoveCreatureToTile(cp, bestDef, dropX, dropY, "chokepoint-door-defense")) {
+                    ++reinforced;
+                    --tendancySpeedLeft;
+                } else {
+                    break;
+                }
+            }
+            if (reinforced > 0) {
+                tactics->lastDoorAlertTick = tick;
+                aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u reinforced attacked door "
+                      "tag=%u(%s) at (%u,%u) hp=%d/%u sent=%d",
+                      (int) myTag, tick, (unsigned) alertDoor->f0_tagId,
+                      doorTypeName((int) alertDoor->typeId),
+                      (unsigned) alertDoorX, (unsigned) alertDoorY,
+                      alertDoor->f3C_health, (unsigned) alertDoor->typeData->health, reinforced);
+                return tendancySpeedLeft;
+            }
+        }
+    }
+
+    // 1B: React to triggered or being-disarmed traps on key approaches.
+    if (smartTopologyFortify() && tendancySpeedLeft > 0
+        && (tactics->lastTrapAlertTick == 0u || tick < tactics->lastTrapAlertTick
+            || (tick - tactics->lastTrapAlertTick) >= 120u)) {
+        uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+        for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
+            dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            if (!trap) break;
+            uint16_t nextTag = trap->fC_playerNodeY;
+            if (trap->f3C_health > 0 && (trap->triggeringCreature != 0 || trap->beingDisarmed != 0)) {
+                uint16_t trapX = (uint16_t) (trap->f16_pos.x >> 12);
+                uint16_t trapY = (uint16_t) (trap->f16_pos.y >> 12);
+                bool urgent = (trap->beingDisarmed != 0);
+                if (!urgent) {
+                    for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                        if ((cpTile.role == 1 || cpTile.role == 2)
+                            && std::max(std::abs((int) cpTile.x - (int) trapX),
+                                        std::abs((int) cpTile.y - (int) trapY)) <= 4) {
+                            urgent = true;
+                            break;
+                        }
+                    }
+                }
+                if (urgent) {
+                    dk2::CCreature *bestDef = nullptr;
+                    int bestScore = INT32_MIN;
+                    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+                         c;
+                         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                        if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+                        if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                        if ((c->stateFlags & 0x00208001u) != 0) continue;
+                        if (isCreatureInCombatPit(c)) continue;
+                        if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+                            || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) {
+                            continue;
+                        }
+                        if (c->isInBattleFlag != 0 || creatureHealthPercent(c) < 50) continue;
+                        if (isNearTile(c, trapX, trapY, 4)) continue;
+                        if (isWoundedRecoveryActive(cp, c)) continue;
+                        int score = creatureCombatScore(c) - distanceToThreatSq(c, trapX, trapY);
+                        if (!bestDef || score > bestScore) {
+                            bestDef = c;
+                            bestScore = score;
+                        }
+                    }
+                    uint16_t dropX = 0;
+                    uint16_t dropY = 0;
+                    if (bestDef && findValidDropTileAroundPoint(cp->world, myTag, bestDef, trapX, trapY, 2, dropX, dropY)
+                        && safeMoveCreatureToTile(cp, bestDef, dropX, dropY, "topology-trap-alert")) {
+                        tactics->lastTrapAlertTick = tick;
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] smart-topology-fortify: trap-alert player=%d tick=%u trap=%u(%s) "
+                              "at=(%u,%u) disarmed=%u trig=%u -> sent tag=%d to (%u,%u)",
+                              (int) myTag, tick, (unsigned) trap->f0_tagId,
+                              trapTypeName((int) trap->typeId),
+                              (unsigned) trapX, (unsigned) trapY,
+                              (unsigned) trap->beingDisarmed, (unsigned) trap->triggeringCreature,
+                              bestDef->f0_tagId, (unsigned) dropX, (unsigned) dropY);
+                        if (aiTelemetrySnapshots()) {
+                            char chosenBuf[64];
+                            snprintf(chosenBuf, sizeof(chosenBuf), "AlertTrap%s->tag%d",
+                                     trapTypeName((int) trap->typeId), bestDef->f0_tagId);
+                            char rBuf[96];
+                            snprintf(rBuf, sizeof(rBuf), "disarmed=%u trig=%u",
+                                     (unsigned) trap->beingDisarmed, (unsigned) trap->triggeringCreature);
+                            logAiDecision(cp, tactics, tick, "fortify", chosenBuf, "IgnoreAlert", rBuf);
+                        }
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
+            if (nextTag == tTag) break;
+            tTag = nextTag;
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !smartChokepointDefense() || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+    runStaticMapBriefing(cp, *tactics);
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.chokepointInitLogged) {
+        g_aiState.chokepointInitLogged = true;
+        aiLog("[smart_ai] smart-chokepoint-defense enabled: interval=%d maxDoors=%d maxTraps=%d",
+              chokepointIntervalTicks(), chokepointMaxDoors(), chokepointMaxTraps());
+    }
+    if (smartTopologyFortify() && !g_aiState.topologyFortifyInitLogged) {
+        g_aiState.topologyFortifyInitLogged = true;
+        aiLog("[smart_ai] smart-topology-fortify enabled: role-scored doors/traps, corridor-run Boulder check, Workshop discipline");
+    }
+    uint16_t myTag = cp->cplayer->f0_tagId;
+
+    // Priority 2: Build doors & traps on detected chokepoints when Workshop/budget allow.
+    int interval = chokepointIntervalTicks();
+    if (tactics->chokeAttempted && tick >= tactics->lastChokeTick
+        && (int32_t) (tick - tactics->lastChokeTick) < interval) {
+        return tendancySpeedLeft;
+    }
+    if (hasRealCombatImpl(cp)) return tendancySpeedLeft;
+    if (tactics->situation.heartInDanger) {
+        return tendancySpeedLeft;
+    }
+
+    tactics->chokeAttempted = true;
+    tactics->lastChokeTick = tick;
+
+    refreshChokepoints(cp, *tactics, tick);
+
+    dk2::CRoom *workshop = nullptr;
+    if (cp->cplayer->findRoomOfType(CRoom_typeId_Workshop, &workshop) == 0 || !workshop || workshop->destroyed) {
+        return tendancySpeedLeft;
+    }
+    int mfgQueue = (int) cp->cplayer->manufactures.numberOfUsedItems;
+    if (mfgQueue >= 8) return tendancySpeedLeft;
+
+    if (tactics->chokepoints.empty()) return tendancySpeedLeft;
+
+    PlayerEconomyStats stats = computePlayerEconomyStats(cp->world, cp->cplayer);
+    bool topoMode = smartTopologyFortify();
+    if (topoMode && mfgQueue >= 4 && stats.manufacturingCount == 0) {
+        if (shouldLogThrottled(tactics->chokeLogSet, tactics->lastChokeLogTick, tick, 600u)) {
+            aiLog("[smart_ai] smart-topology-fortify: player=%d tick=%u fortify-skip reason=workshop-idle-backlog queue=%d",
+                  (int) myTag, tick, mfgQueue);
+        }
+        return tendancySpeedLeft;
+    }
+
+    int protectedReserve = smartMacroStrategy()
+                           ? std::max(tactics->paydayProtectedBuffer, smartProactiveStrategy() ? tactics->proactiveGoldBuffer : 0)
+                           : (smartProactiveStrategy() ? tactics->proactiveGoldBuffer : 0);
+    if (smartPaydayRoomBudget() && stats.totalWage > 0) {
+        protectedReserve = computePaydayCushion(stats.totalWage, stats.ticksToPayday,
+                                                protectedReserve, 0, false, true);
+    }
+    int spendableGold = cp->cplayer->money - protectedReserve - 800;
+    if (spendableGold <= 0) return tendancySpeedLeft;
+
+    bool ecoConstrained = topoMode && ((spendableGold < 2500)
+                                       || (smartTacticalPatterns()
+                                           && (tactics->activePattern == PlayerTactics::TacticalPattern::ResourcePush
+                                               || tactics->activePattern == PlayerTactics::TacticalPattern::RegroupRecover)));
+    if (ecoConstrained && mfgQueue >= 2) {
+        return tendancySpeedLeft;
+    }
+
+    // Count & check existing door locations.
+    auto hasDoorNear = [&](int tx, int ty, int radius) {
+        uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+        for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
+            dk2::CDoor *d = (dk2::CDoor *) dk2::sceneObjects[dTag];
+            if (!d) break;
+            if (d->f3C_health > 0) {
+                int dx = (int) (d->f16_pos.x >> 12) - tx;
+                int dy = (int) (d->f16_pos.y >> 12) - ty;
+                if (std::max(std::abs(dx), std::abs(dy)) <= radius) return true;
+            }
+            if (d->fC_playerNodeY == dTag) break;
+            dTag = d->fC_playerNodeY;
+        }
+        return false;
+    };
+    auto hasTrapNear = [&](int tx, int ty, int radius, int filterTypeId) {
+        uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+        for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
+            dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            if (!t) break;
+            if (t->f3C_health > 0 && (filterTypeId <= 0 || (int) t->typeId == filterTypeId)) {
+                int dx = (int) (t->f16_pos.x >> 12) - tx;
+                int dy = (int) (t->f16_pos.y >> 12) - ty;
+                if (std::max(std::abs(dx), std::abs(dy)) <= radius) return true;
+            }
+            if (t->fC_playerNodeY == tTag) break;
+            tTag = t->fC_playerNodeY;
+        }
+        return false;
+    };
+
+    // 2A. Place Door on best chokepoint using topology & budget scoring.
+    // v13.7: When smart-trap-chains is enabled and we already have >= 2 doors while traps lag
+    // behind (traps < doors * 2), defer new doors for one cycle so Step 2B places traps too.
+    int effectiveMaxTrapsForDoorInterleave = chokepointMaxTraps();
+    if (smartTrapChains() && smartBreachDetection()
+        && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
+        effectiveMaxTrapsForDoorInterleave = std::min(16, effectiveMaxTrapsForDoorInterleave + 4);
+    }
+    bool deferDoorForTraps = smartTrapChains()
+                             && stats.doorCount >= 2
+                             && stats.trapCount < std::min(effectiveMaxTrapsForDoorInterleave, stats.doorCount * 2);
+    if (!deferDoorForTraps && stats.doorCount < chokepointMaxDoors()) {
+        int doorTypesCount = cp->world->v_getAvailableDoorsCount();
+        if (topoMode) {
+            int bestDoorScore = INT32_MIN;
+            int bestDoorType = 0;
+            int bestDoorCost = 0;
+            int secondDoorType = 0;
+            const PlayerTactics::ChokepointTile *bestChoke = nullptr;
+
+            for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                if (ecoConstrained && cpTile.role != 1 && cpTile.role != 2) continue;
+                if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
+
+                for (int dt = 1; dt <= std::min(6, doorTypesCount); ++dt) {
+                    if (cp->cplayer->fun_4BACD0((uint8_t) dt) != 3) continue;
+                    dk2::MyDoorDataObj *ddata = cp->world->v_f138_getMyDoorDataObj((uint8_t) dt);
+                    if (!ddata) continue;
+                    int cost = (int) (uint16_t) ddata->f8F;
+                    if (cost > spendableGold) continue;
+                    int flag = (ddata->f8B & 0x40) ? 1 : 0;
+                    if (!cp->world->v_sub_5093E0((int) cpTile.x, (int) cpTile.y, (int16_t) myTag, flag)) continue;
+
+                    int score = (int) ddata->health / 3 + cost / 12;
+                    score += (cpTile.role == 1) ? 180 : (cpTile.role == 2) ? 140 : (cpTile.role == 3) ? 80 : 20;
+                    if (dt == 5) {
+                        score += (cpTile.role == 0) ? 60 : -400;
+                    } else if (cpTile.role == 1 || cpTile.role == 2) {
+                        if (dt == 4) score += 220;
+                        else if (dt == 2) score += 180;
+                        else if (dt == 3) score += 90;
+                        else if (dt == 1 && spendableGold >= 2500) score -= 80;
+                    } else {
+                        if (dt == 3) score += 120;
+                        else if (dt == 1 || dt == 6) score += 90;
+                    }
+                    if (ecoConstrained && dt == 4) score -= 90;
+                    if (smartTacticalPatterns()
+                        && (tactics->styleBias == PlayerTactics::StyleBias::Fortress
+                            || tactics->activePattern == PlayerTactics::TacticalPattern::ChokeControl)
+                        && (dt == 2 || dt == 4)) {
+                        score += 40;
+                    }
+                    if (fairOpponentProfiling()) {
+                        if ((tactics->opponentProfile == PlayerTactics::OpponentProfile::FlankTunneler
+                             || tactics->opponentProfile == PlayerTactics::OpponentProfile::EarlyRaider)
+                            && cpTile.role == 0 && (dt == 3 || dt == 1)) {
+                            score += 80;
+                        } else if (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
+                                   && (dt == 2 || dt == 4)) {
+                            score += 70;
+                        }
+                    }
+                    if (score > bestDoorScore) {
+                        if (bestDoorType > 0 && dt != bestDoorType) secondDoorType = bestDoorType;
+                        bestDoorScore = score;
+                        bestDoorType = dt;
+                        bestDoorCost = cost;
+                        bestChoke = &cpTile;
+                    }
+                }
+            }
+            if (bestDoorType > 0 && bestChoke
+                && cp->cplayer->sub_4C33B0((int) bestChoke->x, (int) bestChoke->y, bestDoorType)) {
+                ++tactics->outcome.fortifyPlacedWindow;
+                aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed door type=%d(%s) "
+                      "role=%s cost=%d score=%d at (%u,%u) totalDoors=%d",
+                      (int) myTag, tick, bestDoorType, doorTypeName(bestDoorType),
+                      chokeRoleName(bestChoke->role), bestDoorCost, bestDoorScore,
+                      (unsigned) bestChoke->x, (unsigned) bestChoke->y, stats.doorCount + 1);
+                if (aiTelemetrySnapshots()) {
+                    char chosenBuf[64];
+                    snprintf(chosenBuf, sizeof(chosenBuf), "Door:%s(%u,%u)",
+                             doorTypeName(bestDoorType), (unsigned) bestChoke->x, (unsigned) bestChoke->y);
+                    char altBuf[64];
+                    snprintf(altBuf, sizeof(altBuf), "%s|Skip",
+                             secondDoorType > 0 ? doorTypeName(secondDoorType) : "Wait");
+                    char rBuf[96];
+                    snprintf(rBuf, sizeof(rBuf), "role=%s cost=%d q=%d",
+                             chokeRoleName(bestChoke->role), bestDoorCost, mfgQueue);
+                    logAiDecision(cp, tactics, tick, "fortify", chosenBuf, altBuf, rBuf);
+                }
+                return (char) (tendancySpeedLeft - 1);
+            }
+        } else {
+            int bestDoorType = 0;
+            int bestDoorScore = -1;
+            int bestDoorFlag = 0;
+            int bestDoorCost = 0;
+            for (int dt = 1; dt <= std::min(6, doorTypesCount); ++dt) {
+                if (cp->cplayer->fun_4BACD0((uint8_t) dt) != 3) continue;
+                dk2::MyDoorDataObj *ddata = cp->world->v_f138_getMyDoorDataObj((uint8_t) dt);
+                if (!ddata) continue;
+                int cost = (int) (uint16_t) ddata->f8F;
+                if (cost > spendableGold) continue;
+                int score = (int) ddata->health + cost / 10;
+                if (score > bestDoorScore) {
+                    bestDoorScore = score;
+                    bestDoorType = dt;
+                    bestDoorCost = cost;
+                    bestDoorFlag = (ddata->f8B & 0x40) ? 1 : 0;
+                }
+            }
+            if (bestDoorType > 0) {
+                for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                    if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
+                    if (!cp->world->v_sub_5093E0((int) cpTile.x, (int) cpTile.y, (int16_t) myTag, bestDoorFlag)) continue;
+                    if (cp->cplayer->sub_4C33B0((int) cpTile.x, (int) cpTile.y, bestDoorType)) {
+                        aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed door type=%d "
+                              "cost=%d at (%u,%u) totalDoors=%d",
+                              (int) myTag, tick, bestDoorType, bestDoorCost,
+                              (unsigned) cpTile.x, (unsigned) cpTile.y, stats.doorCount + 1);
+                        return (char) (tendancySpeedLeft - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2B. Place defensive Trap on or adjacent to prioritized chokepoint/door
+    //     (with v13.5 smart-trap-chains: multi-trap chains in series + Dungeon Heart ring,
+    //      and v13.6 adaptive cap when wide breaches / multi-approach chokepoints exist).
+    int effectiveMaxTraps = chokepointMaxTraps();
+    if (smartTrapChains() && smartBreachDetection()
+        && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
+        effectiveMaxTraps = std::min(16, effectiveMaxTraps + 4);
+    }
+    if (stats.trapCount < effectiveMaxTraps) {
+        int trapTypesCount = cp->world->v_getAvailableTrapsCount();
+        int netMana = playerNetManaPerSecond(cp);
+        bool trapChains = smartTrapChains();
+        auto countTrapsNear = [&](int tx, int ty, int radius) {
+            int cnt = 0;
+            uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+            for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
+                dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[tTag];
+                if (!t) break;
+                if (t->f3C_health > 0) {
+                    int dx = (int) (t->f16_pos.x >> 12) - tx;
+                    int dy = (int) (t->f16_pos.y >> 12) - ty;
+                    if (std::max(std::abs(dx), std::abs(dy)) <= radius) ++cnt;
+                }
+                if (t->fC_playerNodeY == tTag) break;
+                tTag = t->fC_playerNodeY;
+            }
+            return cnt;
+        };
+        if (topoMode) {
+            int bestTrapScore = INT32_MIN;
+            int bestTrapType = 0;
+            int bestTrapCost = 0;
+            int bestTx = -1;
+            int bestTy = -1;
+            int secondTrapType = 0;
+            uint8_t bestRole = 0;
+
+            auto evalTrapTile = [&](int tx, int ty, uint8_t role, int corridorRun, bool isCenterTile, int extraBonus) {
+                if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return;
+                if (hasDoorNear(tx, ty, 0)) return;
+                if (trapChains) {
+                    if (hasTrapNear(tx, ty, 0, 0)) return;
+                    int chainNearby = countTrapsNear(tx, ty, 2);
+                    if (chainNearby >= 3) return;  // cap chain cluster at 3 traps in series
+                } else {
+                    if (hasTrapNear(tx, ty, 1, 0)) return;
+                }
+                if (!cp->world->v_sub_509430(tx, ty, (int16_t) myTag)) return;
+
+                bool nearOwnedDoor = hasDoorNear(tx, ty, 2);
+                bool hasAlarmNearby = hasTrapNear(tx, ty, 5, 4);
+                int adjTraps = trapChains ? countTrapsNear(tx, ty, 1) : 0;
+                int nearTraps2 = trapChains ? countTrapsNear(tx, ty, 2) : 0;
+                // Chain synergy: 2-3 traps in series on a key approach multiply lethality.
+                int chainBonus = 0;
+                if (trapChains && (role == 1 || role == 2 || role == 3)) {
+                    if (adjTraps == 1) chainBonus = 110;
+                    else if (nearTraps2 == 1) chainBonus = 85;
+                    else if (nearTraps2 == 2) chainBonus = 55;
+                }
+
+                for (int tt = 1; tt <= trapTypesCount; ++tt) {
+                    // Skip utility/hero non-defense IDs: 9=Trigger, 11=GuardPost, 12..15=Door/Hero slots
+                    if (tt == 9 || tt == 11 || (tt >= 12 && tt <= 15)) continue;
+                    if (cp->cplayer->fun_4BAE30((uint8_t) tt) != 3) continue;
+                    dk2::MyTrapDataObj *tdata = cp->world->v_f160_getMyTrapDataObj((uint8_t) tt);
+                    if (!tdata) continue;
+                    int cost = (int) (uint16_t) tdata->f92;
+                    if (cost > spendableGold) continue;
+                    if (tdata->_manaCost > 0 && netMana < 15) continue;
+
+                    if (tt == 2) {
+                        // Boulder only in genuine straight 1-tile corridor centers with run >= 4
+                        if (!isCenterTile || corridorRun < 4) continue;
+                    }
+
+                    int score = (int) tdata->health / 4 + cost / 15 + chainBonus + extraBonus;
+                    score += (role == 1) ? 140 : (role == 2) ? 115 : (role == 3) ? 95 : 25;
+
+                    if (role == 1) {
+                        if (tt == 5) score += 260;
+                        else if (tt == 7) score += 240;
+                        else if (tt == 1) score += 220;
+                        else if (tt == 6 && netMana >= 20) score += 230;
+                        else if (tt == 3 && nearOwnedDoor) score += 230;
+                    } else if (role == 2) {
+                        if (tt == 7) score += 240;
+                        else if (tt == 3) score += 235;
+                        else if (tt == 8) score += 200;
+                        else if (tt == 1) score += 200;
+                    } else if (role == 3) {
+                        if (tt == 2) score += 280;
+                        else if (tt == 1) score += 210;
+                        else if (tt == 5) score += 210;
+                        else if (tt == 10) score += 170;
+                    } else {
+                        if (tt == 4 && !hasAlarmNearby) score += 250;
+                        else if (tt == 8) score += 190;
+                        else if (tt == 10) score += 185;
+                    }
+
+                    if (spendableGold < 3000 || mfgQueue >= 3) {
+                        score -= ((int) tdata->manufactureRequired / 10 + cost / 15);
+                    }
+                    if (fairOpponentProfiling()) {
+                        if ((tactics->opponentProfile == PlayerTactics::OpponentProfile::FlankTunneler
+                             || tactics->opponentProfile == PlayerTactics::OpponentProfile::EarlyRaider)
+                            && role == 0 && (tt == 4 || tt == 8)) {
+                            score += 80;
+                        } else if (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
+                                   && (tt == 7 || tt == 5)) {
+                            score += 70;
+                        }
+                    }
+
+                    if (score > bestTrapScore) {
+                        if (bestTrapType > 0 && tt != bestTrapType) secondTrapType = bestTrapType;
+                        bestTrapScore = score;
+                        bestTrapType = tt;
+                        bestTrapCost = cost;
+                        bestTx = tx;
+                        bestTy = ty;
+                        bestRole = role;
+                    }
+                }
+            };
+
+            for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                if (ecoConstrained && cpTile.role != 1 && cpTile.role != 2) continue;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        evalTrapTile((int) cpTile.x + dx, (int) cpTile.y + dy,
+                                     cpTile.role, (int) cpTile.corridorRun, (dx == 0 && dy == 0), 0);
+                    }
+                }
+            }
+
+            // Dedicate preventive Heart-perimeter traps (radius 3..5 from Dungeon Heart)
+            // so part of the fortifications always guards the Heart against final pushes.
+            if (trapChains) {
+                dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+                if (heart) {
+                    int heartTraps = countTrapsNear((int) heart->x, (int) heart->y, 5);
+                    int wantHeartTraps = (tactics->situation.pressureLevel > 0
+                                          || tactics->situation.recentAttackCount > 0) ? 3 : 2;
+                    if (heartTraps < wantHeartTraps) {
+                        int heartBonus = (heartTraps == 0) ? 140 : 95;
+                        if (tactics->situation.pressureLevel > 0) heartBonus += 60;
+                        for (int dy = -5; dy <= 5; ++dy) {
+                            for (int dx = -5; dx <= 5; ++dx) {
+                                int cheb = std::max(std::abs(dx), std::abs(dy));
+                                if (cheb < 3 || cheb > 5) continue;
+                                int tx = (int) heart->x + dx;
+                                int ty = (int) heart->y + dy;
+                                if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                                if ((me->_roomIdFFF & 0x0FFFu) != 0) continue;  // keep traps outside room interiors
+                                evalTrapTile(tx, ty, 1u, 0, false, heartBonus);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (bestTrapType > 0 && cp->cplayer->sub_4C3860(bestTx, bestTy, bestTrapType)) {
+                ++tactics->nextTrapCategory;
+                ++tactics->outcome.fortifyPlacedWindow;
+                aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed trap type=%d(%s) "
+                      "role=%s cost=%d score=%d at (%d,%d) totalTraps=%d",
+                      (int) myTag, tick, bestTrapType, trapTypeName(bestTrapType),
+                      chokeRoleName(bestRole), bestTrapCost, bestTrapScore,
+                      bestTx, bestTy, stats.trapCount + 1);
+                if (aiTelemetrySnapshots()) {
+                    char chosenBuf[64];
+                    snprintf(chosenBuf, sizeof(chosenBuf), "Trap:%s(%d,%d)",
+                             trapTypeName(bestTrapType), bestTx, bestTy);
+                    char altBuf[64];
+                    snprintf(altBuf, sizeof(altBuf), "%s|Wait",
+                             secondTrapType > 0 ? trapTypeName(secondTrapType) : "Skip");
+                    char rBuf[96];
+                    snprintf(rBuf, sizeof(rBuf), "role=%s cost=%d q=%d",
+                             chokeRoleName(bestRole), bestTrapCost, mfgQueue);
+                    logAiDecision(cp, tactics, tick, "fortify", chosenBuf, altBuf, rBuf);
+                }
+                return (char) (tendancySpeedLeft - 1);
+            }
+        } else {
+            int bestTrapType = 0;
+            int bestTrapScore = -1;
+            int bestTrapCost = 0;
+            int preferControl = (tactics->nextTrapCategory & 1);
+            for (int tt = 1; tt <= trapTypesCount; ++tt) {
+                if (tt == 9 || tt == 11 || (tt >= 12 && tt <= 15)) continue;
+                if (cp->cplayer->fun_4BAE30((uint8_t) tt) != 3) continue;
+                dk2::MyTrapDataObj *tdata = cp->world->v_f160_getMyTrapDataObj((uint8_t) tt);
+                if (!tdata) continue;
+                int cost = (int) (uint16_t) tdata->f92;
+                if (cost > spendableGold) continue;
+                if (tdata->_manaCost > 0 && netMana < 15) continue;
+                int score = cost + (int) tdata->health / 2 + ((tt % 2 == preferControl) ? 200 : 0);
+                if (score > bestTrapScore) {
+                    bestTrapScore = score;
+                    bestTrapType = tt;
+                    bestTrapCost = cost;
+                }
+            }
+            if (bestTrapType > 0) {
+                for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            int tx = (int) cpTile.x + dx;
+                            int ty = (int) cpTile.y + dy;
+                            if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                            if (hasDoorNear(tx, ty, 0) || hasTrapNear(tx, ty, 1, 0)) continue;
+                            if (!cp->world->v_sub_509430(tx, ty, (int16_t) myTag)) continue;
+                            if (cp->cplayer->sub_4C3860(tx, ty, bestTrapType)) {
+                                ++tactics->nextTrapCategory;
+                                aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed trap type=%d "
+                                      "cost=%d at (%d,%d) totalTraps=%d",
+                                      (int) myTag, tick, bestTrapType, bestTrapCost, tx, ty, stats.trapCount + 1);
+                                return (char) (tendancySpeedLeft - 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 3 (v9 proactive): Station a small healthy garrison behind top chokepoint during peacetime.
+    if (smartProactiveStrategy() && proactiveChokeGarrisonMax() > 0 && tendancySpeedLeft > 0
+        && tactics->tempoState != PlayerTactics::TempoState::Recovering
+        && stats.combatCount >= proactivePowerWindowMinArmy()
+        && (!tactics->lastChokeGarrisonTick || tick < tactics->lastChokeGarrisonTick
+            || (tick - tactics->lastChokeGarrisonTick) >= 360u)
+        && !tactics->chokepoints.empty()) {
+        tactics->lastChokeGarrisonTick = tick;
+        const PlayerTactics::ChokepointTile &topChoke = tactics->chokepoints[0];
+        int nearChoke = 0;
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        int nearHeart = 0;
+        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             c;
+             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            if (!isLivingCombatCreature(c) || c->f24_playerId != (int16_t) myTag) continue;
+            if (isNearTile(c, topChoke.x, topChoke.y, 4)) ++nearChoke;
+            if (heart && isNearTile(c, heart->x, heart->y, heartRadius())) ++nearHeart;
+        }
+        int minHeartKeep = getAdaptedHeartGarrison(cp);
+        int chokeMax = proactiveChokeGarrisonMax() + (fairCombatAdaptation() ? tactics->adaptedChokeGarrisonBonus : 0);
+        if (nearChoke < chokeMax) {
+            dk2::CCreature *bestGuard = nullptr;
+            int bestGuardScore = INT32_MIN;
+            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+                 c;
+                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+                if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                if (c->isInBattleFlag != 0 || c->carryingId != 0 || c->draggingId != 0) continue;
+                if ((c->stateFlags & 0x00208001u) != 0) continue;
+                if (c->cstate.sub_478A20() != 5) continue;
+                if (creatureHealthPercent(c) < 80 || isWoundedRecoveryActive(cp, c)) continue;
+                if (isNearTile(c, topChoke.x, topChoke.y, 4)) continue;
+                if (heart && nearHeart <= minHeartKeep && isNearTile(c, heart->x, heart->y, heartRadius())) {
+                    continue;
+                }
+                int sc = creatureCombatScore(c);
+                if (!bestGuard || sc > bestGuardScore) {
+                    bestGuard = c;
+                    bestGuardScore = sc;
+                }
+            }
+            if (bestGuard && heart) {
+                int anchorX = (int) topChoke.x + ((int) heart->x > (int) topChoke.x ? 1 : ((int) heart->x < (int) topChoke.x ? -1 : 0));
+                int anchorY = (int) topChoke.y + ((int) heart->y > (int) topChoke.y ? 1 : ((int) heart->y < (int) topChoke.y ? -1 : 0));
+                uint16_t dropX = 0;
+                uint16_t dropY = 0;
+                if (findValidDropTileAroundPoint(cp->world, myTag, bestGuard, (uint16_t) anchorX, (uint16_t) anchorY, 2, dropX, dropY)
+                    && safeMoveCreatureToTile(cp, bestGuard, dropX, dropY, "proactive-choke-garrison")) {
+                    recordFocusAction(*tactics, PlayerTactics::FocusKind::Defense, tick);
+                    aiLog("[smart_ai] smart-proactive: player=%d tick=%u stationed garrison tag=%d at (%u,%u) near choke(%u,%u)",
+                          (int) myTag, tick, (int) bestGuard->f0_tagId, (unsigned) dropX, (unsigned) dropY,
+                          (unsigned) topChoke.x, (unsigned) topChoke.y);
+                    return (char) (tendancySpeedLeft - 1);
+                }
+            }
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+namespace patch::smart_ai::detail {
+
+    void flushPendingHumanRoom(uint32_t tick) {
+        HumanTelemetryState &ht = g_aiState.humanTelemetry;
+        if (!ht.pendingRoom || ht.pendingSlabs <= 0) return;
+        telemetryLog("[player_telemetry] EVENT %s tick=%u room=%d(%s) slabs=%d at=(%d,%d)",
+                     ht.pendingIsSell ? "ROOM_SELL" : "ROOM_BUILD",
+                     tick, ht.pendingRoomType, friendlyRoomName(ht.pendingRoomType),
+                     ht.pendingSlabs, ht.pendingX, ht.pendingY);
+        ht.pendingRoom = false;
+        ht.pendingSlabs = 0;
+    }
+
+    void flushPendingHumanDig(uint32_t tick) {
+        HumanTelemetryState &ht = g_aiState.humanTelemetry;
+        if (!ht.pendingDig || ht.pendingDigCount <= 0) return;
+        telemetryLog("[player_telemetry] EVENT %s tick=%u tiles=%d at=(%d,%d)",
+                     ht.pendingDigIsUntag ? "DIG_UNTAG" : "DIG_TAG",
+                     tick, ht.pendingDigCount, ht.pendingDigX, ht.pendingDigY);
+        ht.pendingDig = false;
+        ht.pendingDigCount = 0;
+    }
+
+}  // namespace patch::smart_ai::detail
+
+void patch::smart_ai::noteHumanRoomAction(dk2::CPlayer *player, int roomType, int x, int y, bool isSell) {
+    if (!playerTelemetryEnabled() || !isHumanControlledPlayer(player) || !dk2::g_pCWorld) return;
+    if (player->f0_tagId != dk2::g_pCWorld->v_getMEPlayerTagId()) return;
+    roomType &= 0x7F;
+    if (roomType == 0) return;
+
+    syncMapState();
+    uint32_t tick = dk2::g_pCWorld->getGameTick();
+    HumanTelemetryState &ht = g_aiState.humanTelemetry;
+    if (ht.pendingRoom
+        && (ht.pendingIsSell != isSell || ht.pendingRoomType != roomType
+            || (tick >= ht.pendingLastTick && (tick - ht.pendingLastTick) > 15u))) {
+        flushPendingHumanRoom(ht.pendingLastTick);
+    }
+    if (!ht.pendingRoom) {
+        ht.pendingRoom = true;
+        ht.pendingIsSell = isSell;
+        ht.pendingRoomType = roomType;
+        ht.pendingSlabs = 0;
+        ht.pendingX = x;
+        ht.pendingY = y;
+    }
+    ++ht.pendingSlabs;
+    ht.pendingLastTick = tick;
+}
+
+void patch::smart_ai::noteHumanGameAction(dk2::CWorld *world, const dk2::GameAction &action) {
+    if (!playerTelemetryEnabled() || !world) return;
+    if (action.playerTagId != world->v_getMEPlayerTagId()) return;
+    dk2::CPlayer *p = (dk2::CPlayer *) getSceneObjectSafe(action.playerTagId);
+    if (!isHumanControlledPlayer(p)) return;
+
+    syncMapState();
+    uint32_t tick = world->getGameTick();
+    HumanTelemetryState &ht = g_aiState.humanTelemetry;
+    switch (action.actionKind) {
+    case 0x28:
+    case 0x29: {
+        bool isUntag = (action.actionKind == 0x29);
+        int x1 = (int) (action.data1 & 0xFFFFu);
+        int y1 = (int) ((action.data1 >> 16) & 0xFFFFu);
+        int x2 = (int) (action.data2 & 0xFFFFu);
+        int y2 = (int) ((action.data2 >> 16) & 0xFFFFu);
+        int tiles = std::max(1, (std::abs(x2 - x1) + 1) * (std::abs(y2 - y1) + 1));
+        if (ht.pendingDig
+            && (ht.pendingDigIsUntag != isUntag
+                || (tick >= ht.pendingDigLastTick && (tick - ht.pendingDigLastTick) > 15u))) {
+            flushPendingHumanDig(ht.pendingDigLastTick);
+        }
+        if (!ht.pendingDig) {
+            ht.pendingDig = true;
+            ht.pendingDigIsUntag = isUntag;
+            ht.pendingDigCount = 0;
+            ht.pendingDigX = x1;
+            ht.pendingDigY = y1;
+        }
+        ht.pendingDigCount += tiles;
+        ht.pendingDigLastTick = tick;
+        break;
+    }
+    case 0x32: {
+        int x = (int) (action.data1 & 0xFFFFu);
+        int y = (int) ((action.data1 >> 16) & 0xFFFFu);
+        int doorType = (int) (action.data2 & 0xFFu);
+        telemetryLog("[player_telemetry] EVENT DOOR_PLACE tick=%u type=%d(%s) at=(%d,%d) gold=%d",
+                     tick, doorType, doorTypeName(doorType), x, y, p->money);
+        break;
+    }
+    case 0x33: {
+        int x = (int) (action.data1 & 0xFFFFu);
+        int y = (int) ((action.data1 >> 16) & 0xFFFFu);
+        ++ht.doorsSold;
+        telemetryLog("[player_telemetry] EVENT DOOR_SELL tick=%u at=(%d,%d) totalSold=%d gold=%d",
+                     tick, x, y, ht.doorsSold, p->money);
+        break;
+    }
+    case 0x34: {
+        int x = (int) (action.data1 & 0xFFFFu);
+        int y = (int) ((action.data1 >> 16) & 0xFFFFu);
+        int trapType = (int) (action.data2 & 0xFFu);
+        telemetryLog("[player_telemetry] EVENT TRAP_PLACE tick=%u type=%d(%s) at=(%d,%d) gold=%d",
+                     tick, trapType, trapTypeName(trapType), x, y, p->money);
+        break;
+    }
+    case 0x35: {
+        int x = (int) (action.data1 & 0xFFFFu);
+        int y = (int) ((action.data1 >> 16) & 0xFFFFu);
+        ++ht.trapsSold;
+        telemetryLog("[player_telemetry] EVENT TRAP_SELL tick=%u at=(%d,%d) totalSold=%d gold=%d",
+                     tick, x, y, ht.trapsSold, p->money);
+        break;
+    }
+    case 0x36: {
+        int spellId = (int) (action.data1 & 0xFFu);
+        int x = (int) (action.data2 >> 12);
+        int y = (int) (action.data3 >> 12);
+        telemetryLog("[player_telemetry] EVENT SPELL_CAST tick=%u spell=%d(%s) at=(%d,%d) mana=%d",
+                     tick, spellId, keeperSpellName(spellId), x, y, p->mana);
+        break;
+    }
+    case 0x37: {
+        int spellId = (int) (action.data1 & 0xFFu);
+        int tag = (int) (action.data2 & 0xFFFFu);
+        telemetryLog("[player_telemetry] EVENT SPELL_TARGET tick=%u spell=%d(%s) tag=%d mana=%d",
+                     tick, spellId, keeperSpellName(spellId), tag, p->mana);
+        break;
+    }
+    case 0x38: {
+        int spellId = (int) (action.data1 & 0xFFu);
+        uint32_t p1 = (action.data1 >> 16) & 0xFFFFu;
+        uint32_t p2 = action.data2 & 0xFFFFu;
+        telemetryLog("[player_telemetry] EVENT SPELL_SPECIAL tick=%u spell=%d(%s) p1=%u p2=%u mana=%d",
+                     tick, spellId, keeperSpellName(spellId), (unsigned) p1, (unsigned) p2, p->mana);
+        break;
+    }
+    case 0x39:
+    case 0x3A:
+    case 0x3B:
+    case 0x3C: {
+        ++ht.handPickups;
+        uint16_t tag = (uint16_t) (action.data1 & 0xFFFFu);
+        if (ht.lastHandLogTick == 0u || tick < ht.lastHandLogTick || (tick - ht.lastHandLogTick) >= 15u) {
+            ht.lastHandLogTick = tick;
+            telemetryLog("[player_telemetry] EVENT HAND_PICKUP tick=%u kind=0x%02X tag=%u totalPickups=%d",
+                         tick, (unsigned) (action.actionKind & 0xFFu), (unsigned) tag, ht.handPickups);
+        }
+        break;
+    }
+    case 0x3D: {
+        ++ht.handDrops;
+        int tx = (int) (action.data1 >> 12);
+        int ty = (int) (action.data2 >> 12);
+        if (tick == ht.lastDropActionTick) {
+            ++ht.sameTickDropIndex;
+        } else {
+            ht.lastDropActionTick = tick;
+            ht.sameTickDropIndex = 0;
+        }
+        uint16_t tag = 0;
+        if (p->thingsInHand_count > 0 && p->thingsInHand_count <= 64u) {
+            int stackIdx = (int) p->thingsInHand_count - 1 - ht.sameTickDropIndex;
+            if (stackIdx >= 0 && stackIdx < (int) p->thingsInHand_count) {
+                tag = p->thingsInHand[stackIdx];
+            }
+        }
+        if (tag == 0) {
+            uint16_t raw3 = (uint16_t) (action.data3 & 0xFFFFu);
+            if (getSceneObjectSafe(raw3) != nullptr) tag = raw3;
+        }
+        int dropRoomType = 0;
+        const char *intoName = "Ground";
+        if (world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
+            dk2::MyMapElement *me = world->v_getMapElem(tx, ty);
+            uint16_t roomTag = me ? (uint16_t) (me->_roomIdFFF & 0x0FFFu) : 0u;
+            if (isValidRoomTag(roomTag)) {
+                const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[roomTag];
+                if (rm && !rm->destroyed && !rm->beingDeleted) {
+                    dropRoomType = (int) rm->typeId;
+                    intoName = friendlyRoomName(dropRoomType);
+                }
+            }
+        }
+        if (dropRoomType == kRoomTraining || dropRoomType == kRoomCombatPit) {
+            ++ht.dropsToTrain;
+        } else if (dropRoomType == kRoomLibrary) {
+            ++ht.dropsToResearch;
+        } else if (dropRoomType == kRoomWorkshop) {
+            ++ht.dropsToWorkshop;
+        } else if (dropRoomType == kRoomTorture) {
+            ++ht.dropsToTorture;
+        }
+        if (ht.lastHandLogTick == 0u || tick < ht.lastHandLogTick || (tick - ht.lastHandLogTick) >= 15u) {
+            ht.lastHandLogTick = tick;
+            int dropLvl = -1;
+            int dropHp = -1;
+            dk2::CThing *droppedThing = (dk2::CThing *) getSceneObjectSafe(tag);
+            if (droppedThing && droppedThing->fE_type == 0) {
+                dk2::CCreature *c = (dk2::CCreature *) droppedThing;
+                dropLvl = (int) c->level;
+                dropHp = creatureHealthPercent(c);
+            }
+            telemetryLog("[player_telemetry] EVENT HAND_DROP tick=%u tag=%u at=(%d,%d) into=%s lvl=%d hp=%d%% totalDrops=%d",
+                         tick, (unsigned) tag, tx, ty, intoName, dropLvl, dropHp, ht.handDrops);
+        }
+        break;
+    }
+    case 0x3E: {
+        ++ht.slapCount;
+        uint16_t tag = (uint16_t) (action.data1 & 0xFFFFu);
+        if (ht.lastSlapLogTick == 0u || tick < ht.lastSlapLogTick || (tick - ht.lastSlapLogTick) >= 30u) {
+            ht.lastSlapLogTick = tick;
+            telemetryLog("[player_telemetry] EVENT SLAP_CREATURE tick=%u tag=%u totalSlaps=%d",
+                         tick, (unsigned) tag, ht.slapCount);
+        }
+        break;
+    }
+    case 0x3F: {
+        uint16_t tag = (uint16_t) (action.data1 & 0xFFFFu);
+        if (p->callToArmsTag != 0 && tag == p->callToArmsTag) {
+            telemetryLog("[player_telemetry] EVENT CTA_CANCEL tick=%u mana=%d", tick, p->mana);
+        } else {
+            ++ht.slapCount;
+            if (ht.lastSlapLogTick == 0u || tick < ht.lastSlapLogTick || (tick - ht.lastSlapLogTick) >= 30u) {
+                ht.lastSlapLogTick = tick;
+                telemetryLog("[player_telemetry] EVENT SLAP_OBJECT tick=%u tag=%u totalSlaps=%d",
+                             tick, (unsigned) tag, ht.slapCount);
+            }
+        }
+        break;
+    }
+    case 0x40: {
+        uint16_t tag = (uint16_t) (action.data1 & 0xFFFFu);
+        telemetryLog("[player_telemetry] EVENT TRAP_TOGGLE tick=%u tag=%u gold=%d",
+                     tick, (unsigned) tag, p->money);
+        break;
+    }
+    case 0x6A: {
+        uint16_t tag = (uint16_t) (action.data1 & 0xFFFFu);
+        uint32_t mark = action.data2 & 0xFFFFu;
+        telemetryLog("[player_telemetry] EVENT MARK_PRISON tick=%u tag=%u mark=%u",
+                     tick, (unsigned) tag, (unsigned) mark);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void patch::smart_ai::tickHumanPlayerTelemetry(dk2::CWorld *world) {
+    if (!playerTelemetryEnabled() || !world) return;
+    syncMapState();
+
+    uint16_t meTag = world->v_getMEPlayerTagId();
+    dk2::CPlayer *player = (dk2::CPlayer *) getSceneObjectSafe(meTag);
+    if (!isHumanControlledPlayer(player)) return;
+    if (player->status == 1 || player->status == 3) return;
+
+    uint32_t tick = world->getGameTick();
+    HumanTelemetryState &ht = g_aiState.humanTelemetry;
+    if (ht.snapshotLogged && tick < ht.lastSnapshotTick) {
+        ht = HumanTelemetryState();
+    }
+    if (ht.pendingRoom && tick >= ht.pendingLastTick && (tick - ht.pendingLastTick) >= 15u) {
+        flushPendingHumanRoom(ht.pendingLastTick);
+    }
+    if (ht.pendingDig && tick >= ht.pendingDigLastTick && (tick - ht.pendingDigLastTick) >= 15u) {
+        flushPendingHumanDig(ht.pendingDigLastTick);
+    }
+
+    PlayerEconomyStats stats = computePlayerEconomyStats(world, player);
+    RoomInventory inv;
+    collectPlayerRoomInventory(world, player, inv);
+    checkAndLogRoomMilestones(true, player->f0_tagId, tick, inv, ht.loggedRoomMilestonesMask);
+
+    updateGoldFlowSample(player->money, tick, ht.goldFlowInit, ht.goldFlowSampleMoney,
+                         ht.goldFlowSampleTick, ht.goldNetPer300Ticks);
+    int minedTot = std::max(0, player->statictics.goldMined);
+    int spentTot = std::max(0, player->statictics.moneySpent);
+    updateRollingStatWindow(minedTot, spentTot, tick, ht.statWindowInit, ht.statWindowTick,
+                            ht.statWindowBaseMined, ht.statWindowBaseSpent,
+                            ht.goldMinedWindow, ht.moneySpentWindow);
+
+    int curResearched = std::max(0, player->statictics.numberOfThingsResearched);
+    if (ht.prevResearched >= 0 && curResearched > ht.prevResearched) {
+        telemetryLog("[player_telemetry] EVENT RESEARCH_DONE tick=%u total=%d delta=%d",
+                     tick, curResearched, curResearched - ht.prevResearched);
+    }
+    ht.prevResearched = curResearched;
+
+    int curMfg = std::max(0, player->statictics.itemsManufactured);
+    if (ht.prevManufactured >= 0 && curMfg > ht.prevManufactured) {
+        telemetryLog("[player_telemetry] EVENT MANUFACTURE_DONE tick=%u total=%d delta=%d queue=%d",
+                     tick, curMfg, curMfg - ht.prevManufactured,
+                     (int) player->manufactures.numberOfUsedItems);
+    }
+    ht.prevManufactured = curMfg;
+
+    if (ht.prevPayDayTime >= 0 && player->lastPayDayTime != ht.prevPayDayTime) {
+        telemetryLog("[player_telemetry] EVENT PAYDAY tick=%u gold=%d wage=%d nextIn=%d",
+                     tick, player->money, stats.totalWage, stats.ticksToPayday);
+    }
+    ht.prevPayDayTime = player->lastPayDayTime;
+
+    bool ctaNow = (player->callToArmsTag != 0);
+    if (ctaNow != ht.prevCtaActive) {
+        telemetryLog("[player_telemetry] EVENT %s tick=%u at=(%u,%u) mana=%d army=%d",
+                     ctaNow ? "CTA_START" : "CTA_END", tick,
+                     (unsigned) player->callToArmsPositionX, (unsigned) player->callToArmsPositionY,
+                     player->mana, stats.combatCount);
+        ht.prevCtaActive = ctaNow;
+    }
+
+    uint16_t possNow = player->creaturePossessed;
+    if (possNow != ht.prevPossessed) {
+        telemetryLog("[player_telemetry] EVENT %s tick=%u creature=%u",
+                     possNow != 0 ? "POSSESS_START" : "POSSESS_END",
+                     tick, (unsigned) (possNow != 0 ? possNow : ht.prevPossessed));
+        ht.prevPossessed = possNow;
+    }
+
+    int curKills = std::max(0, player->statictics.enemyCreaturesKilled);
+    if (ht.prevKills >= 0 && curKills > ht.prevKills) {
+        telemetryLog("[player_telemetry] EVENT COMBAT_KILLS tick=%u total=%d delta=%d",
+                     tick, curKills, curKills - ht.prevKills);
+    }
+    ht.prevKills = curKills;
+
+    int curConv = std::max(0, player->statictics.creaturesConverted);
+    if (ht.prevConverted >= 0 && curConv > ht.prevConverted) {
+        telemetryLog("[player_telemetry] EVENT CREATURE_CONVERTED tick=%u total=%d delta=%d",
+                     tick, curConv, curConv - ht.prevConverted);
+    }
+    ht.prevConverted = curConv;
+
+    bool fightingNow = (stats.fightingCount > 0);
+    if (ht.prevArmyCount >= 0 && stats.combatCount < ht.prevArmyCount) {
+        int lost = ht.prevArmyCount - stats.combatCount;
+        ht.totalLosses += lost;
+        telemetryLog("[player_telemetry] EVENT ARMY_LOSS tick=%u lost=%d totalLosses=%d army=%d fighting=%d",
+                     tick, lost, ht.totalLosses, stats.combatCount, stats.fightingCount);
+    }
+    ht.prevArmyCount = stats.combatCount;
+
+    if (fightingNow != ht.prevFighting) {
+        telemetryLog("[player_telemetry] EVENT %s tick=%u fighting=%d army=%d",
+                     fightingNow ? "FIGHT_START" : "FIGHT_END",
+                     tick, stats.fightingCount, stats.combatCount);
+        ht.prevFighting = fightingNow;
+    }
+
+    PlayerTactics::MacroPhase phase = classifyMacroPhase(
+        tick, stats, inv, false, nullptr, curResearched, ht.goldMinedWindow);
+    if ((int) phase != ht.prevPhase) {
+        telemetryLog("[player_telemetry] EVENT PHASE tick=%u phase=%s", tick, macroPhaseName(phase));
+        ht.prevPhase = (int) phase;
+    }
+
+    int humanMaxMana = std::max(1, player->maxMana);
+    int humanManaPct = std::clamp((int) ((int64_t) player->mana * 100 / humanMaxMana), 0, 100);
+    if (smartContextLogging()) {
+        bool goldLowNow = (player->money < 2000);
+        bool goldRecNow = (player->money >= 4500);
+        if ((goldLowNow && !ht.prevGoldLow) || (goldRecNow && ht.prevGoldLow)) {
+            if (ht.lastGoldEventTick == 0u || tick < ht.lastGoldEventTick || (tick - ht.lastGoldEventTick) >= 180u) {
+                ht.lastGoldEventTick = tick;
+                telemetryLog("[player_telemetry] EVENT %s tick=%u gold=%d flow=%d",
+                             goldLowNow ? "GOLD_LOW" : "GOLD_RECOVERED",
+                             tick, player->money, ht.goldNetPer300Ticks);
+            }
+            ht.prevGoldLow = goldLowNow;
+        }
+
+        bool payRiskNow = (stats.totalWage > 0 && stats.ticksToPayday <= 900 && player->money < stats.totalWage);
+        if (payRiskNow && !ht.prevPaydayRisk) {
+            if (ht.lastPaydayRiskTick == 0u || tick < ht.lastPaydayRiskTick || (tick - ht.lastPaydayRiskTick) >= 180u) {
+                ht.lastPaydayRiskTick = tick;
+                telemetryLog("[player_telemetry] EVENT PAYDAY_RISK tick=%u gold=%d wage=%d paydayIn=%d",
+                             tick, player->money, stats.totalWage, stats.ticksToPayday);
+            }
+        }
+        ht.prevPaydayRisk = payRiskNow;
+
+        bool hpLowNow = (stats.combatCount >= 3 && stats.avgHpPercent < 60);
+        if (hpLowNow && !ht.prevHpLow) {
+            if (ht.lastHpDropTick == 0u || tick < ht.lastHpDropTick || (tick - ht.lastHpDropTick) >= 180u) {
+                ht.lastHpDropTick = tick;
+                telemetryLog("[player_telemetry] EVENT ARMY_HP_DROP tick=%u army=%d avgHp=%d%%",
+                             tick, stats.combatCount, stats.avgHpPercent);
+            }
+        }
+        ht.prevHpLow = hpLowNow;
+
+        bool manaSurplusNow = (humanManaPct >= 85);
+        if (manaSurplusNow && !ht.prevManaSurplus) {
+            if (ht.lastManaSurplusTick == 0u || tick < ht.lastManaSurplusTick || (tick - ht.lastManaSurplusTick) >= 180u) {
+                ht.lastManaSurplusTick = tick;
+                telemetryLog("[player_telemetry] EVENT MANA_SURPLUS tick=%u mana=%d/%d(%d%%) netMana=%d",
+                             tick, player->mana, player->maxMana, humanManaPct, player->fun_4C1770());
+            }
+        }
+        ht.prevManaSurplus = manaSurplusNow;
+    }
+
+    int interval = playerTelemetryIntervalTicks();
+    if (ht.snapshotLogged && tick >= ht.lastSnapshotTick && (int32_t) (tick - ht.lastSnapshotTick) < interval) {
+        return;
+    }
+    ht.snapshotLogged = true;
+    ht.lastSnapshotTick = tick;
+    if (!g_aiState.humanTelemetryInitLogged) {
+        g_aiState.humanTelemetryInitLogged = true;
+        aiLog("[smart_ai] player-telemetry active: path=\"%s\" interval=%d ticks player=%u",
+              o_player_telemetry_log.get().c_str(), interval, (unsigned) player->f0_tagId);
+    }
+
+    int pendingRes = countPendingResearch(world, player);
+    int maxMana = humanMaxMana;
+    int manaPct = humanManaPct;
+    int dGold = 0;
+    int dArea = 0;
+    int dKills = 0;
+    int dLoss = 0;
+    if (ht.prevSnapDeltaInit) {
+        dGold = player->money - ht.prevSnapGold;
+        dArea = stats.dungeonArea - ht.prevSnapArea;
+        dKills = curKills - ht.prevSnapKills;
+        dLoss = ht.totalLosses - ht.prevSnapLosses;
+    }
+    ht.prevSnapDeltaInit = true;
+    ht.prevSnapGold = player->money;
+    ht.prevSnapArea = stats.dungeonArea;
+    ht.prevSnapKills = curKills;
+    ht.prevSnapLosses = ht.totalLosses;
+
+    telemetryLog(
+        "[player_telemetry] SNAPSHOT tick=%u phase=%s player=%u gold=%d flow=%d minedWin=%d spentWin=%d "
+        "minedTot=%d spentTot=%d paydayIn=%d wage=%d mana=%d/%d(%d%%) netMana=%d area=%d imps=%d "
+        "army=%d(M=%d R=%d Mag=%d avgLv=%.1f maxLv=%d avgHp=%d%% idle=%d unhap=%d unc=%d fight=%d loss=%d kills=%d conv=%d) "
+        "rooms=%d(slabs=%d func3x3=%d crook3x3=%d T=%d L=%d(%d/%d) H=%d Tr=%d Lib=%d W=%d P=%d(%d/%d) To=%d Pi=%d Te=%d) "
+        "tech=(res=%d pend=%d rsch=%d mfg=%d q=%d craft=%d) "
+        "def=(d=%d t=%d) cta=%d(%u,%u) possess=%u micro=(pick=%d drop=%d slap=%d) "
+        "delta=(g=%+d a=%+d k=%+d l=%+d) place=(tr=%d lib=%d wk=%d to=%d) sold=(d=%d t=%d)",
+        tick, macroPhaseName(phase), (unsigned) player->f0_tagId,
+        player->money, ht.goldNetPer300Ticks, ht.goldMinedWindow, ht.moneySpentWindow,
+        minedTot, spentTot, stats.ticksToPayday, stats.totalWage,
+        player->mana, player->maxMana, manaPct, player->fun_4C1770(),
+        stats.dungeonArea, stats.impCount,
+        stats.combatCount, stats.meleeCount, stats.rangedOnlyCount, stats.magicCount,
+        stats.avgLevelTenths / 10.0, stats.maxLevel, stats.avgHpPercent,
+        stats.idleCombatCount, stats.unhappyCount, stats.unconsciousCount,
+        stats.fightingCount, ht.totalLosses, curKills, curConv,
+        inv.totalRooms, inv.totalSlabs, inv.functional3x3Rooms, inv.crooked3x3Rooms,
+        inv.treasury.rooms, inv.lair.rooms, inv.lair.used, inv.lair.capacity,
+        inv.hatchery.rooms, inv.training.rooms, inv.library.rooms, inv.workshop.rooms,
+        inv.prison.rooms, inv.prison.used, inv.prison.capacity,
+        inv.torture.rooms, inv.combatPit.rooms, inv.temple.rooms,
+        curResearched, pendingRes, stats.researchingCount,
+        curMfg, (int) player->manufactures.numberOfUsedItems, stats.manufacturingCount,
+        stats.doorCount, stats.trapCount,
+        (int) ctaNow, (unsigned) player->callToArmsPositionX, (unsigned) player->callToArmsPositionY,
+        (unsigned) possNow, ht.handPickups, ht.handDrops, ht.slapCount,
+        dGold, dArea, dKills, dLoss,
+        ht.dropsToTrain, ht.dropsToResearch, ht.dropsToWorkshop, ht.dropsToTorture,
+        ht.doorsSold, ht.trapsSold);
+}
+
+// ============================================================================
+// v10: Straggler Punish, Self-Preserve Recall & Loose Gold Pickup
+// ============================================================================
+

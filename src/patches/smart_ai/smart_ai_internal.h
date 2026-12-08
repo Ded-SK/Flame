@@ -1,0 +1,1769 @@
+#ifndef FLAME_SMART_AI_INTERNAL_H
+#define FLAME_SMART_AI_INTERNAL_H
+
+//
+// Created by DiaLight on 02.12.2026.
+//
+
+#include "patches/smart_ai.h"
+#include "patches/ai_sandbox.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <dk2/GameAction.h>
+#include <dk2/MyAnger.h>
+#include <dk2/MyComputerPlayer.h>
+#include <dk2/MyEnemyBreache.h>
+#include <dk2/MyGoldDeposits.h>
+#include <dk2/MyRespondToAttack.h>
+#include <dk2/Obj6F2550.h>
+#include <dk2/PlayerList.h>
+#include <dk2/CWorld.h>
+#include <dk2/MyRooms.h>
+#include <dk2/entities/CCreature.h>
+#include <dk2/entities/CDeadBody.h>
+#include <dk2/entities/CDoor.h>
+#include <dk2/entities/CObject.h>
+#include <dk2/entities/CPlayer.h>
+#include <dk2/entities/CRoom.h>
+#include <dk2/entities/CThing.h>
+#include <dk2/entities/CTrap.h>
+#include <dk2/entities/data/MyCreatureDataObj.h>
+#include <dk2/entities/data/MyDoorDataObj.h>
+#include <dk2/entities/data/MyKeeperSpellDataObj.h>
+#include <dk2/entities/data/MyObjectDataObj.h>
+#include <dk2/entities/data/MyRoomDataObj.h>
+#include <dk2/entities/data/MyTerrainDataObj.h>
+#include <dk2/entities/data/MyTrapDataObj.h>
+#include <dk2/entities/player/MyTask.h>
+#include <dk2/entities/player/MyTaskStack.h>
+#include <dk2/room_type.h>
+#include <dk2/utils/AABBs.h>
+#include <dk2/utils/Pos2ub.h>
+#include <dk2/utils/Pos2us.h>
+#include <dk2/world/map/MyMapElement.h>
+#include <dk2/world/nav/MyNavigationSystem.h>
+#include <dk2_globals.h>
+#include <tools/flame_config.h>
+
+#include <dk2/computer_player_flags.h>
+#include "patches/original_compatible.h"
+#include "patches/micro_patches.h"
+#include "patches/logging.h"
+
+namespace dk2 {
+    bool checkPlayerAllowToDrop(CWorld *world, uint16_t playerTagId, CThing *thingInHand, int a4_x, int a5_y);
+}
+
+
+namespace patch::smart_ai::detail {
+
+    // ---- Safe reusable entity iterators (v15.0 Phase 1) ----
+    template <typename Fn>
+    inline void forEachOwnedCreature(const dk2::CPlayer *player, Fn &&fn) {
+        if (!player) return;
+        uint16_t cTag = (uint16_t) player->ownedCreature_first;
+        for (int guard = 0; guard < 512 && cTag > 0 && cTag < 4096u; ++guard) {
+            if (!dk2::sceneObjectsPresent[cTag]) break;
+            dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cTag];
+            if (!c) break;
+            uint16_t nextTag = c->fC_playerNodeY;
+            fn(c);
+            if (nextTag == cTag) break;
+            cTag = nextTag;
+        }
+    }
+
+    template <typename Fn>
+    inline void forEachOwnRoom(const dk2::CPlayer *player, Fn &&fn) {
+        if (!player) return;
+        uint16_t myTag = player->f0_tagId;
+        uint16_t rTag = player->roomList;
+        for (int guard = 0; guard < 256 && rTag > 0 && rTag < 4096u; ++guard) {
+            if (!dk2::sceneObjectsPresent[rTag]) break;
+            dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[rTag];
+            if (!r) break;
+            uint16_t nextTag = r->playerRoomListNodeY;
+            if (!r->destroyed && !r->beingDeleted && r->playerId == myTag) fn(r);
+            if (nextTag == rTag) break;
+            rTag = nextTag;
+        }
+    }
+
+    // ---- Extern option declarations (defined in smart_ai_config.cpp) ----
+    extern flame_config::define_flame_option<bool> o_enabled;
+    extern flame_config::define_flame_option<int> o_profile;
+    extern flame_config::define_flame_option<int> o_speed_bonus;
+    extern flame_config::define_flame_option<int> o_imp_bonus;
+    extern flame_config::define_flame_option<int> o_imp_area_divisor;
+    extern flame_config::define_flame_option<int> o_creature_skill;
+    extern flame_config::define_flame_option<int> o_keeper_spells;
+    extern flame_config::define_flame_option<bool> o_threat_nearest;
+    extern flame_config::define_flame_option<int> o_threat_max_distance;
+    extern flame_config::define_flame_option<int> o_heart_garrison;
+    extern flame_config::define_flame_option<int> o_heart_radius;
+    extern flame_config::define_flame_option<bool> o_count_only_on_success;
+    extern flame_config::define_flame_option<int> o_retreat_radius;
+    extern flame_config::define_flame_option<int> o_wounded_retreat_threshold;
+    extern flame_config::define_flame_option<int> o_defender_quality_band;
+    extern flame_config::define_flame_option<bool> o_imp_evacuate_on_threat;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_radius;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_max_moves;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_interval;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_heart_safe_radius;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_heart_danger_radius;
+    extern flame_config::define_flame_option<int> o_imp_evacuate_worker_cooldown;
+    extern flame_config::define_flame_option<bool> o_counterattack_after_defense;
+    extern flame_config::define_flame_option<int> o_counterattack_window_ticks;
+    extern flame_config::define_flame_option<int> o_counterattack_min_creatures;
+    extern flame_config::define_flame_option<int> o_counterattack_min_army_percent;
+    extern flame_config::define_flame_option<bool> o_idle_army_drill;
+    extern flame_config::define_flame_option<int> o_idle_army_drill_interval;
+    extern flame_config::define_flame_option<int> o_idle_army_drill_moves;
+    extern flame_config::define_flame_option<bool> o_idle_army_drill_require_room;
+    extern flame_config::define_flame_option<bool> o_smart_target_scoring;
+    extern flame_config::define_flame_option<int> o_scoring_health_weight;
+    extern flame_config::define_flame_option<int> o_scoring_critical_health_percent;
+    extern flame_config::define_flame_option<int> o_scoring_critical_penalty;
+    extern flame_config::define_flame_option<int> o_scoring_novice_penalty;
+    extern flame_config::define_flame_option<int> o_scoring_level2_penalty;
+    extern flame_config::define_flame_option<bool> o_role_aware_drop;
+    extern flame_config::define_flame_option<bool> o_wounded_evac_to_lair;
+    extern flame_config::define_flame_option<int> o_wounded_hp_percent;
+    extern flame_config::define_flame_option<int> o_wounded_recovery_grace_ticks;
+    extern flame_config::define_flame_option<int> o_reserve_min_creatures;
+    extern flame_config::define_flame_option<bool> o_reserve_preserve_on_low_army;
+    extern flame_config::define_flame_option<int> o_no_defender_log_cooldown;
+    extern flame_config::define_flame_option<bool> o_room_index_fix;
+    extern flame_config::define_flame_option<bool> o_disable_casino;
+    extern flame_config::define_flame_option<bool> o_smart_spells;
+    extern flame_config::define_flame_option<int> o_spell_cooldown_ticks;
+    extern flame_config::define_flame_option<int> o_spell_min_mana;
+    extern flame_config::define_flame_option<int> o_spell_heal_hp_percent;
+    extern flame_config::define_flame_option<bool> o_spell_allow_turncoat;
+    extern flame_config::define_flame_option<bool> o_spell_allow_tremor;
+    extern flame_config::define_flame_option<bool> o_summon_horny;
+    extern flame_config::define_flame_option<int> o_summon_horny_min_mana;
+    extern flame_config::define_flame_option<int> o_summon_horny_cooldown_ticks;
+    extern flame_config::define_flame_option<int> o_summon_horny_min_threat;
+    extern flame_config::define_flame_option<bool> o_prison_torture_pipeline;
+    extern flame_config::define_flame_option<int> o_prison_torture_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_torture_heal_once;
+    extern flame_config::define_flame_option<int> o_torture_heal_hp_percent;
+    extern flame_config::define_flame_option<int> o_torture_heal_min_mana;
+    extern flame_config::define_flame_option<int> o_torture_heal_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_sell_contested_rooms;
+    extern flame_config::define_flame_option<bool> o_sell_room_captured_only;
+    extern flame_config::define_flame_option<bool> o_sell_room_require_threat;
+    extern flame_config::define_flame_option<int> o_sell_room_min_heart_distance;
+    extern flame_config::define_flame_option<int> o_sell_room_interval_ticks;
+    extern flame_config::define_flame_option<int> o_sell_room_max_per_match;
+    extern flame_config::define_flame_option<std::string> o_disable_rooms;
+    extern flame_config::define_flame_option<bool> o_smart_room_planning;
+    extern flame_config::define_flame_option<int> o_room_size_small;
+    extern flame_config::define_flame_option<int> o_room_size_medium;
+    extern flame_config::define_flame_option<int> o_room_size_large;
+    extern flame_config::define_flame_option<int> o_room_rich_gold;
+    extern flame_config::define_flame_option<int> o_room_tight_gold;
+    extern flame_config::define_flame_option<bool> o_smart_arena_tactics;
+    extern flame_config::define_flame_option<int> o_arena_max_level;
+    extern flame_config::define_flame_option<bool> o_arena_separate_roles;
+    extern flame_config::define_flame_option<int> o_arena_low_hp_percent;
+    extern flame_config::define_flame_option<int> o_arena_care_interval_ticks;
+    extern flame_config::define_flame_option<int> o_arena_heal_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_unconscious_rescue;
+    extern flame_config::define_flame_option<int> o_unconscious_rescue_interval_ticks;
+    extern flame_config::define_flame_option<int> o_unconscious_rescue_max_moves;
+    extern flame_config::define_flame_option<int> o_unconscious_rescue_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_resource_management;
+    extern flame_config::define_flame_option<int> o_mana_high_percent;
+    extern flame_config::define_flame_option<int> o_mana_reserve_percent;
+    extern flame_config::define_flame_option<int> o_resource_interval_ticks;
+    extern flame_config::define_flame_option<int> o_peace_heal_hp_percent;
+    extern flame_config::define_flame_option<int> o_create_gold_below_gold;
+    extern flame_config::define_flame_option<int> o_create_gold_cooldown_ticks;
+    extern flame_config::define_flame_option<int> o_gold_training_min_gold;
+    extern flame_config::define_flame_option<int> o_emergency_imp_min;
+    extern flame_config::define_flame_option<int> o_emergency_imp_cooldown_ticks;
+    extern flame_config::define_flame_option<int> o_emergency_create_gold_below;
+    extern flame_config::define_flame_option<int> o_emergency_create_gold_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_role_micro;
+    extern flame_config::define_flame_option<int> o_role_micro_interval_ticks;
+    extern flame_config::define_flame_option<int> o_role_micro_max_moves;
+    extern flame_config::define_flame_option<int> o_role_micro_creature_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_temple_mana_micro;
+    extern flame_config::define_flame_option<int> o_temple_mana_below_percent;
+    extern flame_config::define_flame_option<int> o_temple_max_prayers;
+    extern flame_config::define_flame_option<bool> o_dynamic_imp_control;
+    extern flame_config::define_flame_option<int> o_imp_min_net_mana_regen;
+    extern flame_config::define_flame_option<int> o_imp_idle_cap;
+    extern flame_config::define_flame_option<int> o_imp_workload_tasks_per_imp;
+    extern flame_config::define_flame_option<bool> o_mana_tile_focus;
+    extern flame_config::define_flame_option<int> o_mana_tile_interval_ticks;
+    extern flame_config::define_flame_option<int> o_mana_tile_scan_radius;
+    extern flame_config::define_flame_option<int> o_mana_tile_min_army;
+    extern flame_config::define_flame_option<bool> o_fair_room_payment;
+    extern flame_config::define_flame_option<bool> o_fair_hand_drops;
+    extern flame_config::define_flame_option<bool> o_disable_map_ai_level_override;
+    extern flame_config::define_flame_option<bool> o_fair_imprison_toggle;
+    extern flame_config::define_flame_option<bool> o_fair_vision_gold;
+    extern flame_config::define_flame_option<bool> o_fair_vision_rooms;
+    extern flame_config::define_flame_option<bool> o_fair_vision_attacks;
+    extern flame_config::define_flame_option<bool> o_fair_sight_of_evil;
+    extern flame_config::define_flame_option<bool> o_fair_call_to_arms;
+    extern flame_config::define_flame_option<bool> o_fair_static_map_briefing;
+    extern flame_config::define_flame_option<bool> o_smart_scouting;
+    extern flame_config::define_flame_option<int> o_scouting_interval_ticks;
+    extern flame_config::define_flame_option<int> o_scouting_sight_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_chokepoint_defense;
+    extern flame_config::define_flame_option<int> o_chokepoint_interval_ticks;
+    extern flame_config::define_flame_option<int> o_chokepoint_max_doors;
+    extern flame_config::define_flame_option<int> o_chokepoint_max_traps;
+    extern flame_config::define_flame_option<bool> o_smart_macro_strategy;
+    extern flame_config::define_flame_option<int> o_payday_buffer_multiplier_percent;
+    extern flame_config::define_flame_option<int> o_payday_protect_window_ticks;
+    extern flame_config::define_flame_option<std::string> o_player_telemetry_log;
+    extern flame_config::define_flame_option<int> o_player_telemetry_interval_ticks;
+    extern flame_config::define_flame_option<bool> o_gold_stall_watchdog;
+    extern flame_config::define_flame_option<int> o_gold_stall_ticks;
+    extern flame_config::define_flame_option<int> o_gold_stall_below_gold;
+    extern flame_config::define_flame_option<int> o_library_reserve_gold;
+    extern flame_config::define_flame_option<bool> o_smart_proactive_strategy;
+    extern flame_config::define_flame_option<int> o_proactive_skirmish_mana_reserve;
+    extern flame_config::define_flame_option<int> o_proactive_power_window_min_army;
+    extern flame_config::define_flame_option<int> o_proactive_power_window_min_avg_hp;
+    extern flame_config::define_flame_option<int> o_proactive_choke_garrison_max;
+    extern flame_config::define_flame_option<int> o_proactive_recovery_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_straggler_punish;
+    extern flame_config::define_flame_option<int> o_straggler_punish_interval_ticks;
+    extern flame_config::define_flame_option<int> o_straggler_punish_hp_percent;
+    extern flame_config::define_flame_option<int> o_straggler_punish_max_group;
+    extern flame_config::define_flame_option<int> o_straggler_punish_mana_reserve;
+    extern flame_config::define_flame_option<bool> o_straggler_self_preserve;
+    extern flame_config::define_flame_option<int> o_straggler_preserve_interval_ticks;
+    extern flame_config::define_flame_option<int> o_straggler_preserve_max_dist;
+    extern flame_config::define_flame_option<int> o_straggler_preserve_hp_percent;
+    extern flame_config::define_flame_option<int> o_straggler_preserve_cooldown_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_loose_gold_pickup;
+    extern flame_config::define_flame_option<int> o_loose_gold_interval_ticks;
+    extern flame_config::define_flame_option<int> o_loose_gold_min_amount;
+    extern flame_config::define_flame_option<int> o_loose_gold_max_moves;
+    extern flame_config::define_flame_option<bool> o_smart_contextual_strategy;
+    extern flame_config::define_flame_option<bool> o_smart_room_geometry_fix;
+    extern flame_config::define_flame_option<int> o_room_geometry_interval_ticks;
+    extern flame_config::define_flame_option<bool> o_prevent_friendly_slap;
+    extern flame_config::define_flame_option<bool> o_smart_mana_arbitrage;
+    extern flame_config::define_flame_option<bool> o_smart_anti_stagnation;
+    extern flame_config::define_flame_option<bool> o_post_skirmish_recovery;
+    extern flame_config::define_flame_option<int> o_post_skirmish_window_ticks;
+    extern flame_config::define_flame_option<bool> o_fair_combat_adaptation;
+    extern flame_config::define_flame_option<bool> o_smart_situation_model;
+    extern flame_config::define_flame_option<bool> o_ai_telemetry_snapshots;
+    extern flame_config::define_flame_option<int> o_ai_telemetry_interval_ticks;
+    extern flame_config::define_flame_option<bool> o_smart_doctrine_planner;
+    extern flame_config::define_flame_option<bool> o_smart_tick_budget;
+    extern flame_config::define_flame_option<bool> o_smart_operational_planner;
+    extern flame_config::define_flame_option<bool> o_smart_tactical_patterns;
+    extern flame_config::define_flame_option<bool> o_smart_spell_value;
+    extern flame_config::define_flame_option<bool> o_smart_topology_fortify;
+    extern flame_config::define_flame_option<bool> o_smart_context_logging;
+    extern flame_config::define_flame_option<bool> o_smart_outcome_reflection;
+    extern flame_config::define_flame_option<bool> o_fair_opponent_profiling;
+    extern flame_config::define_flame_option<bool> o_smart_dig_logistics;
+    extern flame_config::define_flame_option<bool> o_smart_siege_defense;
+    extern flame_config::define_flame_option<bool> o_smart_endgame_economy;
+    extern flame_config::define_flame_option<bool> o_smart_arena_first_economy;
+    extern flame_config::define_flame_option<bool> o_arena_forbid_skeletons;
+    extern flame_config::define_flame_option<bool> o_arena_warlock_research_synergy;
+    extern flame_config::define_flame_option<bool> o_imp_mana_discipline;
+    extern flame_config::define_flame_option<int> o_imp_discipline_min_mana_percent;
+    extern flame_config::define_flame_option<bool> o_smart_payday_room_budget;
+    extern flame_config::define_flame_option<bool> o_strict_fog_deep_exploration;
+    extern flame_config::define_flame_option<bool> o_smart_dig_queue_cleanup;
+    extern flame_config::define_flame_option<bool> o_smart_arena_rotation;
+    extern flame_config::define_flame_option<int> o_create_gold_min_mana_percent;
+    extern flame_config::define_flame_option<bool> o_unconscious_rescue_in_combat;
+    extern flame_config::define_flame_option<bool> o_mana_expansion_focus;
+    extern flame_config::define_flame_option<bool> o_smart_heal_lightning_synergy;
+    extern flame_config::define_flame_option<bool> o_smart_trap_chains;
+    extern flame_config::define_flame_option<bool> o_smart_tactical_drop;
+    extern flame_config::define_flame_option<bool> o_match_analytics_summary;
+    extern flame_config::define_flame_option<bool> o_smart_roster_culling;
+    extern flame_config::define_flame_option<bool> o_smart_breach_detection;
+    extern flame_config::define_flame_option<bool> o_smart_wave_defense;
+    extern flame_config::define_flame_option<bool> o_smart_timing_pressure;
+    extern flame_config::define_flame_option<bool> o_smart_elite_pullout;
+    extern flame_config::define_flame_option<bool> o_smart_prison_torture_priority;
+    extern flame_config::define_flame_option<bool> o_smart_library_growth;
+    extern flame_config::define_flame_option<bool> o_smart_burst_wave_drop;
+    extern flame_config::define_flame_option<bool> o_smart_offensive_closer;
+    extern flame_config::define_flame_option<bool> o_smart_tactical_doors;
+    extern flame_config::define_flame_option<bool> o_smart_graveyard_vampires;
+    extern flame_config::define_flame_option<bool> o_smart_opening_imp_ramp;
+    extern flame_config::define_flame_option<bool> o_smart_imp_danger_untag;
+    extern flame_config::define_flame_option<bool> o_smart_workshop_budget_guard;
+    extern flame_config::define_flame_option<bool> o_smart_early_roster_sculpt;
+    extern flame_config::define_flame_option<bool> o_smart_forward_treasury;
+    extern flame_config::define_flame_option<bool> o_smart_heal_first_economy;
+    extern flame_config::define_flame_option<bool> o_smart_arena_mastery;
+    extern flame_config::define_flame_option<bool> o_smart_rolling_cta;
+    extern flame_config::define_flame_option<bool> o_smart_prisoner_haul;
+    extern flame_config::define_flame_option<bool> o_smart_choke_caster_doctrine;
+    extern flame_config::define_flame_option<bool> o_smart_bridge_builder;
+    extern flame_config::define_flame_option<bool> o_multiplayer;
+    extern flame_config::define_flame_option<std::string> o_log_file;
+
+    // ---- Shared constants & data structures ----
+    constexpr int kRoomTreasury = CRoom_typeId_Treasury;   // 1
+    constexpr int kRoomLair = CRoom_typeId_unk_2;          // 2 (creature lair)
+    constexpr int kRoomHatchery = CRoom_typeId_Hatchery;   // 4
+    constexpr int kRoomLibrary = CRoom_typeId_Library;     // 6
+    constexpr int kRoomTraining = CRoom_typeId_unk_7;      // 7 (Training Room)
+    constexpr int kRoomWorkshop = CRoom_typeId_Workshop;   // 10
+    constexpr int kRoomPrison = CRoom_typeId_Prison;       // 11
+    constexpr int kRoomTorture = CRoom_typeId_TortureRoom; // 12
+    constexpr int kRoomTemple = CRoom_typeId_Temple;       // 13
+    constexpr int kRoomGraveyard = CRoom_typeId_Graveyard; // 14
+    constexpr int kRoomCombatPit = CRoom_typeId_CombatPit; // 16
+
+    constexpr int kSpellSightOfEvil = 1;
+    constexpr int kSpellPossession = 2;
+    constexpr int kSpellCallToArms = 3;
+    constexpr int kSpellCreateImp = 4;
+    constexpr int kSpellSummonHorny = 5;
+    constexpr int kSpellThunderbolt = 6;
+    constexpr int kSpellTurncoat = 7;
+    constexpr int kSpellTremor = 8;
+    constexpr int kSpellInferno = 9;
+    constexpr int kSpellHeal = 10;
+    constexpr int kSpellChicken = 11;
+    constexpr int kSpellCreateGold = 13;
+    constexpr int kSpellOneShotReaper = 14;
+
+    constexpr uint8_t kJobResearch = 3;
+    constexpr uint8_t kJobManufacture = 5;
+    // Verified 1-based MyMapElement::arr6DA4A8_idx values (matches BottleneckMap.kld,
+    // Terrain.kwd 1-based table and CWorld.cpp:116 HeroGate2x2 == 33).
+    constexpr uint8_t kTerrainImpenetrableRock = 1;  // 1-based Terrain.kwd #1 (Impenetrable Rock)
+    constexpr uint8_t kTerrainWater = 4;             // 1-based Terrain.kwd #4 (Water)
+    constexpr uint8_t kTerrainLava = 5;              // 1-based Terrain.kwd #5 (Lava)
+    constexpr uint8_t kTerrainReinforcedWall = 9;    // 1-based Terrain.kwd #9 (Reinforced Wall)
+    constexpr uint8_t kTerrainNeutralManaVault = 31; // 1-based Terrain.kwd #31 (Mana Vault -> #32 Claimed Vault)
+
+    enum class ManaConsumer {
+        EmergencyHeal = 0,
+        CombatSpell = 1,
+        CreateGold = 2,
+        CreateImp = 3,
+        PeaceHeal = 4,
+        SightOfEvil = 5,
+        StragglerPunish = 6,
+        SummonHorny = 7,
+    };
+
+    struct HotPoint {
+        uint16_t x;
+        uint16_t y;
+    };
+
+    struct SpellCandidate {
+        dk2::CCreature *creature = nullptr;
+        int hpPercent = 100;
+        int level = 1;
+        int combatScore = 0;
+        int nearbyEnemies = 0;
+        int allyCluster = 0;
+        int attackersOnTarget = 0;
+        bool nearChoke = false;
+        bool onOwnTile = false;
+        patch::smart_ai::DropRole role = patch::smart_ai::DropRole::Melee;
+        int priority = 0;
+    };
+
+    struct StrictFogTarget {
+        int x = 0;
+        int y = 0;
+        const char *kindName = "Sector";
+    };
+
+    struct TunedPlayer {
+        dk2::MyComputerPlayer *cp = nullptr;
+        uint8_t tendancySpeed = 0;
+        uint8_t maximumImps = 0;
+        uint8_t tilesPerImpRatio = 0;
+        uint8_t defaultRoomSize = 0;
+        uint32_t buildFlags = 0;
+        uint32_t flags2 = 0;
+    };
+
+    struct RetreatNoneKey {
+        dk2::MyComputerPlayer *cp = nullptr;
+        uint16_t x = 0;
+        uint16_t y = 0;
+        int tick = -1000000;
+    };
+
+    /**
+     * Per-player tactical state for the v2 features. It never owns game
+     * objects; entries are dropped on a new map or when reset() is called.
+     */
+    struct RecentEvacAttempt {
+        uint16_t tag = 0;
+        uint32_t tick = 0;
+        bool success = false;
+        bool used = false;
+    };
+
+    struct RecentRoleLog {
+        uint16_t tag = 0;
+        uint32_t tick = 0;
+        bool used = false;
+    };
+
+    struct RecentImpMove {
+        uint16_t tag = 0;
+        uint32_t tick = 0;
+        bool success = false;
+        bool used = false;
+    };
+
+    /**
+     * Post-evacuation recovery grace for a single creature tag. The window is
+     * always stored as a game-tick interval: a tick reset is detected on
+     * access and the stale record is dropped.
+     */
+    struct WoundedRecovery {
+        uint16_t tag = 0;
+        uint32_t startTick = 0;
+        uint32_t endTick = 0;
+        bool used = false;
+    };
+
+    struct RecentRecoveryLog {
+        uint16_t tag = 0;
+        uint32_t tick = 0;
+        bool used = false;
+    };
+
+    struct NoDefenderLog {
+        uint16_t x = 0;
+        uint16_t y = 0;
+        uint32_t tick = 0;
+        int suppressed = 0;
+        bool used = false;
+    };
+
+    struct RoomGroupInfo {
+        int rooms = 0;
+        int used = 0;
+        int capacity = 0;
+        int slabs = 0;
+        int functionalRooms = 0;
+        int crookedRooms = 0;
+    };
+
+    struct RoomInventory {
+        RoomGroupInfo treasury;
+        RoomGroupInfo training;
+        RoomGroupInfo combatPit;
+        RoomGroupInfo lair;
+        RoomGroupInfo library;
+        RoomGroupInfo workshop;
+        RoomGroupInfo prison;
+        RoomGroupInfo torture;
+        RoomGroupInfo graveyard;
+        RoomGroupInfo temple;
+        RoomGroupInfo hatchery;
+        int totalRooms = 0;
+        int totalSlabs = 0;
+        int functional3x3Rooms = 0;
+        int crooked3x3Rooms = 0;
+    };
+
+    struct PlayerEconomyStats {
+        int totalWage = 0;
+        int ticksToPayday = 0;
+        int impCount = 0;
+        int combatCount = 0;
+        int meleeCount = 0;
+        int rangedCount = 0;
+        int rangedOnlyCount = 0;
+        int magicCount = 0;
+        int healthyCount = 0;
+        int hpPercentSum = 0;
+        int avgHpPercent = 100;
+        int levelSum = 0;
+        int avgLevelTenths = 0;
+        int maxLevel = 0;
+        int unhappyCount = 0;
+        int unconsciousCount = 0;
+        int idleCombatCount = 0;
+        int fightingCount = 0;
+        int researchingCount = 0;
+        int manufacturingCount = 0;
+        int trainingCount = 0;
+        int dungeonArea = 0;
+        int doorCount = 0;
+        int trapCount = 0;
+    };
+
+    struct SituationAssessment {
+        bool valid = false;
+        uint32_t tick = 0;
+
+        // Economic & resource index
+        int gold = 0;
+        int goldNetPer300 = 0;
+        int goldMinedWindow = 0;
+        int moneySpentWindow = 0;
+        int goldMinedTotal = 0;
+        int moneySpentTotal = 0;
+        int ticksToPayday = 0;
+        int totalWage = 0;
+        int paydayCoveragePct = 100;
+        int paydayRiskIndex = 0;
+        int mana = 0;
+        int maxMana = 0;
+        int manaPct = 0;
+        int netManaPerSec = 0;
+        int manaReserve = 0;
+        int economyIndex = 50;
+
+        // Base, capacity & logistics index
+        int dungeonArea = 0;
+        int totalRooms = 0;
+        int totalSlabs = 0;
+        int functional3x3Rooms = 0;
+        int crooked3x3Rooms = 0;
+        int lairUsed = 0;
+        int lairCap = 0;
+        int prisonUsed = 0;
+        int prisonCap = 0;
+        int researchedTotal = 0;
+        int pendingResearchCount = 0;
+        int activeResearchers = 0;
+        int manufacturedTotal = 0;
+        int manufactureQueue = 0;
+        int activeManufacturers = 0;
+        int chokepointCount = 0;
+        int knownGoldDeposits = 0;
+        bool goldReachable = false;
+        int activeDigTasks = 0;
+        int activeGoldTasks = 0;
+        bool impTasksStalled = false;
+        int baseIndex = 50;
+
+        // Combat & operational index
+        int impCount = 0;
+        int combatCount = 0;
+        int meleeCount = 0;
+        int rangedOnlyCount = 0;
+        int magicCount = 0;
+        int avgLevelTenths = 0;
+        int maxLevel = 0;
+        int avgHpPct = 100;
+        int idleCombatCount = 0;
+        int unhappyCount = 0;
+        int unconsciousCount = 0;
+        int fightingCount = 0;
+        int recentLosses = 0;
+        int killsTotal = 0;
+        int convertedTotal = 0;
+        int observedEnemyContacts = 0;
+        int maxObservedEnemyPower = 0;
+        int recentAttackCount = 0;
+        bool heartInDanger = false;
+        bool fightActive = false;
+        bool postSkirmishActive = false;
+        int pressureLevel = 0;
+        int combatIndex = 50;
+    };
+
+    struct PlayerTactics {
+        dk2::MyComputerPlayer *cp = nullptr;
+
+        bool threatSeen[3] = {false, false, false};
+        int lastThreatLevel[3] = {0, 0, 0};
+
+        bool counterattackActive = false;
+        uint32_t counterattackStartTick = 0;
+        uint32_t counterattackEndTick = 0;
+        int counterattackStartLiving = 0;
+
+        bool impEvacAttempted = false;
+        uint32_t lastImpEvacTick = 0;
+        bool impEvacLogged = false;
+        uint32_t lastImpEvacLogTick = 0;
+        bool impEvacSkipLogged = false;
+        uint32_t lastImpEvacSkipLogTick = 0;
+        RecentImpMove impMoves[32];
+        uint32_t impMoveNext = 0;
+
+        bool drillAttempted = false;
+        uint32_t lastDrillTick = 0;
+
+        RecentEvacAttempt evacAttempts[8];
+        uint32_t evacAttemptNext = 0;
+
+        RecentRoleLog roleLogs[8];
+        uint32_t roleLogNext = 0;
+
+        WoundedRecovery recoveries[16];
+        uint32_t recoveryNext = 0;
+        RecentRecoveryLog recoveryLogs[8];
+        uint32_t recoveryLogNext = 0;
+
+        bool reserveHoldLogged = false;
+        uint32_t lastReserveHoldLogTick = 0;
+
+        int lastThreatConsidered = 0;
+        uint16_t lastThreatX = 0;
+        uint16_t lastThreatY = 0;
+        uint32_t lastThreatTick = 0;
+        bool lastThreatUsed = false;
+
+        NoDefenderLog noDefenderLog;
+
+        bool casinoBlockLogged = false;
+        uint32_t lastCasinoBlockLogTick = 0;
+        int casinoBlockCount = 0;
+
+        bool spellCastAttempted = false;
+        uint32_t lastSpellCastTick = 0;
+        bool spellSkipLogged = false;
+        uint32_t lastSpellSkipLogTick = 0;
+
+        bool hornyAttempted = false;
+        uint32_t lastHornyTick = 0;
+        bool hornyRetryBackoffSet = false;
+        uint32_t lastHornyRetryTick = 0;
+        bool hornySkipLogged = false;
+        uint32_t lastHornySkipLogTick = 0;
+        bool hornyUnavailableLogged = false;
+
+        bool prisonTransferAttempted = false;
+        uint32_t lastPrisonTransferTick = 0;
+        bool prisonSkipLogged = false;
+        uint32_t lastPrisonSkipLogTick = 0;
+
+        bool tortureHealAttempted = false;
+        uint32_t lastTortureHealTick = 0;
+        bool tortureHealSkipLogged = false;
+        uint32_t lastTortureHealSkipLogTick = 0;
+        uint16_t tortureHealedTags[64] = {};
+        int tortureHealedCount = 0;
+
+        bool sellRoomAttempted = false;
+        uint32_t lastSellRoomTick = 0;
+        int roomsSoldCount = 0;
+        bool sellRoomSkipLogged = false;
+        uint32_t lastSellRoomSkipLogTick = 0;
+
+        int consecutiveTask1Failures = 0;
+        bool roomPlanLogSet = false;
+        uint32_t lastRoomPlanLogTick = 0;
+        bool roomSizeLogSet = false;
+        uint32_t lastRoomSizeLogTick = 0;
+        uint8_t lastPlannedSize = 0;
+        uint8_t lastPlannedRoomType = 0;
+
+        bool arenaCareAttempted = false;
+        uint32_t lastArenaCareTick = 0;
+        bool arenaHealAttempted = false;
+        uint32_t lastArenaHealTick = 0;
+        bool arenaLogSet = false;
+        uint32_t lastArenaLogTick = 0;
+        RecentEvacAttempt arenaCreatureCooldowns[16];
+        uint32_t arenaCreatureCooldownNext = 0;
+
+        bool rescueAttempted = false;
+        uint32_t lastRescueTick = 0;
+        bool rescueSkipLogged = false;
+        uint32_t lastRescueSkipLogTick = 0;
+        RecentEvacAttempt rescueTargetCooldowns[16];
+        uint32_t rescueTargetCooldownNext = 0;
+        RecentImpMove rescueImpCooldowns[16];
+        uint32_t rescueImpCooldownNext = 0;
+
+        bool resourceAttempted = false;
+        uint32_t lastResourceTick = 0;
+        bool createGoldAttempted = false;
+        uint32_t lastCreateGoldTick = 0;
+        bool peaceHealAttempted = false;
+        uint32_t lastPeaceHealTick = 0;
+        bool resourceSkipLogged = false;
+        uint32_t lastResourceSkipLogTick = 0;
+
+        bool emergencyImpAttempted = false;
+        uint32_t lastEmergencyImpTick = 0;
+        bool emergencyCreateGoldAttempted = false;
+        uint32_t lastEmergencyCreateGoldTick = 0;
+        bool emergencyResourceSkipLogged = false;
+        uint32_t lastEmergencyResourceSkipLogTick = 0;
+
+        bool roleMicroAttempted = false;
+        uint32_t lastRoleMicroTick = 0;
+        bool roleMicroSkipLogged = false;
+        uint32_t lastRoleMicroSkipLogTick = 0;
+        RecentEvacAttempt roleMicroCooldowns[16];
+        uint32_t roleMicroCooldownNext = 0;
+
+        bool dynamicImpAttempted = false;
+        uint32_t lastDynamicImpTick = 0;
+        bool dynamicImpSkipLogged = false;
+        uint32_t lastDynamicImpSkipLogTick = 0;
+
+        bool manaTileAttempted = false;
+        uint32_t lastManaTileTick = 0;
+        bool manaTileSkipLogged = false;
+        uint32_t lastManaTileSkipLogTick = 0;
+        RecentImpMove manaTileImpCooldowns[16];
+        uint32_t manaTileImpCooldownNext = 0;
+
+        // v7 fair-play & anti-maphack state (cleared automatically per map)
+        struct SightReveal {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint32_t expireTick = 0;
+            bool used = false;
+        };
+        struct DiscoveredTile {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint32_t lastSeenTick = 0;
+        };
+        struct EnemyContactMemory {
+            bool seen = false;
+            uint32_t lastContactTick = 0;
+            uint16_t lastContactX = 0;
+            uint16_t lastContactY = 0;
+            int observedPower = 0;
+            uint32_t lastPowerDecayTick = 0;
+            uint16_t discoveredRoomX = 0;
+            uint16_t discoveredRoomY = 0;
+            bool hasDiscoveredRoom = false;
+            // v12.4 strictly fair-vision observed enemy features
+            int obsMelee = 0;
+            int obsRanged = 0;
+            int obsMagic = 0;
+            int obsMaxLevel = 0;
+            int obsDoors = 0;
+            int obsTraps = 0;
+            int obsRoomsCount = 0;
+            bool sawWorkshop = false;
+            bool sawLibrary = false;
+            bool sawCombatPit = false;
+            uint32_t lastSightScoutTick = 0;
+        };
+
+        bool fairRoomShortfallLogged = false;
+        uint32_t lastFairRoomLogTick = 0;
+        int fairRoomShortfallCount = 0;
+        int fairRoomWaitStartTick = -1;
+
+        bool fairDropLogged = false;
+        uint32_t lastFairDropLogTick = 0;
+        int fairDropRedirectCount = 0;
+        int fairDropRefuseCount = 0;
+
+        int lastFairImprisonState = -1;
+        bool fairImprisonLogged = false;
+        uint32_t lastFairImprisonLogTick = 0;
+        uint32_t lastFairImprisonSyncTick = 0;
+
+        bool fairVisibilityUpdated = false;
+        uint32_t lastFairVisibilityTick = 0;
+
+        bool fairSightAttempted = false;
+        uint32_t lastFairSightTick = 0;
+        int fairSightSectorIdx = 0;
+        uint8_t strictScoutRing = 0;
+        uint8_t strictScoutRingStalls = 0;
+        SightReveal sightReveals[8];
+        uint32_t sightRevealNext = 0;
+
+        struct CachedVisGrid {
+            uint32_t tick = 0;
+            int borderRadius = -1;
+            int unitRadius = -1;
+            int w = 0;
+            int h = 0;
+            bool valid = false;
+            std::vector<uint8_t> grid;
+        };
+        CachedVisGrid visCache[2];
+        uint32_t visCacheNext = 0;
+        std::vector<uint8_t> exploredGrid;
+        int exploredW = 0;
+        int exploredH = 0;
+
+        std::vector<DiscoveredTile> discoveredGoldAnchors;
+        std::vector<DiscoveredTile> discoveredNeutralRooms;
+        bool goldProspectAttempted = false;
+        uint32_t lastGoldProspectTick = 0;
+        int goldProspectDir = 0;
+        bool fairGoldLogSet = false;
+        uint32_t lastFairGoldLogTick = 0;
+        bool fairRoomVisionLogSet = false;
+        uint32_t lastFairRoomVisionLogTick = 0;
+
+        EnemyContactMemory enemyMemory[16];
+        uint16_t fairCtaTargetX = 0;
+        uint16_t fairCtaTargetY = 0;
+        int fairCtaTargetEnemyIdx = -1;
+        bool fairCtaActive = false;
+        int fairCtaStartTick = -1;
+        int fairCtaNoEnemySinceTick = -1;
+        bool fairAttackLogSet = false;
+        uint32_t lastFairAttackLogTick = 0;
+        bool fairCtaLogSet = false;
+        uint32_t lastFairCtaLogTick = 0;
+
+        // v8 symmetric strategy state (static briefing, scouting, chokepoints, macro phases)
+        struct StaticPoi {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint8_t kind = 0;  // 1=Portal, 2=NeutralRoom, 3=ManaVault, 4=GoldHint
+            bool scouted = false;
+            uint8_t failCount = 0;
+            uint32_t cooldownUntilTick = 0;
+            uint16_t lastBestDistSq = 0xFFFFu;
+        };
+        struct ChokepointTile {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            int8_t axisX = 0;
+            int8_t axisY = 0;
+            int score = 0;
+            uint8_t role = 0;         // 0=FlankPath, 1=MainHeartApproach, 2=CriticalRoomGuard, 3=NarrowBottleneck
+            uint8_t width = 1;        // 1 or 2 tile opening
+            uint8_t corridorRun = 0;  // walkable straight length along axis
+        };
+        enum class MacroPhase {
+            Opening = 0,
+            Midgame = 1,
+            Lategame = 2,
+            UnderSiege = 3,
+        };
+
+        bool mapBriefingDone = false;
+        std::vector<StaticPoi> briefingPois;
+
+        bool scoutingAttempted = false;
+        uint32_t lastScoutingTick = 0;
+        RecentEvacAttempt scoutCooldowns[8];
+        uint32_t scoutCooldownNext = 0;
+        uint16_t lastScoutDropX = 0;
+        uint16_t lastScoutDropY = 0;
+        uint16_t lastScoutTargetX = 0;
+        uint16_t lastScoutTargetY = 0;
+        uint8_t sameScoutDropStreak = 0;
+
+        uint16_t lastProspectX = 0;
+        uint16_t lastProspectY = 0;
+        uint8_t sameProspectStreak = 0;
+        bool lowGoldRoomSkipLogSet = false;
+        uint32_t lastLowGoldRoomSkipLogTick = 0;
+        bool fairRoomAllowLogSet = false;
+        uint32_t lastFairRoomAllowLogTick = 0;
+
+        std::vector<ChokepointTile> chokepoints;
+        uint32_t lastChokepointScanTick = 0;
+        int lastChokeRefreshArea = 0;
+        bool chokeAttempted = false;
+        uint32_t lastChokeTick = 0;
+        bool chokeLogSet = false;
+        uint32_t lastChokeLogTick = 0;
+        struct TrackedDoorHealth {
+            uint16_t tag = 0;
+            int health = 0;
+        };
+        TrackedDoorHealth trackedDoors[64] = {};
+        int trackedDoorCount = 0;
+        uint32_t lastDoorAlertTick = 0;
+        int nextTrapCategory = 0;
+
+        MacroPhase macroPhase = MacroPhase::Opening;
+        int paydayProtectedBuffer = 0;
+        int totalArmyWage = 0;
+        int ticksToPayday = 0;
+        bool paydayTight = false;
+        int unhappyCount = 0;
+        bool needLairOrHatchery = false;
+        bool macroLogSet = false;
+        uint32_t lastMacroLogTick = 0;
+        uint32_t lastMoodCareTick = 0;
+
+        // v8.2 gold-stall-watchdog tracking
+        bool goldWatchInitialized = false;
+        int goldWatchLastMoney = 0;
+        uint32_t goldWatchLastIncreaseTick = 0;
+        uint32_t lastGoldStallRecoveryTick = 0;
+        int goldStallRecoveries = 0;
+
+        // v9 proactive strategy state (preemptive cash/mana, tempo, recon, milestones)
+        enum class TempoState {
+            Building = 0,
+            PowerWindow = 1,
+            Recovering = 2,
+        };
+        TempoState tempoState = TempoState::Building;
+        bool proactiveCashTight = false;
+        int proactiveGoldBuffer = 0;
+        bool goldFlowInit = false;
+        int goldFlowSampleMoney = 0;
+        uint32_t goldFlowSampleTick = 0;
+        int goldNetPer300Ticks = 0;
+        int prevCombatCount = -1;
+        int totalArmyLosses = 0;
+        int rollingArmyPeak = 0;
+        uint32_t rollingArmyPeakTick = 0;
+        uint32_t recoveryUntilTick = 0;
+        bool proactiveLogSet = false;
+        uint32_t lastProactiveLogTick = 0;
+        uint32_t lastChokeGarrisonTick = 0;
+        uint16_t loggedRoomMilestonesMask = 0;
+
+        // v10 straggler punish, self-preserve & loose gold pickup state
+        bool stragglerPunishAttempted = false;
+        uint32_t lastStragglerPunishTick = 0;
+        uint32_t lastStragglerSpellTick = 0;
+        RecentEvacAttempt stragglerPunishCooldowns[16];
+        uint32_t stragglerPunishCooldownNext = 0;
+        RecentImpMove stragglerImpCooldowns[8];
+
+        bool selfPreserveAttempted = false;
+        uint32_t lastSelfPreserveTick = 0;
+        RecentEvacAttempt selfPreserveCooldowns[16];
+        uint32_t selfPreserveCooldownNext = 0;
+
+        bool looseGoldAttempted = false;
+        uint32_t lastLooseGoldTick = 0;
+        RecentEvacAttempt looseGoldCooldowns[16];
+        uint32_t looseGoldCooldownNext = 0;
+        RecentImpMove looseGoldImpCooldowns[8];
+
+        // v11.1 contextual strategy, gold-stall BFS progress, room geometry & slap guard state
+        enum class RoomStrategyMode {
+            TechLibraryFirst = 0,
+            EarlyMilitaryDefense = 1,
+            GoldRecoveryMode = 2,
+            BalancedExpansion = 3,
+        };
+        RoomStrategyMode roomStrategyMode = RoomStrategyMode::TechLibraryFirst;
+        int effectiveLibraryReserve = 0;
+        bool contextualStrategyLogSet = false;
+        uint32_t lastContextualStrategyLogTick = 0;
+        bool createGoldResearchLogSet = false;
+        uint32_t lastCreateGoldResearchLogTick = 0;
+        bool impBankruptcyBrakeLogSet = false;
+        uint32_t lastImpBankruptcyBrakeLogTick = 0;
+
+        uint16_t goldStallTargetX = 0;
+        uint16_t goldStallTargetY = 0;
+        int goldStallBestDistSq = INT32_MAX;
+        RecentEvacAttempt goldStallBlockedCoords[12];
+        uint32_t goldStallBlockedNext = 0;
+        uint8_t goldStallExploreDir = 0;
+
+        bool roomGeoAttempted = false;
+        uint32_t lastRoomGeoTick = 0;
+        RecentEvacAttempt roomGeoCooldowns[16];
+        uint32_t roomGeoCooldownNext = 0;
+        uint32_t lastLairExpandLogTick = 0;
+        bool lairExpandLogSet = false;
+        bool lairExpandBlocked = false;
+
+        bool slapBlockLogSet = false;
+        uint32_t lastSlapBlockLogTick = 0;
+        int slapBlockedCount = 0;
+
+        // v11.2 task audit, mana arbitrage, anti-stagnation, post-skirmish & combat adaptation
+        int taskAuditLastArea = -1;
+        int taskAuditLastMoney = -1;
+        uint32_t taskAuditLastProgressTick = 0;
+        bool impTasksStalled = false;
+        bool taskAuditLogSet = false;
+        uint32_t lastTaskAuditLogTick = 0;
+
+        bool manaArbitrageLogSet = false;
+        uint32_t lastManaArbitrageLogTick = 0;
+
+        enum class FocusKind {
+            None = 0,
+            Train = 1,
+            Research = 2,
+            Scout = 3,
+            Economy = 4,
+            Defense = 5,
+        };
+        FocusKind lastFocusKind = FocusKind::None;
+        uint8_t sameFocusStreak = 0;
+        uint32_t lastFocusActionTick = 0;
+        bool antiStagLogSet = false;
+        uint32_t lastAntiStagLogTick = 0;
+        bool safeRoomLogSet = false;
+        uint32_t lastSafeRoomLogTick = 0;
+
+        bool prevSkirmishActive = false;
+        uint32_t postSkirmishUntilTick = 0;
+        bool postSkirmishLogSet = false;
+        uint32_t lastPostSkirmishLogTick = 0;
+
+        uint32_t observedAttackTicks[8] = {};
+        uint32_t observedAttackNext = 0;
+        uint32_t lastObservedAttackRecordedTick = 0;
+        int lossWindowBaseLosses = 0;
+        uint32_t lossWindowBaseTick = 0;
+        int adaptedPressureLevel = 0;
+        int adaptedHeartGarrisonBonus = 0;
+        int adaptedChokeGarrisonBonus = 0;
+        int adaptedManaReserve = 0;
+        bool combatAdaptLogSet = false;
+        uint32_t lastCombatAdaptLogTick = 0;
+
+        // v12.1 Stage 1: unified SituationAssessment & AI telemetry
+        SituationAssessment situation;
+        bool statWindowInit = false;
+        uint32_t statWindowTick = 0;
+        int statWindowBaseMined = 0;
+        int statWindowBaseSpent = 0;
+        int goldMinedWindow = 0;
+        int moneySpentWindow = 0;
+        bool aiSnapshotLogged = false;
+        uint32_t lastAiSnapshotTick = 0;
+        bool decisionLogSet = false;
+        uint32_t lastDecisionLogTick = 0;
+        uint32_t lastDecisionSig = 0;
+
+        // v12.2 Stage 2: Doctrine planner, operational planner, build recovery & log throttling
+        enum class Doctrine : uint8_t {
+            BalancedTempo = 0,
+            ArcaneResearch = 1,
+            FortifiedEngineer = 2,
+            EarlyPressure = 3,
+            EconomyBoom = 4
+        };
+        Doctrine activeDoctrine = Doctrine::BalancedTempo;
+        uint32_t doctrineChangeTick = 0;
+        bool doctrineLogged = false;
+        bool doctrineLogSet = false;
+        uint32_t lastDoctrineLogTick = 0;
+
+        enum class OpPlan : uint8_t {
+            ContainChokes = 0,
+            PressAdvantage = 1,
+            FlankProbe = 2,
+            RegroupRecover = 3,
+            EmergencyDefense = 4
+        };
+        OpPlan activeOpPlan = OpPlan::ContainChokes;
+        uint32_t opPlanChangeTick = 0;
+        bool opPlanLogged = false;
+        bool opPlanLogSet = false;
+        uint32_t lastOpPlanLogTick = 0;
+
+        uint8_t roomBuildFailCount[32] = {};
+        uint32_t roomBuildCooldownUntil[32] = {};
+
+        uint32_t threatLogTick = 0;
+        uint16_t threatLogX = 0;
+        uint16_t threatLogY = 0;
+        uint16_t threatLogCreatureTag = 0;
+        int threatLogSuppressed = 0;
+        bool threatLogUsed = false;
+
+        uint32_t defenderLogTick = 0;
+        int defenderLogSuppressed = 0;
+        bool defenderLogUsed = false;
+        int fairCtaStartLosses = 0;
+
+        // v12.3: Tactical patterns/style bias, trap alerts & rich context logging
+        enum class StyleBias : uint8_t {
+            Measured = 0,
+            Aggressive = 1,
+            Fortress = 2,
+            Arcane = 3,
+            Opportunist = 4
+        };
+        enum class TacticalPattern : uint8_t {
+            ChokeControl = 0,
+            ActivePressure = 1,
+            FlankRecon = 2,
+            RegroupRecover = 3,
+            ResourcePush = 4
+        };
+        StyleBias styleBias = StyleBias::Measured;
+        bool styleBiasInit = false;
+        TacticalPattern activePattern = TacticalPattern::ChokeControl;
+        uint32_t patternChangeTick = 0;
+        bool patternLogged = false;
+        bool patternLogSet = false;
+        uint32_t lastPatternLogTick = 0;
+        int patternBaseLosses = 0;
+
+        uint32_t lastTrapAlertTick = 0;
+
+        struct DecisionDomainSlot {
+            uint32_t domainHash = 0;
+            uint32_t lastTick = 0;
+            uint32_t lastSig = 0;
+            bool used = false;
+        };
+        DecisionDomainSlot decisionSlots[8] = {};
+
+        int prevContextThreat = 0;
+        uint32_t lastThreatSpikeTick = 0;
+        bool prevContextPaydayRisk = false;
+        uint32_t lastPaydayEventTick = 0;
+        bool prevContextGoldLow = false;
+        uint32_t lastGoldEventTick = 0;
+        FocusKind prevLoggedFocus = FocusKind::None;
+        uint32_t lastFocusShiftTick = 0;
+
+        // v12.4: OutcomeTracker (self-reflection), FairOpponentProfiling & Dig Logistics
+        struct OutcomeTracker {
+            bool init = false;
+            uint32_t windowStartTick = 0;
+            int baseGoldMined = 0;
+            int baseArea = 0;
+            int baseResearched = 0;
+            int baseManufactured = 0;
+            int baseKills = 0;
+            int baseLosses = 0;
+            int baseRooms = 0;
+            int spellsCastWindow = 0;
+            int digDispatchesWindow = 0;
+            int buildTimeoutsWindow = 0;
+            int fortifyPlacedWindow = 0;
+            int confEconomy = 0;
+            int confDig = 0;
+            int confBuild = 0;
+            int confCombat = 0;
+            int confSpell = 0;
+            int confFortify = 0;
+            uint8_t consecutiveDigStalls = 0;
+            uint8_t consecutiveBadTrades = 0;
+            uint8_t consecutiveBuildFails = 0;
+            bool forcePatternReeval = false;
+            bool logSet = false;
+            uint32_t lastLogTick = 0;
+            const char *lastErrorTag = "none";
+        } outcome;
+
+        enum class OpponentProfile : uint8_t {
+            Unknown = 0,
+            Balanced = 1,
+            EarlyRaider = 2,
+            FlankTunneler = 3,
+            TurtleFortifier = 4,
+            ArcaneController = 5,
+            HeavySiege = 6,
+            EcoBoomer = 7
+        };
+        OpponentProfile opponentProfile = OpponentProfile::Unknown;
+        int opponentConfidence = 0;
+        uint32_t opponentChangeTick = 0;
+        bool opponentLogged = false;
+        bool opponentLogSet = false;
+        uint32_t lastOpponentLogTick = 0;
+        uint8_t attackSectorMask = 0;
+        uint32_t firstObservedAttackTick = 0;
+
+        int lastDigTargetX = -1;
+        int lastDigTargetY = -1;
+        int digTargetStallCount = 0;
+
+        // v12.5: CTA target blacklist, siege damage alarm, contextual hysteresis & threat log throttle
+        struct CtaBlockedTarget {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint32_t expireTick = 0;
+            uint8_t failCount = 0;
+            bool used = false;
+        };
+        CtaBlockedTarget ctaBlockedTargets[8] = {};
+        uint32_t ctaBlockedNext = 0;
+        bool fairCtaIsDefense = false;
+
+        int prevHeartHealth = 0;
+        uint64_t prevRoomHealthSum = 0;
+        int prevTrackedRooms = 0;
+        int prevTrackedRoomSlabs = 0;
+        struct TrackedRoomHealth {
+            uint16_t tag = 0;
+            int health = 0;
+            uint16_t cx = 0;
+            uint16_t cy = 0;
+        };
+        TrackedRoomHealth prevRoomHealth[64] = {};
+        int prevRoomHealthCount = 0;
+        bool siegeAlarmActive = false;
+        uint32_t siegeAlarmUntilTick = 0;
+        uint16_t siegeAlarmX = 0;
+        uint16_t siegeAlarmY = 0;
+        const char *siegeAlarmReason = "none";
+        bool siegeAlarmLogSet = false;
+        uint32_t lastSiegeAlarmLogTick = 0;
+
+        // v13.1 Stage 1 state
+        uint32_t lastArenaCombatEvacTick = 0;
+        uint32_t arenaCombatEvacUntilTick = 0;
+        bool lastRoleMicroWasLibrary = false;
+        int prevImpCount = -1;
+        uint32_t impLossWindowStartTick = 0;
+        int impLossWindowCount = 0;
+        uint32_t lastImpLossTick = 0;
+        uint32_t impSpawnTicks[8] = {};
+        uint32_t impSpawnTickNext = 0;
+        bool impDisciplineSkipLogged = false;
+        uint32_t lastImpDisciplineLogTick = 0;
+        uint32_t lastRoomPocketCarveTick = 0;
+
+        bool contextualModeInit = false;
+        uint32_t lastContextualModeChangeTick = 0;
+        bool threatLogLastFallback = false;
+        uint32_t lastStalledTaskClearTick = 0;
+        uint32_t lastAiRoomSaleTick = 0;
+
+        // v13.5 state: real mining progress tracking, arena rotation, hand-hold watchdog,
+        // Create Gold analytics, mana-cap expansion and periodic honest match analytics
+        int taskAuditLastGoldMined = 0;
+        uint32_t lastArenaRotateTick = 0;
+        RecentEvacAttempt arenaRotateCooldowns[12];
+        uint32_t arenaRotateCooldownNext = 0;
+        uint32_t lastLowHpEvacTick = 0;
+        RecentEvacAttempt lowHpEvacCooldowns[12];
+        uint32_t lowHpEvacCooldownNext = 0;
+        uint32_t lastManaExpandDigTick = 0;
+        bool dupLibBlockLogSet = false;
+        uint32_t lastDupLibBlockLogTick = 0;
+        bool createGoldDisciplineLogSet = false;
+        uint32_t lastCreateGoldDisciplineLogTick = 0;
+
+        uint16_t handWatchTag = 0;
+        uint32_t handWatchStartTick = 0;
+        uint32_t handMaxHoldTicks = 0;
+        int handForcedReleases = 0;
+        bool handWatchLogSet = false;
+        uint32_t lastHandWatchLogTick = 0;
+
+        int createGoldCastCount = 0;
+        int createGoldManaSpent = 0;
+        int staleDigTasksCleared = 0;
+        int arenaNoviceRotations = 0;
+        uint32_t lastMatchAnalyticsTick = 0;
+        bool matchAnalyticsLogged = false;
+
+        // v13.6 state: impenetrable-rock BFS memory, Portal roster culling & wide breach tracking
+        uint32_t blockedRockCoords[32] = {};
+        uint32_t blockedRockNext = 0;
+        uint32_t lastRosterCullTick = 0;
+        int rosterCullCount = 0;
+        int wideBreachCount = 0;
+        int observedEnemyFortCount = 0;
+        bool rosterCullInitLogged = false;
+        int pendingPortalDismissals = 0;
+        uint32_t pendingPortalDismissalUntilTick = 0;
+
+        // v13.7 state: SightOfEvil stale-contact rotation
+        uint16_t lastSightTargetX = 0;
+        uint16_t lastSightTargetY = 0;
+        uint8_t sameSightTargetStreak = 0;
+
+        // v14.0 Stage 1 state: burst-wave drop, offensive closer, tactical doors & graveyard corpses
+        uint32_t lastBurstDropTick = 0;
+        int burstDropCount = 0;
+        uint32_t lastFlankDigTick = 0;
+        uint8_t flankDigSideToggle = 0;
+        int flankDigCount = 0;
+        uint32_t lastTacticalDoorTick = 0;
+        int doorLockActions = 0;
+        uint32_t lastGraveyardSweepTick = 0;
+        RecentEvacAttempt corpseCooldowns[12];
+        uint32_t corpseCooldownNext = 0;
+        RecentImpMove corpseImpCooldowns[8];
+        int corpseDispatches = 0;
+
+        // v14.0 Stage 2 state: dig danger-zone memory to prevent Imp meatgrinder loops
+        struct DigDangerZone {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint32_t untilTick = 0;
+        };
+        DigDangerZone digDangerZones[8];
+        uint8_t digDangerNext = 0;
+        int digDangerUntagged = 0;
+
+        // v14.0 Stage 3 state: forward Treasury, rolling CTA & active prisoner hauling
+        uint32_t lastForwardTreasuryTick = 0;
+        int forwardTreasuryBuilt = 0;
+        uint8_t rollingCtaAdvances = 0;
+        uint32_t lastPrisonerHaulTick = 0;
+        RecentEvacAttempt prisonerHaulCooldowns[12];
+        uint32_t prisonerHaulCooldownNext = 0;
+        RecentImpMove prisonerImpCooldowns[8];
+        int prisonerHaulDispatches = 0;
+        uint32_t lastImprisonStateChangeTick = 0;
+
+        // v14.1 state: proactive fair bridge building
+        uint32_t lastBridgeBuildTick = 0;
+        int bridgesBuiltSlabs = 0;
+
+        // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
+        RoomInventory cachedRoomInv;
+        uint32_t cachedRoomInvTick = 0;
+        bool cachedRoomInvValid = false;
+        PlayerEconomyStats cachedEcoStats;
+        uint32_t cachedEcoStatsTick = 0;
+        bool cachedEcoStatsValid = false;
+    };
+
+    struct HumanTelemetryState {
+        bool snapshotLogged = false;
+        uint32_t lastSnapshotTick = 0;
+        int prevArmyCount = -1;
+        int totalLosses = 0;
+        bool prevFighting = false;
+        int prevPhase = -1;
+
+        bool pendingRoom = false;
+        bool pendingIsSell = false;
+        int pendingRoomType = 0;
+        int pendingSlabs = 0;
+        int pendingX = 0;
+        int pendingY = 0;
+        uint32_t pendingLastTick = 0;
+
+        bool pendingDig = false;
+        bool pendingDigIsUntag = false;
+        int pendingDigCount = 0;
+        int pendingDigX = 0;
+        int pendingDigY = 0;
+        uint32_t pendingDigLastTick = 0;
+
+        bool goldFlowInit = false;
+        int goldFlowSampleMoney = 0;
+        uint32_t goldFlowSampleTick = 0;
+        int goldNetPer300Ticks = 0;
+        uint16_t loggedRoomMilestonesMask = 0;
+
+        // v12.1 Stage 1: native progression & action telemetry
+        int prevResearched = -1;
+        int prevManufactured = -1;
+        int prevPayDayTime = -1;
+        int prevKills = -1;
+        int prevConverted = -1;
+        bool prevCtaActive = false;
+        uint16_t prevPossessed = 0;
+
+        bool statWindowInit = false;
+        uint32_t statWindowTick = 0;
+        int statWindowBaseMined = 0;
+        int statWindowBaseSpent = 0;
+        int goldMinedWindow = 0;
+        int moneySpentWindow = 0;
+
+        int handPickups = 0;
+        int handDrops = 0;
+        int slapCount = 0;
+        uint32_t lastHandLogTick = 0;
+        uint32_t lastSlapLogTick = 0;
+        uint32_t lastDropActionTick = 0;
+        int sameTickDropIndex = 0;
+
+        // v12.3: Context transitions for player_telemetry
+        bool prevGoldLow = false;
+        uint32_t lastGoldEventTick = 0;
+        bool prevPaydayRisk = false;
+        uint32_t lastPaydayRiskTick = 0;
+        bool prevHpLow = false;
+        uint32_t lastHpDropTick = 0;
+        bool prevManaSurplus = false;
+        uint32_t lastManaSurplusTick = 0;
+
+        // v12.4: Interval deltas, room-targeted drops & fortification sales
+        bool prevSnapDeltaInit = false;
+        int prevSnapGold = 0;
+        int prevSnapArea = 0;
+        int prevSnapKills = 0;
+        int prevSnapLosses = 0;
+        int dropsToTrain = 0;
+        int dropsToResearch = 0;
+        int dropsToWorkshop = 0;
+        int dropsToTorture = 0;
+        int doorsSold = 0;
+        int trapsSold = 0;
+    };
+
+    struct RoomOwnerRecord {
+        uint16_t roomTagId = 0;
+        uint8_t typeId = 0;
+        uint16_t initialOwnerId = 0;
+        uint16_t lastOwnerId = 0;
+        bool captured = false;
+        uint32_t capturedAtTick = 0;
+        bool seenInScan = false;
+    };
+
+    struct AiState {
+        std::wstring mapName;
+        std::vector<TunedPlayer> tuned;
+        std::vector<PlayerTactics> tactics;
+        RetreatNoneKey lastRetreatNone;
+        bool impEvacEnabledLogged = false;
+        bool smartSpellsInitLogged = false;
+        bool summonHornyInitLogged = false;
+        bool prisonTortureInitLogged = false;
+        bool sellRoomsInitLogged = false;
+        bool roomPlanningInitLogged = false;
+        bool arenaTacticsInitLogged = false;
+        bool unconsciousRescueInitLogged = false;
+        bool resourceMgmtInitLogged = false;
+        bool roleMicroInitLogged = false;
+        bool dynamicImpInitLogged = false;
+        bool manaTileInitLogged = false;
+        bool scoutingInitLogged = false;
+        bool chokepointInitLogged = false;
+        bool macroStrategyInitLogged = false;
+        bool humanTelemetryInitLogged = false;
+        bool goldStallInitLogged = false;
+        bool proactiveInitLogged = false;
+        bool stragglerPunishInitLogged = false;
+        bool selfPreserveInitLogged = false;
+        bool looseGoldInitLogged = false;
+        bool contextualStrategyInitLogged = false;
+        bool roomGeoInitLogged = false;
+        bool preventSlapInitLogged = false;
+        bool manaArbitrageInitLogged = false;
+        bool antiStagnationInitLogged = false;
+        bool postSkirmishInitLogged = false;
+        bool combatAdaptInitLogged = false;
+        bool situationModelInitLogged = false;
+        bool aiTelemetryInitLogged = false;
+        bool doctrinePlannerInitLogged = false;
+        bool tickBudgetInitLogged = false;
+        bool operationalPlannerInitLogged = false;
+        bool tacticalPatternsInitLogged = false;
+        bool spellValueInitLogged = false;
+        bool topologyFortifyInitLogged = false;
+        bool contextLoggingInitLogged = false;
+        bool outcomeReflectionInitLogged = false;
+        bool opponentProfilingInitLogged = false;
+        bool digLogisticsInitLogged = false;
+        bool siegeDefenseInitLogged = false;
+        bool endgameEconomyInitLogged = false;
+        bool arenaFirstEcoInitLogged = false;
+        bool impDisciplineInitLogged = false;
+        dk2::CWorld *lastWorldPtr = nullptr;
+        uint32_t lastObservedWorldTick = 0;
+        HumanTelemetryState humanTelemetry;
+        std::vector<RoomOwnerRecord> roomOwners;
+        bool roomOwnersScanned = false;
+        uint32_t lastRoomOwnerScanTick = 0;
+    };
+    extern AiState g_aiState;
+
+    // ---- Internal cross-module function declarations ----
+    void aiLog(const char *format, ...);
+    uint8_t clampUnsignedByte(int value, int minValue);
+    bool isNearTile(const dk2::CCreature *creature, uint16_t tileX, uint16_t tileY, int radius);
+    int levelIndex(const dk2::CCreature *creature);
+    int maxHealthFor(const dk2::CCreature *creature);
+    int defenceFor(const dk2::CCreature *creature);
+    void clearRetreatNoneKey();
+    void clearAllAiState(const std::wstring &newMapName);
+    void syncMapState();
+    PlayerTactics *findTactics(dk2::MyComputerPlayer *cp);
+    PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp);
+    bool wasRecentlyEvacuated(PlayerTactics &tactics, uint16_t tag, uint32_t tick);
+    void *getSceneObjectSafe(uint16_t tag);
+    void rememberEvacAttempt(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success);
+    WoundedRecovery *findWoundedRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick);
+    void rememberWoundedRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick,
+                                 int graceTicks);
+    bool shouldLogRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick);
+    bool wasRecentlyImpMoved(PlayerTactics &tactics, uint16_t tag, uint32_t tick, int cooldown);
+    void rememberImpMove(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success, int cooldown);
+    bool shouldLogImpEvacSkip(PlayerTactics &tactics, uint32_t tick);
+    void rememberThreatScan(dk2::MyComputerPlayer *cp, uint16_t threatX, uint16_t threatY,
+                            const patch::smart_ai::ThreatScanInfo &scan);
+    bool shouldLogRole(PlayerTactics &tactics, uint16_t tag, uint32_t tick);
+    const char *recoveryRoomName(int roomType);
+    const char *friendlyRoomName(int roomType);
+    bool isRecoveryRoomType(int roomType);
+    int effectiveRoomCapacity(const dk2::CRoom *room);
+    bool roomHasFreeSpot(const dk2::CRoom *room);
+    void invalidateTickCaches(dk2::MyComputerPlayer *cp);
+    int computePaydayCushion(int totalWage, int ticksToPayday, int paydayProtectedBuffer,
+                             int proactiveGoldBuffer, bool useProactive, bool minFloorMode = false);
+    void addRoomToGroup(RoomGroupInfo &group, const dk2::CRoom *room);
+    void collectPlayerRoomInventory(dk2::CWorld *world, dk2::CPlayer *player, RoomInventory &inventory);
+    void collectRoomInventory(dk2::MyComputerPlayer *cp, RoomInventory &inventory);
+    bool isRealCombatFighter(const dk2::CPlayer *owner, dk2::CCreature *creature);
+    PlayerEconomyStats computePlayerEconomyStats(dk2::CWorld *world, dk2::CPlayer *player);
+    const char *tempoStateName(PlayerTactics::TempoState s);
+    void checkAndLogRoomMilestones(bool isHuman, uint16_t playerTag, uint32_t tick,
+                                   const RoomInventory &inv, uint16_t &mask);
+    bool creatureAlreadyInRecoveryRoom(const dk2::CCreature *creature);
+    bool pickUpCreature(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
+    bool dropCreatureAt(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                        uint16_t tileX, uint16_t tileY);
+    bool isWorker(const dk2::CCreature *creature);
+    bool isLivingCombatCreature(const dk2::CCreature *creature);
+    int countLivingCombatCreatures(dk2::MyComputerPlayer *cp);
+    bool hasActiveThreat(dk2::MyComputerPlayer *cp);
+    bool hasRealCombatImpl(dk2::MyComputerPlayer *cp);
+    bool isIdleCombatCreature(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
+    int countIdleCombatCreatures(dk2::MyComputerPlayer *cp);
+    int collectHotPoints(dk2::MyComputerPlayer *cp, HotPoint *points, int capacity);
+    bool isNearAnyHotPoint(const dk2::CCreature *creature, const HotPoint *points, int count,
+                           int radius);
+    bool isTileNearAnyHotPoint(uint16_t tileX, uint16_t tileY, const HotPoint *points, int count,
+                               int radius);
+    bool moveCreatureToTile(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                            uint16_t tileX, uint16_t tileY, const char *reason);
+    void updateCounterattack(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void recordDigDangerZone(PlayerTactics &tactics, int x, int y, uint32_t tick, uint32_t duration);
+    bool isTileInDigDangerZone(const PlayerTactics &tactics, int x, int y, uint32_t tick, int radius);
+    int untagDigTasksNearPoint(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                               int cx, int cy, int radius, uint32_t tick);
+    void evacuateImps(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    bool isRoomTypeInDisableList(int baseRoomType);
+    const char *keeperSpellName(int spellId);
+    const char *doorTypeName(int doorType);
+    const char *trapTypeName(int trapType);
+    const char *chokeRoleName(uint8_t role);
+    const char *styleBiasName(PlayerTactics::StyleBias b);
+    const char *tacticalPatternName(PlayerTactics::TacticalPattern p);
+    bool shouldLogThrottled(bool &loggedFlag, uint32_t &lastTick, uint32_t tick, uint32_t cooldown);
+    bool isValidCreatureTag(uint16_t tag);
+    int combatDistSqQ12(const dk2::CCreature *a, const dk2::CCreature *b);
+    bool playerHasHornedReaper(dk2::CPlayer *player);
+    dk2::MyKeeperSpellDataObj *getKeeperSpellData(dk2::CWorld *world, int spellId);
+    bool canPlayerCastSpellNow(dk2::MyComputerPlayer *cp, int spellId, int minReserve,
+                               int &outCost, const char *&outFailReason);
+    bool invokeThingTargetSpell(dk2::MyComputerPlayer *cp, int spellId, uint16_t targetTagId);
+    bool castSpellAtTargetCreature(dk2::MyComputerPlayer *cp, int spellId,
+                                   const dk2::CCreature *target,
+                                   const char *&outMode, const char *&outFailReason);
+    bool isValidRoomTag(uint16_t tag);
+    bool hasTortureHealedTag(const PlayerTactics &tactics, uint16_t tag);
+    void markTortureHealedTag(PlayerTactics &tactics, uint16_t tag);
+    bool findFreeTortureSlab(dk2::CWorld *world, dk2::CRoom *tortureRoom,
+                             dk2::Vec3i &outPos, uint8_t &outTileX, uint8_t &outTileY);
+    void updateRoomOwners(dk2::CWorld *world, uint32_t tick);
+    bool isRoomCapturedByPlayer(uint16_t roomTagId, uint16_t playerTagId);
+    bool isProtectedRoomType(uint8_t typeId);
+    bool isImpOnRecentArray(const RecentImpMove *arr, int count, uint16_t impTag,
+                            uint32_t tick, uint32_t cooldownTicks);
+    void recordImpOnRecentArray(RecentImpMove *arr, int count, uint16_t impTag,
+                                uint32_t tick, bool success);
+    bool isHostileKeeperId(dk2::MyComputerPlayer *cp, uint16_t playerId);
+    bool isNearOwnTerritory(dk2::CWorld *world, uint16_t myTag, int tx, int ty, int radius);
+    void collectFreeIdleImps(dk2::MyComputerPlayer *cp, const HotPoint *hotPoints, int hotCount,
+                             std::vector<dk2::CCreature *> &outImps);
+    dk2::CCreature *pickNearestIdleImp(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                       const std::vector<dk2::CCreature *> &imps,
+                                       const RecentImpMove *localCooldowns, int localCooldownCount,
+                                       uint16_t targetX, uint16_t targetY, uint32_t tick);
+    bool isInsideFriendlyCallToArms(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, int tx, int ty);
+    bool isGoldObjectAlreadyStored(dk2::CWorld *world, uint16_t myTag, const dk2::CObject *obj);
+    bool findClosestValidRoomSlabForThing(dk2::CWorld *world, uint16_t playerTagId,
+                                          dk2::CThing *thing, int targetRoomType,
+                                          int srcX, int srcY,
+                                          uint16_t &outX, uint16_t &outY);
+    bool findLooseGoldDropTile(dk2::MyComputerPlayer *cp, dk2::CObject *obj,
+                               uint16_t &outX, uint16_t &outY, const char *&outDestName);
+    bool dropObjectSafeAt(dk2::CPlayer *player, dk2::CObject *obj, uint16_t destX, uint16_t destY);
+    bool safeMoveGoldObjectToTile(dk2::MyComputerPlayer *cp, dk2::CObject *obj,
+                                  uint16_t destX, uint16_t destY);
+    TunedPlayer *findTuned(dk2::MyComputerPlayer *cp);
+    bool isBuildableRoomType(int roomType);
+    int roomSlabCost(dk2::CWorld *world, int roomType);
+    bool isTier1EconomyRoom(int roomType);
+    bool isRoomRequiring3x3Core(int roomType);
+    bool isCompactSpecialtyRoom(int roomType);
+    int computeAdaptiveRoomSize(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                                int roomType, uint8_t baseDefaultSize);
+    bool findValidRoomDropTile(dk2::CWorld *world, uint16_t playerTagId,
+                               dk2::CCreature *creature, dk2::CRoom *room,
+                               uint16_t &outX, uint16_t &outY);
+    bool findValidDropTileAroundPoint(dk2::CWorld *world, uint16_t playerTagId,
+                                      dk2::CCreature *creature,
+                                      uint16_t centerX, uint16_t centerY,
+                                      int maxRadius,
+                                      uint16_t &outX, uint16_t &outY);
+    bool safeMoveCreatureToTile(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                                uint16_t destX, uint16_t destY, const char *reason);
+    bool wasTagOnCooldown(const RecentEvacAttempt *arr, int count, uint16_t tag,
+                          uint32_t tick, uint32_t cooldownTicks);
+    void recordTagCooldown(RecentEvacAttempt *arr, int count, uint32_t &nextIdx,
+                           uint16_t tag, uint32_t tick, bool success);
+    int nativeTrainingRoomMaxLevel();
+    bool creatureIsInRoom(const dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                          const dk2::CRoom *room);
+    void inspectRoomRoles(dk2::MyComputerPlayer *cp, dk2::CRoom *room,
+                          int &outMeleeCount, int &outRangedCount,
+                          int *outMinLvl = nullptr, int *outMaxLvl = nullptr);
+    bool isTerrainSolid(const dk2::MyTerrainDataObj *td);
+    bool isTerrainWalkableFloor(const dk2::MyTerrainDataObj *td);
+    bool isTerrainPassableOrBridgeable(const dk2::MyTerrainDataObj *td, uint8_t terrIdx, bool canBridge);
+    bool isProtectedChokeWall(const PlayerTactics *tactics, int x, int y);
+    bool isSkeletonCreature(const dk2::CCreature *c);
+    bool isWarlockCreature(const dk2::CCreature *c);
+    bool isMistressCreature(const dk2::CCreature *c);
+    bool isWorkshopSpecialist(const dk2::CCreature *c);
+    bool creatureHasJob(const dk2::CCreature *creature, uint8_t jobId);
+    int creaturePrayerMana(const dk2::CCreature *creature);
+    bool playerHasPendingResearch(dk2::MyComputerPlayer *cp);
+    int playerNetManaPerSecond(dk2::MyComputerPlayer *cp);
+    int impUpkeepPerSecond(dk2::MyComputerPlayer *cp);
+    int playerActiveImpTaskCount(dk2::MyComputerPlayer *cp);
+    bool isTempleManaRecoveryActive(dk2::MyComputerPlayer *cp, bool hysteresisHold);
+    bool isCreatureEligibleForSmartTraining(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                                            uint32_t tick);
+    int effectiveManaReserve(dk2::MyComputerPlayer *cp);
+    bool findCreateGoldTile(dk2::MyComputerPlayer *cp, dk2::Vec3i &outPos,
+                            uint16_t &outTileX, uint16_t &outTileY);
+    bool findCreateImpTile(dk2::MyComputerPlayer *cp, dk2::Vec3i &outPos,
+                           uint16_t &outTileX, uint16_t &outTileY);
+    void recordImpSpawnTick(PlayerTactics &tactics, uint32_t tick);
+    bool updateAndCheckImpManaDiscipline(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                         uint32_t tick, int currentImps, bool isEmergency,
+                                         bool fighting, const char *&outReason, int &outLosses300);
+    const char *contextualStrategyModeName(PlayerTactics::RoomStrategyMode mode);
+    int countSeenEnemyContacts(const PlayerTactics &tactics);
+    void evaluateContextualRoomStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    bool hasCoreRoomsBeforeTemple(dk2::MyComputerPlayer *cp, const RoomInventory &inv);
+    int scoreRoomCandidateContextually(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics,
+                                       int roomType, const RoomInventory &rooms,
+                                       const PlayerEconomyStats &stats, int money);
+    int getAdaptedHeartGarrison(dk2::MyComputerPlayer *cp);
+    bool isPostSkirmishWindowActive(const PlayerTactics *tactics, uint32_t tick);
+    const char *manaConsumerName(ManaConsumer consumer);
+    int computeArbitratedManaReserve(dk2::MyComputerPlayer *cp, PlayerTactics *tactics,
+                                     ManaConsumer consumer, const char **outReason);
+    bool isRoomSafeForNonCombat(dk2::MyComputerPlayer *cp, const dk2::CRoom *room,
+                                const HotPoint *hotPoints, int hotCount, uint32_t tick);
+    bool shouldYieldFocusForRotation(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     PlayerTactics::FocusKind kind, uint32_t tick,
+                                     const char *&outAltReason);
+    void recordFocusAction(PlayerTactics &tactics, PlayerTactics::FocusKind kind, uint32_t tick);
+    int pruneStaleDigTasksList1(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                uint32_t tick, bool keepActiveNearImps);
+    void updateStaleTaskAudit(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void updatePostSkirmishState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats &stats, uint32_t tick);
+    void updateFairCombatAdaptation(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    const char *doctrineName(PlayerTactics::Doctrine d);
+    const char *opPlanName(PlayerTactics::OpPlan p);
+    int computeScaledBaseScanRadius(dk2::CWorld *world, dk2::CPlayer *player);
+    int scoreRoomForDoctrine(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, int roomType,
+                             const RoomInventory &inv, const PlayerEconomyStats &stats, int gold);
+    void evaluateDoctrinePlanner(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv);
+    void evaluateOperationalPlan(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats);
+    void evaluateTacticalPattern(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv);
+    const char *opponentProfileName(PlayerTactics::OpponentProfile p);
+    const char *countermeasureName(PlayerTactics::OpponentProfile p);
+    void updateOutcomeReflection(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv,
+                                 uint32_t tick);
+    void updateFairOpponentProfile(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void invalidateFairVisibilityCache(PlayerTactics &tactics);
+    const std::vector<uint8_t> &getFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                      int borderRadius, int unitRadius,
+                                                      int &outW, int &outH);
+    void buildFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 int borderRadius, int unitRadius,
+                                 std::vector<uint8_t> &grid, int &outW, int &outH);
+    bool isGridCellVisible(const std::vector<uint8_t> &grid, int w, int h, int x, int y);
+    bool isTileExplored(const PlayerTactics &tactics, int x, int y);
+    bool isTileRememberedNear(const std::vector<PlayerTactics::DiscoveredTile> &list,
+                               int x, int y, int maxRadius);
+    void rememberTileAnchor(std::vector<PlayerTactics::DiscoveredTile> &list,
+                            int x, int y, uint32_t tick, size_t maxCap, int mergeRadius);
+    bool isPoiOnCooldown(const PlayerTactics::StaticPoi &poi, uint32_t tick);
+    uint32_t computePoiBackoffTicks(uint8_t failCount);
+    bool playerCanBuildBridge(dk2::CPlayer *player);
+    bool hasExploredBarrier(dk2::CWorld *world, const PlayerTactics *tactics, int x0, int y0, int x1, int y1);
+    bool hasLiquidOrImpenetrableBarrier(dk2::CWorld *world, int x0, int y0, int x1, int y1);
+    bool isStaticBriefingPoiNear(const PlayerTactics &tactics, int x, int y, int radius, uint8_t kindMask);
+    bool hasTileDigTask(dk2::CPlayer *player, int x, int y);
+    bool isTileDiggableForPlayer(dk2::CWorld *world, uint16_t myTag, int x, int y, int w, int h,
+                                 bool allowOwnReinforcedWall);
+    int countGoldTilesNear(dk2::CWorld *world, int gx, int gy, int radius);
+    bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius);
+    int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
+                                  int &outStartX, int &outStartY, int &outBestFrontierDistSq);
+    int collectStrictFogSectorTargets(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                      int maxOut, StrictFogTarget *outTargets);
+    bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
+                                     const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                     int centerX, int centerY, int radius);
+    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
+    void cancelCallToArmsClean(dk2::MyComputerPlayer *cp);
+    bool isCtaTargetBlocked(const PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
+    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
+    bool isTileReachableByOpenGrid(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
+                                   int visW, int visH, uint16_t targetX, uint16_t targetY);
+    int findPriorityAttackerTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   uint16_t &outEnemyTag, uint16_t &outX, uint16_t &outY);
+    void resetFairCtaState(PlayerTactics &tactics);
+    void clearBlockedAttackTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    void telemetryLog(const char *format, ...);
+    const char *macroPhaseName(PlayerTactics::MacroPhase phase);
+    const char *focusKindName(PlayerTactics::FocusKind kind);
+    int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
+    void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
+                              uint32_t &sampleTick, int &netPer300Ticks);
+    void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,
+                                 uint32_t &windowTick, int &baseMined, int &baseSpent,
+                                 int &outMinedWindow, int &outSpentWindow);
+    PlayerTactics::MacroPhase classifyMacroPhase(uint32_t tick, const PlayerEconomyStats &stats,
+                                                   const RoomInventory &inv, bool underSiege,
+                                                   const SituationAssessment *sit,
+                                                   int researchedTotal, int goldMinedWindow);
+    void computeSituationAssessment(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                    PlayerEconomyStats &outStats, RoomInventory &outInv);
+    uint32_t hashDecisionStrings(const char *a, const char *b, const char *c);
+    void logAiDecision(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick,
+                       const char *domain, const char *chosen, const char *alts, const char *reason);
+    void tickContextTelemetryEvents(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                    const PlayerEconomyStats &stats, const RoomInventory &inv,
+                                    uint32_t tick);
+    void emitAiTelemetrySnapshot(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick);
+    void emitMatchAnalyticsSummary(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick);
+    bool isFastScoutCreature(const dk2::CCreature *c);
+    bool isSolidOrBlockedTile(dk2::CWorld *world, int x, int y);
+    void refreshChokepoints(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     int roomType, uint32_t tick);
+    void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    void updateMacroStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                             const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv);
+    void updateProactiveState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                              const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv);
+    void tickGoldStallWatchdog(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void tickMacroMoodCare(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void flushPendingHumanRoom(uint32_t tick);
+    void flushPendingHumanDig(uint32_t tick);
+
+}  // namespace patch::smart_ai::detail
+
+#endif  // FLAME_SMART_AI_INTERNAL_H

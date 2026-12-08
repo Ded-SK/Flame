@@ -1,0 +1,3009 @@
+#include "smart_ai_internal.h"
+
+using namespace patch::smart_ai::detail;
+
+namespace patch::smart_ai::detail {
+
+    void invalidateFairVisibilityCache(PlayerTactics &tactics) {
+        tactics.visCache[0].valid = false;
+        tactics.visCache[1].valid = false;
+    }
+
+    const std::vector<uint8_t> &getFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                      int borderRadius, int unitRadius,
+                                                      int &outW, int &outH) {
+        static const std::vector<uint8_t> kEmptyGrid;
+        outW = 0;
+        outH = 0;
+        if (!cp || !cp->world || !cp->cplayer) return kEmptyGrid;
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 0 || h <= 0 || w > 512 || h > 512) return kEmptyGrid;
+
+        uint32_t tick = cp->world->getGameTick();
+        int matchIdx = -1;
+        for (int i = 0; i < 2; ++i) {
+            const PlayerTactics::CachedVisGrid &slot = tactics.visCache[i];
+            if (slot.valid && slot.tick == tick
+                && slot.borderRadius == borderRadius && slot.unitRadius == unitRadius
+                && slot.w == w && slot.h == h) {
+                outW = slot.w;
+                outH = slot.h;
+                return slot.grid;
+            }
+            if (matchIdx < 0 && slot.borderRadius == borderRadius && slot.unitRadius == unitRadius) {
+                matchIdx = i;
+            }
+        }
+
+        if (matchIdx < 0) {
+            matchIdx = (int) (tactics.visCacheNext & 1u);
+            tactics.visCacheNext = (tactics.visCacheNext + 1u) & 1u;
+        }
+        PlayerTactics::CachedVisGrid &slot = tactics.visCache[matchIdx];
+        size_t cellCount = (size_t) w * (size_t) h;
+        if (slot.grid.size() == cellCount) {
+            std::fill(slot.grid.begin(), slot.grid.end(), 0u);
+        } else {
+            slot.grid.assign(cellCount, 0u);
+        }
+        slot.tick = tick;
+        slot.borderRadius = borderRadius;
+        slot.unitRadius = unitRadius;
+        slot.w = w;
+        slot.h = h;
+        slot.valid = true;
+
+        std::vector<uint8_t> &grid = slot.grid;
+        auto markBox = [&](int cx, int cy, int r) {
+            int x0 = std::max(0, cx - r);
+            int y0 = std::max(0, cy - r);
+            int x1 = std::min(w - 1, cx + r);
+            int y1 = std::min(h - 1, cy + r);
+            for (int y = y0; y <= y1; ++y) {
+                uint8_t *row = &grid[(size_t) y * (size_t) w];
+                for (int x = x0; x <= x1; ++x) {
+                    row[x] = 1u;
+                }
+            }
+        };
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me) continue;
+                if ((me->_playerIdFFF & 0x0FFF) == myTag) {
+                    markBox(x, y, borderRadius);
+                }
+            }
+        }
+
+        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             c;
+             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            if (c->f3C_health <= 0 || !c->_belongsTo((int16_t) myTag)) continue;
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            markBox(cx, cy, unitRadius);
+        }
+
+        for (const PlayerTactics::SightReveal &sr : tactics.sightReveals) {
+            if (!sr.used || (int32_t) (tick - sr.expireTick) > 0) continue;
+            markBox((int) sr.x, (int) sr.y, 6);
+        }
+
+        if (tactics.exploredW != w || tactics.exploredH != h || tactics.exploredGrid.size() != cellCount) {
+            tactics.exploredGrid.assign(cellCount, 0u);
+            tactics.exploredW = w;
+            tactics.exploredH = h;
+        }
+        for (size_t i = 0; i < cellCount; ++i) {
+            if (grid[i] != 0) tactics.exploredGrid[i] = 1u;
+        }
+
+        outW = w;
+        outH = h;
+        return slot.grid;
+    }
+
+    void buildFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 int borderRadius, int unitRadius,
+                                 std::vector<uint8_t> &grid, int &outW, int &outH) {
+        const std::vector<uint8_t> &cached = getFairVisibilityGrid(cp, tactics, borderRadius, unitRadius, outW, outH);
+        grid = cached;
+    }
+
+    bool isGridCellVisible(const std::vector<uint8_t> &grid, int w, int h, int x, int y) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return false;
+        size_t idx = (size_t) y * (size_t) w + (size_t) x;
+        return idx < grid.size() && grid[idx] != 0;
+    }
+
+    bool isTileExplored(const PlayerTactics &tactics, int x, int y) {
+        if (x < 0 || y < 0 || x >= tactics.exploredW || y >= tactics.exploredH) return false;
+        size_t idx = (size_t) y * (size_t) tactics.exploredW + (size_t) x;
+        return idx < tactics.exploredGrid.size() && tactics.exploredGrid[idx] != 0;
+    }
+
+    bool isTileRememberedNear(const std::vector<PlayerTactics::DiscoveredTile> &list,
+                               int x, int y, int maxRadius) {
+        for (const PlayerTactics::DiscoveredTile &dt : list) {
+            int dx = std::abs(x - (int) dt.x);
+            int dy = std::abs(y - (int) dt.y);
+            if (std::max(dx, dy) <= maxRadius) return true;
+        }
+        return false;
+    }
+
+    void rememberTileAnchor(std::vector<PlayerTactics::DiscoveredTile> &list,
+                            int x, int y, uint32_t tick, size_t maxCap, int mergeRadius) {
+        for (PlayerTactics::DiscoveredTile &dt : list) {
+            if (std::max(std::abs(x - (int) dt.x), std::abs(y - (int) dt.y)) <= mergeRadius) {
+                dt.lastSeenTick = tick;
+                return;
+            }
+        }
+        if (list.size() >= maxCap) {
+            list.erase(list.begin());
+        }
+        PlayerTactics::DiscoveredTile entry;
+        entry.x = (uint16_t) x;
+        entry.y = (uint16_t) y;
+        entry.lastSeenTick = tick;
+        list.push_back(entry);
+    }
+
+    bool isPoiOnCooldown(const PlayerTactics::StaticPoi &poi, uint32_t tick) {
+        return poi.cooldownUntilTick != 0u
+               && tick < poi.cooldownUntilTick
+               && (poi.cooldownUntilTick - tick) < 100000u;
+    }
+
+    uint32_t computePoiBackoffTicks(uint8_t failCount) {
+        if (failCount <= 1u) return 1200u;
+        if (failCount == 2u) return 3600u;
+        return 7200u;
+    }
+
+    bool playerCanBuildBridge(dk2::CPlayer *player) {
+        if (!player) return false;
+        return player->fun_4BAB20(CRoom_typeId_WoodenBridge) == 3
+               || player->fun_4BAB20(CRoom_typeId__StoneBridge) == 3;
+    }
+
+    bool hasExploredBarrier(dk2::CWorld *world, const PlayerTactics *tactics, int x0, int y0, int x1, int y1) {
+        if (!world) return false;
+        bool strictFog = patch::smart_ai::fairVisionGold()
+                         || patch::smart_ai::fairVisionRooms()
+                         || patch::smart_ai::fairVisionAttacks();
+        int dx = x1 - x0;
+        int dy = y1 - y0;
+        int steps = std::min(32, std::max(std::abs(dx), std::abs(dy)));
+        if (steps <= 0) return false;
+        for (int s = 1; s < steps; ++s) {
+            int sx = x0 + (dx * s) / steps;
+            int sy = y0 + (dy * s) / steps;
+            if (!world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) continue;
+            if (strictFog && tactics && !isTileExplored(*tactics, sx, sy)) continue;
+            dk2::MyMapElement *me = world->v_getMapElem(sx, sy);
+            if (!me) continue;
+            uint8_t idx = me->arr6DA4A8_idx;
+            if (idx == kTerrainWater || idx == kTerrainLava || idx == kTerrainImpenetrableRock) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasLiquidOrImpenetrableBarrier(dk2::CWorld *world, int x0, int y0, int x1, int y1) {
+        return hasExploredBarrier(world, nullptr, x0, y0, x1, y1);
+    }
+
+    bool isStaticBriefingPoiNear(const PlayerTactics &tactics, int x, int y, int radius, uint8_t kindMask) {
+        for (const PlayerTactics::StaticPoi &poi : tactics.briefingPois) {
+            if ((kindMask & (1u << poi.kind)) == 0) continue;
+            if (std::max(std::abs((int) poi.x - x), std::abs((int) poi.y - y)) <= radius) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasTileDigTask(dk2::CPlayer *player, int x, int y) {
+        if (!player || !player->taskStack) return false;
+        dk2::Pos2us pos{(uint16_t) x, (uint16_t) y};
+        return player->taskStack->sub_508290(&pos) != 0;
+    }
+
+    bool isTileDiggableForPlayer(dk2::CWorld *world, uint16_t myTag, int x, int y, int w, int h,
+                                 bool allowOwnReinforcedWall) {
+        if (!world || x < 2 || y < 2 || x >= w - 2 || y >= h - 2) return false;
+        dk2::MyMapElement *me = world->v_getMapElem(x, y);
+        if (!me) return false;
+        dk2::MyTerrainDataObj *td = world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+        if (!td || (td->_flags & 0x08) == 0) return false;
+        uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+        if (owner == myTag) {
+            return allowOwnReinforcedWall && me->arr6DA4A8_idx == kTerrainReinforcedWall;
+        }
+        if (owner != 0 && owner != dk2::g_neutralPlayerId) return false;
+        return true;
+    }
+
+    int countGoldTilesNear(dk2::CWorld *world, int gx, int gy, int radius) {
+        if (!world) return 0;
+        int w = world->v_getCMapWidth_508FA0();
+        int h = world->v_getCMapHeight_508FB0();
+        int x0 = std::max(0, gx - radius);
+        int y0 = std::max(0, gy - radius);
+        int x1 = std::min(w - 1, gx + radius);
+        int y1 = std::min(h - 1, gy + radius);
+        int count = 0;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                dk2::MyTerrainDataObj *td = world->v_sub_509450(x, y);
+                if (td && td->f185 > 0) ++count;
+            }
+        }
+        return count;
+    }
+
+    bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius) {
+        return countGoldTilesNear(world, gx, gy, radius) > 0;
+    }
+
+    int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
+                                  int &outStartX, int &outStartY, int &outBestFrontierDistSq) {
+        outStartX = -1;
+        outStartY = -1;
+        outBestFrontierDistSq = INT32_MAX;
+        if (!cp || !cp->world || !cp->cplayer || !cp->cplayer->taskStack) return 0;
+        if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) return 0;
+
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 4 || h <= 4 || w > 512 || h > 512) return 0;
+
+        static const int kDirs[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        int cellCount = w * h;
+
+        std::vector<int32_t> parent((size_t) cellCount, -1);
+        std::vector<int16_t> dist((size_t) cellCount, -1);
+        std::deque<int> dq;
+
+        for (int y = 2; y < h - 2; ++y) {
+            for (int x = 2; x < w - 2; ++x) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                dk2::MyTerrainDataObj *ownTd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                if (!isTerrainWalkableFloor(ownTd)) continue;
+
+                int idx = y * w + x;
+                dist[idx] = 0;
+                dq.push_back(idx);
+
+                int dxFloor = targetX - x;
+                int dyFloor = targetY - y;
+                int floorDistSq = dxFloor * dxFloor + dyFloor * dyFloor;
+                if (floorDistSq < outBestFrontierDistSq) {
+                    outBestFrontierDistSq = floorDistSq;
+                }
+            }
+        }
+
+        if (dq.empty()) return 0;
+
+        PlayerTactics *tactics = findOrCreateTactics(cp);
+        int visW = 0;
+        int visH = 0;
+        static const std::vector<uint8_t> kEmptyVis;
+        const std::vector<uint8_t> &visGrid = tactics
+                                              ? getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH)
+                                              : kEmptyVis;
+        bool strictFog = patch::smart_ai::fairVisionGold()
+                         || patch::smart_ai::fairVisionRooms()
+                         || patch::smart_ai::fairVisionAttacks();
+        bool avoidHostileBreach = patch::smart_ai::smartDigLogistics()
+                                  && (!tactics || tactics->activeOpPlan != PlayerTactics::OpPlan::PressAdvantage);
+
+        int bestReachedIdx = -1;
+        int bestReachedDistSq = outBestFrontierDistSq;
+        int expansions = 0;
+        int maxExpansions = cellCount * 2;
+
+        uint32_t digTick = cp->world->getGameTick();
+        bool respectDigDanger = patch::smart_ai::smartImpDangerUntag()
+                                && tactics != nullptr
+                                && tactics->activeOpPlan != PlayerTactics::OpPlan::PressAdvantage;
+        while (!dq.empty() && expansions < maxExpansions) {
+            int curIdx = dq.front();
+            dq.pop_front();
+            ++expansions;
+
+            int cx = curIdx % w;
+            int cy = curIdx / w;
+            int16_t curDist = dist[curIdx];
+            if (curDist >= 220) continue;
+
+            if (cx == targetX && cy == targetY) {
+                bestReachedIdx = curIdx;
+                bestReachedDistSq = 0;
+                break;
+            }
+
+            for (int d = 0; d < 4; ++d) {
+                int nx = cx + kDirs[d][0];
+                int ny = cy + kDirs[d][1];
+                if (nx < 2 || ny < 2 || nx >= w - 2 || ny >= h - 2) continue;
+                if (respectDigDanger && isTileInDigDangerZone(*tactics, nx, ny, digTick, 7)) {
+                    continue;
+                }
+
+                int nIdx = ny * w + nx;
+                bool known = !strictFog || !tactics
+                             || isGridCellVisible(visGrid, visW, visH, nx, ny)
+                             || isTileExplored(*tactics, nx, ny);
+
+                int stepCost = -1;
+                if (!known) {
+                    // Under Fog of War, unknown tiles are treated uniformly as unexplored earth
+                    // except coordinates where an earlier dig path already collided with
+                    // impenetrable rock (remembered honestly after bumping into it).
+                    uint32_t packedRock = ((uint32_t) (uint16_t) ny << 16) | (uint16_t) nx;
+                    bool knownBlocked = false;
+                    if (tactics) {
+                        for (uint32_t bc : tactics->blockedRockCoords) {
+                            if (bc == packedRock) {
+                                knownBlocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    stepCost = knownBlocked ? -1 : 2;
+                } else {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
+                    if (!me) continue;
+
+                    uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                    uint8_t terrIdx = me->arr6DA4A8_idx;
+                    dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(terrIdx);
+                    if (!td) continue;
+
+                    bool diggable = isTileDiggableForPlayer(cp->world, myTag, nx, ny, w, h, true);
+                    bool ownWalkable = (owner == myTag && isTerrainWalkableFloor(td));
+                    bool isLiquid = (terrIdx == kTerrainWater || terrIdx == kTerrainLava);
+                    bool isEnemyOwner = (owner != 0 && owner != myTag && owner != dk2::g_neutralPlayerId
+                                         && owner < 4096u && dk2::sceneObjectsPresent[owner]
+                                         && cp->cplayer->fun_4BF390(owner) != 0);
+                    bool neutralWalkable = (!isEnemyOwner && owner != myTag
+                                            && isTerrainPassableOrBridgeable(td, terrIdx, canBridge));
+
+                    if (ownWalkable) {
+                        stepCost = 0;
+                    } else if (diggable) {
+                        if (owner == myTag && terrIdx == kTerrainReinforcedWall) {
+                            stepCost = hasTileDigTask(cp->cplayer, nx, ny) ? 1 : 4;
+                            if (isProtectedChokeWall(tactics, nx, ny)) stepCost += 10;
+                        } else {
+                            stepCost = hasTileDigTask(cp->cplayer, nx, ny) ? 1 : 2;
+                        }
+                        if (avoidHostileBreach) {
+                            for (int bd = 0; bd < 4; ++bd) {
+                                int bx = nx + kDirs[bd][0];
+                                int by = ny + kDirs[bd][1];
+                                if (bx < 0 || by < 0 || bx >= w || by >= h) continue;
+                                if (strictFog && tactics
+                                    && !isGridCellVisible(visGrid, visW, visH, bx, by)
+                                    && !isTileExplored(*tactics, bx, by)) {
+                                    continue;
+                                }
+                                dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
+                                if (!bme) continue;
+                                uint16_t bOwner = (uint16_t) (bme->_playerIdFFF & 0x0FFFu);
+                                if (bOwner != 0 && bOwner != myTag && bOwner != dk2::g_neutralPlayerId
+                                    && bOwner < 4096u && dk2::sceneObjectsPresent[bOwner]
+                                    && cp->cplayer->fun_4BF390(bOwner) != 0) {
+                                    stepCost += 12;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (neutralWalkable) {
+                        stepCost = isLiquid ? 3 : 1;
+                    }
+                }
+                if (stepCost < 0) continue;
+
+                int16_t nextDist = (int16_t) (curDist + stepCost);
+                if (dist[nIdx] < 0 || nextDist < dist[nIdx]) {
+                    dist[nIdx] = nextDist;
+                    parent[nIdx] = curIdx;
+                    if (stepCost == 0) {
+                        dq.push_front(nIdx);
+                    } else {
+                        dq.push_back(nIdx);
+                    }
+
+                    int dx = targetX - nx;
+                    int dy = targetY - ny;
+                    int dSq = dx * dx + dy * dy;
+                    if (dSq < bestReachedDistSq) {
+                        bestReachedDistSq = dSq;
+                        bestReachedIdx = nIdx;
+                    }
+                }
+            }
+        }
+
+        if (bestReachedIdx < 0 || bestReachedDistSq >= outBestFrontierDistSq) {
+            return 0;
+        }
+        outBestFrontierDistSq = bestReachedDistSq;
+
+        std::vector<int> path;
+        for (int p = bestReachedIdx; p >= 0 && path.size() < 256; p = parent[p]) {
+            path.push_back(p);
+        }
+        std::reverse(path.begin(), path.end());
+
+        int newlyTagged = 0;
+        for (int idx : path) {
+            if (newlyTagged >= maxNewTiles) break;
+            int px = idx % w;
+            int py = idx / w;
+            dk2::MyMapElement *pme = cp->world->v_getMapElem(px, py);
+            dk2::MyTerrainDataObj *ptd = pme ? cp->world->v_f70_508DD0_getTerrainDataObj(pme->arr6DA4A8_idx) : nullptr;
+            bool diggable = isTileDiggableForPlayer(cp->world, myTag, px, py, w, h, true);
+            if (!diggable) {
+                // Stop if path hits non-diggable solid rock/wall so we never jump across
+                // impenetrable rock and tag unreachable earth tiles behind it, and remember
+                // this rock coordinate so subsequent strict-fog BFS routes around it.
+                if (ptd && isTerrainSolid(ptd)) {
+                    if (tactics) {
+                        uint32_t packedRock = ((uint32_t) (uint16_t) py << 16) | (uint16_t) px;
+                        bool exists = false;
+                        for (uint32_t bc : tactics->blockedRockCoords) {
+                            if (bc == packedRock) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) {
+                            tactics->blockedRockCoords[tactics->blockedRockNext & 31u] = packedRock;
+                            ++tactics->blockedRockNext;
+                        }
+                    }
+                    break;
+                }
+                continue;
+            }
+            if (hasTileDigTask(cp->cplayer, px, py)) continue;
+            if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
+
+            uint32_t packed = ((uint32_t) (uint16_t) py << 16) | (uint16_t) px;
+            dk2::GameAction act{};
+            act.data1 = packed;
+            act.data2 = packed;
+            act.data3 = 0;
+            act.actionKind = 40;
+            act.playerTagId = myTag;
+            if (cp->world->callActionHandler(&act) != 0) {
+                if (outStartX < 0) {
+                    outStartX = px;
+                    outStartY = py;
+                }
+                ++newlyTagged;
+            } else {
+                break;
+            }
+        }
+
+        return newlyTagged;
+    }
+
+
+    int collectStrictFogSectorTargets(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                      int maxOut, StrictFogTarget *outTargets) {
+        if (!cp || !cp->world || !cp->cplayer || !outTargets || maxOut <= 0) return 0;
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return 0;
+
+        int visW = 0;
+        int visH = 0;
+        (void) getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+        if (visW <= 6 || visH <= 6) return 0;
+
+        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        int maxDim = std::max(visW, visH);
+        int baseStep = std::clamp(maxDim / 4, 18, 28);
+        const int ringDists[4] = {
+            baseStep,
+            std::min(maxDim - 4, baseStep * 2),
+            std::min(maxDim - 4, baseStep * 3),
+            std::max(baseStep, maxDim - 4)
+        };
+        static const char *kRingNames[4] = {"SectorR1", "SectorR2", "SectorR3", "SectorR4"};
+        static const int kSec[8][2] = {
+            {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+            {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
+        };
+
+        int baseSec = tactics.fairSightSectorIdx & 7;
+        tactics.fairSightSectorIdx = (baseSec + 1) & 7;
+        int startRing = tactics.strictScoutRing & 3;
+        int count = 0;
+
+        auto isDupTarget = [&](int tx, int ty, int minSep) {
+            for (int i = 0; i < count; ++i) {
+                if (std::max(std::abs(outTargets[i].x - tx), std::abs(outTargets[i].y - ty)) <= minSep) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (int rOff = 0; rOff < 4 && count == 0; ++rOff) {
+            int ringIdx = (startRing + rOff) & 3;
+            int stepDist = ringDists[ringIdx];
+            for (int si = 0; si < 8 && count < maxOut; ++si) {
+                int sec = (baseSec + si * 3) & 7;
+                int sx = std::clamp((int) heart->x + kSec[sec][0] * stepDist, 2, std::max(3, visW - 3));
+                int sy = std::clamp((int) heart->y + kSec[sec][1] * stepDist, 2, std::max(3, visH - 3));
+                if (std::max(std::abs(sx - (int) heart->x), std::abs(sy - (int) heart->y)) < 4) continue;
+                if (isTileExplored(tactics, sx, sy)) continue;
+                if (!canBridge && hasExploredBarrier(cp->world, &tactics, (int) heart->x, (int) heart->y, sx, sy)) {
+                    continue;
+                }
+                if (isDupTarget(sx, sy, 4)) continue;
+                outTargets[count].x = sx;
+                outTargets[count].y = sy;
+                outTargets[count].kindName = kRingNames[ringIdx];
+                ++count;
+            }
+            if (count > 0) {
+                tactics.strictScoutRing = (uint8_t) ringIdx;
+                return count;
+            }
+        }
+
+        // Fallback: scan exploredGrid for unexplored frontier tiles adjacent to explored territory,
+        // favoring deeper map interior directions without reading fogged terrain.
+        struct FrontierCand {
+            int x = 0;
+            int y = 0;
+            int score = INT32_MIN;
+        };
+        FrontierCand fCands[16];
+        int fCount = 0;
+        int midX = visW / 2;
+        int midY = visH / 2;
+
+        for (int y = 3; y < visH - 3; y += 2) {
+            for (int x = 3; x < visW - 3; x += 2) {
+                if (isTileExplored(tactics, x, y)) continue;
+                bool nearExplored = false;
+                for (int ny = std::max(0, y - 3); ny <= std::min(visH - 1, y + 3) && !nearExplored; ny += 3) {
+                    for (int nx = std::max(0, x - 3); nx <= std::min(visW - 1, x + 3); nx += 3) {
+                        if (isTileExplored(tactics, nx, ny)) {
+                            nearExplored = true;
+                            break;
+                        }
+                    }
+                }
+                if (!nearExplored) continue;
+                if (!canBridge && hasExploredBarrier(cp->world, &tactics, (int) heart->x, (int) heart->y, x, y)) {
+                    continue;
+                }
+                int heartCheb = std::max(std::abs(x - (int) heart->x), std::abs(y - (int) heart->y));
+                int midDist = std::abs(x - midX) + std::abs(y - midY);
+                int score = heartCheb * 8 - midDist * 4;
+
+                int ins = std::min(fCount, 15);
+                while (ins > 0 && score > fCands[ins - 1].score) {
+                    if (ins < 16) fCands[ins] = fCands[ins - 1];
+                    --ins;
+                }
+                if (fCount < 16 || ins < 15) {
+                    fCands[ins] = {x, y, score};
+                    if (fCount < 16) ++fCount;
+                }
+            }
+        }
+
+        for (int i = 0; i < fCount && count < maxOut; ++i) {
+            if (isDupTarget(fCands[i].x, fCands[i].y, 8)) continue;
+            outTargets[count].x = fCands[i].x;
+            outTargets[count].y = fCands[i].y;
+            outTargets[count].kindName = "Frontier";
+            ++count;
+        }
+        return count;
+    }
+
+    bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return false;
+        if (tactics.goldProspectAttempted && tick >= tactics.lastGoldProspectTick
+            && (int32_t) (tick - tactics.lastGoldProspectTick) < 180) {
+            return false;
+        }
+        tactics.goldProspectAttempted = true;
+        tactics.lastGoldProspectTick = tick;
+
+        if (!cp->cplayer->taskStack || cp->cplayer->taskStack->numberOfFreeTasks <= 20) {
+            return false;
+        }
+
+        runStaticMapBriefing(cp, tactics);
+        int pVisW = 0;
+        int pVisH = 0;
+        (void) getFairVisibilityGrid(cp, tactics, 3, 5, pVisW, pVisH);
+
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 4 || h <= 4) return false;
+
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return false;
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        dk2::CRoom *existingEntrance = nullptr;
+        bool hasEntrance = (cp->cplayer->findRoomOfType(CRoom_typeId_Entrance, &existingEntrance) != 0);
+
+        bool digLogi = patch::smart_ai::smartDigLogistics();
+        if (digLogi && !g_aiState.digLogisticsInitLogged) {
+            g_aiState.digLogisticsInitLogged = true;
+            aiLog("[smart_ai] smart-dig-logistics enabled: breach-aware BFS, gold/mana/neutral POI valuation, stall-switch & hungry loose-gold pickup");
+        }
+
+        int maxMana = std::max(1, cp->cplayer->maxMana);
+        int manaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / maxMana), 0, 100);
+        int netMana = cp->cplayer->fun_4C1770();
+        bool needManaPoi = (manaPct < 75 || netMana < 35);
+        bool allowNeutralPoi = (tactics.macroPhase != PlayerTactics::MacroPhase::Opening && !tactics.paydayTight);
+        bool hasStalledTarget = digLogi && tactics.lastDigTargetX >= 0 && tactics.lastDigTargetY >= 0
+                                && (tactics.outcome.consecutiveDigStalls >= 2 || tactics.digTargetStallCount >= 2);
+
+        struct GuidedCand {
+            size_t idx = 0;
+            int score = INT32_MIN;
+        };
+        GuidedCand cands[16];
+        int candCount = 0;
+
+        for (size_t i = 0; i < tactics.briefingPois.size(); ++i) {
+            PlayerTactics::StaticPoi &poi = tactics.briefingPois[i];
+            if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
+            int goldTiles = 6;
+            if (poi.kind == 4u) {
+                if (!patch::smart_ai::fairVisionGold() || isTileExplored(tactics, (int) poi.x, (int) poi.y)) {
+                    goldTiles = countGoldTilesNear(cp->world, (int) poi.x, (int) poi.y, 3);
+                    if (goldTiles <= 0) {
+                        poi.scouted = true;
+                        continue;
+                    }
+                }
+            } else if (poi.kind == 1u && !hasEntrance) {
+                // Entrance portal always eligible until one exists.
+            } else if (digLogi && poi.kind == 3u && needManaPoi) {
+                // Neutral Mana Vault eligible when mana reserves or regen are below comfort floor.
+            } else if (digLogi && poi.kind == 2u && allowNeutralPoi) {
+                // Neutral room capture eligible outside Opening when Payday is comfortable.
+            } else {
+                continue;
+            }
+
+            int dx = (int) poi.x - (int) heart->x;
+            int dy = (int) poi.y - (int) heart->y;
+            int distSq = dx * dx + dy * dy;
+            bool barrier = hasExploredBarrier(cp->world, &tactics, (int) heart->x, (int) heart->y,
+                                              (int) poi.x, (int) poi.y);
+            if (poi.kind != 1u && barrier && !playerCanBuildBridge(cp->cplayer)) {
+                continue;
+            }
+            int weight = 4000;
+            if (digLogi) {
+                if (poi.kind == 1u) {
+                    weight = 5200;
+                } else if (poi.kind == 4u) {
+                    weight = 3500 + std::min(12, goldTiles) * 350 + (cp->cplayer->money < 1200 ? 1500 : 0);
+                } else if (poi.kind == 3u) {
+                    weight = 3800 + (manaPct < 45 ? 1200 : 0);
+                } else if (poi.kind == 2u) {
+                    weight = 3200;
+                }
+            } else {
+                weight = (poi.kind == 1u) ? 5000 : 4000;
+                if (poi.kind == 4u && cp->cplayer->money < 600) {
+                    weight = 6000;
+                }
+            }
+            int stallPenalty = (hasStalledTarget
+                                && std::abs((int) poi.x - tactics.lastDigTargetX) <= 2
+                                && std::abs((int) poi.y - tactics.lastDigTargetY) <= 2)
+                               ? 8000 : 0;
+            int score = weight - distSq - (int) poi.failCount * 400 - (barrier ? 10000 : 0) - stallPenalty;
+
+            int ins = std::min(candCount, 15);
+            while (ins > 0 && score > cands[ins - 1].score) {
+                if (ins < 16) cands[ins] = cands[ins - 1];
+                --ins;
+            }
+            if (candCount < 16 || ins < 15) {
+                cands[ins].idx = i;
+                cands[ins].score = score;
+                if (candCount < 16) ++candCount;
+            }
+        }
+
+        for (int ci = 0; ci < candCount && ci < 4; ++ci) {
+            PlayerTactics::StaticPoi &poi = tactics.briefingPois[cands[ci].idx];
+            int startX = -1;
+            int startY = -1;
+            int frontierDistSq = INT32_MAX;
+            int tagged = dispatchDigCorridorToward(cp, (int) poi.x, (int) poi.y, 4,
+                                                   startX, startY, frontierDistSq);
+            uint16_t clampedDist = (uint16_t) std::min(frontierDistSq, 0xFFFE);
+            if (tagged > 0) {
+                bool progressed = (poi.lastBestDistSq == 0xFFFFu || clampedDist < poi.lastBestDistSq);
+                if (startX == (int) tactics.lastProspectX && startY == (int) tactics.lastProspectY
+                    && !progressed) {
+                    if (tactics.sameProspectStreak < 255) ++tactics.sameProspectStreak;
+                    if (poi.failCount < 255) ++poi.failCount;
+                    if (tactics.sameProspectStreak >= 2 || poi.failCount >= 2) {
+                        poi.cooldownUntilTick = tick + computePoiBackoffTicks(poi.failCount);
+                        tactics.sameProspectStreak = 0;
+                        continue;
+                    }
+                } else {
+                    poi.lastBestDistSq = std::min(poi.lastBestDistSq, clampedDist);
+                    poi.failCount = 0;
+                    tactics.sameProspectStreak =
+                            (startX == (int) tactics.lastProspectX && startY == (int) tactics.lastProspectY)
+                            ? (uint8_t) (tactics.sameProspectStreak + 1u)
+                            : 1u;
+                    tactics.lastProspectX = (uint16_t) startX;
+                    tactics.lastProspectY = (uint16_t) startY;
+                }
+
+                ++tactics.outcome.digDispatchesWindow;
+                const char *poiLabel = (poi.kind == 1u) ? "Portal"
+                                       : (poi.kind == 3u) ? "ManaVault"
+                                       : (poi.kind == 2u) ? "NeutralRoom"
+                                       : "GoldHint";
+                if ((int) poi.x == tactics.lastDigTargetX && (int) poi.y == tactics.lastDigTargetY) {
+                    if (!progressed && digLogi && tactics.digTargetStallCount < 255) {
+                        ++tactics.digTargetStallCount;
+                    }
+                } else {
+                    if (hasStalledTarget && patch::smart_ai::aiTelemetrySnapshots()) {
+                        char chosenBuf[64];
+                        snprintf(chosenBuf, sizeof(chosenBuf), "%s(%u,%u)",
+                                 poiLabel, (unsigned) poi.x, (unsigned) poi.y);
+                        char altsBuf[64];
+                        snprintf(altsBuf, sizeof(altsBuf), "PrevStalled(%d,%d)",
+                                 tactics.lastDigTargetX, tactics.lastDigTargetY);
+                        logAiDecision(cp, &tactics, tick, "dig", chosenBuf, altsBuf, "trajectory-switch-on-stall");
+                    }
+                    tactics.digTargetStallCount = 0;
+                    tactics.lastDigTargetX = (int) poi.x;
+                    tactics.lastDigTargetY = (int) poi.y;
+                }
+
+                if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
+                    aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u guided-prospect %d tile(s) at (%d,%d) toward (%u,%u %s)",
+                          (int) myTag, tick, tagged, startX, startY,
+                          (unsigned) poi.x, (unsigned) poi.y, poiLabel);
+                }
+                return true;
+            }
+
+            if (poi.lastBestDistSq != 0xFFFFu && clampedDist >= poi.lastBestDistSq) {
+                if (poi.failCount < 255) ++poi.failCount;
+                if (poi.failCount >= 2) {
+                    poi.cooldownUntilTick = tick + computePoiBackoffTicks(poi.failCount);
+                }
+            } else if (clampedDist < poi.lastBestDistSq) {
+                poi.lastBestDistSq = clampedDist;
+            }
+        }
+
+        bool deepFog = patch::smart_ai::strictFogDeepExploration() && !patch::smart_ai::fairStaticMapBriefing();
+        int maxPendingDigTasks = (deepFog && (cp->cplayer->money < 1500 || tactics.paydayTight)) ? 14 : 8;
+
+        if (candCount == 0 && deepFog) {
+            StrictFogTarget targets[4];
+            int tCount = collectStrictFogSectorTargets(cp, tactics, 4, targets);
+            for (int ti = 0; ti < tCount; ++ti) {
+                if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
+                int startX = -1;
+                int startY = -1;
+                int frontierDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, targets[ti].x, targets[ti].y, 8,
+                                                       startX, startY, frontierDistSq);
+                if (tagged > 0) {
+                    ++tactics.outcome.digDispatchesWindow;
+                    tactics.lastProspectX = (uint16_t) startX;
+                    tactics.lastProspectY = (uint16_t) startY;
+                    tactics.lastDigTargetX = targets[ti].x;
+                    tactics.lastDigTargetY = targets[ti].y;
+                    if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
+                        aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u deep-prospect %d tile(s) at (%d,%d) toward (%d,%d %s)",
+                              (int) myTag, tick, tagged, startX, startY,
+                              targets[ti].x, targets[ti].y, targets[ti].kindName);
+                    }
+                    return true;
+                }
+            }
+            if (tCount > 0) {
+                tactics.strictScoutRing = (uint8_t) ((tactics.strictScoutRing + 1u) & 3u);
+            }
+        }
+
+        if (!tactics.impTasksStalled && cp->cplayer->taskStack->numberInTaskList[1] >= maxPendingDigTasks) {
+            return false;
+        }
+
+        static const int kDirs[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        int prospectLen = deepFog ? 6 : 4;
+        int midX = w / 2;
+        int midY = h / 2;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            int dir = (tactics.goldProspectDir + attempt) & 3;
+            int dx = kDirs[dir][0];
+            int dy = kDirs[dir][1];
+
+            int bestX = -1;
+            int bestY = -1;
+            int bestScore = INT32_MIN;
+
+            for (int y = 2; y < h - 2; ++y) {
+                for (int x = 2; x < w - 2; ++x) {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                    if (!me || (me->_playerIdFFF & 0x0FFF) != myTag) continue;
+                    dk2::MyTerrainDataObj *ownTd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                    if (!isTerrainWalkableFloor(ownTd)) continue;
+
+                    int nx = x + dx;
+                    int ny = y + dy;
+                    if (!isTileDiggableForPlayer(cp->world, myTag, nx, ny, w, h, true)) continue;
+                    if (hasTileDigTask(cp->cplayer, nx, ny)) continue;
+                    if (tactics.sameProspectStreak >= 2
+                        && nx == (int) tactics.lastProspectX && ny == (int) tactics.lastProspectY) {
+                        continue;
+                    }
+
+                    dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                    bool isOwnWall = (nme && (nme->_playerIdFFF & 0x0FFFu) == myTag
+                                      && nme->arr6DA4A8_idx == kTerrainReinforcedWall);
+                    int beyondX = nx + dx;
+                    int beyondY = ny + dy;
+                    if (isOwnWall) {
+                        if (beyondX < 2 || beyondY < 2 || beyondX >= w - 2 || beyondY >= h - 2) continue;
+                        dk2::MyMapElement *bme = cp->world->v_getMapElem(beyondX, beyondY);
+                        if (!bme) continue;
+                        if ((bme->_playerIdFFF & 0x0FFFu) == myTag) {
+                            dk2::MyTerrainDataObj *btd = cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx);
+                            if (isTerrainWalkableFloor(btd)) continue;  // never punch internal room partition
+                        }
+                        if (isTileExplored(tactics, beyondX, beyondY)) {
+                            dk2::MyTerrainDataObj *btd = cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx);
+                            if (btd && (btd->_flags & 0x08) == 0
+                                && !isTerrainPassableOrBridgeable(btd, bme->arr6DA4A8_idx, canBridge)) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    int proj = (nx - (int) heart->x) * dx + (ny - (int) heart->y) * dy;
+                    int score = proj * 4;
+                    int lookDist = deepFog ? 4 : 2;
+                    int lookX = std::clamp(nx + dx * lookDist, 0, w - 1);
+                    int lookY = std::clamp(ny + dy * lookDist, 0, h - 1);
+                    if (!isTileExplored(tactics, lookX, lookY)) score += deepFog ? 80 : 40;
+                    if (deepFog) {
+                        int midPull = (midX - nx) * dx + (midY - ny) * dy;
+                        score += std::clamp(midPull, -24, 32);
+                        int borderDist = std::min({nx, ny, w - 1 - nx, h - 1 - ny});
+                        if (borderDist < 6) score -= 36;
+                    }
+                    if (isOwnWall) {
+                        score -= isProtectedChokeWall(&tactics, nx, ny) ? 200 : 12;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestX = nx;
+                        bestY = ny;
+                    }
+                }
+            }
+
+            if (bestX >= 0 && bestY >= 0) {
+                tactics.goldProspectDir = (dir + 1) & 3;
+                int tagged = 0;
+                for (int step = 0; step < prospectLen; ++step) {
+                    int tx = bestX + dx * step;
+                    int ty = bestY + dy * step;
+                    if (!isTileDiggableForPlayer(cp->world, myTag, tx, ty, w, h, step == 0)) break;
+                    if (hasTileDigTask(cp->cplayer, tx, ty)) continue;
+                    uint32_t packed = ((uint32_t) (uint16_t) ty << 16) | (uint16_t) tx;
+                    dk2::GameAction act{};
+                    act.data1 = packed;
+                    act.data2 = packed;
+                    act.data3 = 0;
+                    act.actionKind = 40;
+                    act.playerTagId = myTag;
+                    if (cp->world->callActionHandler(&act) != 0) {
+                        ++tagged;
+                    }
+                }
+                if (tagged > 0) {
+                    tactics.sameProspectStreak =
+                            (bestX == (int) tactics.lastProspectX && bestY == (int) tactics.lastProspectY)
+                            ? (uint8_t) (tactics.sameProspectStreak + 1u)
+                            : 1u;
+                    tactics.lastProspectX = (uint16_t) bestX;
+                    tactics.lastProspectY = (uint16_t) bestY;
+                    if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
+                        aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u prospecting %d tile(s) at (%d,%d) dir=(%d,%d)",
+                              (int) myTag, tick, tagged, bestX, bestY, dx, dy);
+                    }
+                    return true;
+                }
+            }
+        }
+        if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 600u)) {
+            aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u prospect-failed "
+                  "(freeTasks=%u list1=%u list2=%u area=%d ring=%u cand=%d)",
+                  (int) myTag, tick,
+                  (unsigned) cp->cplayer->taskStack->numberOfFreeTasks,
+                  (unsigned) cp->cplayer->taskStack->numberInTaskList[1],
+                  (unsigned) cp->cplayer->taskStack->numberInTaskList[2],
+                  cp->cplayer->dungeonArea, (unsigned) tactics.strictScoutRing, candCount);
+        }
+        return false;
+    }
+
+    int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
+                                     const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                     int centerX, int centerY, int radius) {
+        if (!cp || !cp->world || !cp->cplayer) return 0;
+        int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
+        int visibleEnemies = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+                 ec;
+                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+                if (ec->f3C_health <= 0) continue;
+                if (isWorker(ec)) continue;
+                if ((ec->stateFlags & 0x00200001u) != 0) continue;  // CreatureDying | InHand
+                if (ec->cstate.currentStateId == 0xD8
+                    || ec->cstate.currentStateId == 51
+                    || ec->cstate.currentStateId == 52) {
+                    continue;  // Unconscious / Imprisoned / BeingTortured — not an active combat threat
+                }
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                int64_t dx = (int64_t) ex - centerX;
+                int64_t dy = (int64_t) ey - centerY;
+                if (dx * dx + dy * dy <= maxDistSq) {
+                    ++visibleEnemies;
+                }
+            }
+        }
+        return visibleEnemies;
+    }
+
+    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius) {
+        if (!cp || !cp->cplayer) return 0;
+        int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
+        int count = 0;
+        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             c;
+             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            if (!isLivingCombatCreature(c)) continue;
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            int64_t dx = (int64_t) cx - centerX;
+            int64_t dy = (int64_t) cy - centerY;
+            if (dx * dx + dy * dy <= maxDistSq) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    void cancelCallToArmsClean(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->world || !cp->cplayer) return;
+        cp->flags &= ~MCPF_CallToArmsInUse;
+        dk2::GameAction act{};
+        act.data1 = cp->cplayer->callToArmsTag;
+        act.data2 = 0;
+        act.data3 = 0;
+        act.actionKind = 0x3F;
+        act.playerTagId = cp->cplayer->f0_tagId;
+        cp->world->callActionHandler(&act);
+        cp->cannotAttackCounter = ((uint32_t) cp->waitBeforeAttackingAgain) << 2;
+    }
+
+    bool isCtaTargetBlocked(const PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick) {
+        for (int i = 0; i < 8; ++i) {
+            const PlayerTactics::CtaBlockedTarget &b = tactics.ctaBlockedTargets[i];
+            if (!b.used || b.expireTick <= tick) continue;
+            if (std::max(std::abs((int) x - (int) b.x), std::abs((int) y - (int) b.y)) <= 5) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick) {
+        int slot = -1;
+        for (int i = 0; i < 8; ++i) {
+            const PlayerTactics::CtaBlockedTarget &b = tactics.ctaBlockedTargets[i];
+            if (b.used && std::max(std::abs((int) x - (int) b.x), std::abs((int) y - (int) b.y)) <= 5) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            slot = (int) (tactics.ctaBlockedNext & 7u);
+            tactics.ctaBlockedNext = (tactics.ctaBlockedNext + 1u) & 7u;
+            tactics.ctaBlockedTargets[slot] = PlayerTactics::CtaBlockedTarget{};
+        }
+        PlayerTactics::CtaBlockedTarget &b = tactics.ctaBlockedTargets[slot];
+        if (!b.used || b.expireTick <= tick) {
+            b.failCount = 1;
+        } else if (b.failCount < 10) {
+            ++b.failCount;
+        }
+        b.x = x;
+        b.y = y;
+        b.used = true;
+        uint32_t dur = 1200u * std::min<uint32_t>(4u, b.failCount);
+        b.expireTick = tick + dur;
+        return dur;
+    }
+
+    bool isTileReachableByOpenGrid(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
+                                   int visW, int visH, uint16_t targetX, uint16_t targetY) {
+        if (!cp || !cp->world || !cp->cplayer) return false;
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 4 || h <= 4 || w > 512 || h > 512) return false;
+        if ((int) targetX >= w || (int) targetY >= h) return false;
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        std::vector<uint8_t> visited((size_t) (w * h), 0u);
+        std::deque<int> q;
+
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                if (!isTerrainWalkableFloor(td)) continue;
+                if (std::max(std::abs(x - (int) targetX), std::abs(y - (int) targetY)) <= 3) {
+                    return true;
+                }
+                int idx = y * w + x;
+                visited[idx] = 1u;
+                q.push_back(idx);
+            }
+        }
+
+        if (q.empty()) return false;
+        static const int kDirs[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+        int expansions = 0;
+        while (!q.empty() && expansions < 4096) {
+            int cur = q.front();
+            q.pop_front();
+            ++expansions;
+            int cx = cur % w;
+            int cy = cur / w;
+            for (int d = 0; d < 4; ++d) {
+                int nx = cx + kDirs[d][0];
+                int ny = cy + kDirs[d][1];
+                if (nx < 1 || ny < 1 || nx >= w - 1 || ny >= h - 1) continue;
+                int nIdx = ny * w + nx;
+                if (visited[nIdx]) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
+                if (!me) continue;
+                uint8_t terrIdx = me->arr6DA4A8_idx;
+                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(terrIdx);
+                if (!isTerrainPassableOrBridgeable(td, terrIdx, canBridge)) continue;
+                uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                if (owner != myTag && !isGridCellVisible(visGrid, visW, visH, nx, ny)) continue;
+                if (std::max(std::abs(nx - (int) targetX), std::abs(ny - (int) targetY)) <= 3) {
+                    return true;
+                }
+                visited[nIdx] = 1u;
+                q.push_back(nIdx);
+            }
+        }
+        return false;
+    }
+
+    int findPriorityAttackerTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   uint16_t &outEnemyTag, uint16_t &outX, uint16_t &outY) {
+        if (!cp || !cp->world || !cp->cplayer) return -1;
+        uint16_t bestEnemyTag = 0;
+        int bestEnemyIdx = -1;
+        uint16_t bestX = 0;
+        uint16_t bestY = 0;
+        int bestScore = INT32_MIN;
+
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            int idx = (int) (other->playerNumber & 15u);
+            if ((cp->playersAttackedFlags & (1u << idx)) == 0) continue;
+            const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[idx];
+            uint16_t tx = 0;
+            uint16_t ty = 0;
+            if (mem.hasDiscoveredRoom) {
+                tx = mem.discoveredRoomX;
+                ty = mem.discoveredRoomY;
+            } else if (mem.seen && (mem.lastContactX || mem.lastContactY)) {
+                tx = mem.lastContactX;
+                ty = mem.lastContactY;
+            } else {
+                continue;
+            }
+            int score = mem.hasDiscoveredRoom ? 100000 : 0;
+            if (heart) {
+                int dx = (int) tx - (int) heart->x;
+                int dy = (int) ty - (int) heart->y;
+                score -= (dx * dx + dy * dy);
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestEnemyTag = other->f0_tagId;
+                bestEnemyIdx = idx;
+                bestX = tx;
+                bestY = ty;
+            }
+        }
+        if (bestEnemyIdx >= 0) {
+            outEnemyTag = bestEnemyTag;
+            outX = bestX;
+            outY = bestY;
+        }
+        return bestEnemyIdx;
+    }
+
+    void resetFairCtaState(PlayerTactics &tactics) {
+        tactics.fairCtaActive = false;
+        tactics.fairCtaIsDefense = false;
+        tactics.fairCtaNoEnemySinceTick = -1;
+        tactics.fairCtaStartTick = -1;
+        tactics.rollingCtaAdvances = 0;
+    }
+
+    void clearBlockedAttackTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
+        tactics.fairCtaTargetX = 0;
+        tactics.fairCtaTargetY = 0;
+        if (cp) {
+            if (tactics.fairCtaTargetEnemyIdx >= 0 && tactics.fairCtaTargetEnemyIdx < 16) {
+                cp->playersAttackedFlags &= (uint16_t) ~(1u << tactics.fairCtaTargetEnemyIdx);
+            } else {
+                cp->playersAttackedFlags = 0;
+            }
+        }
+        tactics.fairCtaTargetEnemyIdx = -1;
+    }
+
+}  // namespace patch::smart_ai::detail
+
+void patch::smart_ai::logMapAiLevelOverrideDisabled(dk2::MyComputerPlayer *cp, int requestedLevel,
+                                                    const char *mapName) {
+    if (!enabled() || !disableMapAiLevelOverride()) return;
+    uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0u;
+    aiLog("[smart_ai] disable-map-ai-level-override: tick=%u player=%d keeping requested aiLevel=%d "
+          "(bypassed stock table lookup for map='%s')",
+          tick,
+          (cp && cp->cplayer) ? (int) cp->cplayer->f0_tagId : -1,
+          requestedLevel,
+          (mapName && mapName[0]) ? mapName : "<unknown>");
+}
+
+void patch::smart_ai::noteFairRoomPaymentShortfall(dk2::MyComputerPlayer *cp, int roomType,
+                                                   uint32_t cost, uint32_t money) {
+    if (!cp || !enabled() || !fairRoomPayment()) return;
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    if (tactics) {
+        ++tactics->fairRoomShortfallCount;
+        if (tactics->fairRoomWaitStartTick < 0) {
+            tactics->fairRoomWaitStartTick = (int) tick;
+        }
+        if (!shouldLogThrottled(tactics->fairRoomShortfallLogged, tactics->lastFairRoomLogTick, tick, 240u)) {
+            return;
+        }
+    }
+    aiLog("[smart_ai] fair-room-payment: blocked free tile for player=%d room=%d(%s) "
+          "cost=%u money=%u (tick=%u count=%d)",
+          cp->cplayer ? (int) cp->cplayer->f0_tagId : -1,
+          roomType, friendlyRoomName(roomType & 0x7F),
+          cost, money, tick, tactics ? tactics->fairRoomShortfallCount : 1);
+}
+
+bool patch::smart_ai::handleFairRoomPaymentWait(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !fairRoomPayment() || !cp || !cp->cplayer || !cp->world) return false;
+    int task = getTask(cp);
+    if (task != 3 && task != 7) return false;
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (task == 7 && (!tactics || tactics->fairRoomWaitStartTick < 0)) {
+        // Task 7 is also used for dirt/breach tunneling without bridge tiles; only
+        // pause/abort Task 7 if fun_4C5B40 actually recorded a bridge payment shortfall.
+        return false;
+    }
+
+    uint8_t roomType = (uint8_t) (cp->currentRoomToBuild & 0x7Fu);
+    dk2::MyRoomDataObj *rdata = cp->world->v_f98_50D0B0_getMyRoomDataObj(roomType);
+    uint32_t tileCost = rdata ? (uint32_t) rdata->moneyCost : 0u;
+    uint32_t money = (uint32_t) std::max(0, cp->cplayer->money);
+
+    if (tileCost == 0 || money >= tileCost) {
+        if (tactics) tactics->fairRoomWaitStartTick = -1;
+        return false;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics && tactics->fairRoomWaitStartTick < 0) {
+        tactics->fairRoomWaitStartTick = (int) tick;
+    }
+
+    if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[2] == 0) {
+        cp->fun_4FD590();
+    }
+
+    int waited = tactics ? ((int) tick - tactics->fairRoomWaitStartTick) : cp->taskTimeCounter;
+    if (waited >= 240 || cp->taskTimeCounter >= 240) {
+        cp->taskTimeCounter = 0;
+        cp->flags = (cp->flags & ~MCPF_Task) | task_toFlags(0);
+        cp->flags = (cp->flags & ~MCPF_NextTask) | nextTask_toFlags(0);
+        if (tactics) tactics->fairRoomWaitStartTick = -1;
+        if (!tactics || shouldLogThrottled(tactics->fairRoomShortfallLogged, tactics->lastFairRoomLogTick, tick, 240u)) {
+            aiLog("[smart_ai] fair-room-payment: player=%d tick=%u aborted Task %d -> Task 0 to gather gold "
+                  "(room=%u(%s) cost=%u money=%u waited=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, task,
+                  (unsigned) roomType, friendlyRoomName((int) roomType),
+                  tileCost, money, waited);
+        }
+        return true;
+    }
+    return true;
+}
+
+bool patch::smart_ai::resolveFairHandDropPos(dk2::CPlayer *player, dk2::CThing *thing,
+                                             const dk2::Vec3i &requestedPos, dk2::Vec3i &outPos) {
+    outPos = requestedPos;
+    if (!player || !thing || !dk2::g_pCWorld) return false;
+    if (thing->fE_type != 0) return true;
+
+    int reqX = requestedPos.x >> 12;
+    int reqY = requestedPos.y >> 12;
+    if (dk2::g_pCWorld->v_testCoordsInBounds_509090((uint32_t) reqX, (uint32_t) reqY)
+        && dk2::checkPlayerAllowToDrop(dk2::g_pCWorld, player->f0_tagId, thing, reqX, reqY)) {
+        return true;
+    }
+
+    dk2::CCreature *creature = (dk2::CCreature *) thing;
+    uint16_t foundX = 0;
+    uint16_t foundY = 0;
+    bool found = false;
+    const char *method = "none";
+
+    // 1. If the requested tile belongs to an owned room, search valid slabs in that room.
+    if (dk2::g_pCWorld->v_testCoordsInBounds_509090((uint32_t) reqX, (uint32_t) reqY)) {
+        dk2::MyMapElement *reqMe = dk2::g_pCWorld->v_getMapElem(reqX, reqY);
+        if (reqMe && (reqMe->_roomIdFFF & 0x0FFFu) != 0) {
+            dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[reqMe->_roomIdFFF & 0x0FFFu];
+            if (room && room->playerId == player->f0_tagId
+                && findValidRoomDropTile(dk2::g_pCWorld, player->f0_tagId, creature, room, foundX, foundY)) {
+                found = true;
+                method = "same-room";
+            }
+        }
+    }
+
+    // 2. Nearby radius around requested position.
+    if (!found && reqX >= 0 && reqY >= 0 && reqX <= 0xFFFF && reqY <= 0xFFFF
+        && findValidDropTileAroundPoint(dk2::g_pCWorld, player->f0_tagId, creature,
+                                        (uint16_t) reqX, (uint16_t) reqY, 3, foundX, foundY)) {
+        found = true;
+        method = "near-target";
+    }
+
+    // 3. Creature's previous ground position or current world coordinates.
+    if (!found) {
+        int lastX = creature->lastPosition.x >> 12;
+        int lastY = creature->lastPosition.y >> 12;
+        if (lastX > 0 && lastY > 0 && lastX <= 0xFFFF && lastY <= 0xFFFF
+            && findValidDropTileAroundPoint(dk2::g_pCWorld, player->f0_tagId, creature,
+                                            (uint16_t) lastX, (uint16_t) lastY, 2, foundX, foundY)) {
+            found = true;
+            method = "last-pos";
+        }
+    }
+    if (!found) {
+        int curX = creature->f16_pos.x >> 12;
+        int curY = creature->f16_pos.y >> 12;
+        if (curX > 0 && curY > 0 && curX <= 0xFFFF && curY <= 0xFFFF
+            && findValidDropTileAroundPoint(dk2::g_pCWorld, player->f0_tagId, creature,
+                                            (uint16_t) curX, (uint16_t) curY, 2, foundX, foundY)) {
+            found = true;
+            method = "creature-pos";
+        }
+    }
+
+    // 4. Dungeon Heart fallback.
+    if (!found) {
+        dk2::Pos2us *heart = player->getDungeonHeartPosition();
+        if (heart && findValidDropTileAroundPoint(dk2::g_pCWorld, player->f0_tagId, creature,
+                                                  heart->x, heart->y, 3, foundX, foundY)) {
+            found = true;
+            method = "heart";
+        }
+    }
+
+    dk2::MyComputerPlayer *cp = isActiveComputerPlayer(player) ? player->pComputerPlayer : nullptr;
+    PlayerTactics *tactics = cp ? findOrCreateTactics(cp) : nullptr;
+    uint32_t tick = dk2::g_pCWorld->getGameTick();
+
+    if (found) {
+        outPos.x = ((int) foundX << 12) + 2048;
+        outPos.y = ((int) foundY << 12) + 2048;
+        outPos.z = requestedPos.z;
+        if (tactics) ++tactics->fairDropRedirectCount;
+        if (!tactics || shouldLogThrottled(tactics->fairDropLogged, tactics->lastFairDropLogTick, tick, 240u)) {
+            aiLog("[smart_ai] fair-hand-drops: player=%d tick=%u tag=%d redirected (%d,%d) -> (%u,%u) via %s (redirects=%d refuses=%d)",
+                  (int) player->f0_tagId, tick, (int) thing->f0_tagId, reqX, reqY,
+                  (unsigned) foundX, (unsigned) foundY, method,
+                  tactics ? tactics->fairDropRedirectCount : 1,
+                  tactics ? tactics->fairDropRefuseCount : 0);
+        }
+        return true;
+    }
+
+    if (tactics) ++tactics->fairDropRefuseCount;
+    if (!tactics || shouldLogThrottled(tactics->fairDropLogged, tactics->lastFairDropLogTick, tick, 240u)) {
+        aiLog("[smart_ai] fair-hand-drops: player=%d tick=%u tag=%d refused illegal drop at (%d,%d) (no valid fallback)",
+              (int) player->f0_tagId, tick, (int) thing->f0_tagId, reqX, reqY);
+    }
+    return false;
+}
+
+void patch::smart_ai::restoreCreatureFromHand(dk2::MyComputerPlayer *cp,
+                                             dk2::CCreature *creature,
+                                             uint16_t origX, uint16_t origY,
+                                             const char *reason) {
+    if (!cp || !cp->cplayer || !cp->world || !creature) return;
+    if (!cp->cplayer->hasThingInHand(creature->f0_tagId)) return;
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    uint16_t destX = 0;
+    uint16_t destY = 0;
+    bool dropped = false;
+
+    if (origX > 0 && origY > 0
+        && findValidDropTileAroundPoint(cp->world, myTag, creature, origX, origY, 2, destX, destY)) {
+        dropped = dropCreatureAt(cp, creature, destX, destY);
+    }
+    if (!dropped && cp->cplayer->hasThingInHand(creature->f0_tagId)) {
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (heart && findValidDropTileAroundPoint(cp->world, myTag, creature, heart->x, heart->y, 4, destX, destY)) {
+            dropped = dropCreatureAt(cp, creature, destX, destY);
+        }
+        if (!dropped && heart && cp->cplayer->hasThingInHand(creature->f0_tagId)) {
+            dropped = dropCreatureAt(cp, creature, heart->x, heart->y);
+            destX = heart->x;
+            destY = heart->y;
+        }
+    }
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics) ++tactics->handForcedReleases;
+    if (!tactics || shouldLogThrottled(tactics->handWatchLogSet, tactics->lastHandWatchLogTick, tick, 120u)) {
+        aiLog("[smart_ai] hand-hold-watchdog: player=%d tick=%u immediate-restore tag=%d reason=%s -> (%u,%u) ok=%d inHand=%u",
+              (int) myTag, tick, (int) creature->f0_tagId, reason ? reason : "drop-fail",
+              (unsigned) destX, (unsigned) destY, (int) dropped,
+              (unsigned) cp->cplayer->thingsInHand_count);
+    }
+}
+
+void patch::smart_ai::releaseStuckHandThings(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world) return;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world->getGameTick();
+
+    if (cp->cplayer->thingsInHand_count == 0) {
+        if (tactics) {
+            tactics->handWatchTag = 0;
+            tactics->handWatchStartTick = 0;
+        }
+        return;
+    }
+
+    uint16_t topTag = cp->cplayer->thingsInHand[cp->cplayer->thingsInHand_count - 1];
+    uint32_t heldTicks = 1u;
+    if (tactics) {
+        if (tactics->handWatchTag == topTag && tactics->handWatchStartTick > 0u && tick >= tactics->handWatchStartTick) {
+            heldTicks = tick - tactics->handWatchStartTick + 1u;
+        } else {
+            tactics->handWatchTag = topTag;
+            tactics->handWatchStartTick = tick;
+            heldTicks = 1u;
+        }
+        if (heldTicks > tactics->handMaxHoldTicks) {
+            tactics->handMaxHoldTicks = heldTicks;
+        }
+    }
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return;
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int guard = std::min((int) cp->cplayer->thingsInHand_count, 16);
+    int released = 0;
+    uint16_t lastDropX = heart->x;
+    uint16_t lastDropY = heart->y;
+    for (int i = 0; i < guard && cp->cplayer->thingsInHand_count > 0; ++i) {
+        uint16_t tag = cp->cplayer->thingsInHand[cp->cplayer->thingsInHand_count - 1];
+        dk2::CThing *thing = (dk2::CThing *) getSceneObjectSafe(tag);
+        uint16_t dropX = heart->x;
+        uint16_t dropY = heart->y;
+        bool foundTile = false;
+        if (thing && thing->fE_type == 0) {
+            dk2::CCreature *cr = (dk2::CCreature *) thing;
+            int lx = cr->lastPosition.x >> 12;
+            int ly = cr->lastPosition.y >> 12;
+            if (lx > 0 && ly > 0 && lx <= 0xFFFF && ly <= 0xFFFF
+                && findValidDropTileAroundPoint(cp->world, myTag, cr, (uint16_t) lx, (uint16_t) ly, 2, dropX, dropY)) {
+                foundTile = true;
+            }
+            if (!foundTile && findValidDropTileAroundPoint(cp->world, myTag, cr, heart->x, heart->y, 4, dropX, dropY)) {
+                foundTile = true;
+            }
+        }
+        dk2::Vec3i dropLoc = {
+            ((int) dropX << 12) + 2048,
+            ((int) dropY << 12) + 2048,
+            0
+        };
+        uint16_t dir = 0;
+        if (!cp->cplayer->dropThingFromHand(&dropLoc, &dir)) {
+            if (foundTile && (dropX != heart->x || dropY != heart->y)) {
+                dropLoc.x = ((int) heart->x << 12) + 2048;
+                dropLoc.y = ((int) heart->y << 12) + 2048;
+                if (!cp->cplayer->dropThingFromHand(&dropLoc, &dir)) break;
+                dropX = heart->x;
+                dropY = heart->y;
+            } else {
+                break;
+            }
+        }
+        ++released;
+        lastDropX = dropX;
+        lastDropY = dropY;
+    }
+
+    if (released > 0 && tactics) {
+        tactics->handForcedReleases += released;
+        if (cp->cplayer->thingsInHand_count == 0) {
+            tactics->handWatchTag = 0;
+            tactics->handWatchStartTick = 0;
+        }
+        if (shouldLogThrottled(tactics->handWatchLogSet, tactics->lastHandWatchLogTick, tick, 120u)) {
+            aiLog("[smart_ai] hand-hold-watchdog: player=%d tick=%u released=%d tag=%u heldTicks=%u -> (%u,%u) "
+                  "remInHand=%u totalForced=%d maxHold=%u",
+                  (int) myTag, tick, released, (unsigned) topTag, (unsigned) heldTicks,
+                  (unsigned) lastDropX, (unsigned) lastDropY,
+                  (unsigned) cp->cplayer->thingsInHand_count,
+                  tactics->handForcedReleases, (unsigned) tactics->handMaxHoldTicks);
+        }
+    }
+}
+
+bool patch::smart_ai::computeFairImprisonWant(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->cplayer || !cp->world) return false;
+    RoomInventory inv;
+    collectRoomInventory(cp, inv);
+    if (inv.prison.rooms <= 0) return false;
+    int freeSlots = (inv.prison.capacity > 0)
+                    ? (inv.prison.capacity - inv.prison.used)
+                    : 0;
+    if (freeSlots <= 0) {
+        // Check if any Prison has small positive room->size capacity when totalCapacity == 0
+        dk2::CRoom *rooms = cp->world->rooms.CRoom_arr_p;
+        int limit = (int) patch::override_max_room_count::getLimit() * 7;
+        bool hasAnySlot = false;
+        if (rooms) {
+            for (int i = 0; i < limit; ++i) {
+                const dk2::CRoom *r = &rooms[i];
+                if (r->f0_tagId == 0 || r->typeId != kRoomPrison) continue;
+                if (r->playerId != cp->cplayer->f0_tagId || r->destroyed || r->beingDeleted) continue;
+                int cap = effectiveRoomCapacity(r);
+                if (r->totalCapacity == 0) {
+                    cap = std::max(1, (int) r->size);
+                }
+                if ((int) r->usedCreatureCapacity < cap) {
+                    hasAnySlot = true;
+                    break;
+                }
+            }
+        }
+        if (!hasAnySlot) return false;
+    }
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (heart) {
+        HotPoint hotPoints[16];
+        int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+        if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 5)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void patch::smart_ai::tickFairImprisonPolicy(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !fairImprisonToggle() || !cp || !cp->cplayer || !cp->world) return;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return;
+
+    uint32_t tick = cp->world->getGameTick();
+    bool want = computeFairImprisonWant(cp);
+    if (smartPrisonerHaul() && tactics->lastFairImprisonState == 1 && !want
+        && tactics->lastImprisonStateChangeTick != 0u && tick >= tactics->lastImprisonStateChangeTick
+        && (tick - tactics->lastImprisonStateChangeTick) < 180u) {
+        RoomInventory pInv;
+        collectRoomInventory(cp, pInv);
+        if (pInv.prison.rooms > 0 && pInv.prison.used < pInv.prison.capacity) {
+            want = true;  // hysteresis: avoid ON->OFF->ON flapping while Prison has free slots
+        }
+    }
+    int newState = want ? 1 : 0;
+    bool stateChanged = (tactics->lastFairImprisonState != newState);
+    if (stateChanged) {
+        tactics->lastImprisonStateChangeTick = tick;
+    }
+    bool periodicSync = (tick >= tactics->lastFairImprisonSyncTick)
+                        && ((tick - tactics->lastFairImprisonSyncTick) >= 120u);
+    if (!stateChanged && !periodicSync) return;
+
+    tactics->lastFairImprisonState = newState;
+    tactics->lastFairImprisonSyncTick = tick;
+
+    uint8_t playerBit = cp->cplayer->playerNumber > 0 ? (uint8_t) (cp->cplayer->playerNumber - 1) : 0;
+    uint16_t bitMask = (uint16_t) (1u << (playerBit & 15u));
+
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *other = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+             ec;
+             ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+            if (want) {
+                ec->highPriorityBody |= bitMask;
+            } else {
+                ec->highPriorityBody &= ~bitMask;
+            }
+        }
+    }
+
+    if (stateChanged && shouldLogThrottled(tactics->fairImprisonLogged, tactics->lastFairImprisonLogTick, tick, 60u)) {
+        RoomInventory inv;
+        collectRoomInventory(cp, inv);
+        aiLog("[smart_ai] fair-imprison-toggle: player=%d policy=%s (prisons=%d used=%d cap=%d tick=%u)",
+              (int) cp->cplayer->f0_tagId, want ? "ON" : "OFF",
+              inv.prison.rooms, inv.prison.used, inv.prison.capacity, tick);
+    }
+}
+
+void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world) return;
+    if (!fairVisionGold() && !fairVisionRooms() && !fairVisionAttacks() && !fairCallToArms() && !fairSightOfEvil()) {
+        return;
+    }
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->fairVisibilityUpdated && tick >= tactics->lastFairVisibilityTick
+        && (tick - tactics->lastFairVisibilityTick) < 15u) {
+        return;
+    }
+    tactics->fairVisibilityUpdated = true;
+    tactics->lastFairVisibilityTick = tick;
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    // Track neutral rooms (including Portals) whose center/bounds enter fair vision.
+    if (fairVisionRooms()) {
+        dk2::CRoom *rooms = cp->world->rooms.CRoom_arr_p;
+        int limit = (int) patch::override_max_room_count::getLimit() * 7;
+        uint16_t neutralId = dk2::g_neutralPlayerId;
+        if (rooms) {
+            for (int i = 0; i < limit; ++i) {
+                const dk2::CRoom *r = &rooms[i];
+                if (r->f0_tagId == 0 || r->typeId == 0 || r->destroyed || r->beingDeleted) continue;
+                if (r->playerId != neutralId) continue;
+                int rx = (int) r->centrePos.x;
+                int ry = (int) r->centrePos.y;
+                if (isGridCellVisible(visGrid, visW, visH, rx, ry)) {
+                    rememberTileAnchor(tactics->discoveredNeutralRooms, rx, ry, tick, 32u, 2);
+                }
+            }
+        }
+    }
+
+    // Update decayed contact/power & strictly fair-vision opponent composition memory.
+    if (fairVisionAttacks() || fairCallToArms() || fairSightOfEvil() || fairOpponentProfiling()) {
+        int currentObservedPower[16] = {};
+        uint16_t currentContactX[16] = {};
+        uint16_t currentContactY[16] = {};
+        bool sawContactNow[16] = {};
+        int curMelee[16] = {};
+        int curRanged[16] = {};
+        int curMagic[16] = {};
+        int curMaxLvl[16] = {};
+        int curDoors[16] = {};
+        int curTraps[16] = {};
+        int curRooms[16] = {};
+        bool sawWork[16] = {};
+        bool sawLib[16] = {};
+        bool sawPit[16] = {};
+
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            int idx = (int) (other->playerNumber & 15u);
+
+            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+                 ec;
+                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+                if (ec->f3C_health <= 0 || !ec->creatureData) continue;
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                sawContactNow[idx] = true;
+                currentContactX[idx] = (uint16_t) ex;
+                currentContactY[idx] = (uint16_t) ey;
+                currentObservedPower[idx] += std::max(50, defenceFor(ec));
+                if ((ec->creatureData->flags & 1) == 0 && ec->typeId != 1) {
+                    curMaxLvl[idx] = std::max(curMaxLvl[idx], (int) ec->level);
+                    bool isMag = creatureHasJob(ec, 3u);
+                    if (!isMag) {
+                        for (int si = 0; si < 3; ++si) {
+                            if (ec->timeLastFiredSpell[si] > 0) {
+                                isMag = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (isMag) ++curMagic[idx];
+                    else if (creatureDropRole(ec) == DropRole::RangedOrMagic) ++curRanged[idx];
+                    else ++curMelee[idx];
+                }
+            }
+
+            if (fairOpponentProfiling()) {
+                uint16_t dTag = (uint16_t) other->ownedDoor_first;
+                for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
+                    dk2::CDoor *door = (dk2::CDoor *) dk2::sceneObjects[dTag];
+                    if (!door) break;
+                    if (door->f3C_health > 0) {
+                        int dx = (int) (door->f16_pos.x >> 12);
+                        int dy = (int) (door->f16_pos.y >> 12);
+                        if (isGridCellVisible(visGrid, visW, visH, dx, dy)) ++curDoors[idx];
+                    }
+                    if (door->fC_playerNodeY == dTag) break;
+                    dTag = door->fC_playerNodeY;
+                }
+                uint16_t tTag = (uint16_t) other->ownedTrap_first;
+                for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
+                    dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+                    if (!trap) break;
+                    if (trap->f3C_health > 0) {
+                        int tx = (int) (trap->f16_pos.x >> 12);
+                        int ty = (int) (trap->f16_pos.y >> 12);
+                        if (isGridCellVisible(visGrid, visW, visH, tx, ty)) ++curTraps[idx];
+                    }
+                    if (trap->fC_playerNodeY == tTag) break;
+                    tTag = trap->fC_playerNodeY;
+                }
+            }
+        }
+
+        // Track observed attack approach octants relative to own Heart.
+        dk2::Pos2us *ownHeart = cp->cplayer->getDungeonHeartPosition();
+        if (ownHeart) {
+            for (int ti = 0; ti < 3; ++ti) {
+                if (cp->respondToAttack[ti]._threatLevel > 0) {
+                    if (tactics->firstObservedAttackTick == 0u) tactics->firstObservedAttackTick = tick;
+                    int adx = (int) cp->respondToAttack[ti].x - (int) ownHeart->x;
+                    int ady = (int) cp->respondToAttack[ti].y - (int) ownHeart->y;
+                    if (adx != 0 || ady != 0) {
+                        int oct = ((adx >= 0) ? 0 : 4) | ((ady >= 0) ? 0 : 2)
+                                  | ((std::abs(adx) > std::abs(ady)) ? 0 : 1);
+                        tactics->attackSectorMask |= (uint8_t) (1u << (oct & 7));
+                    }
+                }
+            }
+        }
+
+        // Visible enemy rooms become known attack targets without reading hidden enemy Heart.
+        dk2::CRoom *rooms = cp->world->rooms.CRoom_arr_p;
+        int limit = (int) patch::override_max_room_count::getLimit() * 7;
+        if (rooms) {
+            for (int i = 0; i < limit; ++i) {
+                const dk2::CRoom *r = &rooms[i];
+                if (r->f0_tagId == 0 || r->typeId == 0 || r->destroyed || r->beingDeleted) continue;
+                if (!cp->cplayer->fun_4BF390(r->playerId)) continue;
+                dk2::CPlayer *owner = (dk2::CPlayer *) getSceneObjectSafe(r->playerId);
+                if (!owner) continue;
+                int rx = (int) r->centrePos.x;
+                int ry = (int) r->centrePos.y;
+                if (!isGridCellVisible(visGrid, visW, visH, rx, ry)) continue;
+                int idx = (int) (owner->playerNumber & 15u);
+                PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[idx];
+                mem.seen = true;
+                mem.hasDiscoveredRoom = true;
+                mem.discoveredRoomX = (uint16_t) rx;
+                mem.discoveredRoomY = (uint16_t) ry;
+                ++curRooms[idx];
+                if (r->typeId == CRoom_typeId_Workshop) sawWork[idx] = true;
+                else if (r->typeId == CRoom_typeId_Library) sawLib[idx] = true;
+                else if (r->typeId == CRoom_typeId_CombatPit) sawPit[idx] = true;
+                if (!sawContactNow[idx]) {
+                    mem.lastContactTick = tick;
+                    if (!mem.lastContactX && !mem.lastContactY) {
+                        mem.lastContactX = (uint16_t) rx;
+                        mem.lastContactY = (uint16_t) ry;
+                    }
+                }
+            }
+        }
+
+        for (int idx = 0; idx < 16; ++idx) {
+            PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[idx];
+            if (curRooms[idx] > 0) {
+                mem.obsRoomsCount = std::max(mem.obsRoomsCount, curRooms[idx]);
+                if (sawWork[idx]) mem.sawWorkshop = true;
+                if (sawLib[idx]) mem.sawLibrary = true;
+                if (sawPit[idx]) mem.sawCombatPit = true;
+            }
+            if (curDoors[idx] > 0) mem.obsDoors = std::max(mem.obsDoors, curDoors[idx]);
+            if (curTraps[idx] > 0) mem.obsTraps = std::max(mem.obsTraps, curTraps[idx]);
+            if (sawContactNow[idx]) {
+                mem.seen = true;
+                mem.lastContactTick = tick;
+                mem.lastContactX = currentContactX[idx];
+                mem.lastContactY = currentContactY[idx];
+                mem.observedPower = std::max(mem.observedPower, currentObservedPower[idx]);
+                mem.obsMelee = std::max(mem.obsMelee, curMelee[idx]);
+                mem.obsRanged = std::max(mem.obsRanged, curRanged[idx]);
+                mem.obsMagic = std::max(mem.obsMagic, curMagic[idx]);
+                mem.obsMaxLevel = std::max(mem.obsMaxLevel, curMaxLvl[idx]);
+                mem.lastPowerDecayTick = tick;
+            } else if (mem.seen && mem.observedPower > 0) {
+                uint32_t sinceContact = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
+                if (sinceContact >= 1800u) {
+                    mem.observedPower = 0;
+                    mem.lastPowerDecayTick = tick;
+                } else if (tick >= mem.lastPowerDecayTick && (tick - mem.lastPowerDecayTick) >= 150u) {
+                    mem.observedPower = (mem.observedPower * 95) / 100;
+                    mem.lastPowerDecayTick = tick;
+                }
+            }
+        }
+    }
+}
+
+void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->world || !cp->cplayer) return;
+    for (int i = 0; i < 4; ++i) {
+        cp->goldDeposits[i].x = 0;
+        cp->goldDeposits[i].y = 0;
+        cp->goldDeposits[i].f4 = 0;
+    }
+
+    int w = cp->world->v_getCMapWidth_508FA0();
+    int h = cp->world->v_getCMapHeight_508FB0();
+    if (w <= 0 || h <= 0 || w > 512 || h > 512) return;
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world->getGameTick();
+
+    if (tactics) {
+        runStaticMapBriefing(cp, *tactics);
+    }
+
+    int visW = 0;
+    int visH = 0;
+    static const std::vector<uint8_t> kEmptyVis;
+    const std::vector<uint8_t> &visGrid = tactics
+                                          ? getFairVisibilityGrid(cp, *tactics, 2, 3, visW, visH)
+                                          : kEmptyVis;
+
+    std::vector<uint8_t> visited((size_t) w * (size_t) h, 0u);
+    std::vector<std::pair<int16_t, int16_t>> stack;
+    stack.reserve(256);
+
+    int bestDist[4] = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX};
+    int foundClusters = 0;
+
+    static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    int maxSpiralRadius = std::max(w, h);
+    bool filterBlockedGold = tactics && patch::smart_ai::strictFogDeepExploration();
+    dk2::Pos2us *scanHeart = cp->cplayer->getDungeonHeartPosition();
+    bool scanCanBridge = playerCanBuildBridge(cp->cplayer);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t startIdx = (size_t) y * (size_t) w + (size_t) x;
+            if (visited[startIdx]) continue;
+            dk2::MyTerrainDataObj *td = cp->world->v_sub_509450(x, y);
+            if (!td || td->f185 <= 0) continue;
+
+            bool visNow = true;
+            if (tactics) {
+                visNow = isGridCellVisible(visGrid, visW, visH, x, y);
+                bool remembered = isTileRememberedNear(tactics->discoveredGoldAnchors, x, y, 4);
+                if (!visNow && !remembered) continue;
+            }
+
+            visited[startIdx] = 1u;
+            stack.clear();
+            stack.push_back({(int16_t) x, (int16_t) y});
+
+            int64_t sumX = x;
+            int64_t sumY = y;
+            int tileCount = 1;
+            int totalGold = (int) (uint16_t) td->f185;
+
+            while (!stack.empty()) {
+                auto cur = stack.back();
+                stack.pop_back();
+                for (int d = 0; d < 4; ++d) {
+                    int nx = (int) cur.first + kDirs[d][0];
+                    int ny = (int) cur.second + kDirs[d][1];
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    size_t nIdx = (size_t) ny * (size_t) w + (size_t) nx;
+                    if (visited[nIdx]) continue;
+                    visited[nIdx] = 1u;
+                    dk2::MyTerrainDataObj *ntd = cp->world->v_sub_509450(nx, ny);
+                    if (!ntd || ntd->f185 <= 0) continue;
+                    sumX += nx;
+                    sumY += ny;
+                    ++tileCount;
+                    totalGold += (int) (uint16_t) ntd->f185;
+                    stack.push_back({(int16_t) nx, (int16_t) ny});
+                }
+            }
+
+            if (tactics && visNow) {
+                rememberTileAnchor(tactics->discoveredGoldAnchors, x, y, tick, 64u, 3);
+            }
+
+            int cx = (int) (sumX / tileCount);
+            int cy = (int) (sumY / tileCount);
+            int anchorX = x;
+            int anchorY = y;
+            bool foundPassable = false;
+
+            auto isPassableForApproach = [&](int ax, int ay) {
+                if (!cp->world->v_testCoordsInBounds_509090((uint32_t) ax, (uint32_t) ay)) return false;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(ax, ay);
+                if (!me) return false;
+                dk2::MyTerrainDataObj *atd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                return isTerrainWalkableFloor(atd);
+            };
+
+            if (isPassableForApproach(cx, cy)) {
+                anchorX = cx;
+                anchorY = cy;
+                foundPassable = true;
+            } else {
+                for (int r = 1; r <= maxSpiralRadius && !foundPassable; ++r) {
+                    for (int dy = -r; dy <= r && !foundPassable; ++dy) {
+                        for (int dx = -r; dx <= r; ++dx) {
+                            if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                            if (isPassableForApproach(cx + dx, cy + dy)) {
+                                anchorX = cx + dx;
+                                anchorY = cy + dy;
+                                foundPassable = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!foundPassable) continue;
+            if (filterBlockedGold) {
+                uint16_t packedAnchor = (uint16_t) ((anchorY << 8) | (anchorX & 0xFF));
+                if (wasTagOnCooldown(tactics->goldStallBlockedCoords, 12, packedAnchor, tick, 1800u)) {
+                    continue;
+                }
+                if (scanHeart && !scanCanBridge
+                    && hasExploredBarrier(cp->world, tactics, (int) scanHeart->x, (int) scanHeart->y,
+                                          anchorX, anchorY)) {
+                    continue;
+                }
+            }
+
+            // Distance to AI's nearest owned room (or Dungeon Heart fallback).
+            int nearestDistSq = INT32_MAX;
+            for (uint16_t rTag = cp->cplayer->roomList; rTag != 0; ) {
+                dk2::CRoom *r = (dk2::CRoom *) getSceneObjectSafe(rTag);
+                if (!r) break;
+                int dx = anchorX - (int) r->centrePos.x;
+                int dy = anchorY - (int) r->centrePos.y;
+                nearestDistSq = std::min(nearestDistSq, dx * dx + dy * dy);
+                if (r->playerRoomListNodeY == rTag) break;
+                rTag = r->playerRoomListNodeY;
+            }
+            if (nearestDistSq == INT32_MAX) {
+                dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+                if (heart) {
+                    int dx = anchorX - (int) heart->x;
+                    int dy = anchorY - (int) heart->y;
+                    nearestDistSq = dx * dx + dy * dy;
+                }
+            }
+
+            if (foundClusters < 4 || nearestDistSq < bestDist[3]) {
+                int insertPos = std::min(foundClusters, 3);
+                while (insertPos > 0 && nearestDistSq < bestDist[insertPos - 1]) {
+                    bestDist[insertPos] = bestDist[insertPos - 1];
+                    cp->goldDeposits[insertPos] = cp->goldDeposits[insertPos - 1];
+                    --insertPos;
+                }
+                bestDist[insertPos] = nearestDistSq;
+                cp->goldDeposits[insertPos].x = (uint16_t) anchorX;
+                cp->goldDeposits[insertPos].y = (uint16_t) anchorY;
+                cp->goldDeposits[insertPos].f4 = totalGold;
+                if (foundClusters < 4) ++foundClusters;
+            }
+        }
+    }
+
+    // Anti-stall: when no visible gold veins are known and money is low, prospect
+    // a short perimeter tunnel or cast Create Gold if available.
+    if (foundClusters == 0 && tactics && cp->cplayer->money < (int) cp->tendancyMoney) {
+        if (!tryDispatchProspectDig(cp, *tactics, tick)) {
+            if (cp->cplayer->fun_4BAFA0(kSpellCreateGold) == 3) {
+                int manaCost = 12000;
+                int manaThreshold = std::max(manaCost, (cp->cplayer->maxMana * 25) / 100);
+                if (cp->cplayer->mana >= manaThreshold) {
+                    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+                    if (heart) {
+                        dk2::Vec3i vec = {
+                            ((int) heart->x << 12) + 2048,
+                            ((int) heart->y << 12) + 2048,
+                            0
+                        };
+                        if (cp->cplayer->fun_4BBD30(kSpellCreateGold, &vec, nullptr)) {
+                            if (shouldLogThrottled(tactics->fairGoldLogSet, tactics->lastFairGoldLogTick, tick, 300u)) {
+                                aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u cast CreateGold fallback at heart (%u,%u)",
+                                      (int) cp->cplayer->f0_tagId, tick, (unsigned) heart->x, (unsigned) heart->y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
+    if (!cp) return;
+    if (!enabled() || (!fairVisionRooms() && !smartDoctrinePlanner())) {
+        cp->fun_4FC690();
+        return;
+    }
+
+    syncMapState();
+    if (fairVisionRooms()) {
+        updateFairVisibilityAndMemory(cp);
+    }
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (tactics && fairVisionRooms()) {
+        runStaticMapBriefing(cp, *tactics);
+    }
+    int plannedRoom = ((cp->flags & MCPF_NextRoomToBuildSet) != 0)
+                      ? (int) (cp->nextRoomToBuild & 0x7Fu)
+                      : (int) (cp->currentRoomToBuild & 0x7Fu);
+    cp->fun_4FC690();
+    if (plannedRoom == 0) {
+        plannedRoom = (int) (cp->currentRoomToBuild & 0x7Fu);
+    }
+
+    int task = getTask(cp);
+    uint32_t planTick = cp->world ? cp->world->getGameTick() : 0u;
+    if (task == 0 && tactics && smartDoctrinePlanner()
+        && plannedRoom > 0 && plannedRoom < 32
+        && isBuildableRoomType(plannedRoom)) {
+        if (cp->defaultRoomSize > 9) {
+            cp->defaultRoomSize = 9;
+            cp->fun_4FC690();
+            task = getTask(cp);
+        }
+        if (task == 0) {
+            if (tactics->roomBuildFailCount[plannedRoom] < 250u) {
+                ++tactics->roomBuildFailCount[plannedRoom];
+            }
+            tactics->roomBuildCooldownUntil[plannedRoom] = planTick + 450u;
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            if (smartEndgameEconomy()) {
+                cp->currentRoomToBuild = 0;
+            }
+            if (!smartEndgameEconomy() || !tryCarveRoomPocketNearBase(cp, *tactics, plannedRoom, planTick)) {
+                tryDispatchProspectDig(cp, *tactics, planTick);
+            }
+            if (shouldLogThrottled(tactics->roomPlanLogSet, tactics->lastRoomPlanLogTick, planTick, 120u)) {
+                aiLog("[smart_ai] room-placement-recovery: player=%d tick=%u room=%d(%s) fails=%u -> cooldown=450, cleared selection & dug space",
+                      cp->cplayer ? (int) cp->cplayer->f0_tagId : -1, planTick,
+                      plannedRoom, friendlyRoomName(plannedRoom),
+                      (unsigned) tactics->roomBuildFailCount[plannedRoom]);
+            }
+            return;
+        }
+    } else if (task != 0 && tactics && plannedRoom > 0 && plannedRoom < 32) {
+        tactics->roomBuildFailCount[plannedRoom] = 0;
+        tactics->roomBuildCooldownUntil[plannedRoom] = 0;
+    }
+    if (!fairVisionRooms() || task != 7 || !tactics) return;
+
+    int tx = (int) cp->digRoomAtX;
+    int ty = (int) cp->digRoomAtY;
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 4, visW, visH);
+
+    bool discovered = isGridCellVisible(visGrid, visW, visH, tx, ty)
+                      || isTileRememberedNear(tactics->discoveredNeutralRooms, tx, ty, 4);
+    if (discovered) return;
+
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    uint8_t rt = (uint8_t) (cp->currentRoomToBuild & 0x7Fu);
+    bool isPortalRoom = (rt == CRoom_typeId_Entrance || rt == 25u);
+    bool staticBriefingPortal = isPortalRoom && isStaticBriefingPoiNear(*tactics, tx, ty, 6, (1u << 1));
+    bool staticBriefingNeutral = !isPortalRoom && isStaticBriefingPoiNear(*tactics, tx, ty, 5, (1u << 2));
+    if (staticBriefingPortal || staticBriefingNeutral) {
+        if (shouldLogThrottled(tactics->fairRoomAllowLogSet, tactics->lastFairRoomAllowLogTick, tick, 300u)) {
+            aiLog("[smart_ai] fair-vision-rooms: player=%d tick=%u allowed static briefing tunnel to (%d,%d) for room=%u(%s)",
+                  cp->cplayer ? (int) cp->cplayer->f0_tagId : -1, tick, tx, ty,
+                  (unsigned) rt, friendlyRoomName((int) rt));
+        }
+        return;
+    }
+
+    if (shouldLogThrottled(tactics->fairRoomVisionLogSet, tactics->lastFairRoomVisionLogTick, tick, 300u)) {
+        aiLog("[smart_ai] fair-vision-rooms: player=%d tick=%u blocked maphack tunnel to undiscovered "
+              "neutral room/portal at (%d,%d) for room=%u(%s)",
+              cp->cplayer ? (int) cp->cplayer->f0_tagId : -1, tick, tx, ty,
+              (unsigned) rt, friendlyRoomName((int) rt));
+    }
+
+    cp->taskTimeCounter = 0;
+    cp->flags = (cp->flags & ~MCPF_Task) | task_toFlags(0);
+    cp->flags = (cp->flags & ~MCPF_NextTask) | nextTask_toFlags(0);
+
+    if (rt == CRoom_typeId_Entrance || rt == 25u) {
+        cp->flags &= ~MCPF_NextRoomToBuildSet;
+        cp->nextRoomToBuild = CRoom_typeId_Entrance;
+        tryDispatchProspectDig(cp, *tactics, tick);
+        return;
+    }
+
+    // Re-run normal dungeon room placement without neutral-room maphack ranges.
+    cp->nextRoomToBuild = cp->currentRoomToBuild;
+    cp->flags |= MCPF_NextRoomToBuildSet;
+    uint8_t savedRangeHeart = cp->neutralRoomRangeFromHeart;
+    uint8_t savedRangeClaimed = cp->neutralRoomRangeFromClaimedArea;
+    cp->neutralRoomRangeFromHeart = 0;
+    cp->neutralRoomRangeFromClaimedArea = 0;
+    cp->fun_4FC690();
+    cp->neutralRoomRangeFromHeart = savedRangeHeart;
+    cp->neutralRoomRangeFromClaimedArea = savedRangeClaimed;
+}
+
+int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->cplayer || !cp->world) return 0;
+    if ((cp->flags2 & (1u << 30)) != 0) return 0;
+    if (cp->cannotAttackCounter != 0) return 0;
+    if ((cp->flags & MCPF_CallToArmsInUse) != 0) return 0;
+    if (!smartOperationalPlanner() && !cp->fun_4FAB10()) return 0;
+
+    if ((cp->buildFlags & 0x00800000u) != 0 && (cp->flags & 0x20u) == 0) return 0;
+    if ((cp->buildFlags & 0x01000000u) != 0) {
+        if (countPendingResearch(cp->world, cp->cplayer) > 0) return 0;
+    }
+
+    syncMapState();
+    updateFairVisibilityAndMemory(cp);
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return 0;
+
+    if (smartMacroStrategy() && tactics->macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
+        return 0;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    if (smartOperationalPlanner()) {
+        if (tactics->activeOpPlan == PlayerTactics::OpPlan::EmergencyDefense
+            || tactics->activeOpPlan == PlayerTactics::OpPlan::RegroupRecover) {
+            return 0;
+        }
+        bool readyToStrike = (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
+                              || tactics->activeOpPlan == PlayerTactics::OpPlan::FlankProbe);
+        if (!readyToStrike && smartProactiveStrategy()
+            && tactics->tempoState != PlayerTactics::TempoState::PowerWindow) {
+            return 0;
+        }
+    } else if (smartProactiveStrategy() && tactics->tempoState != PlayerTactics::TempoState::PowerWindow) {
+        if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 360u)) {
+            PlayerEconomyStats pstats = computePlayerEconomyStats(cp->world, cp->cplayer);
+            aiLog("[smart_ai] smart-proactive: player=%d tick=%u holding attack (tempo=%s army=%d healthy=%d avgHp=%d%% cashTight=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, tempoStateName(tactics->tempoState),
+                  pstats.combatCount, pstats.healthyCount, pstats.avgHpPercent, (int) tactics->proactiveCashTight);
+        }
+        return 0;
+    }
+
+    int ownCount = 0;
+    int ownPower = 0;
+    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         c;
+         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
+        ++ownCount;
+        ownPower += std::max(50, defenceFor(c));
+    }
+    if (ownCount < (int) cp->iAMinimumCreatures) return 0;
+
+    bool hasHealSupport = smartProactiveStrategy()
+                          && (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3)
+                          && (cp->cplayer->mana >= proactiveSkirmishManaReserve());
+
+    int bestEnemyIdx = -1;
+    uint16_t bestTargetX = 0;
+    uint16_t bestTargetY = 0;
+    int bestBreachSlot = -1;
+    int bestScore = INT32_MIN;
+
+    int attackVisW = 0;
+    int attackVisH = 0;
+    const std::vector<uint8_t> *attackVisGrid = nullptr;
+
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *enemy = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!enemy) break;
+        pTag = enemy->nextIdx;
+        if (!cp->cplayer->fun_4BF390(enemy->f0_tagId)) continue;
+        if (enemy->status == 1 || enemy->status == 3) continue;
+
+        int idx = (int) (enemy->playerNumber & 15u);
+        bool hasBreach = cp->enemyBreaches[idx].tunnelsLeft > 0;
+        const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[idx];
+        if (!mem.seen && !hasBreach) continue;
+
+        int estEnemyPower = std::max(400, mem.observedPower);
+        int reqSuperiority = (int) std::max<uint16_t>(100u, cp->iAThreatSuperiority);
+        if (smartOperationalPlanner()) {
+            if (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) {
+                reqSuperiority = std::min(reqSuperiority, 105);
+            } else if (tactics->activeOpPlan == PlayerTactics::OpPlan::FlankProbe && ownCount >= 6) {
+                reqSuperiority = std::min(reqSuperiority, 95);
+            }
+        } else if (smartMacroStrategy() && tactics->macroPhase == PlayerTactics::MacroPhase::Opening) {
+            reqSuperiority = std::max(reqSuperiority + 20, 120);
+        } else if (hasHealSupport) {
+            reqSuperiority = std::max(100, reqSuperiority - 10);
+        }
+        if (smartTacticalPatterns()) {
+            if (tactics->activePattern == PlayerTactics::TacticalPattern::ActivePressure) {
+                reqSuperiority = std::max(100, reqSuperiority - 5);
+            } else if (tactics->activePattern == PlayerTactics::TacticalPattern::RegroupRecover
+                       || tactics->activePattern == PlayerTactics::TacticalPattern::ResourcePush) {
+                if (cp->enemyBreaches[idx].tunnelsLeft == 0) {
+                    reqSuperiority = std::max(reqSuperiority, 140);
+                }
+            }
+        }
+        if (fairOpponentProfiling()) {
+            if (tactics->opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier) {
+                reqSuperiority += 15;
+            } else if (tactics->opponentProfile == PlayerTactics::OpponentProfile::EcoBoomer) {
+                reqSuperiority = std::max(100, reqSuperiority - 5);
+            }
+        }
+        if (smartOutcomeReflection() && tactics->outcome.confCombat < 0) {
+            reqSuperiority += std::min(25, -tactics->outcome.confCombat);
+        }
+        if (ownPower * 100 < estEnemyPower * reqSuperiority) {
+            continue;
+        }
+
+        int breachSlot = -1;
+        uint16_t tx = 0;
+        uint16_t ty = 0;
+        if (hasBreach) {
+            for (int t = 0; t < 8; ++t) {
+                if (cp->enemyBreaches[idx].tunnels[t].startX != 0
+                    || cp->enemyBreaches[idx].tunnels[t].endX != 0) {
+                    breachSlot = t;
+                    tx = (uint16_t) cp->enemyBreaches[idx].tunnels[t].startX;
+                    ty = (uint16_t) cp->enemyBreaches[idx].tunnels[t].startY;
+                    break;
+                }
+            }
+        }
+        if (breachSlot < 0) {
+            if (!attackVisGrid) {
+                attackVisGrid = &getFairVisibilityGrid(cp, *tactics, 3, 5, attackVisW, attackVisH);
+            }
+            auto isAttackTargetUsable = [&](uint16_t cx, uint16_t cy) -> bool {
+                if (cx == 0 && cy == 0) return false;
+                if (isCtaTargetBlocked(*tactics, cx, cy, tick)) return false;
+                return isTileReachableByOpenGrid(cp, *attackVisGrid, attackVisW, attackVisH, cx, cy);
+            };
+            if (mem.hasDiscoveredRoom && isAttackTargetUsable(mem.discoveredRoomX, mem.discoveredRoomY)) {
+                tx = mem.discoveredRoomX;
+                ty = mem.discoveredRoomY;
+            } else if ((mem.lastContactX || mem.lastContactY)
+                       && isAttackTargetUsable(mem.lastContactX, mem.lastContactY)) {
+                tx = mem.lastContactX;
+                ty = mem.lastContactY;
+            } else {
+                continue;
+            }
+        }
+
+        int score = (breachSlot >= 0 ? 50000 : 0) + (mem.hasDiscoveredRoom ? 10000 : 0) - estEnemyPower;
+        if (score > bestScore) {
+            bestScore = score;
+            bestEnemyIdx = idx;
+            bestTargetX = tx;
+            bestTargetY = ty;
+            bestBreachSlot = breachSlot;
+        }
+    }
+
+    if (bestEnemyIdx < 0) {
+        if (ownCount >= std::max(4, (int) cp->iAMinimumCreatures)) {
+            if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 360u)) {
+                aiLog("[smart_ai] fair-vision-attacks: player=%d tick=%u holding attack (no fairly discovered enemy target; ownArmy=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, ownCount);
+            }
+            if (fairVisionGold()) {
+                tryDispatchProspectDig(cp, *tactics, tick);
+            }
+        }
+        return 0;
+    }
+
+    if (bestBreachSlot >= 0) {
+        const dk2::AABBs &br = cp->enemyBreaches[bestEnemyIdx].tunnels[bestBreachSlot];
+        cp->flags = (cp->flags & 0xD1FFFFFDu) | 0x11C00000u;
+        cp->taskTimeCounter = 0;
+        cp->digRoomAtX = (uint16_t) br.endX;
+        cp->digRoomAtY = (uint16_t) br.endY;
+        cp->digRoomAtCurrentX = (uint16_t) br.startX;
+        cp->digRoomAtCurrentY = (uint16_t) br.startY;
+        cp->enemyBreaches[bestEnemyIdx].tunnels[bestBreachSlot].startX = 0;
+        cp->enemyBreaches[bestEnemyIdx].tunnels[bestBreachSlot].startY = 0;
+        if (cp->enemyBreaches[bestEnemyIdx].tunnelsLeft > 0) {
+            --cp->enemyBreaches[bestEnemyIdx].tunnelsLeft;
+        }
+        cp->cannotAttackCounter = ((uint32_t) cp->waitBeforeAttackingAgain) << 2;
+        for (int t = 0; t < 8; ++t) {
+            if (cp->enemyBreaches[bestEnemyIdx].tunnels[t].startX != 0) {
+                cp->cannotAttackCounter = 0;
+                break;
+            }
+        }
+        tactics->fairCtaTargetX = bestTargetX;
+        tactics->fairCtaTargetY = bestTargetY;
+        tactics->fairCtaTargetEnemyIdx = bestEnemyIdx;
+        if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 120u)) {
+            aiLog("[smart_ai] fair-vision-attacks: player=%d tick=%u breaching known tunnel -> enemyIdx=%d at (%u,%u)",
+                  (int) cp->cplayer->f0_tagId, tick, bestEnemyIdx,
+                  (unsigned) bestTargetX, (unsigned) bestTargetY);
+        }
+        return 1;
+    }
+
+    cp->playersAttackedFlags |= (uint16_t) (1u << bestEnemyIdx);
+    cp->firstAttackFlag |= (uint16_t) (1u << bestEnemyIdx);
+    tactics->fairCtaTargetX = bestTargetX;
+    tactics->fairCtaTargetY = bestTargetY;
+    tactics->fairCtaTargetEnemyIdx = bestEnemyIdx;
+
+    if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 120u)) {
+        aiLog("[smart_ai] fair-vision-attacks: player=%d tick=%u attacking discovered enemyIdx=%d target=(%u,%u) ownPower=%d",
+              (int) cp->cplayer->f0_tagId, tick, bestEnemyIdx,
+              (unsigned) bestTargetX, (unsigned) bestTargetY, ownPower);
+    }
+    if (aiTelemetrySnapshots()) {
+        char chosenBuf[64];
+        snprintf(chosenBuf, sizeof(chosenBuf), "AttackEnemy%d(%u,%u)",
+                 bestEnemyIdx, (unsigned) bestTargetX, (unsigned) bestTargetY);
+        char reasonBuf[96];
+        snprintf(reasonBuf, sizeof(reasonBuf), "ownPwr=%d score=%d", ownPower, bestScore);
+        logAiDecision(cp, tactics, tick, "attack", chosenBuf, "Hold|Contain", reasonBuf);
+    }
+    return 1;
+}
+
+char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (tendancySpeedLeft <= 0 || !cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
+    if (cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) != 3) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    int mana = cp->cplayer->mana;
+    int maxMana = std::max(1, cp->cplayer->maxMana);
+    int preManaPct = std::clamp((int) ((int64_t) mana * 100 / maxMana), 0, 100);
+    uint32_t sightCdTicks = (smartTimingPressure() && tick >= 2400u && preManaPct >= 45) ? 180u : 240u;
+    if (tactics->fairSightAttempted && tick >= tactics->lastFairSightTick
+        && (tick - tactics->lastFairSightTick) < sightCdTicks) {
+        return tendancySpeedLeft;
+    }
+    const char *sightArbReason = nullptr;
+    int minSightMana = smartManaArbitrage()
+                       ? std::max(10000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
+                       : (smartProactiveStrategy()
+                          ? std::max(10000, proactiveSkirmishManaReserve() + 5000)
+                          : 10000);
+    if (mana < minSightMana || (int64_t) mana * 100 < (int64_t) maxMana * 25) {
+        if (smartManaArbitrage() && mana >= 10000
+            && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
+            aiLog("[smart_ai] mana-arbitrage: player=%d tick=%u consumer=%s held reserve=%d mana=%d cost=0 reason=%s",
+                  (int) cp->cplayer->f0_tagId, tick, manaConsumerName(ManaConsumer::SightOfEvil),
+                  minSightMana, mana, sightArbReason ? sightArbReason : "reserve");
+        }
+        return tendancySpeedLeft;
+    }
+
+    int w = cp->world->v_getCMapWidth_508FA0();
+    int h = cp->world->v_getCMapHeight_508FB0();
+    if (w <= 6 || h <= 6) return tendancySpeedLeft;
+
+    int targetX = -1;
+    int targetY = -1;
+    const char *sightTargetKind = "Sector";
+    int sightValue = 0;
+
+    // Priority 1: re-scout a quiet enemy contact point where vision expired
+    // (v13.7b: enforce a 900-tick per-contact cooldown after scouting so SightOfEvil
+    // advances into unexplored sectors instead of oscillating between two stale tiles).
+    uint32_t bestAge = 0;
+    int scoutedContactIdx = -1;
+    for (int i = 0; i < 16; ++i) {
+        const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
+        if (!mem.seen) continue;
+        if (mem.lastSightScoutTick != 0u && tick >= mem.lastSightScoutTick
+            && (tick - mem.lastSightScoutTick) < 900u) {
+            continue;
+        }
+        uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
+        if (age >= 240u && age > bestAge && (mem.lastContactX || mem.lastContactY)) {
+            if (tactics->sameSightTargetStreak >= 2u
+                && mem.lastContactX == tactics->lastSightTargetX
+                && mem.lastContactY == tactics->lastSightTargetY) {
+                continue;
+            }
+            bestAge = age;
+            scoutedContactIdx = i;
+            targetX = (int) mem.lastContactX;
+            targetY = (int) mem.lastContactY;
+            sightTargetKind = "StaleContact";
+            sightValue = (age >= 360u) ? 130 : 110;
+        }
+    }
+
+    // Priority 2 (v9 proactive): forward-scout unscouted static briefing POIs
+    // (Portal/ManaVault/NeutralRoom) or outer approach ahead of top chokepoint.
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (targetX < 0 && smartProactiveStrategy() && heart) {
+        int bestPoiScore = INT32_MIN;
+        for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
+            if (poi.scouted || poi.kind == 4u || isPoiOnCooldown(poi, tick)) continue;
+            int dx = (int) poi.x - (int) heart->x;
+            int dy = (int) poi.y - (int) heart->y;
+            int weight = (poi.kind == 1u) ? 4000 : (poi.kind == 3u) ? 3000 : 2000;
+            int score = weight - (dx * dx + dy * dy);
+            if (score > bestPoiScore) {
+                bestPoiScore = score;
+                targetX = (int) poi.x;
+                targetY = (int) poi.y;
+                sightTargetKind = "Poi";
+                sightValue = (poi.kind == 1u || poi.kind == 3u) ? 115 : 90;
+            }
+        }
+        if (targetX < 0 && !tactics->chokepoints.empty()) {
+            const PlayerTactics::ChokepointTile &topChoke = tactics->chokepoints[0];
+            int cdx = (int) topChoke.x - (int) heart->x;
+            int cdy = (int) topChoke.y - (int) heart->y;
+            int mag = std::max(1, std::max(std::abs(cdx), std::abs(cdy)));
+            targetX = std::clamp((int) topChoke.x + (cdx * 8) / mag, 2, w - 3);
+            targetY = std::clamp((int) topChoke.y + (cdy * 8) / mag, 2, h - 3);
+            sightTargetKind = "ChokeApproach";
+            sightValue = 95;
+        }
+    }
+
+    // Priority 3: project outward from Heart / frontier in rotating 8 sectors without reading enemy tiles.
+    if (targetX < 0 || targetY < 0) {
+        if (!heart) return tendancySpeedLeft;
+        static const int kSectorDirs[8][2] = {
+            {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+            {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
+        };
+        int sec = tactics->fairSightSectorIdx & 7;
+        tactics->fairSightSectorIdx = (sec + 1) & 7;
+        int dx = kSectorDirs[sec][0];
+        int dy = kSectorDirs[sec][1];
+        int stepDist = smartOperationalPlanner()
+                       ? std::clamp(std::max(w, h) / 5, 12, 26)
+                       : 12;
+        targetX = std::clamp((int) heart->x + dx * stepDist, 2, w - 3);
+        targetY = std::clamp((int) heart->y + dy * stepDist, 2, h - 3);
+        bool flankReconOrBlind = (countSeenEnemyContacts(*tactics) == 0)
+                                 || (smartTacticalPatterns()
+                                     && tactics->activePattern == PlayerTactics::TacticalPattern::FlankRecon)
+                                 || (smartTimingPressure() && tick >= 2400u && preManaPct >= 45
+                                     && !isTileExplored(*tactics, targetX, targetY));
+        sightTargetKind = "Sector";
+        sightValue = flankReconOrBlind ? 95 : 35;
+    }
+
+    int manaPctSight = std::clamp((int) ((int64_t) mana * 100 / std::max(1, maxMana)), 0, 100);
+    if (smartSpellValue() && sightValue < 70 && manaPctSight < 75) {
+        return tendancySpeedLeft;
+    }
+
+    dk2::Vec3i vec = {
+        (targetX << 12) + 2048,
+        (targetY << 12) + 2048,
+        0
+    };
+    tactics->fairSightAttempted = true;
+    tactics->lastFairSightTick = tick;
+
+    if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &vec, nullptr)) {
+        PlayerTactics::SightReveal &slot = tactics->sightReveals[tactics->sightRevealNext & 7u];
+        tactics->sightRevealNext = (tactics->sightRevealNext + 1u) & 7u;
+        slot.x = (uint16_t) targetX;
+        slot.y = (uint16_t) targetY;
+        slot.expireTick = tick + 360u;
+        slot.used = true;
+        tactics->fairVisibilityUpdated = false;
+        invalidateFairVisibilityCache(*tactics);
+        updateFairVisibilityAndMemory(cp);
+        if (scoutedContactIdx >= 0 && scoutedContactIdx < 16) {
+            tactics->enemyMemory[scoutedContactIdx].lastSightScoutTick = tick;
+        }
+        if ((uint16_t) targetX == tactics->lastSightTargetX
+            && (uint16_t) targetY == tactics->lastSightTargetY) {
+            if (tactics->sameSightTargetStreak < 255u) ++tactics->sameSightTargetStreak;
+        } else {
+            tactics->lastSightTargetX = (uint16_t) targetX;
+            tactics->lastSightTargetY = (uint16_t) targetY;
+            tactics->sameSightTargetStreak = 1u;
+        }
+        aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u scouted (%d,%d) kind=%s val=%d",
+              (int) cp->cplayer->f0_tagId, tick, targetX, targetY, sightTargetKind, sightValue);
+        if (smartSpellValue() && aiTelemetrySnapshots()) {
+            char chosenBuf[64];
+            snprintf(chosenBuf, sizeof(chosenBuf), "SightOfEvil(%d,%d)", targetX, targetY);
+            char rBuf[96];
+            snprintf(rBuf, sizeof(rBuf), "kind=%s val=%d mana=%d%%", sightTargetKind, sightValue, manaPctSight);
+            logAiDecision(cp, tactics, tick, "spell", chosenBuf, "HoldMana", rBuf);
+        }
+        return (char) (tendancySpeedLeft - 1);
+    }
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (tendancySpeedLeft <= 0 || !cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
+    if ((cp->flags & MCPF_CallToArmsInUse) != 0) {
+        tickFairCallToArmsMonitor(cp);
+        return tendancySpeedLeft;
+    }
+    if (cp->cannotAttackCounter != 0) return tendancySpeedLeft;
+
+    syncMapState();
+    updateFairVisibilityAndMemory(cp);
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint16_t targetX = 0;
+    uint16_t targetY = 0;
+    const char *source = nullptr;
+
+    // 1. Active defense / combat report on own dungeon (prioritize threats closest to
+    //    Dungeon Heart so CTA never places on a distant flank while Heart is threatened,
+    //    which would cause tickFairCallToArmsMonitor to cancel it on the same tick).
+    dk2::Pos2us *heartPosCta = cp->cplayer->getDungeonHeartPosition();
+    int bestThreatDistSq = INT32_MAX;
+    bool hasHeartThreat = false;
+    for (int i = 0; i < 3; ++i) {
+        if (cp->respondToAttack[i]._threatLevel > 0) {
+            int dSq = 0;
+            if (heartPosCta) {
+                int dx = (int) cp->respondToAttack[i].x - (int) heartPosCta->x;
+                int dy = (int) cp->respondToAttack[i].y - (int) heartPosCta->y;
+                dSq = dx * dx + dy * dy;
+                if (dSq <= 14 * 14) hasHeartThreat = true;
+            }
+            if (!source || dSq < bestThreatDistSq) {
+                bestThreatDistSq = dSq;
+                targetX = cp->respondToAttack[i].x;
+                targetY = cp->respondToAttack[i].y;
+                source = "threat";
+            }
+        }
+    }
+    if (hasHeartThreat && heartPosCta) {
+        int txDx = (int) targetX - (int) heartPosCta->x;
+        int txDy = (int) targetY - (int) heartPosCta->y;
+        if (txDx * txDx + txDy * txDy > 14 * 14) {
+            return tendancySpeedLeft;
+        }
+    }
+
+    // 2. Fairly discovered room/contact target for an attacked enemy.
+    if (!source) {
+        if (tactics->fairCtaTargetX || tactics->fairCtaTargetY) {
+            targetX = tactics->fairCtaTargetX;
+            targetY = tactics->fairCtaTargetY;
+            source = "fair-attack-target";
+        } else {
+            uint16_t eTag = 0;
+            int eIdx = findPriorityAttackerTarget(cp, *tactics, eTag, targetX, targetY);
+            if (eIdx >= 0) {
+                tactics->fairCtaTargetEnemyIdx = eIdx;
+                source = "enemy-memory";
+            }
+        }
+    }
+
+    if (!source || (!targetX && !targetY)) return tendancySpeedLeft;
+    uint32_t tickNow = cp->world->getGameTick();
+    bool isDefense = (std::strcmp(source, "threat") == 0);
+    if (!isDefense) {
+        int visW = 0;
+        int visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+        if (isCtaTargetBlocked(*tactics, targetX, targetY, tickNow)
+            || !isTileReachableByOpenGrid(cp, visGrid, visW, visH, targetX, targetY)) {
+            recordCtaTargetBlocked(*tactics, targetX, targetY, tickNow);
+            clearBlockedAttackTarget(cp, *tactics);
+            if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u skipped unreachable/blocked target (%u,%u) source=%s",
+                      (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, source);
+            }
+            return tendancySpeedLeft;
+        }
+    }
+    if (smartProactiveStrategy() && !isDefense) {
+        if (tactics->tempoState == PlayerTactics::TempoState::Recovering
+            || cp->cplayer->mana < proactiveSkirmishManaReserve() / 2) {
+            return tendancySpeedLeft;
+        }
+    }
+    if (cp->cplayer->fun_4BAFA0(kSpellCallToArms) != 3) return tendancySpeedLeft;
+
+    dk2::Vec3i pos = {
+        ((int) targetX << 12) + 2048,
+        ((int) targetY << 12) + 2048,
+        0
+    };
+    if (!cp->cplayer->fun_4BBD30(kSpellCallToArms, &pos, nullptr)) {
+        return tendancySpeedLeft;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    cp->callToArmsPos = pos;
+    cp->flags |= MCPF_CallToArmsInUse;
+    cp->callToArmsCounter = (int) cp->removeCallToArmsAfter;
+    tactics->fairCtaActive = true;
+    tactics->fairCtaIsDefense = isDefense;
+    tactics->fairCtaStartTick = (int) tick;
+    tactics->fairCtaNoEnemySinceTick = -1;
+    tactics->fairCtaStartLosses = tactics->totalArmyLosses;
+    tactics->rollingCtaAdvances = 0;
+
+    if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tick, 120u)) {
+        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u placed at (%u,%u) source=%s",
+              (int) cp->cplayer->f0_tagId, tick, (unsigned) targetX, (unsigned) targetY, source);
+    }
+    return (char) (tendancySpeedLeft - 1);
+}
+
+int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->cplayer || !cp->world) return 0;
+    if ((cp->flags & MCPF_CallToArmsInUse) == 0) return 0;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (tactics) {
+        runStaticMapBriefing(cp, *tactics);
+    }
+    uint32_t tick = cp->world->getGameTick();
+
+    if (cp->callToArmsCounter <= 0) {
+        cancelCallToArmsClean(cp);
+        if (tactics) {
+            resetFairCtaState(*tactics);
+            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired)",
+                  (int) cp->cplayer->f0_tagId, tick);
+        }
+        return 1;
+    }
+
+    int ctaX = cp->callToArmsPos.x >> 12;
+    int ctaY = cp->callToArmsPos.y >> 12;
+    int range = std::max(4, (int) cp->removeCallToArmsWithinRange);
+
+    int ownNear = countOwnCombatNearTile(cp, ctaX, ctaY, range);
+    int visibleEnemiesNear = 0;
+    if (tactics) {
+        int visW = 0;
+        int visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+        visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
+    }
+
+    const char *cancelReason = nullptr;
+    int activeDuration = (tactics && tactics->fairCtaStartTick >= 0)
+                         ? ((int) tick - tactics->fairCtaStartTick)
+                         : 0;
+
+    if (ownNear > 0 && visibleEnemiesNear == 0) {
+        if (tactics) {
+            if (tactics->fairCtaNoEnemySinceTick < 0) {
+                tactics->fairCtaNoEnemySinceTick = (int) tick;
+            } else if ((int) tick - tactics->fairCtaNoEnemySinceTick >= 80) {
+                // v14.1 (Rolling Raid CTA): instead of canceling an offensive push and letting
+                // the army scatter (or spamming the same cleared tile), roll the CTA flag forward
+                // toward: (1) deeper EnemyContactMemory, (2) any fairly-visible/explored hostile
+                // tile deeper than current CTA, or (3) +8 forward along the open corridor away from Heart.
+                bool rolledForward = false;
+                if (smartRollingCta() && !tactics->fairCtaIsDefense
+                    && !tactics->situation.heartInDanger
+                    && ownNear >= 3
+                    && tactics->rollingCtaAdvances < 16
+                    && tactics->situation.avgHpPct >= 62
+                    && (tactics->totalArmyLosses - tactics->fairCtaStartLosses) < 5
+                    && cp->cplayer->maxMana > 0
+                    && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 10) {
+                    int mapW = (int) cp->world->cmap.width;
+                    int mapH = (int) cp->world->cmap.height;
+                    dk2::Pos2us *ownHeart = cp->cplayer->getDungeonHeartPosition();
+                    int ctaHeartDistSq = ownHeart
+                        ? ((ctaX - (int) ownHeart->x) * (ctaX - (int) ownHeart->x)
+                           + (ctaY - (int) ownHeart->y) * (ctaY - (int) ownHeart->y))
+                        : 0;
+                    int visW = 0, visH = 0;
+                    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+                    int goalX = -1, goalY = -1;
+                    const char *goalSrc = "memory";
+                    uint32_t bestAge = UINT32_MAX;
+                    for (int ei = 0; ei < 16; ++ei) {
+                        const auto &mem = tactics->enemyMemory[ei];
+                        if (!mem.seen) continue;
+                        uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
+                        int tx = mem.hasDiscoveredRoom ? (int) mem.discoveredRoomX : (int) mem.lastContactX;
+                        int ty = mem.hasDiscoveredRoom ? (int) mem.discoveredRoomY : (int) mem.lastContactY;
+                        int dSq = (tx - ctaX) * (tx - ctaX) + (ty - ctaY) * (ty - ctaY);
+                        int memHeartDistSq = ownHeart
+                            ? ((tx - (int) ownHeart->x) * (tx - (int) ownHeart->x)
+                               + (ty - (int) ownHeart->y) * (ty - (int) ownHeart->y))
+                            : dSq;
+                        // Never roll backwards toward own Heart when advancing an offensive push
+                        if (ownHeart && memHeartDistSq < ctaHeartDistSq + 9) continue;
+                        if (dSq >= 5 * 5 && age < bestAge) {
+                            bestAge = age;
+                            goalX = tx;
+                            goalY = ty;
+                        }
+                    }
+
+                    // Tier 2: Scan fairly-visible / explored hostile tiles deeper than current CTA
+                    if (goalX < 0 && mapW > 6 && mapH > 6) {
+                        int bestHostileScore = INT32_MIN;
+                        uint16_t myTag = cp->cplayer->f0_tagId;
+                        for (int y = 2; y < mapH - 2; y += 2) {
+                            for (int x = 2; x < mapW - 2; x += 2) {
+                                if (!isGridCellVisible(visGrid, visW, visH, x, y)
+                                    && !isTileExplored(*tactics, x, y)) {
+                                    continue;
+                                }
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                                if (!me) continue;
+                                uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                                if (owner == 0 || owner == myTag || owner == dk2::g_neutralPlayerId
+                                    || owner == dk2::g_goodPlayerId) {
+                                    continue;
+                                }
+                                if (owner >= 4096u || !dk2::sceneObjectsPresent[owner]
+                                    || cp->cplayer->fun_4BF390(owner) == 0) {
+                                    continue;
+                                }
+                                int dCtaSq = (x - ctaX) * (x - ctaX) + (y - ctaY) * (y - ctaY);
+                                if (dCtaSq < 4 * 4) continue;
+                                int dHeartSq = ownHeart
+                                    ? ((x - (int) ownHeart->x) * (x - (int) ownHeart->x)
+                                       + (y - (int) ownHeart->y) * (y - (int) ownHeart->y))
+                                    : dCtaSq;
+                                bool isRoom = ((me->_roomIdFFF & 0x0FFFu) != 0);
+                                int sc = (isRoom ? 600 : 250) + (dHeartSq > ctaHeartDistSq ? 200 : 0) - dCtaSq;
+                                if (sc > bestHostileScore) {
+                                    bestHostileScore = sc;
+                                    goalX = x;
+                                    goalY = y;
+                                    goalSrc = isRoom ? "explored-enemy-room" : "explored-enemy-tile";
+                                }
+                            }
+                        }
+                    }
+
+                    // Tier 3: Project +8 deeper away from own Heart when army is strong and corridor is open
+                    if (goalX < 0 && ownHeart && ownNear >= 5 && tactics->situation.avgHpPct >= 72
+                        && ctaHeartDistSq >= 10 * 10) {
+                        int hdx = ctaX - (int) ownHeart->x;
+                        int hdy = ctaY - (int) ownHeart->y;
+                        double hDist = std::sqrt((double) ctaHeartDistSq);
+                        goalX = std::clamp(ctaX + (int) std::lround((double) hdx * 9.0 / std::max(1.0, hDist)), 2, std::max(2, mapW - 3));
+                        goalY = std::clamp(ctaY + (int) std::lround((double) hdy * 9.0 / std::max(1.0, hDist)), 2, std::max(2, mapH - 3));
+                        goalSrc = "corridor-push";
+                    }
+
+                    if (goalX > 2 && goalY > 2) {
+                        int ddx = goalX - ctaX;
+                        int ddy = goalY - ctaY;
+                        double dist = std::sqrt((double) (ddx * ddx + ddy * ddy));
+                        int step = (dist > 9.0) ? 8 : (int) std::lround(dist);
+                        int baseNextX = std::clamp(ctaX + (int) std::lround((double) ddx * step / std::max(1.0, dist)), 2, std::max(2, mapW - 3));
+                        int baseNextY = std::clamp(ctaY + (int) std::lround((double) ddy * step / std::max(1.0, dist)), 2, std::max(2, mapH - 3));
+                        static const int kProbeOff[9][2] = {
+                            {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                            {2, 0}, {-2, 0}, {0, 2}, {0, -2}
+                        };
+                        int nextX = -1, nextY = -1;
+                        for (int pi = 0; pi < 9; ++pi) {
+                            int px = std::clamp(baseNextX + kProbeOff[pi][0], 2, std::max(2, mapW - 3));
+                            int py = std::clamp(baseNextY + kProbeOff[pi][1], 2, std::max(2, mapH - 3));
+                            int moveSq = (px - ctaX) * (px - ctaX) + (py - ctaY) * (py - ctaY);
+                            if (moveSq < 3 * 3) continue;
+                            if (!isCtaTargetBlocked(*tactics, (uint16_t) px, (uint16_t) py, tick)
+                                && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) px, (uint16_t) py)) {
+                                nextX = px;
+                                nextY = py;
+                                break;
+                            }
+                        }
+                        if (nextX >= 0 && nextY >= 0) {
+                            dk2::Vec3i nextPos = {(nextX << 12) + 2048, (nextY << 12) + 2048, 0};
+                            if (cp->cplayer->fun_4BBD30(kSpellCallToArms, &nextPos, nullptr)) {
+                                cp->callToArmsPos = nextPos;
+                                cp->callToArmsCounter = (int) cp->removeCallToArmsAfter;
+                                tactics->fairCtaNoEnemySinceTick = -1;
+                                tactics->fairCtaStartTick = (int) tick;
+                                ++tactics->rollingCtaAdvances;
+                                rolledForward = true;
+                                aiLog("[smart_ai] rolling-cta: player=%d tick=%u advanced (%d,%d) -> (%d,%d) goal=(%d,%d %s) ownNear=%d step=%u",
+                                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, nextX, nextY,
+                                      goalX, goalY, goalSrc, ownNear, (unsigned) tactics->rollingCtaAdvances);
+                            }
+                        }
+                    }
+                }
+                if (!rolledForward) {
+                    cancelReason = "area-cleared";
+                }
+            }
+        }
+    } else if (tactics) {
+        tactics->fairCtaNoEnemySinceTick = -1;
+    }
+
+    int forceDepletedGrace = (smartOffensiveCloser() && tactics && !tactics->fairCtaIsDefense) ? 260 : 160;
+    int stalledNoContactGrace = (smartOffensiveCloser() && tactics && !tactics->fairCtaIsDefense) ? 340 : 240;
+    if (!cancelReason && activeDuration >= forceDepletedGrace && ownNear < (int) cp->removeCallToArmsOwnCreatures) {
+        cancelReason = "force-depleted";
+    }
+    if (!cancelReason && smartOperationalPlanner()) {
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (heart) {
+            int ctaHeartDx = ctaX - (int) heart->x;
+            int ctaHeartDy = ctaY - (int) heart->y;
+            bool ctaNearHeart = (ctaHeartDx * ctaHeartDx + ctaHeartDy * ctaHeartDy <= 14 * 14);
+            if (!tactics || !tactics->fairCtaIsDefense || !ctaNearHeart) {
+                for (int ti = 0; ti < 3; ++ti) {
+                    if (cp->respondToAttack[ti]._threatLevel > 0) {
+                        int dx = (int) cp->respondToAttack[ti].x - (int) heart->x;
+                        int dy = (int) cp->respondToAttack[ti].y - (int) heart->y;
+                        if (dx * dx + dy * dy <= 14 * 14) {
+                            cancelReason = "heart-in-danger";
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!cancelReason && tactics && activeDuration >= 40
+            && (tactics->totalArmyLosses - tactics->fairCtaStartLosses) >= 3) {
+            cancelReason = "heavy-losses";
+        }
+        if (!cancelReason && activeDuration >= stalledNoContactGrace && visibleEnemiesNear == 0) {
+            cancelReason = "stalled-no-contact";
+        }
+    }
+
+    if (cancelReason) {
+        cancelCallToArmsClean(cp);
+        bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
+        if (tactics) {
+            resetFairCtaState(*tactics);
+            if ((std::strcmp(cancelReason, "force-depleted") == 0 && ownNear == 0 && visibleEnemiesNear == 0)
+                || std::strcmp(cancelReason, "stalled-no-contact") == 0
+                || (!wasDefense && smartRollingCta() && std::strcmp(cancelReason, "area-cleared") == 0)) {
+                uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick);
+                if (!wasDefense) {
+                    clearBlockedAttackTarget(cp, *tactics);
+                } else {
+                    tactics->fairCtaTargetX = 0;
+                    tactics->fairCtaTargetY = 0;
+                    tactics->fairCtaTargetEnemyIdx = -1;
+                }
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted unreachable/empty target (%d,%d) for %u ticks",
+                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, blkTicks);
+            }
+        }
+        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=%s own=%d visEnemies=%d)",
+              (int) cp->cplayer->f0_tagId, tick, cancelReason, ownNear, visibleEnemiesNear);
+        return 1;
+    }
+    return 0;
+}
+
+bool patch::smart_ai::smartScouting() {
+    return o_smart_scouting.get();
+}
+
+int patch::smart_ai::scoutingIntervalTicks() {
+    return std::clamp(o_scouting_interval_ticks.get(), 60, 3600);
+}
+
+int patch::smart_ai::scoutingSightCooldownTicks() {
+    return std::clamp(o_scouting_sight_cooldown_ticks.get(), 60, 3600);
+}
+
+bool patch::smart_ai::smartChokepointDefense() {
+    return o_smart_chokepoint_defense.get();
+}
+
+int patch::smart_ai::chokepointIntervalTicks() {
+    return std::clamp(o_chokepoint_interval_ticks.get(), 60, 3600);
+}
+
+int patch::smart_ai::chokepointMaxDoors() {
+    return std::clamp(o_chokepoint_max_doors.get(), 0, 24);
+}
+
+int patch::smart_ai::chokepointMaxTraps() {
+    return std::clamp(o_chokepoint_max_traps.get(), 0, 40);
+}
+
+bool patch::smart_ai::smartMacroStrategy() {
+    return o_smart_macro_strategy.get();
+}
+
+int patch::smart_ai::paydayBufferMultiplierPercent() {
+    return std::clamp(o_payday_buffer_multiplier_percent.get(), 100, 300);
+}
+
+int patch::smart_ai::paydayProtectWindowTicks() {
+    return std::clamp(o_payday_protect_window_ticks.get(), 120, 6000);
+}
+
+bool patch::smart_ai::playerTelemetryEnabled() {
+    return !o_player_telemetry_log.get().empty();
+}
+
+int patch::smart_ai::playerTelemetryIntervalTicks() {
+    return std::clamp(o_player_telemetry_interval_ticks.get(), 30, 3600);
+}
+
+bool patch::smart_ai::goldStallWatchdog() {
+    return o_gold_stall_watchdog.get();
+}
+
+int patch::smart_ai::goldStallTicks() {
+    return std::clamp(o_gold_stall_ticks.get(), 90, 3600);
+}
+
+int patch::smart_ai::goldStallBelowGold() {
+    return std::clamp(o_gold_stall_below_gold.get(), 0, 100000);
+}
+
+int patch::smart_ai::libraryReserveGold() {
+    return std::clamp(o_library_reserve_gold.get(), 0, 100000);
+}
+
+bool patch::smart_ai::shouldHoldGoldForLibrary(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !cp || !cp->cplayer) return false;
+    if (isRoomBuildDisabled(cp, CRoom_typeId_Library)) return false;
+    if (cp->cplayer->fun_4BAB20(CRoom_typeId_Library) != 3) return false;
+    dk2::CRoom *lib = nullptr;
+    if (cp->cplayer->findRoomOfType(CRoom_typeId_Library, &lib) != 0) return false;
+
+    int reserve = libraryReserveGold();
+    if (smartContextualStrategy()) {
+        PlayerTactics *tactics = findOrCreateTactics(cp);
+        if (tactics) {
+            evaluateContextualRoomStrategy(cp, *tactics);
+            reserve = tactics->effectiveLibraryReserve;
+        }
+    }
+    return reserve > 0 && cp->cplayer->money < reserve;
+}
+
+bool patch::smart_ai::smartProactiveStrategy() {
+    return o_smart_proactive_strategy.get();
+}
+
+int patch::smart_ai::proactiveSkirmishManaReserve() {
+    return std::clamp(o_proactive_skirmish_mana_reserve.get(), 0, 200000);
+}
+
+int patch::smart_ai::proactivePowerWindowMinArmy() {
+    return std::clamp(o_proactive_power_window_min_army.get(), 2, 32);
+}
+
+int patch::smart_ai::proactivePowerWindowMinAvgHp() {
+    return std::clamp(o_proactive_power_window_min_avg_hp.get(), 40, 100);
+}
+
+int patch::smart_ai::proactiveChokeGarrisonMax() {
+    return std::clamp(o_proactive_choke_garrison_max.get(), 0, 6);
+}
+
+int patch::smart_ai::proactiveRecoveryTicks() {
+    return std::clamp(o_proactive_recovery_ticks.get(), 120, 3600);
+}
+

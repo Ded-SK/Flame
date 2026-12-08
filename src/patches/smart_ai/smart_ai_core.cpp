@@ -1,0 +1,2799 @@
+#include "smart_ai_internal.h"
+
+using namespace patch::smart_ai::detail;
+
+namespace patch::smart_ai::detail {
+    AiState g_aiState;
+
+    void clearRetreatNoneKey() {
+        g_aiState.lastRetreatNone = RetreatNoneKey();
+    }
+
+    void flushPendingHumanRoom(uint32_t tick);
+    void flushPendingHumanDig(uint32_t tick);
+
+    void clearAllAiState(const std::wstring &newMapName) {
+        g_aiState = AiState();
+        g_aiState.mapName = newMapName;
+        clearRetreatNoneKey();
+    }
+
+    void syncMapState() {
+        std::wstring currentMap;
+        if (dk2::MyResources_instance.gameCfg.levelName) {
+            currentMap = dk2::MyResources_instance.gameCfg.levelName;
+        }
+        dk2::CWorld *curWorld = dk2::g_pCWorld;
+        uint32_t curTick = curWorld ? curWorld->getGameTick() : 0u;
+
+        const char *resetReason = nullptr;
+        if (currentMap != g_aiState.mapName) {
+            resetReason = "map-changed";
+        } else if (curWorld != nullptr && g_aiState.lastWorldPtr != nullptr
+                   && curWorld != g_aiState.lastWorldPtr) {
+            resetReason = "world-recreated";
+        } else if (curWorld != nullptr && g_aiState.lastObservedWorldTick > 30u
+                   && (curTick + 30u) < g_aiState.lastObservedWorldTick) {
+            resetReason = "tick-rewound";
+        }
+
+        if (resetReason != nullptr) {
+            if (g_aiState.humanTelemetry.pendingRoom) {
+                flushPendingHumanRoom(g_aiState.humanTelemetry.pendingLastTick);
+            }
+            if (g_aiState.humanTelemetry.pendingDig) {
+                flushPendingHumanDig(g_aiState.humanTelemetry.pendingDigLastTick);
+            }
+            if (!g_aiState.tuned.empty() || !g_aiState.tactics.empty()
+                || g_aiState.humanTelemetry.snapshotLogged) {
+                aiLog("[smart_ai] state reset (%s: %ls -> %ls, tick %u -> %u), dropping %d tuned players and %d tactical states",
+                      resetReason, g_aiState.mapName.c_str(), currentMap.c_str(),
+                      g_aiState.lastObservedWorldTick, curTick,
+                      (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
+            }
+            clearAllAiState(currentMap);
+        }
+
+        g_aiState.lastWorldPtr = curWorld;
+        if (curWorld) {
+            g_aiState.lastObservedWorldTick = curTick;
+        }
+    }
+
+    PlayerTactics *findTactics(dk2::MyComputerPlayer *cp) {
+        if (!cp) return nullptr;
+        for (PlayerTactics &entry : g_aiState.tactics) {
+            if (entry.cp == cp) return &entry;
+        }
+        return nullptr;
+    }
+
+    PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp) {
+        if (!cp) return nullptr;
+        PlayerTactics *existing = findTactics(cp);
+        if (existing) return existing;
+        PlayerTactics entry;
+        entry.cp = cp;
+        g_aiState.tactics.push_back(entry);
+        return &g_aiState.tactics.back();
+    }
+
+    bool wasRecentlyEvacuated(PlayerTactics &tactics, uint16_t tag, uint32_t tick) {
+        if (!tag) return false;
+        for (const RecentEvacAttempt &attempt : tactics.evacAttempts) {
+            if (!attempt.used || attempt.tag != tag) continue;
+            if (tick < attempt.tick) continue;  // game tick was reset
+            uint32_t cooldown = attempt.success ? 600u : 300u;
+            if (tick - attempt.tick < cooldown) return true;
+        }
+        return false;
+    }
+
+    void *getSceneObjectSafe(uint16_t tag) {
+        if (tag == 0 || tag >= 4096u || !dk2::sceneObjectsPresent[tag]) return nullptr;
+        return dk2::sceneObjects[tag];
+    }
+
+    void rememberEvacAttempt(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success) {
+        if (!tag) return;
+        for (RecentEvacAttempt &attempt : tactics.evacAttempts) {
+            if (!attempt.used || attempt.tag != tag) continue;
+            attempt.tick = tick;
+            attempt.success = success;
+            return;
+        }
+        constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.evacAttempts) / sizeof(tactics.evacAttempts[0]));
+        RecentEvacAttempt &slot = tactics.evacAttempts[tactics.evacAttemptNext % kCap];
+        tactics.evacAttemptNext = (tactics.evacAttemptNext + 1u) % kCap;
+        slot.tag = tag;
+        slot.tick = tick;
+        slot.success = success;
+        slot.used = true;
+    }
+
+    /**
+     * Returns the active grace record for a tag, or nullptr when there is no
+     * record, it expired, or the game tick was reset (new game / map reload).
+     * Expired and stale records are dropped in place.
+     */
+    WoundedRecovery *findWoundedRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick) {
+        if (!tag) return nullptr;
+        for (WoundedRecovery &recovery : tactics.recoveries) {
+            if (!recovery.used || recovery.tag != tag) continue;
+            if (tick < recovery.startTick || tick >= recovery.endTick) {
+                recovery.used = false;
+                return nullptr;
+            }
+            return &recovery;
+        }
+        return nullptr;
+    }
+
+    void rememberWoundedRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick,
+                                 int graceTicks) {
+        if (!tag || graceTicks <= 0) return;
+        for (WoundedRecovery &recovery : tactics.recoveries) {
+            if (!recovery.used || recovery.tag != tag) continue;
+            recovery.startTick = tick;
+            recovery.endTick = tick + (uint32_t) graceTicks;
+            recovery.used = true;
+            return;
+        }
+        constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.recoveries) / sizeof(tactics.recoveries[0]));
+        WoundedRecovery &slot = tactics.recoveries[tactics.recoveryNext % kCap];
+        tactics.recoveryNext = (tactics.recoveryNext + 1u) % kCap;
+        slot.tag = tag;
+        slot.startTick = tick;
+        slot.endTick = tick + (uint32_t) graceTicks;
+        slot.used = true;
+    }
+
+    bool shouldLogRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick) {
+        if (!tag) return false;
+        for (const RecentRecoveryLog &entry : tactics.recoveryLogs) {
+            if (!entry.used || entry.tag != tag) continue;
+            if (tick < entry.tick) break;  // game tick was reset, allow one line
+            if (tick - entry.tick < 300u) return false;
+            break;
+        }
+        for (RecentRecoveryLog &entry : tactics.recoveryLogs) {
+            if (!entry.used || entry.tag != tag) continue;
+            entry.tick = tick;
+            return true;
+        }
+        constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.recoveryLogs) / sizeof(tactics.recoveryLogs[0]));
+        RecentRecoveryLog &slot = tactics.recoveryLogs[tactics.recoveryLogNext % kCap];
+        tactics.recoveryLogNext = (tactics.recoveryLogNext + 1u) % kCap;
+        slot.tag = tag;
+        slot.tick = tick;
+        slot.used = true;
+        return true;
+    }
+
+    bool wasRecentlyImpMoved(PlayerTactics &tactics, uint16_t tag, uint32_t tick, int cooldown) {
+        if (!tag || cooldown <= 0) return false;
+        for (const RecentImpMove &move : tactics.impMoves) {
+            if (!move.used || move.tag != tag) continue;
+            if (tick < move.tick) continue;  // game tick was reset
+            if (tick - move.tick < (uint32_t) cooldown) return true;
+        }
+        return false;
+    }
+
+    void rememberImpMove(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success, int cooldown) {
+        if (!tag || cooldown <= 0) return;
+        for (RecentImpMove &move : tactics.impMoves) {
+            if (!move.used || move.tag != tag) continue;
+            move.tick = tick;
+            move.success = success;
+            return;
+        }
+        constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.impMoves) / sizeof(tactics.impMoves[0]));
+        RecentImpMove &slot = tactics.impMoves[tactics.impMoveNext % kCap];
+        tactics.impMoveNext = (tactics.impMoveNext + 1u) % kCap;
+        slot.tag = tag;
+        slot.tick = tick;
+        slot.success = success;
+        slot.used = true;
+    }
+
+    bool shouldLogImpEvacSkip(PlayerTactics &tactics, uint32_t tick) {
+        if (!tactics.impEvacSkipLogged) {
+            tactics.impEvacSkipLogged = true;
+            tactics.lastImpEvacSkipLogTick = tick;
+            return true;
+        }
+        if (tick < tactics.lastImpEvacSkipLogTick) {
+            tactics.lastImpEvacSkipLogTick = tick;
+            return true;
+        }
+        if (tick - tactics.lastImpEvacSkipLogTick >= 300u) {
+            tactics.lastImpEvacSkipLogTick = tick;
+            return true;
+        }
+        return false;
+    }
+
+    void rememberThreatScan(dk2::MyComputerPlayer *cp, uint16_t threatX, uint16_t threatY,
+                            const patch::smart_ai::ThreatScanInfo &scan) {
+        if (!cp) return;
+        PlayerTactics *tactics = findOrCreateTactics(cp);
+        if (!tactics) return;
+        uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+        tactics->lastThreatConsidered = scan.considered;
+        tactics->lastThreatX = threatX;
+        tactics->lastThreatY = threatY;
+        tactics->lastThreatTick = tick;
+        tactics->lastThreatUsed = true;
+    }
+
+    bool shouldLogRole(PlayerTactics &tactics, uint16_t tag, uint32_t tick) {
+        if (!tag) return false;
+        for (const RecentRoleLog &entry : tactics.roleLogs) {
+            if (!entry.used || entry.tag != tag) continue;
+            if (tick < entry.tick) continue;
+            if (tick - entry.tick < 300u) return false;
+        }
+        for (RecentRoleLog &entry : tactics.roleLogs) {
+            if (!entry.used || entry.tag != tag) continue;
+            entry.tick = tick;
+            return true;
+        }
+        constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.roleLogs) / sizeof(tactics.roleLogs[0]));
+        RecentRoleLog &slot = tactics.roleLogs[tactics.roleLogNext % kCap];
+        tactics.roleLogNext = (tactics.roleLogNext + 1u) % kCap;
+        slot.tag = tag;
+        slot.tick = tick;
+        slot.used = true;
+        return true;
+    }
+
+
+    const char *recoveryRoomName(int roomType) {
+        switch (roomType) {
+        case kRoomLair: return "Lair";
+        case kRoomTemple: return "Temple";
+        default: return "room";
+        }
+    }
+
+    const char *friendlyRoomName(int roomType) {
+        switch (roomType) {
+        case CRoom_typeId_unk_2: return "Lair";
+        case CRoom_typeId_unk_7: return "Training";
+        default: return CRoom_typeId_toString(roomType);
+        }
+    }
+
+    bool isRecoveryRoomType(int roomType) {
+        return roomType == kRoomLair || roomType == kRoomTemple;
+    }
+
+    int effectiveRoomCapacity(const dk2::CRoom *room) {
+        if (!room) return 0;
+        if (room->totalCapacity == 0xFFFFu) {
+            return std::max(1, (int) room->size);
+        }
+        return (int) room->totalCapacity;
+    }
+
+    bool roomHasFreeSpot(const dk2::CRoom *room) {
+        if (!room) return false;
+        if (room->beingDeleted || room->destroyed) return false;
+        // Temple/Casino use totalCapacity == 0 as "no explicit capacity limit".
+        if (room->totalCapacity == 0) return true;
+        // Prison uses 0xFFFF sentinel in DK2; bound against effective tile capacity.
+        int cap = effectiveRoomCapacity(room);
+        return (int) room->usedCreatureCapacity < cap;
+    }
+
+    bool isRoomRequiring3x3Core(int roomType);
+    bool creatureHasJob(const dk2::CCreature *creature, uint8_t jobId);
+    int creaturePrayerMana(const dk2::CCreature *creature);
+    bool isValidRoomTag(uint16_t tag);
+
+    void invalidateTickCaches(dk2::MyComputerPlayer *cp) {
+        if (!cp) return;
+        PlayerTactics *t = findTactics(cp);
+        if (!t) return;
+        t->cachedRoomInvValid = false;
+        t->cachedEcoStatsValid = false;
+    }
+
+    int computePaydayCushion(int totalWage, int ticksToPayday, int paydayProtectedBuffer,
+                             int proactiveGoldBuffer, bool useProactive, bool minFloorMode) {
+        int paydayWin = patch::smart_ai::paydayProtectWindowTicks();
+        int wageFloor = 0;
+        if (totalWage > 0) {
+            if (ticksToPayday <= std::min(750, paydayWin)) {
+                wageFloor = totalWage + 1500;
+            } else if (ticksToPayday <= paydayWin) {
+                wageFloor = (totalWage * 65) / 100 + 800;
+            } else {
+                wageFloor = (totalWage * 35) / 100 + 500;
+            }
+        }
+        int cushion = 0;
+        if (minFloorMode) {
+            cushion = (ticksToPayday <= paydayWin)
+                      ? std::max(paydayProtectedBuffer, wageFloor)
+                      : std::min(paydayProtectedBuffer, wageFloor);
+        } else {
+            int activePayBuf = (ticksToPayday <= paydayWin)
+                               ? paydayProtectedBuffer
+                               : std::min(paydayProtectedBuffer, wageFloor);
+            cushion = std::max(activePayBuf, wageFloor);
+        }
+        if (useProactive && ticksToPayday <= paydayWin) {
+            cushion = std::max(cushion, proactiveGoldBuffer);
+        }
+        return cushion;
+    }
+
+    void addRoomToGroup(RoomGroupInfo &group, const dk2::CRoom *room) {
+        if (!room) return;
+        ++group.rooms;
+        group.used += (int) room->usedCreatureCapacity;
+        group.capacity += effectiveRoomCapacity(room);
+        group.slabs += (int) room->size;
+        if (isRoomRequiring3x3Core((int) room->typeId)
+            && room->functional == 0 && room->totalCapacity == 0) {
+            ++group.crookedRooms;
+        } else {
+            ++group.functionalRooms;
+        }
+    }
+
+    void collectPlayerRoomInventory(dk2::CWorld *world, dk2::CPlayer *player, RoomInventory &inventory) {
+        inventory = RoomInventory();
+        if (!world || !player) return;
+
+        uint32_t tick = world->getGameTick();
+        PlayerTactics *tactics = (player->computerPlayerOn != 0 && player->pComputerPlayer)
+                                 ? findTactics(player->pComputerPlayer)
+                                 : nullptr;
+        if (tactics && tactics->cachedRoomInvValid && tactics->cachedRoomInvTick == tick) {
+            inventory = tactics->cachedRoomInv;
+            return;
+        }
+
+        // Direct player->roomList traversal (~10 rooms) instead of scanning 672 global CRoom_arr_p slots.
+        uint16_t myTag = player->f0_tagId;
+        uint16_t rTag = player->roomList;
+        for (int guard = 0; guard < 256 && isValidRoomTag(rTag); ++guard) {
+            const dk2::CRoom *room = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+            if (!room) break;
+            uint16_t nextTag = room->playerRoomListNodeY;
+            if (room->f0_tagId != 0 && room->typeId != 0 && room->playerId == myTag
+                && !room->destroyed && !room->beingDeleted) {
+                ++inventory.totalRooms;
+                inventory.totalSlabs += (int) room->size;
+                if (isRoomRequiring3x3Core((int) room->typeId)) {
+                    if (room->functional == 0 && room->totalCapacity == 0) {
+                        ++inventory.crooked3x3Rooms;
+                    } else {
+                        ++inventory.functional3x3Rooms;
+                    }
+                }
+                switch ((int) room->typeId) {
+                case kRoomTreasury:    addRoomToGroup(inventory.treasury, room); break;
+                case kRoomTraining:    addRoomToGroup(inventory.training, room); break;
+                case kRoomCombatPit:   addRoomToGroup(inventory.combatPit, room); break;
+                case kRoomLair:        addRoomToGroup(inventory.lair, room); break;
+                case kRoomLibrary:     addRoomToGroup(inventory.library, room); break;
+                case kRoomWorkshop:    addRoomToGroup(inventory.workshop, room); break;
+                case kRoomPrison:      addRoomToGroup(inventory.prison, room); break;
+                case kRoomTorture:     addRoomToGroup(inventory.torture, room); break;
+                case kRoomGraveyard:   addRoomToGroup(inventory.graveyard, room); break;
+                case kRoomTemple:      addRoomToGroup(inventory.temple, room); break;
+                case kRoomHatchery:    addRoomToGroup(inventory.hatchery, room); break;
+                default: break;
+                }
+            }
+            if (nextTag == rTag) break;
+            rTag = nextTag;
+        }
+
+        if (tactics) {
+            tactics->cachedRoomInv = inventory;
+            tactics->cachedRoomInvTick = tick;
+            tactics->cachedRoomInvValid = true;
+        }
+    }
+
+    /**
+     * Counts the key rooms owned by the computer player.
+     */
+    void collectRoomInventory(dk2::MyComputerPlayer *cp, RoomInventory &inventory) {
+        if (!cp) {
+            inventory = RoomInventory();
+            return;
+        }
+        collectPlayerRoomInventory(cp->world, cp->cplayer, inventory);
+    }
+
+    /**
+     * Returns true when an owned creature is engaged in real enemy combat rather than
+     * friendly CombatPit sparring or an internal squabble against our own creature.
+     */
+    bool isRealCombatFighter(const dk2::CPlayer *owner, dk2::CCreature *creature) {
+        if (!owner || !creature || creature->f3C_health <= 0 || !creature->creatureData) return false;
+        bool fightingState = (creature->isInBattleFlag != 0) || (creature->cstate.fun_478050() == 22);
+        if (!fightingState) return false;
+
+        bool hasEnemyTarget = false;
+        uint16_t targetTag = creature->fight.attacking;
+        if (targetTag != 0) {
+            const dk2::CThing *tThing = (const dk2::CThing *) getSceneObjectSafe(targetTag);
+            if (tThing && tThing->fE_type == 0) {
+                const dk2::CCreature *target = (const dk2::CCreature *) tThing;
+                if (target->f26_pPlayer_owner) {
+                    if (target->f26_pPlayer_owner == owner) return false;
+                    hasEnemyTarget = true;
+                }
+            }
+        }
+        if (patch::smart_ai::isCreatureInCombatPit(creature)) {
+            return hasEnemyTarget;
+        }
+        return true;
+    }
+
+    PlayerEconomyStats computePlayerEconomyStats(dk2::CWorld *world, dk2::CPlayer *player) {
+        PlayerEconomyStats stats;
+        if (!world || !player) return stats;
+        uint32_t uTick = world->getGameTick();
+        PlayerTactics *tactics = (player->computerPlayerOn != 0 && player->pComputerPlayer)
+                                 ? findTactics(player->pComputerPlayer)
+                                 : nullptr;
+        if (tactics && tactics->cachedEcoStatsValid && tactics->cachedEcoStatsTick == uTick) {
+            return tactics->cachedEcoStats;
+        }
+        int tick = (int) uTick;
+        if (player->worldPayDayTime > tick) {
+            stats.ticksToPayday = player->worldPayDayTime - tick;
+        }
+        stats.dungeonArea = std::max(0, player->dungeonArea);
+        stats.researchingCount = std::max(0, player->numberOfResearchingCreatures);
+        stats.manufacturingCount = std::max(0, player->numberOfManufacturingCreatures);
+
+        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[player->ownedCreature_first];
+             c;
+             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            if (!c->creatureData) continue;
+            if ((c->stateFlags & 0x00200000u) != 0) continue;
+            if (c->f24_playerId != (int16_t) player->f0_tagId) continue;
+            if (c->cstate.currentStateId == 0xD8 && (c->creatureData->flags & 1) == 0) {
+                ++stats.unconsciousCount;
+            }
+            if (c->f3C_health <= 0) continue;
+            if ((c->creatureData->flags & 1) != 0 || c->typeId == 1) {
+                ++stats.impCount;
+                continue;
+            }
+            ++stats.combatCount;
+            int hpPct = patch::smart_ai::creatureHealthPercent(c);
+            stats.hpPercentSum += hpPct;
+            if (hpPct >= 75) ++stats.healthyCount;
+            bool isMagic = creatureHasJob(c, 3u);
+            if (!isMagic) {
+                for (int si = 0; si < 3; ++si) {
+                    if (c->timeLastFiredSpell[si] > 0) {
+                        isMagic = true;
+                        break;
+                    }
+                }
+            }
+            if (isMagic) {
+                ++stats.magicCount;
+                ++stats.rangedCount;
+            } else if (patch::smart_ai::creatureDropRole(c) == patch::smart_ai::DropRole::RangedOrMagic) {
+                ++stats.rangedOnlyCount;
+                ++stats.rangedCount;
+            } else {
+                ++stats.meleeCount;
+            }
+            int lvl = std::clamp((int) c->level, 1, 10);
+            stats.levelSum += lvl;
+            if (lvl > stats.maxLevel) stats.maxLevel = lvl;
+            if (c->cstate.sub_478A20() == 5) ++stats.idleCombatCount;
+            if (isValidRoomTag(c->roomId)) {
+                const dk2::CRoom *curRoom = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                if (curRoom && (curRoom->typeId == kRoomTraining || curRoom->typeId == kRoomCombatPit)) {
+                    ++stats.trainingCount;
+                }
+            }
+            if (isRealCombatFighter(player, c)) ++stats.fightingCount;
+            if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) ++stats.unhappyCount;
+
+            int baseWage = (int) (uint16_t) c->creatureData->f69A;
+            int lvlIdx = std::clamp(lvl, 0, 8);
+            int mult = (lvl > 1 && dk2::g_pObj6F2550)
+                       ? (int) dk2::g_pObj6F2550->field_129__money_byLevel[lvlIdx]
+                       : 100;
+            int wage = (lvl <= 1) ? baseWage : (baseWage * mult) / 100;
+            stats.totalWage += std::max(0, wage) + std::max(0, c->paymentNeeded);
+        }
+        if (stats.combatCount > 0) {
+            stats.avgLevelTenths = (stats.levelSum * 10) / stats.combatCount;
+            stats.avgHpPercent = stats.hpPercentSum / stats.combatCount;
+        }
+
+        uint16_t dTag = (uint16_t) player->ownedDoor_first;
+        for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
+            dk2::CDoor *door = (dk2::CDoor *) dk2::sceneObjects[dTag];
+            if (!door) break;
+            if (door->f3C_health > 0) ++stats.doorCount;
+            if (door->fC_playerNodeY == dTag) break;
+            dTag = door->fC_playerNodeY;
+        }
+
+        uint16_t tTag = (uint16_t) player->ownedTrap_first;
+        for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
+            dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            if (!trap) break;
+            if (trap->f3C_health > 0) ++stats.trapCount;
+            if (trap->fC_playerNodeY == tTag) break;
+            tTag = trap->fC_playerNodeY;
+        }
+
+        if (tactics) {
+            tactics->cachedEcoStats = stats;
+            tactics->cachedEcoStatsTick = uTick;
+            tactics->cachedEcoStatsValid = true;
+        }
+        return stats;
+    }
+
+    void telemetryLog(const char *format, ...);
+
+    const char *tempoStateName(PlayerTactics::TempoState s) {
+        switch (s) {
+        case PlayerTactics::TempoState::Building: return "Building";
+        case PlayerTactics::TempoState::PowerWindow: return "PowerWindow";
+        case PlayerTactics::TempoState::Recovering: return "Recovering";
+        }
+        return "Building";
+    }
+
+    void checkAndLogRoomMilestones(bool isHuman, uint16_t playerTag, uint32_t tick,
+                                   const RoomInventory &inv, uint16_t &mask) {
+        struct Entry {
+            uint16_t bit;
+            const char *name;
+            int rooms;
+        };
+        const Entry entries[] = {
+            {1u << 0, "Library", inv.library.rooms},
+            {1u << 1, "Training", inv.training.rooms},
+            {1u << 2, "Workshop", inv.workshop.rooms},
+            {1u << 3, "Prison", inv.prison.rooms},
+            {1u << 4, "TortureRoom", inv.torture.rooms},
+            {1u << 5, "CombatPit", inv.combatPit.rooms},
+            {1u << 6, "Temple", inv.temple.rooms},
+        };
+        for (const Entry &e : entries) {
+            if (e.rooms > 0 && (mask & e.bit) == 0) {
+                mask |= e.bit;
+                if (isHuman) {
+                    telemetryLog("[player_telemetry] EVENT MILESTONE tick=%u room=%s player=%u",
+                                 tick, e.name, (unsigned) playerTag);
+                } else {
+                    aiLog("[smart_ai] milestone: player=%u tick=%u room=%s",
+                          (unsigned) playerTag, tick, e.name);
+                }
+            }
+        }
+    }
+
+    PlayerTactics::MacroPhase classifyMacroPhase(uint32_t tick, const PlayerEconomyStats &stats,
+                                                   const RoomInventory &inv, bool underSiege,
+                                                   const SituationAssessment *sit = nullptr,
+                                                   int researchedTotal = 0,
+                                                   int goldMinedWindow = 0);
+    int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
+    void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
+                              uint32_t &sampleTick, int &netPer300Ticks);
+    void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,
+                                 uint32_t &windowTick, int &baseMined, int &baseSpent,
+                                 int &outMinedWindow, int &outSpentWindow);
+    void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
+    int countSeenEnemyContacts(const PlayerTactics &tactics);
+    bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     int roomType, uint32_t tick);
+    void computeSituationAssessment(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                    PlayerEconomyStats &outStats, RoomInventory &outInv);
+    void logAiDecision(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick,
+                       const char *domain, const char *chosen, const char *alts, const char *reason);
+    void emitAiTelemetrySnapshot(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick);
+    void emitMatchAnalyticsSummary(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick);
+    bool isSolidOrBlockedTile(dk2::CWorld *world, int x, int y);
+    bool wasTagOnCooldown(const RecentEvacAttempt *arr, int count, uint16_t tag,
+                          uint32_t tick, uint32_t cooldownTicks);
+    void recordTagCooldown(RecentEvacAttempt *arr, int count, uint32_t &nextIdx,
+                           uint16_t tag, uint32_t tick, bool success);
+    bool findValidRoomDropTile(dk2::CWorld *world, uint16_t playerTagId,
+                               dk2::CCreature *creature, dk2::CRoom *room,
+                               uint16_t &outX, uint16_t &outY);
+    bool safeMoveCreatureToTile(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                                uint16_t destX, uint16_t destY, const char *reason);
+    bool hasTileDigTask(dk2::CPlayer *player, int x, int y);
+    bool isTileDiggableForPlayer(dk2::CWorld *world, uint16_t myTag, int x, int y, int w, int h,
+                                 bool allowOwnReinforcedWall = false);
+    void updateMacroStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                             const PlayerEconomyStats *cachedStats = nullptr,
+                             const RoomInventory *cachedInv = nullptr);
+    void updateProactiveState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                              const PlayerEconomyStats *cachedStats = nullptr,
+                              const RoomInventory *cachedInv = nullptr);
+    void tickGoldStallWatchdog(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void tickMacroMoodCare(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void evaluateContextualRoomStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    const char *doctrineName(PlayerTactics::Doctrine d);
+    const char *opPlanName(PlayerTactics::OpPlan p);
+    void evaluateDoctrinePlanner(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats = nullptr,
+                                 const RoomInventory *cachedInv = nullptr);
+    void evaluateOperationalPlan(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats = nullptr);
+    int scoreRoomForDoctrine(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, int roomType,
+                             const RoomInventory &inv, const PlayerEconomyStats &stats, int gold);
+    int computeScaledBaseScanRadius(dk2::CWorld *world, dk2::CPlayer *player);
+    const char *styleBiasName(PlayerTactics::StyleBias b);
+    const char *tacticalPatternName(PlayerTactics::TacticalPattern p);
+    const char *chokeRoleName(uint8_t role);
+    const char *doorTypeName(int doorType);
+    const char *trapTypeName(int trapType);
+    void evaluateTacticalPattern(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                                 const PlayerEconomyStats *cachedStats = nullptr,
+                                 const RoomInventory *cachedInv = nullptr);
+    void tickContextTelemetryEvents(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                    const PlayerEconomyStats &stats, const RoomInventory &inv,
+                                    uint32_t tick);
+    bool shouldLogThrottled(bool &loggedFlag, uint32_t &lastTick, uint32_t tick, uint32_t cooldown);
+    const std::vector<uint8_t> &getFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                      int borderRadius, int unitRadius,
+                                                      int &outW, int &outH);
+    void invalidateFairVisibilityCache(PlayerTactics &tactics);
+    void buildFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 int borderRadius, int unitRadius,
+                                 std::vector<uint8_t> &grid, int &outW, int &outH);
+    bool isGridCellVisible(const std::vector<uint8_t> &grid, int w, int h, int x, int y);
+    bool isTileExplored(const PlayerTactics &tactics, int x, int y);
+    int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
+                                     const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                     int centerX, int centerY, int radius);
+    const char *opponentProfileName(PlayerTactics::OpponentProfile p);
+    const char *countermeasureName(PlayerTactics::OpponentProfile p);
+    void updateOutcomeReflection(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv,
+                                 uint32_t tick);
+    void updateFairOpponentProfile(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+
+    const char *manaConsumerName(ManaConsumer consumer);
+    int getAdaptedHeartGarrison(dk2::MyComputerPlayer *cp);
+    bool isPostSkirmishWindowActive(const PlayerTactics *tactics, uint32_t tick);
+    int computeArbitratedManaReserve(dk2::MyComputerPlayer *cp, PlayerTactics *tactics,
+                                     ManaConsumer consumer, const char **outReason);
+    bool isRoomSafeForNonCombat(dk2::MyComputerPlayer *cp, const dk2::CRoom *room,
+                                const HotPoint *hotPoints, int hotCount, uint32_t tick);
+    bool shouldYieldFocusForRotation(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                     PlayerTactics::FocusKind kind, uint32_t tick,
+                                     const char *&outAltReason);
+    void recordFocusAction(PlayerTactics &tactics, PlayerTactics::FocusKind kind, uint32_t tick);
+    void updateStaleTaskAudit(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void updatePostSkirmishState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 const PlayerEconomyStats &stats, uint32_t tick);
+    void updateFairCombatAdaptation(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+
+    bool creatureAlreadyInRecoveryRoom(const dk2::CCreature *creature) {
+        if (!creature || !creature->roomId) return false;
+        if (creature->roomId >= 4096) return false;
+        const dk2::CRoom *room = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
+        return room && isRecoveryRoomType(room->typeId);
+    }
+
+    bool pickUpCreature(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
+        if (!cp || !cp->cplayer || !creature) return false;
+        cp->cplayer->fun_4BFBD0(creature);
+        cp->cplayer->takeThingInHand(creature->f0_tagId);
+        return cp->cplayer->hasThingInHand(creature->f0_tagId);
+    }
+
+    bool dropCreatureAt(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                        uint16_t tileX, uint16_t tileY) {
+        if (!cp || !cp->cplayer || !creature) return false;
+        dk2::Vec3i dropLoc = {0, 0, 0};
+        dropLoc.x = ((int) tileX << 12) + 2048 + 256;
+        dropLoc.y = ((int) tileY << 12) + 2048 + 256;
+        dropLoc.z = 0;
+        uint16_t direction = 0;
+        cp->cplayer->dropThingFromHand(&dropLoc, &direction);
+        return !cp->cplayer->hasThingInHand(creature->f0_tagId);
+    }
+
+    bool isWorker(const dk2::CCreature *creature) {
+        if (!creature || !creature->creatureData) return false;
+        return (creature->creatureData->flags & 1) != 0 || creature->typeId == 1;
+    }
+
+    bool isLivingCombatCreature(const dk2::CCreature *creature) {
+        if (!creature || !creature->creatureData) return false;
+        if (creature->f3C_health <= 0) return false;
+        return !isWorker(creature);
+    }
+
+    int countLivingCombatCreatures(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->cplayer) return 0;
+        int count = 0;
+        for (dk2::CCreature *creature =
+                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             creature;
+             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+            if (isLivingCombatCreature(creature)) ++count;
+        }
+        return count;
+    }
+
+    bool hasActiveThreat(dk2::MyComputerPlayer *cp) {
+        if (!cp) return false;
+        for (int i = 0; i < 3; ++i) {
+            if (cp->respondToAttack[i]._threatLevel > 0) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Distinguishes real external threats/fights from friendly sparring in CombatPit.
+     * Returns true when base threats, siege alarm, or at least one owned creature
+     * engaged outside friendly CombatPit sparring exist.
+     * Note: cp->playersAttackedFlags is a long-lived strategic attack-intent bitmask,
+     * NOT active combat — treating it as combat would starve Workshop, Library, Arena,
+     * PeaceHeal and roster culling during every peaceful window after an attack plan starts.
+     */
+    bool hasRealCombatImpl(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->cplayer) return false;
+        if (hasActiveThreat(cp)) return true;
+        if (patch::smart_ai::isSiegeCombatAlarmActive(cp)) return true;
+        if ((cp->flags & MCPF_FightGoingOn) == 0) return false;
+
+        uint16_t cTag = (uint16_t) cp->cplayer->ownedCreature_first;
+        for (int guard = 0; guard < 512 && cTag > 0; ++guard) {
+            dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cTag);
+            if (!c) break;
+            if (isRealCombatFighter(cp->cplayer, c)) return true;
+            if (c->fC_playerNodeY == cTag) break;
+            cTag = c->fC_playerNodeY;
+        }
+        return false;
+    }
+
+    bool isIdleCombatCreature(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
+        if (!cp || !cp->cplayer || !creature || !creature->creatureData) return false;
+        if (!isLivingCombatCreature(creature)) return false;
+        if ((creature->creatureData->flags & 0x4000) != 0) return false;
+        if (creature->fun_4888C0_checkState()) return false;
+        if (!creature->fun_45A6D0(0)) return false;
+        if (creature->cstate.currentStateId == 51
+            || creature->cstate.currentStateId == 52
+            || creature->cstate.currentStateId == 193) return false;
+        if (cp->cplayer->hasThingInHand(creature->f0_tagId)) return false;
+        if (creature->fun_48F350()) return false;
+        if (creature->isInBattleFlag != 0) return false;
+        return true;
+    }
+
+    int countIdleCombatCreatures(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->cplayer) return 0;
+        int count = 0;
+        for (dk2::CCreature *creature =
+                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             creature;
+             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+            if (isIdleCombatCreature(cp, creature)) ++count;
+        }
+        return count;
+    }
+
+
+    int collectHotPoints(dk2::MyComputerPlayer *cp, HotPoint *points, int capacity) {
+        if (!cp || !cp->cplayer || !points || capacity <= 0) return 0;
+        int count = 0;
+        for (int i = 0; i < 3 && count < capacity; ++i) {
+            if (cp->respondToAttack[i]._threatLevel > 0) {
+                points[count].x = cp->respondToAttack[i].x;
+                points[count].y = cp->respondToAttack[i].y;
+                ++count;
+            }
+        }
+        // Own creatures that are already fighting mark the rest of the combat
+        // zone. This also covers a fight that moved away from the last report.
+        for (dk2::CCreature *creature =
+                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             creature && count < capacity;
+             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+            if (!isLivingCombatCreature(creature)) continue;
+            if (!isRealCombatFighter(cp->cplayer, creature)) continue;
+            points[count].x = (uint16_t) (creature->f16_pos.x >> 12);
+            points[count].y = (uint16_t) (creature->f16_pos.y >> 12);
+            ++count;
+        }
+        return count;
+    }
+
+    bool isNearAnyHotPoint(const dk2::CCreature *creature, const HotPoint *points, int count,
+                           int radius) {
+        if (!creature) return false;
+        for (int i = 0; i < count; ++i) {
+            if (isNearTile(creature, points[i].x, points[i].y, radius)) return true;
+        }
+        return false;
+    }
+
+    bool isTileNearAnyHotPoint(uint16_t tileX, uint16_t tileY, const HotPoint *points, int count,
+                               int radius) {
+        int64_t radiusSq = (int64_t) radius * radius;
+        for (int i = 0; i < count; ++i) {
+            int64_t deltaX = (int64_t) tileX - (int64_t) points[i].x;
+            int64_t deltaY = (int64_t) tileY - (int64_t) points[i].y;
+            if (deltaX * deltaX + deltaY * deltaY <= radiusSq) return true;
+        }
+        return false;
+    }
+
+    bool moveCreatureToTile(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                            uint16_t tileX, uint16_t tileY, const char *reason) {
+        if (!cp || !cp->cplayer || !creature) return false;
+        if (!pickUpCreature(cp, creature)) return false;
+        bool moved = dropCreatureAt(cp, creature, tileX, tileY);
+        if (!moved) {
+            uint32_t tick = cp->world ? cp->world->getGameTick() : 0u;
+            aiLog("[smart_ai] %s: tick=%u creature tag %d could not be dropped at %d,%d",
+                  reason, tick, creature->f0_tagId, (int) tileX, (int) tileY);
+        }
+        return moved;
+    }
+
+    void updateCounterattack(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        int window = patch::smart_ai::counterattackWindowTicks();
+        bool optionEnabled = patch::smart_ai::counterattackAfterDefense();
+        bool defenseDetected = false;
+        int defenseTask = -1;
+
+        for (int i = 0; i < 3; ++i) {
+            int level = cp->respondToAttack[i]._threatLevel;
+            if (!tactics.threatSeen[i]) {
+                tactics.threatSeen[i] = true;
+                tactics.lastThreatLevel[i] = level;
+                continue;
+            }
+            int previous = tactics.lastThreatLevel[i];
+            tactics.lastThreatLevel[i] = level;
+            // A successful defense resets the pooled threat to exactly 0.
+            // A negative value means the keeper is already in the retreat
+            // phase, so it must not be treated as a counterattack opening.
+            if (previous > 0 && level == 0) {
+                defenseDetected = true;
+                defenseTask = i;
+            }
+        }
+
+        int living = countLivingCombatCreatures(cp);
+        int minCreatures = patch::smart_ai::counterattackMinCreatures();
+        int minArmyPercent = patch::smart_ai::counterattackMinArmyPercent();
+        bool reserveHold = patch::smart_ai::reservePreserveActive(cp);
+        bool proactiveRecover = patch::smart_ai::smartProactiveStrategy()
+                                && tactics.tempoState == PlayerTactics::TempoState::Recovering;
+
+        // Army-loss guard: compare the current living combat army with the
+        // size captured when the window opened. This is what stops a long
+        // counterattack from consuming the whole defensive core.
+        bool armyLoss = false;
+        if (tactics.counterattackActive && minArmyPercent > 0
+            && tactics.counterattackStartLiving > 0
+            && (int64_t) living * 100
+               < (int64_t) tactics.counterattackStartLiving * minArmyPercent) {
+            armyLoss = true;
+        }
+        bool armyTooSmall = living < minCreatures;
+
+        if (optionEnabled && defenseDetected && !armyLoss && !armyTooSmall && !reserveHold && !proactiveRecover) {
+            if (!tactics.counterattackActive) {
+                tactics.counterattackActive = true;
+                tactics.counterattackStartTick = tick;
+                tactics.counterattackEndTick = tick + (uint32_t) window;
+                tactics.counterattackStartLiving = living;
+                aiLog("[smart_ai] counterattack-after-defense: tick=%u window started "
+                      "for %d ticks (task=%d, threat reset, livingCombat=%d, "
+                      "minCreatures=%d, minArmyPercent=%d)",
+                      tick, window, defenseTask, living, minCreatures, minArmyPercent);
+            } else if ((int32_t) (tick + (uint32_t) window - tactics.counterattackEndTick) > 0) {
+                tactics.counterattackEndTick = tick + (uint32_t) window;
+                aiLog("[smart_ai] counterattack-after-defense: tick=%u window extended until %u "
+                      "(task=%d, livingCombat=%d, startCombat=%d, "
+                      "minCreatures=%d, minArmyPercent=%d)",
+                      tick, tactics.counterattackEndTick, defenseTask, living,
+                      tactics.counterattackStartLiving, minCreatures, minArmyPercent);
+            }
+        } else if (optionEnabled && defenseDetected && (reserveHold || proactiveRecover)
+                   && !armyLoss && !armyTooSmall && !tactics.counterattackActive) {
+            aiLog("[smart_ai] counterattack-after-defense: tick=%u window blocked by %s (task=%d, livingCombat=%d)",
+                  tick,
+                  proactiveRecover ? "proactive recovery" : "reserve guard",
+                  defenseTask, living);
+        }
+
+        if (tactics.counterattackActive) {
+            bool expired = (int32_t) (tick - tactics.counterattackEndTick) >= 0;
+            if (expired || !optionEnabled || armyTooSmall || armyLoss || reserveHold || proactiveRecover) {
+                const char *reason = !optionEnabled ? "disabled"
+                                     : expired ? "expired"
+                                     : armyLoss ? "army-loss"
+                                     : armyTooSmall ? "below-min-creatures"
+                                     : proactiveRecover ? "proactive-recovery"
+                                     : "reserve-low-army";
+                aiLog("[smart_ai] counterattack-after-defense: tick=%u window ended "
+                      "(started=%u, duration=%u, activeThreat=%d, reason=%s, "
+                      "livingCombat=%d, startCombat=%d, minCreatures=%d, "
+                      "minArmyPercent=%d, reserveMin=%d, reserveGuard=%d)",
+                      tick, tactics.counterattackStartTick,
+                      tick - tactics.counterattackStartTick,
+                      (int) hasActiveThreat(cp), reason, living,
+                      tactics.counterattackStartLiving, minCreatures, minArmyPercent,
+                      patch::smart_ai::reserveMinCreatures(), (int) reserveHold);
+                tactics.counterattackActive = false;
+            }
+        }
+    }
+
+    void recordDigDangerZone(PlayerTactics &tactics, int x, int y, uint32_t tick, uint32_t duration) {
+        if (x <= 0 || y <= 0) return;
+        uint32_t expiry = tick + duration;
+        for (int i = 0; i < 8; ++i) {
+            auto &z = tactics.digDangerZones[i];
+            if (z.untilTick > tick && std::abs((int) z.x - x) <= 5 && std::abs((int) z.y - y) <= 5) {
+                z.x = (uint16_t) x;
+                z.y = (uint16_t) y;
+                z.untilTick = std::max(z.untilTick, expiry);
+                return;
+            }
+        }
+        auto &slot = tactics.digDangerZones[tactics.digDangerNext & 7u];
+        tactics.digDangerNext = (uint8_t) ((tactics.digDangerNext + 1u) & 7u);
+        slot.x = (uint16_t) x;
+        slot.y = (uint16_t) y;
+        slot.untilTick = expiry;
+    }
+
+    bool isTileInDigDangerZone(const PlayerTactics &tactics, int x, int y, uint32_t tick, int radius) {
+        int rSq = radius * radius;
+        for (int i = 0; i < 8; ++i) {
+            const auto &z = tactics.digDangerZones[i];
+            if (z.untilTick == 0u || tick >= z.untilTick) continue;
+            int dx = x - (int) z.x;
+            int dy = y - (int) z.y;
+            if (dx * dx + dy * dy <= rSq) return true;
+        }
+        return false;
+    }
+
+    int untagDigTasksNearPoint(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                               int cx, int cy, int radius, uint32_t tick) {
+        if (!cp || !cp->cplayer || !cp->world || !cp->cplayer->taskStack) return 0;
+        dk2::MyTaskStack *ts = cp->cplayer->taskStack;
+        int rSq = radius * radius;
+        std::vector<uint32_t> toUntag;
+        for (uint32_t listIdx = 1u; listIdx <= 2u; ++listIdx) {
+            if (ts->numberInTaskList[listIdx] == 0) continue;
+            dk2::MyTask task{};
+            if (ts->getTaskByListHeadIdx(listIdx, (char *) &task)) {
+                for (int guard = 0; guard < 256; ++guard) {
+                    int dx = (int) task.positionX - cx;
+                    int dy = (int) task.positionY - cy;
+                    if (dx * dx + dy * dy <= rSq) {
+                        uint32_t packed = ((uint32_t) task.positionY << 16) | (uint32_t) task.positionX;
+                        toUntag.push_back(packed);
+                    }
+                    if (!ts->getTaskByIdx(task.id, &task)) break;
+                }
+            }
+        }
+        int cleared = 0;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        for (uint32_t packed : toUntag) {
+            dk2::GameAction act{};
+            act.data1 = packed;
+            act.data2 = packed;
+            act.data3 = 0;
+            act.actionKind = 41;
+            act.playerTagId = myTag;
+            if (cp->world->callActionHandler(&act) != 0) {
+                ++cleared;
+            }
+        }
+        if (cleared > 0) {
+            tactics.digDangerUntagged += cleared;
+            aiLog("[smart_ai] imp-danger-untag: player=%d tick=%u cleared %d dig/gold task(s) near (%d,%d) r=%d (total=%d)",
+                  (int) myTag, tick, cleared, cx, cy, radius, tactics.digDangerUntagged);
+        }
+        return cleared;
+    }
+
+    void evacuateImps(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!patch::smart_ai::impEvacuateOnThreat()) return;
+        if (!cp || !cp->cplayer) return;
+        if (!hasActiveThreat(cp)) return;
+
+        if (!g_aiState.impEvacEnabledLogged) {
+            aiLog("[smart_ai] imp-evacuate-on-threat enabled: radius=%d, maxMoves=%d, interval=%d ticks, "
+                  "heartSafeRadius=%d, heartDangerRadius=%d, workerCooldown=%d ticks",
+                  patch::smart_ai::impEvacuateRadius(),
+                  patch::smart_ai::impEvacuateMaxMoves(),
+                  patch::smart_ai::impEvacuateInterval(),
+                  patch::smart_ai::impEvacuateHeartSafeRadius(),
+                  patch::smart_ai::impEvacuateHeartDangerRadius(),
+                  patch::smart_ai::impEvacuateWorkerCooldown());
+            g_aiState.impEvacEnabledLogged = true;
+        }
+
+        int interval = patch::smart_ai::impEvacuateInterval();
+        if (tactics.impEvacAttempted
+            && (int32_t) (tick - tactics.lastImpEvacTick) < interval) {
+            return;
+        }
+        tactics.impEvacAttempted = true;
+        tactics.lastImpEvacTick = tick;
+
+        HotPoint points[11];
+        int pointCount = collectHotPoints(cp, points, (int) (sizeof(points) / sizeof(points[0])));
+        if (pointCount <= 0) return;
+
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return;
+
+        int radius = patch::smart_ai::impEvacuateRadius();
+        int maxMoves = patch::smart_ai::impEvacuateMaxMoves();
+        int heartSafeRadius = patch::smart_ai::impEvacuateHeartSafeRadius();
+        int heartDangerRadius = patch::smart_ai::impEvacuateHeartDangerRadius();
+        int workerCooldown = patch::smart_ai::impEvacuateWorkerCooldown();
+        int workersNear = 0;
+        int moved = 0;
+        int skippedHeartSafe = 0;
+        int skippedRecent = 0;
+
+        // If the heart itself is already inside a threat or combat zone,
+        // moving a worker to the heart tile cannot make it safer. Skip the
+        // whole attempt instead of producing "moved from 81,16 to 81,16"
+        // churn and pointless pickups.
+        if (isTileNearAnyHotPoint(heart->x, heart->y, points, pointCount, heartDangerRadius)) {
+            if (shouldLogImpEvacSkip(tactics, tick)) {
+                aiLog("[smart_ai] imp evacuation skipped: tick=%u dungeon heart %d,%d is within %d tiles "
+                      "of an active threat/combat zone",
+                      tick, (int) heart->x, (int) heart->y, heartDangerRadius);
+            }
+            return;
+        }
+
+        // Collect candidates first and move them only after the list walk has
+        // finished. Picking a creature up can relink the owned-creature list,
+        // so walking it while moving would risk a skipped node or a loop.
+        dk2::CCreature *nearWorkers[64];
+        int nearWorkerCount = 0;
+        for (dk2::CCreature *creature =
+                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+             creature;
+             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+            if (!isWorker(creature)) continue;
+            if (creature->f3C_health <= 0) continue;
+            if (!creature->_belongsTo(cp->cplayer->f0_tagId)) continue;
+            if (cp->cplayer->hasThingInHand(creature->f0_tagId)) continue;
+            if (creature->cstate.currentStateId == 51
+                || creature->cstate.currentStateId == 52
+                || creature->cstate.currentStateId == 193) continue;
+            if (!isNearAnyHotPoint(creature, points, pointCount, radius)) continue;
+
+            ++workersNear;
+
+            int workerX = (int) (creature->f16_pos.x >> 12);
+            int workerY = (int) (creature->f16_pos.y >> 12);
+            bool atHeart = workerX == (int) heart->x && workerY == (int) heart->y;
+            if (atHeart || isNearTile(creature, heart->x, heart->y, heartSafeRadius)) {
+                ++skippedHeartSafe;
+                continue;
+            }
+            if (wasRecentlyImpMoved(tactics, creature->f0_tagId, tick, workerCooldown)) {
+                ++skippedRecent;
+                continue;
+            }
+            if (nearWorkerCount < (int) (sizeof(nearWorkers) / sizeof(nearWorkers[0]))) {
+                nearWorkers[nearWorkerCount++] = creature;
+            }
+        }
+
+        for (int i = 0; i < nearWorkerCount && moved < maxMoves; ++i) {
+            dk2::CCreature *creature = nearWorkers[i];
+            if (!creature || creature->f3C_health <= 0) continue;
+            if (cp->cplayer->hasThingInHand(creature->f0_tagId)) continue;
+            if (wasRecentlyImpMoved(tactics, creature->f0_tagId, tick, workerCooldown)) {
+                ++skippedRecent;
+                continue;
+            }
+            int fromX = (int) (creature->f16_pos.x >> 12);
+            int fromY = (int) (creature->f16_pos.y >> 12);
+            bool movedOk = moveCreatureToTile(cp, creature, heart->x, heart->y, "imp evacuation");
+            rememberImpMove(tactics, creature->f0_tagId, tick, movedOk, workerCooldown);
+            if (movedOk) {
+                ++moved;
+                aiLog("[smart_ai] imp evacuation: tick=%u worker tag %d moved from %d,%d to heart %d,%d",
+                      tick, creature->f0_tagId,
+                      fromX, fromY,
+                      (int) heart->x, (int) heart->y);
+                if (patch::smart_ai::smartImpDangerUntag()) {
+                    int hdx = fromX - (int) heart->x;
+                    int hdy = fromY - (int) heart->y;
+                    if (hdx * hdx + hdy * hdy > 8 * 8) {
+                        recordDigDangerZone(tactics, fromX, fromY, tick, 720u);
+                        untagDigTasksNearPoint(cp, tactics, fromX, fromY, 6, tick);
+                    }
+                }
+            }
+        }
+
+        if (workersNear > 0) {
+            bool shouldLog = !tactics.impEvacLogged
+                             || tick < tactics.lastImpEvacLogTick
+                             || (int32_t) (tick - tactics.lastImpEvacLogTick) >= 300;
+            if (shouldLog) {
+                tactics.impEvacLogged = true;
+                tactics.lastImpEvacLogTick = tick;
+                aiLog("[smart_ai] imp evacuation: tick=%u threats=%d radius=%d "
+                      "workersNear=%d moved=%d heartSafe=%d recent=%d heart=%d,%d",
+                      tick, pointCount, radius, workersNear, moved,
+                      skippedHeartSafe, skippedRecent,
+                      (int) heart->x, (int) heart->y);
+            }
+        }
+    }
+}
+
+bool patch::smart_ai::enabled() {
+    if (!o_enabled.get()) return false;
+    if (patch::original_compatible::enable) return false;
+    if (patch::ai_sandbox::isCurrentPlayerForcedVanilla()) return false;
+    if (!o_multiplayer.get() && dk2::MyResources_instance.gameCfg.useFe_playMode == 3) return false;
+    return true;
+}
+
+bool patch::smart_ai::isActiveComputerPlayer(const dk2::CPlayer *player) {
+    return player != nullptr && player->computerPlayerOn != 0 && player->pComputerPlayer != nullptr;
+}
+
+bool patch::smart_ai::isHumanControlledPlayer(const dk2::CPlayer *player) {
+    return player != nullptr && player->computerPlayerOn == 0;
+}
+
+void patch::smart_ai::reset() {
+    patch::ai_sandbox::reset();
+    if (!g_aiState.tuned.empty() || !g_aiState.tactics.empty()) {
+        aiLog("[smart_ai] state reset on new game: %d tuned players and %d tactical states dropped",
+              (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
+    }
+    clearAllAiState(std::wstring());
+}
+
+void patch::smart_ai::apply(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !cp || !cp->cplayer) return;
+    syncMapState();
+
+    auto it = std::find_if(g_aiState.tuned.begin(), g_aiState.tuned.end(),
+                           [cp](const TunedPlayer &entry) { return entry.cp == cp; });
+    if (it == g_aiState.tuned.end()) {
+        TunedPlayer entry;
+        entry.cp = cp;
+        entry.tendancySpeed = cp->tendancySpeed;
+        entry.maximumImps = cp->maximumImps;
+        entry.tilesPerImpRatio = cp->tilesPerImpRatio;
+        entry.defaultRoomSize = cp->defaultRoomSize;
+        entry.buildFlags = cp->buildFlags;
+        entry.flags2 = cp->flags2;
+        g_aiState.tuned.push_back(entry);
+        it = g_aiState.tuned.end() - 1;
+    }
+    const TunedPlayer &original = *it;
+
+    int profile = std::clamp(o_profile.get(), 0, 2);
+    int speedBonus = o_speed_bonus.get();
+    int impBonus = o_imp_bonus.get();
+    int areaDivisor = o_imp_area_divisor.get();
+    int creatureSkill = o_creature_skill.get();
+    int keeperSpells = o_keeper_spells.get();
+
+    switch (profile) {
+    case 1:  // economy: faster development and more imps
+        speedBonus = std::max(speedBonus, 1);
+        impBonus = std::max(impBonus, 4);
+        if (areaDivisor <= 0) {
+            areaDivisor = std::max(1, (int) original.tilesPerImpRatio * 3 / 4);
+        }
+        break;
+    case 2:  // aggressive: faster reaction, better fighters, keeper spells
+        speedBonus = std::max(speedBonus, 1);
+        impBonus = std::max(impBonus, 2);
+        if (creatureSkill <= 0) creatureSkill = 10;
+        if (keeperSpells < 0) keeperSpells = 5;
+        break;
+    default:  // custom
+        break;
+    }
+
+    uint8_t newSpeed = clampUnsignedByte((int) original.tendancySpeed + speedBonus, 1);
+    uint8_t newImps = clampUnsignedByte((int) original.maximumImps + impBonus, 1);
+    uint8_t newArea = areaDivisor > 0 ? clampUnsignedByte(areaDivisor, 1) : original.tilesPerImpRatio;
+
+    uint32_t newBuildFlags = original.buildFlags;
+    if (creatureSkill > 0) {
+        uint32_t skill = (uint32_t) std::clamp(creatureSkill, 1, 15);
+        newBuildFlags = (newBuildFlags & ~MCPBF_IACreatureSkillLevel)
+                        | (skill << 19) & MCPBF_IACreatureSkillLevel;
+    }
+
+    uint32_t newFlags2 = original.flags2;
+    if (keeperSpells >= 0) {
+        uint32_t spells = (uint32_t) std::clamp(keeperSpells, 0, 7);
+        newFlags2 = (newFlags2 & ~MCPF2_UseKeeperSpells)
+                    | (spells & MCPF2_UseKeeperSpells);
+    }
+
+    cp->tendancySpeed = newSpeed;
+    cp->maximumImps = newImps;
+    cp->tilesPerImpRatio = newArea;
+    cp->buildFlags = newBuildFlags;
+    cp->flags2 = newFlags2;
+
+    uint32_t tuneTick = cp->world ? cp->world->getGameTick() : 0u;
+    aiLog(
+        "[smart_ai] player %d tuned: tick=%u profile=%d, speed %u->%u, imps %u->%u, area %u->%u, "
+        "skillFlags %08X->%08X, spellFlags %08X->%08X, nearest=%d, maxDist=%d, "
+        "garrison=%d/%d, retreat=%d, wounded=%d, qualityBand=%d, "
+        "countOnlyOnSuccess=%d, roomIndexFix=%d, "
+        "scoring=%d, roleDrop=%d, woundedEvac=%d/%d%%, "
+        "impEvac=%d/%d/%d/%d heartSafe=%d heartDanger=%d workerCooldown=%d, "
+        "counterattack=%d/%d/%d/%d%%, idleDrill=%d/%d/%d/%d, "
+        "woundedGrace=%d, reserve=%d/%d, disableCasino=%d, "
+        "smartSpells=%d/%d/%d/%d%%/%d/%d, summonHorny=%d/%d/%d/%d, "
+        "prisonTorture=%d/%d healOnce=%d/%d%%/%d/%d, "
+        "sellRooms=%d/cap=%d/thr=%d/dist=%d/int=%d/max=%d",
+        cp->cplayer->f0_tagId,
+        tuneTick,
+        profile,
+        original.tendancySpeed, newSpeed,
+        original.maximumImps, newImps,
+        original.tilesPerImpRatio, newArea,
+        original.buildFlags, newBuildFlags,
+        original.flags2, newFlags2,
+        (int) threatNearest(), threatMaxDistance(), heartGarrison(), heartRadius(),
+        retreatRadius(), woundedRetreatThreshold(), defenderQualityBand(),
+        (int) countOnlyOnSuccess(), (int) roomIndexFix(),
+        (int) smartTargetScoring(), (int) roleAwareDrop(),
+        (int) woundedEvacToLair(), woundedHpPercent(),
+        (int) patch::smart_ai::impEvacuateOnThreat(),
+        patch::smart_ai::impEvacuateRadius(),
+        patch::smart_ai::impEvacuateMaxMoves(),
+        patch::smart_ai::impEvacuateInterval(),
+        patch::smart_ai::impEvacuateHeartSafeRadius(),
+        patch::smart_ai::impEvacuateHeartDangerRadius(),
+        patch::smart_ai::impEvacuateWorkerCooldown(),
+        (int) patch::smart_ai::counterattackAfterDefense(),
+        patch::smart_ai::counterattackWindowTicks(),
+        patch::smart_ai::counterattackMinCreatures(),
+        patch::smart_ai::counterattackMinArmyPercent(),
+        (int) idleArmyDrill(), idleArmyDrillInterval(), idleArmyDrillMoves(),
+        (int) idleArmyDrillRequireRoom(),
+        woundedRecoveryGraceTicks(),
+        (int) reservePreserveOnLowArmy(), reserveMinCreatures(),
+        (int) disableCasino(),
+        (int) smartSpells(), spellCooldownTicks(), spellMinMana(),
+        spellHealHpPercent(), (int) spellAllowTurncoat(), (int) spellAllowTremor(),
+        (int) summonHorny(), summonHornyMinMana(), summonHornyCooldownTicks(),
+        summonHornyMinThreat(),
+        (int) prisonTorturePipeline(), prisonTortureCooldownTicks(),
+        (int) tortureHealOnce(), tortureHealHpPercent(),
+        tortureHealMinMana(), tortureHealCooldownTicks(),
+        (int) sellContestedRooms(), (int) sellRoomCapturedOnly(),
+        (int) sellRoomRequireThreat(), sellRoomMinHeartDistance(),
+        sellRoomIntervalTicks(), sellRoomMaxPerMatch()
+    );
+    aiLog("[smart_ai] scoring tuning: tick=%u healthWeight=%d, criticalHp=%d%%, criticalPenalty=%d, "
+          "novicePenalty=%d, level2Penalty=%d, noDefenderLogCooldown=%d",
+          tuneTick,
+          scoringHealthWeight(), scoringCriticalHealthPercent(), scoringCriticalPenalty(),
+          scoringNovicePenalty(), scoringLevel2Penalty(), noDefenderLogCooldown());
+    aiLog("[smart_ai] v5 tuning: tick=%u smartRoomPlanning=%d sizes=%d/%d/%d gold=%d/%d disableRooms=\"%s\", "
+          "smartArena=%d maxLvl=%d sepRoles=%d lowHp=%d%% careInt=%d healCd=%d, "
+          "unconsciousRescue=%d int=%d max=%d cd=%d, "
+          "smartResource=%d manaHigh=%d%% manaRes=%d%% int=%d peaceHeal=%d%% createGold<%d cd=%d trainMinGold=%d "
+          "emImp=%d/%d emGold<%d/%d",
+          tuneTick,
+          (int) smartRoomPlanning(), roomSizeSmall(), roomSizeMedium(), roomSizeLarge(),
+          roomTightGold(), roomRichGold(), o_disable_rooms.get().c_str(),
+          (int) smartArenaTactics(), arenaMaxLevel(), (int) arenaSeparateRoles(),
+          arenaLowHpPercent(), arenaCareIntervalTicks(), arenaHealCooldownTicks(),
+          (int) unconsciousRescue(), unconsciousRescueIntervalTicks(),
+          unconsciousRescueMaxMoves(), unconsciousRescueCooldownTicks(),
+          (int) smartResourceManagement(), manaHighPercent(), manaReservePercent(),
+          resourceIntervalTicks(), peaceHealHpPercent(), createGoldBelowGold(),
+          createGoldCooldownTicks(), goldTrainingMinGold(),
+          emergencyImpMin(), emergencyImpCooldownTicks(),
+          emergencyCreateGoldBelow(), emergencyCreateGoldCooldownTicks());
+    aiLog("[smart_ai] v13.5 tuning: tick=%u digCleanup=%d arenaRot=%d createGoldMinMana=%d%% "
+          "rescueInCombat=%d manaExpand=%d healLightSyn=%d trapChains=%d tacticalDrop=%d analytics=%d",
+          tuneTick,
+          (int) smartDigQueueCleanup(), (int) smartArenaRotation(), createGoldMinManaPercent(),
+          (int) unconsciousRescueInCombat(), (int) manaExpansionFocus(),
+          (int) smartHealLightningSynergy(), (int) smartTrapChains(),
+          (int) smartTacticalDrop(), (int) matchAnalyticsSummary());
+    aiLog("[smart_ai] v13.6 tuning: tick=%u rosterCull=%d breachDetect=%d waveDef=%d timingPress=%d",
+          tuneTick,
+          (int) smartRosterCulling(), (int) smartBreachDetection(),
+          (int) smartWaveDefense(), (int) smartTimingPressure());
+    aiLog("[smart_ai] v13.7 tuning: tick=%u elitePullout=%d prisonTorturePrio=%d libGrowth=%d",
+          tuneTick,
+          (int) smartElitePullout(), (int) smartPrisonTorturePriority(),
+          (int) smartLibraryGrowth());
+    aiLog("[smart_ai] v14.0 tuning: tick=%u burstDrop=%d offensiveCloser=%d tacticalDoors=%d graveyardVamp=%d "
+          "openImpRamp=%d impDangerUntag=%d wkspBudgetGuard=%d earlyRosterSculpt=%d "
+          "fwdTreas=%d healFirst=%d arenaMastery=%d rollCta=%d prisHaul=%d chokeCaster=%d bridgeBuild=%d",
+          tuneTick,
+          (int) smartBurstWaveDrop(), (int) smartOffensiveCloser(),
+          (int) smartTacticalDoors(), (int) smartGraveyardVampires(),
+          (int) smartOpeningImpRamp(), (int) smartImpDangerUntag(),
+          (int) smartWorkshopBudgetGuard(), (int) smartEarlyRosterSculpt(),
+          (int) smartForwardTreasury(), (int) smartHealFirstEconomy(),
+          (int) smartArenaMastery(), (int) smartRollingCta(),
+          (int) smartPrisonerHaul(), (int) smartChokeCasterDoctrine(),
+          (int) smartBridgeBuilder());
+}
+
+bool patch::smart_ai::threatNearest() {
+    return o_threat_nearest.get();
+}
+
+int patch::smart_ai::threatMaxDistance() {
+    return std::clamp(o_threat_max_distance.get(), 0, 255);
+}
+
+int patch::smart_ai::heartGarrison() {
+    return std::clamp(o_heart_garrison.get(), 0, 255);
+}
+
+int patch::smart_ai::heartRadius() {
+    return std::clamp(o_heart_radius.get(), 1, 64);
+}
+
+bool patch::smart_ai::countOnlyOnSuccess() {
+    return o_count_only_on_success.get();
+}
+
+int patch::smart_ai::retreatRadius() {
+    return std::clamp(o_retreat_radius.get(), 1, 64);
+}
+
+bool patch::smart_ai::roomIndexFix() {
+    return o_room_index_fix.get();
+}
+
+bool patch::smart_ai::disableCasino() {
+    return o_disable_casino.get();
+}
+
+namespace patch::smart_ai::detail {
+    bool isRoomTypeInDisableList(int baseRoomType) {
+        if (baseRoomType <= 0
+            || baseRoomType == CRoom_typeId_Entrance
+            || baseRoomType == CRoom_typeId_DungeonHeart) {
+            return false;
+        }
+        const std::string &list = o_disable_rooms.get();
+        if (list.empty()) return false;
+        const char *p = list.c_str();
+        while (*p) {
+            while (*p && (*p == ' ' || *p == '\t' || *p == ',' || *p == ';')) ++p;
+            if (!*p) break;
+            char *end = nullptr;
+            long val = std::strtol(p, &end, 10);
+            if (end == p) {
+                ++p;
+                continue;
+            }
+            if ((int) val == baseRoomType) return true;
+            p = end;
+        }
+        return false;
+    }
+}
+
+bool patch::smart_ai::isRoomBuildDisabled(dk2::MyComputerPlayer *cp, int roomType) {
+    if (!enabled() || !cp) return false;
+    int baseType = roomType & 0x7F;
+    if (baseType <= 0
+        || baseType == CRoom_typeId_Entrance
+        || baseType == CRoom_typeId_DungeonHeart) {
+        return false;
+    }
+    if (disableCasino() && baseType == CRoom_typeId_Casino) return true;
+    return isRoomTypeInDisableList(baseType);
+}
+
+void patch::smart_ai::logRoomBuildBlocked(dk2::MyComputerPlayer *cp, int roomType,
+                                          const char *stage) {
+    if (!cp) return;
+    // Detect a map change even if apply() has not run yet, so the per-map block
+    // counter and the log cooldown never leak from one map to the next.
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    int baseType = roomType & 0x7F;
+    int blocked = 1;
+    if (tactics) {
+        ++tactics->casinoBlockCount;
+        blocked = tactics->casinoBlockCount;
+        bool shouldLog = !tactics->casinoBlockLogged
+                         || tick < tactics->lastCasinoBlockLogTick
+                         || (int32_t) (tick - tactics->lastCasinoBlockLogTick) >= 300;
+        if (!shouldLog) return;
+        tactics->casinoBlockLogged = true;
+        tactics->lastCasinoBlockLogTick = tick;
+    }
+    aiLog("[smart_ai] room-block: computer player %d skipped %s (room type %d, raw=%d) "
+          "at %s (blocked=%d, tick=%u)",
+          cp->cplayer ? cp->cplayer->f0_tagId : -1,
+          friendlyRoomName(baseType), baseType, roomType,
+          stage ? stage : "unknown", blocked, tick);
+}
+
+int patch::smart_ai::woundedRetreatThreshold() {
+    return std::clamp(o_wounded_retreat_threshold.get(), 0, 100);
+}
+
+int patch::smart_ai::defenderQualityBand() {
+    return std::clamp(o_defender_quality_band.get(), 0, 64);
+}
+
+bool patch::smart_ai::impEvacuateOnThreat() {
+    return o_imp_evacuate_on_threat.get();
+}
+
+int patch::smart_ai::impEvacuateRadius() {
+    return std::clamp(o_imp_evacuate_radius.get(), 1, 64);
+}
+
+int patch::smart_ai::impEvacuateMaxMoves() {
+    return std::clamp(o_imp_evacuate_max_moves.get(), 1, 16);
+}
+
+int patch::smart_ai::impEvacuateInterval() {
+    return std::clamp(o_imp_evacuate_interval.get(), 0, 36000);
+}
+
+int patch::smart_ai::impEvacuateHeartSafeRadius() {
+    return std::clamp(o_imp_evacuate_heart_safe_radius.get(), 0, 64);
+}
+
+int patch::smart_ai::impEvacuateHeartDangerRadius() {
+    return std::clamp(o_imp_evacuate_heart_danger_radius.get(), 0, 64);
+}
+
+int patch::smart_ai::impEvacuateWorkerCooldown() {
+    return std::clamp(o_imp_evacuate_worker_cooldown.get(), 0, 36000);
+}
+
+bool patch::smart_ai::counterattackAfterDefense() {
+    return o_counterattack_after_defense.get();
+}
+
+int patch::smart_ai::counterattackWindowTicks() {
+    return std::clamp(o_counterattack_window_ticks.get(), 1, 36000);
+}
+
+int patch::smart_ai::counterattackMinCreatures() {
+    return std::clamp(o_counterattack_min_creatures.get(), 1, 64);
+}
+
+int patch::smart_ai::counterattackMinArmyPercent() {
+    return std::clamp(o_counterattack_min_army_percent.get(), 0, 100);
+}
+
+bool patch::smart_ai::idleArmyDrill() {
+    return o_idle_army_drill.get();
+}
+
+int patch::smart_ai::idleArmyDrillInterval() {
+    return std::clamp(o_idle_army_drill_interval.get(), 1, 36000);
+}
+
+int patch::smart_ai::idleArmyDrillMoves() {
+    return std::clamp(o_idle_army_drill_moves.get(), 1, 4);
+}
+
+bool patch::smart_ai::idleArmyDrillRequireRoom() {
+    return o_idle_army_drill_require_room.get();
+}
+
+bool patch::smart_ai::smartTargetScoring() {
+    return o_smart_target_scoring.get();
+}
+
+bool patch::smart_ai::roleAwareDrop() {
+    return o_role_aware_drop.get();
+}
+
+bool patch::smart_ai::woundedEvacToLair() {
+    return o_wounded_evac_to_lair.get();
+}
+
+int patch::smart_ai::woundedHpPercent() {
+    return std::clamp(o_wounded_hp_percent.get(), 0, 100);
+}
+
+int patch::smart_ai::scoringHealthWeight() {
+    return std::clamp(o_scoring_health_weight.get(), 0, 100);
+}
+
+int patch::smart_ai::scoringCriticalHealthPercent() {
+    return std::clamp(o_scoring_critical_health_percent.get(), 0, 100);
+}
+
+int patch::smart_ai::scoringCriticalPenalty() {
+    return std::clamp(o_scoring_critical_penalty.get(), 0, 100000);
+}
+
+int patch::smart_ai::scoringNovicePenalty() {
+    return std::clamp(o_scoring_novice_penalty.get(), 0, 100000);
+}
+
+int patch::smart_ai::scoringLevel2Penalty() {
+    return std::clamp(o_scoring_level2_penalty.get(), 0, 100000);
+}
+
+int patch::smart_ai::noDefenderLogCooldown() {
+    return std::clamp(o_no_defender_log_cooldown.get(), 0, 36000);
+}
+
+int patch::smart_ai::woundedRecoveryGraceTicks() {
+    return std::clamp(o_wounded_recovery_grace_ticks.get(), 0, 36000);
+}
+
+int patch::smart_ai::reserveMinCreatures() {
+    return std::clamp(o_reserve_min_creatures.get(), 0, 64);
+}
+
+bool patch::smart_ai::reservePreserveOnLowArmy() {
+    return o_reserve_preserve_on_low_army.get();
+}
+
+bool patch::smart_ai::isWoundedRecoveryActive(dk2::MyComputerPlayer *cp,
+                                              const dk2::CCreature *creature) {
+    if (!enabled() || woundedRecoveryGraceTicks() <= 0) return false;
+    if (!cp || !creature || !creature->f0_tagId) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    return findWoundedRecovery(*tactics, creature->f0_tagId, tick) != nullptr;
+}
+
+bool patch::smart_ai::shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp,
+                                                dk2::CCreature *creature) {
+    if (!isWoundedRecoveryActive(cp, creature)) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0;
+    if (tactics && shouldLogRecovery(*tactics, creature->f0_tagId, tick)) {
+        WoundedRecovery *recovery = findWoundedRecovery(*tactics, creature->f0_tagId, tick);
+        uint32_t remaining = (recovery && tick < recovery->endTick)
+                             ? recovery->endTick - tick : 0;
+        aiLog("[smart_ai] wounded recovery grace: tick=%u creature tag %d held out of battle, "
+              "remaining=%u ticks (hp=%d%%, level=%d)",
+              tick, creature->f0_tagId, remaining, creatureHealthPercent(creature),
+              (int) creature->level);
+    }
+    return true;
+}
+
+bool patch::smart_ai::reservePreserveActive(dk2::MyComputerPlayer *cp) {
+    if (!enabled() || !reservePreserveOnLowArmy()) return false;
+    int threshold = reserveMinCreatures();
+    if (threshold <= 0) return false;
+    int living = countLivingCombatCreatures(cp);
+    return living > 0 && living <= threshold;
+}
+
+bool patch::smart_ai::shouldHoldReserve(dk2::MyComputerPlayer *cp,
+                                        const dk2::CCreature *candidate,
+                                        uint16_t threatX, uint16_t threatY) {
+    if (!reservePreserveActive(cp)) return false;
+    if (!cp || !cp->cplayer || !candidate) return false;
+    int radius = heartRadius();
+    // A creature that is already fighting on the threat tile is committed
+    // already; pulling it back would only weaken the defense.
+    if (isNearTile(candidate, threatX, threatY, radius)) return false;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return false;
+    return isNearTile(candidate, heart->x, heart->y, radius);
+}
+
+void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScanInfo &scan) {
+    if (!cp || !scan.reserveGuard || scan.reserveHeld <= 0) return;
+    PlayerTactics *tactics = findTactics(cp);
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    if (tactics) {
+        if (tactics->reserveHoldLogged && tick >= tactics->lastReserveHoldLogTick
+            && tick - tactics->lastReserveHoldLogTick < 300u) {
+            return;
+        }
+        tactics->reserveHoldLogged = true;
+        tactics->lastReserveHoldLogTick = tick;
+    }
+    int task = getCurrentEventTask(cp);
+    aiLog("[smart_ai] reserve guard: tick=%u holding %d creature(s) near the dungeon heart "
+          "(livingCombat=%d, reserveMin=%d, threat=%d,%d, maxDist=%d)",
+          tick, scan.reserveHeld, countLivingCombatCreatures(cp), reserveMinCreatures(),
+          (int) cp->respondToAttack[task].x, (int) cp->respondToAttack[task].y,
+          scan.maxDistance);
+}
+
+    void updateSiegeDamageAlarm(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!patch::smart_ai::smartSiegeDefense() || !cp || !cp->cplayer || !cp->world) {
+            tactics.siegeAlarmActive = false;
+            return;
+        }
+        if (!g_aiState.siegeDefenseInitLogged) {
+            g_aiState.siegeDefenseInitLogged = true;
+            aiLog("[smart_ai] smart-siege-defense enabled: monitoring Heart/room damage & fight=0 siege spell/Horny budget");
+        }
+
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int curHeartHp = 0;
+        uint64_t curRoomHealthSum = 0;
+        int curRooms = 0;
+        uint16_t fightRoomX = 0;
+        uint16_t fightRoomY = 0;
+        uint16_t heartX = 0;
+        uint16_t heartY = 0;
+        bool recentRoomFight = false;
+
+        uint16_t rt = cp->cplayer->roomList;
+        int curTotalRoomSlabs = 0;
+        PlayerTactics::TrackedRoomHealth curRoomsHealth[64] = {};
+        int curRoomsHealthCount = 0;
+        int bestDamagedDrop = 0;
+        uint16_t damagedRoomX = 0;
+        uint16_t damagedRoomY = 0;
+
+        for (int guard = 0; guard < 256 && isValidRoomTag(rt); ++guard) {
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[rt];
+            if (!rm) break;
+            uint16_t nextTag = rm->playerRoomListNodeY;
+            if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag) {
+                ++curRooms;
+                curTotalRoomSlabs += std::max(0, (int) rm->size);
+                int rHp = std::max(0, rm->health);
+                curRoomHealthSum += (uint64_t) rHp;
+                if (rm->typeId == CRoom_typeId_DungeonHeart) {
+                    curHeartHp = rHp;
+                    heartX = rm->centrePos.x;
+                    heartY = rm->centrePos.y;
+                } else {
+                    if (curRoomsHealthCount < 64) {
+                        curRoomsHealth[curRoomsHealthCount++] = {
+                            rm->f0_tagId, rHp, rm->centrePos.x, rm->centrePos.y
+                        };
+                    }
+                    for (int pi = 0; pi < tactics.prevRoomHealthCount; ++pi) {
+                        if (tactics.prevRoomHealth[pi].tag == rm->f0_tagId) {
+                            int drop = tactics.prevRoomHealth[pi].health - rHp;
+                            if (drop > bestDamagedDrop) {
+                                bestDamagedDrop = drop;
+                                damagedRoomX = rm->centrePos.x;
+                                damagedRoomY = rm->centrePos.y;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (rm->gameTickLastFightEffect > 0 && tick >= (uint32_t) rm->gameTickLastFightEffect
+                    && (tick - (uint32_t) rm->gameTickLastFightEffect) <= 90u) {
+                    recentRoomFight = true;
+                    fightRoomX = rm->centrePos.x;
+                    fightRoomY = rm->centrePos.y;
+                }
+            }
+            if (nextTag == rt) break;
+            rt = nextTag;
+        }
+
+        bool recentAiSale = (tactics.lastAiRoomSaleTick != 0u && tick >= tactics.lastAiRoomSaleTick
+                             && (tick - tactics.lastAiRoomSaleTick) <= 30u);
+        const char *triggeredReason = nullptr;
+        uint16_t ax = heartX;
+        uint16_t ay = heartY;
+
+        if (tactics.prevHeartHealth > 0 && curHeartHp < tactics.prevHeartHealth) {
+            triggeredReason = "heart-damaged";
+        } else if (recentRoomFight) {
+            triggeredReason = "room-under-attack";
+            if (fightRoomX != 0 || fightRoomY != 0) {
+                ax = fightRoomX;
+                ay = fightRoomY;
+            }
+        } else if (!recentAiSale && tactics.prevRoomHealthSum > 0 && curRoomHealthSum < tactics.prevRoomHealthSum
+                   && curRooms <= tactics.prevTrackedRooms && bestDamagedDrop > 0) {
+            triggeredReason = "room-damaged";
+            if (damagedRoomX != 0 || damagedRoomY != 0) {
+                ax = damagedRoomX;
+                ay = damagedRoomY;
+            }
+        } else if (!recentAiSale && tactics.prevTrackedRooms > 0 && curRooms < tactics.prevTrackedRooms
+                   && tactics.prevTrackedRoomSlabs > 0 && curTotalRoomSlabs < tactics.prevTrackedRoomSlabs) {
+            triggeredReason = "room-lost";
+        }
+
+        if (triggeredReason && (ax == 0 && ay == 0)) {
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (heart) {
+                ax = heart->x;
+                ay = heart->y;
+            }
+        }
+
+        tactics.prevHeartHealth = curHeartHp;
+        tactics.prevRoomHealthSum = curRoomHealthSum;
+        tactics.prevTrackedRooms = curRooms;
+        tactics.prevTrackedRoomSlabs = curTotalRoomSlabs;
+        tactics.prevRoomHealthCount = curRoomsHealthCount;
+        for (int ci = 0; ci < curRoomsHealthCount; ++ci) {
+            tactics.prevRoomHealth[ci] = curRoomsHealth[ci];
+        }
+
+        if (triggeredReason) {
+            tactics.siegeAlarmActive = true;
+            tactics.siegeAlarmUntilTick = tick + 240u;
+            tactics.siegeAlarmX = ax;
+            tactics.siegeAlarmY = ay;
+            tactics.siegeAlarmReason = triggeredReason;
+            if (shouldLogThrottled(tactics.siegeAlarmLogSet, tactics.lastSiegeAlarmLogTick, tick, 180u)) {
+                aiLog("[smart_ai] smart-siege-defense: player=%d tick=%u alarm=%s at=(%u,%u) heartHp=%d rooms=%d",
+                      (int) myTag, tick, triggeredReason, (unsigned) ax, (unsigned) ay, curHeartHp, curRooms);
+            }
+        } else if (tactics.siegeAlarmActive) {
+            if (hasRealCombatImpl(cp)) {
+                tactics.siegeAlarmUntilTick = std::max(tactics.siegeAlarmUntilTick, tick + 60u);
+            } else if (tick > tactics.siegeAlarmUntilTick) {
+                tactics.siegeAlarmActive = false;
+                tactics.siegeAlarmReason = "none";
+            }
+        }
+    }
+
+patch::smart_ai::TickScope::TickScope(dk2::MyComputerPlayer *player) : cp(player) {
+    if (!cp || !enabled() || !cp->cplayer) return;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return;
+
+    releaseStuckHandThings(cp);
+    runStaticMapBriefing(cp, *tactics);
+    updateFairVisibilityAndMemory(cp);
+    tickFairImprisonPolicy(cp);
+
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    tactics->cachedRoomInvValid = false;
+    tactics->cachedEcoStatsValid = false;
+    updateSiegeDamageAlarm(cp, *tactics, tick);
+    PlayerEconomyStats cachedStats;
+    RoomInventory cachedInv;
+    bool haveCachedSituation = false;
+    if (patch::smart_ai::smartSituationModel() || patch::smart_ai::aiTelemetrySnapshots()) {
+        computeSituationAssessment(cp, *tactics, tick, cachedStats, cachedInv);
+        haveCachedSituation = true;
+    }
+    updateMacroStrategy(cp, *tactics, tick,
+                        haveCachedSituation ? &cachedStats : nullptr,
+                        haveCachedSituation ? &cachedInv : nullptr);
+    updateProactiveState(cp, *tactics, tick,
+                         haveCachedSituation ? &cachedStats : nullptr,
+                         haveCachedSituation ? &cachedInv : nullptr);
+    updateOutcomeReflection(cp, *tactics,
+                            haveCachedSituation ? &cachedStats : nullptr,
+                            haveCachedSituation ? &cachedInv : nullptr,
+                            tick);
+    updateFairOpponentProfile(cp, *tactics, tick);
+    evaluateDoctrinePlanner(cp, *tactics, tick,
+                            haveCachedSituation ? &cachedStats : nullptr,
+                            haveCachedSituation ? &cachedInv : nullptr);
+    evaluateOperationalPlan(cp, *tactics, tick,
+                            haveCachedSituation ? &cachedStats : nullptr);
+    evaluateTacticalPattern(cp, *tactics, tick,
+                            haveCachedSituation ? &cachedStats : nullptr,
+                            haveCachedSituation ? &cachedInv : nullptr);
+    if (haveCachedSituation && patch::smart_ai::aiTelemetrySnapshots()) {
+        tickContextTelemetryEvents(cp, *tactics, cachedStats, cachedInv, tick);
+        emitAiTelemetrySnapshot(cp, *tactics, cachedStats, cachedInv, tick);
+    }
+    if (haveCachedSituation && patch::smart_ai::matchAnalyticsSummary()) {
+        emitMatchAnalyticsSummary(cp, *tactics, cachedStats, cachedInv, tick);
+    }
+    tickGoldStallWatchdog(cp, *tactics, tick);
+    tickMacroMoodCare(cp, *tactics, tick);
+    updateCounterattack(cp, *tactics, tick);
+    evacuateImps(cp, *tactics, tick);
+
+    if (patch::smart_ai::counterattackAfterDefense() && tactics->counterattackActive
+        && (int32_t) (tick - tactics->counterattackEndTick) < 0) {
+        savedFlags2 = cp->flags2;
+        savedBuildFlags = cp->buildFlags;
+        cp->flags2 &= ~MCPF2_NeverAttack;
+        cp->buildFlags &= ~MCPBF_IAOnlyAttackAttackers;
+        modifiedFlags = true;
+    }
+}
+
+patch::smart_ai::TickScope::~TickScope() {
+    if (!modifiedFlags || !cp) return;
+    cp->flags2 = (cp->flags2 & ~MCPF2_NeverAttack)
+                 | (savedFlags2 & MCPF2_NeverAttack);
+    cp->buildFlags = (cp->buildFlags & ~MCPBF_IAOnlyAttackAttackers)
+                     | (savedBuildFlags & MCPBF_IAOnlyAttackAttackers);
+}
+
+int patch::smart_ai::TickScope::drillIdleArmy(int budget) {
+    if (!cp || !enabled() || !cp->cplayer || !cp->world) return 0;
+    if (!idleArmyDrill() || budget <= 0) return 0;
+    // Any non-zero task, including a negative retreat order, means the army
+    // is still busy and must not be sent to the training room.
+    for (int i = 0; i < 3; ++i) {
+        if (cp->respondToAttack[i]._threatLevel != 0) return 0;
+    }
+    if (hasRealCombatImpl(cp)) return 0;
+    if (smartArenaTactics() && smartArenaFirstEconomy()) {
+        RoomInventory preRooms;
+        collectRoomInventory(cp, preRooms);
+        bool canFreeArena = (preRooms.combatPit.rooms > 0 && preRooms.combatPit.used < preRooms.combatPit.capacity);
+        if (!canFreeArena) {
+            if (cp->cplayer->money <= (int) cp->tendancyMoney) return 0;
+            if (smartResourceManagement() && cp->cplayer->money < goldTrainingMinGold()) return 0;
+            if ((smartRoomPlanning() || smartArenaTactics()) && shouldHoldGoldForLibrary(cp)) return 0;
+        }
+    } else {
+        if (cp->cplayer->money <= (int) cp->tendancyMoney) return 0;
+        if (smartResourceManagement() && cp->cplayer->money < goldTrainingMinGold()) return 0;
+        if ((smartRoomPlanning() || smartArenaTactics()) && shouldHoldGoldForLibrary(cp)) return 0;
+    }
+
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return 0;
+    if (tactics->situation.heartInDanger) {
+        return 0;
+    }
+    if (smartMacroStrategy() && tactics->paydayTight) {
+        RoomInventory preRooms;
+        collectRoomInventory(cp, preRooms);
+        bool canFreeArena = smartArenaTactics() && smartArenaFirstEconomy()
+                            && preRooms.combatPit.rooms > 0 && preRooms.combatPit.used < preRooms.combatPit.capacity;
+        if (!canFreeArena) return 0;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    int interval = idleArmyDrillInterval();
+    if (tactics->drillAttempted
+        && (int32_t) (tick - tactics->lastDrillTick) < interval) {
+        return 0;
+    }
+
+    int idle = countIdleCombatCreatures(cp);
+    if (idle <= 0) return 0;
+
+    int request = std::min({idleArmyDrillMoves(), budget, idle});
+    if (request <= 0) return 0;
+
+    // Mark first: a failed drop must not cause a retry loop on every tick.
+    tactics->drillAttempted = true;
+    tactics->lastDrillTick = tick;
+
+    RoomInventory rooms;
+    collectRoomInventory(cp, rooms);
+    bool hasTrainingRoom = rooms.training.rooms > 0 || rooms.combatPit.rooms > 0;
+
+    auto logDrillState = [&](int sent, const char *reason) {
+        aiLog("[smart_ai] rear mobilization: idle army drill tick=%u money=%d threshold=%u "
+              "idle=%d requested=%d sent=%d reason=%s "
+              "rooms[training=%d %d/%d, combatPit=%d %d/%d, lair=%d %d/%d, "
+              "temple=%d %d/%d, hatchery=%d] imps=%d combat=%d",
+              tick, cp->cplayer->money, (unsigned int) cp->tendancyMoney,
+              idle, request, sent, reason,
+              rooms.training.rooms, rooms.training.used, rooms.training.capacity,
+              rooms.combatPit.rooms, rooms.combatPit.used, rooms.combatPit.capacity,
+              rooms.lair.rooms, rooms.lair.used, rooms.lair.capacity,
+              rooms.temple.rooms, rooms.temple.used, rooms.temple.capacity,
+              rooms.hatchery.rooms,
+              cp->cplayer->GetNumberOfCreaturesOfType(1u),
+              countLivingCombatCreatures(cp));
+        if (tactics->lastThreatUsed) {
+            uint32_t age = tick >= tactics->lastThreatTick
+                           ? tick - tactics->lastThreatTick : 0;
+            aiLog("[smart_ai] last threat scan: tick=%u threat=%d,%d considered=%d age=%u ticks",
+                  tick,
+                  (int) tactics->lastThreatX, (int) tactics->lastThreatY,
+                  tactics->lastThreatConsidered, age);
+        }
+    };
+
+    // The original routine only sends creatures to training rooms or the
+    // combat pit. Calling it when neither exists consumes an AI action and
+    // always returns the full budget, which was visible in the battle log.
+    if (idleArmyDrillRequireRoom() && !hasTrainingRoom) {
+        logDrillState(0, "no-training-room");
+        return 0;
+    }
+
+    // fun_4FF5C0_drop1_1 is the original "move creatures to a training room
+    // or combat pit" routine already used in MyComputerPlayer::tick().
+    // When smart-arena-tactics is active, use the role/level/health-aware
+    // dispatcher instead.
+    int sent = 0;
+    const char *doneReason = "original-returned-budget";
+    if (smartArenaTactics()) {
+        char remaining = dispatchSmartArenaTraining(cp, (char) request);
+        sent = request - (int) (unsigned char) remaining;
+        if (sent < 0) sent = 0;
+        if (sent > request) sent = request;
+        doneReason = sent > 0 ? "smart-arena-sent" : "smart-arena-none";
+    } else {
+        char remaining = cp->fun_4FF5C0_drop1_1((char) request);
+        sent = request - (int) (unsigned char) remaining;
+        if (sent < 0) sent = 0;
+        if (sent > request) sent = request;
+        if (sent > 0) doneReason = "sent";
+    }
+
+    logDrillState(sent, doneReason);
+    return sent;
+}
+
+int patch::smart_ai::creatureHealthPercent(const dk2::CCreature *creature) {
+    if (!creature) return 0;
+    int maxHealth = maxHealthFor(creature);
+    int health = creature->f3C_health;
+    if (health < 0) health = 0;
+    if (health > maxHealth) health = maxHealth;
+    return std::clamp(health * 100 / maxHealth, 0, 100);
+}
+
+int patch::smart_ai::creatureCombatScore(const dk2::CCreature *creature) {
+    if (!creature) return 0;
+    int healthPercent = creatureHealthPercent(creature);
+    int level = std::clamp((int) creature->level, 1, 10);
+    int defence = std::min(defenceFor(creature), 500);
+    int attackRangeSquared = creature->fight.attackRangeSquared;
+    int rangeBonus = 0;
+    if (attackRangeSquared > 0) {
+        // A positive squared attack range means the creature can strike
+        // beyond its own tile. Keep the bonus small: it is only a tie-breaker
+        // inside the configured distance band, never a replacement for range.
+        rangeBonus = std::min(10, attackRangeSquared >> 12);
+    }
+    return healthPercent * 2 + level * 10 + defence + rangeBonus;
+}
+
+patch::smart_ai::DropRole patch::smart_ai::creatureDropRole(const dk2::CCreature *creature) {
+    if (!creature) return DropRole::Melee;
+    if (creature->fight.attackRangeSquared > 0) return DropRole::RangedOrMagic;
+    for (int i = 0; i < 3; ++i) {
+        if (creature->timeLastFiredSpell[i] > 0) return DropRole::RangedOrMagic;
+    }
+    return DropRole::Melee;
+}
+
+const char *patch::smart_ai::dropRoleName(DropRole role) {
+    switch (role) {
+    case DropRole::RangedOrMagic: return "ranged/magic";
+    case DropRole::Melee:
+    default: return "melee";
+    }
+}
+
+int patch::smart_ai::targetScoringPenalty(const dk2::CCreature *creature) {
+    if (!creature) return 0;
+    int healthPercent = creatureHealthPercent(creature);
+    int level = std::clamp((int) creature->level, 1, 10);
+    int penalty = 0;
+    // Health is the primary signal. The weight is expressed in squared tiles
+    // so the result can be added directly to distanceToThreatSq(). The
+    // coefficients are configurable; defaults preserve the battle-verified
+    // behavior.
+    if (healthPercent < 100) {
+        penalty += (100 - healthPercent) * scoringHealthWeight();
+    }
+    int criticalHp = scoringCriticalHealthPercent();
+    if (criticalHp > 0 && healthPercent <= criticalHp) {
+        penalty += scoringCriticalPenalty();
+    }
+    if (level <= 1) penalty += scoringNovicePenalty();
+    else if (level == 2) penalty += scoringLevel2Penalty();
+    return penalty;
+}
+
+int patch::smart_ai::targetScoringCost(const dk2::CCreature *creature, int distanceSq) {
+    if (distanceSq < 0) distanceSq = 0;
+    int64_t cost = (int64_t) distanceSq + (int64_t) targetScoringPenalty(creature);
+    return (int) std::min<int64_t>(cost, INT32_MAX);
+}
+
+int patch::smart_ai::computeRoleDropPositions(const dk2::CCreature *creature,
+                                              uint16_t baseX, uint16_t baseY,
+                                              DropPosition *out, int capacity) {
+    if (!out || capacity <= 0) return 0;
+    DropRole role = creatureDropRole(creature);
+    if (role != DropRole::RangedOrMagic) return 0;
+
+    int baseTileX = (int) baseX;
+    int baseTileY = (int) baseY;
+    int creatureX = creature ? (int) (creature->f16_pos.x >> 12) : baseTileX;
+    int creatureY = creature ? (int) (creature->f16_pos.y >> 12) : baseTileY;
+
+    // Move away from the threat along the defender's approach axis. If the
+    // defender is already on the threat tile (or the signal is missing), use
+    // a deterministic sideways step instead.
+    int deltaX = creatureX - baseTileX;
+    int deltaY = creatureY - baseTileY;
+    int dirX = 0;
+    int dirY = 0;
+    if (std::abs(deltaX) >= std::abs(deltaY)) {
+        dirX = deltaX < 0 ? -1 : 1;
+    } else {
+        dirY = deltaY < 0 ? -1 : 1;
+    }
+    int sideX = -dirY;
+    int sideY = dirX;
+
+    struct TileOffset {
+        int x;
+        int y;
+    };
+    TileOffset tiles[3] = {
+        {baseTileX + dirX, baseTileY + dirY},
+        {baseTileX + sideX, baseTileY + sideY},
+        {baseTileX + dirX + sideX, baseTileY + dirY + sideY},
+    };
+
+    int count = 0;
+    for (const TileOffset &tile : tiles) {
+        if (tile.x < 0 || tile.y < 0) continue;
+        if (tile.x > 0xFFFF || tile.y > 0xFFFF) continue;
+        bool duplicate = false;
+        for (int i = 0; i < count; ++i) {
+            if (out[i].x == (uint16_t) tile.x && out[i].y == (uint16_t) tile.y) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        out[count].x = (uint16_t) tile.x;
+        out[count].y = (uint16_t) tile.y;
+        out[count].role = role;
+        ++count;
+        if (count >= capacity) break;
+    }
+    return count;
+}
+
+int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
+                                                  const dk2::CCreature *creature,
+                                                  uint16_t baseX, uint16_t baseY,
+                                                  DropPosition *out, int capacity) {
+    if (!out || capacity <= 0) return 0;
+    if (!cp || !cp->cplayer || !cp->world || !creature) {
+        return computeRoleDropPositions(creature, baseX, baseY, out, capacity);
+    }
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    DropRole role = creatureDropRole(creature);
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> *visGridPtr = nullptr;
+    if (tactics) {
+        visGridPtr = &getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    }
+
+    // Gather strictly fair-visible enemy positions near the threat (radius <= 5).
+    struct Pos2 {
+        int x = 0;
+        int y = 0;
+    };
+    Pos2 enemies[24];
+    int enemyCount = 0;
+    int enemySumX = 0;
+    int enemySumY = 0;
+    if (visGridPtr && !visGridPtr->empty()) {
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other == cp->cplayer || other->status != 0) continue;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            uint16_t cTag = other->ownedCreature_first;
+            for (int guard = 0; guard < 256 && cTag > 0 && enemyCount < 24; ++guard) {
+                dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(cTag);
+                if (!ec) break;
+                uint16_t nextTag = ec->fC_playerNodeY;
+                if (ec->f3C_health > 0 && ec->cstate.currentStateId != 0xD8
+                    && ec->cstate.currentStateId != 51 && ec->cstate.currentStateId != 52
+                    && !isWorker(ec)) {
+                    int ex = (int) (ec->f16_pos.x >> 12);
+                    int ey = (int) (ec->f16_pos.y >> 12);
+                    if (std::max(std::abs(ex - (int) baseX), std::abs(ey - (int) baseY)) <= 5
+                        && isGridCellVisible(*visGridPtr, visW, visH, ex, ey)) {
+                        enemies[enemyCount++] = {ex, ey};
+                        enemySumX += ex;
+                        enemySumY += ey;
+                    }
+                }
+                if (nextTag == cTag) break;
+                cTag = nextTag;
+            }
+        }
+    }
+
+    // Gather friendly combat units already near the fight to detect pincer/flank opportunities.
+    int allySumX = 0;
+    int allySumY = 0;
+    int allyNearCount = 0;
+    for (dk2::CCreature *ac = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         ac;
+         ac = (dk2::CCreature *) dk2::sceneObjects[ac->fC_playerNodeY]) {
+        if (!isLivingCombatCreature(ac) || ac == creature) continue;
+        if (ac->cstate.currentStateId == 0xD8) continue;
+        int ax = (int) (ac->f16_pos.x >> 12);
+        int ay = (int) (ac->f16_pos.y >> 12);
+        if (std::max(std::abs(ax - (int) baseX), std::abs(ay - (int) baseY)) <= 4) {
+            allySumX += ax;
+            allySumY += ay;
+            ++allyNearCount;
+        }
+    }
+
+    int threatX = (enemyCount > 0) ? (enemySumX / enemyCount) : (int) baseX;
+    int threatY = (enemyCount > 0) ? (enemySumY / enemyCount) : (int) baseY;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    int heartX = heart ? (int) heart->x : (int) baseX;
+    int heartY = heart ? (int) heart->y : (int) baseY;
+
+    auto enemyCountAtDist = [&](int tx, int ty, int chebR) {
+        int cnt = 0;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) ++cnt;
+        }
+        return cnt;
+    };
+    auto isNarrowCorridor = [&](int tx, int ty) {
+        if (tx <= 1 || ty <= 1 || tx >= mapW - 2 || ty >= mapH - 2) return false;
+        bool solidN = isSolidOrBlockedTile(cp->world, tx, ty - 1);
+        bool solidS = isSolidOrBlockedTile(cp->world, tx, ty + 1);
+        bool solidW = isSolidOrBlockedTile(cp->world, tx - 1, ty);
+        bool solidE = isSolidOrBlockedTile(cp->world, tx + 1, ty);
+        return (solidN && solidS && !solidW && !solidE) || (solidW && solidE && !solidN && !solidS);
+    };
+
+    struct ScoredTile {
+        uint16_t x = 0;
+        uint16_t y = 0;
+        int score = INT32_MIN;
+    };
+    ScoredTile cands[49];
+    int candCount = 0;
+
+    int scanR = (role == DropRole::RangedOrMagic) ? 3 : (smartWaveDefense() ? 3 : 2);
+    int toHeartX = heartX - threatX;
+    int toHeartY = heartY - threatY;
+    int allyVecX = (allyNearCount > 0) ? (allySumX / allyNearCount - threatX) : 0;
+    int allyVecY = (allyNearCount > 0) ? (allySumY / allyNearCount - threatY) : 0;
+    bool waveRallyStage = smartWaveDefense() && enemyCount >= 4 && allyNearCount < 2
+                          && !isThreatNearHeart(cp, baseX, baseY);
+
+    for (int dy = -scanR; dy <= scanR; ++dy) {
+        for (int dx = -scanR; dx <= scanR; ++dx) {
+            int tx = (int) baseX + dx;
+            int ty = (int) baseY + dy;
+            if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+            if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) creature, tx, ty)) continue;
+            // Match dropTileSafe() filters so top-ranked candidates never waste slots on
+            // nav-blocked tiles or room objects/doors.
+            dk2::MyMapElement *dropElem = cp->world->v_getMapElem(tx, ty);
+            if (!dropElem || (dropElem->_playerIdFFF & 0x0FFFu) != myTag) continue;
+            if (dropElem->sub_454110()) continue;
+            if (cp->world->cmap.pNavigationSystem
+                && (cp->world->cmap.pNavigationSystem->map.mapBuf[
+                        ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
+                continue;
+            }
+
+            int onEnemy = enemyCountAtDist(tx, ty, 0);
+            int adjEnemy = enemyCountAtDist(tx, ty, 1);
+            int distFromThreat = std::max(std::abs(tx - threatX), std::abs(ty - threatY));
+
+            int score = 0;
+            // Core rule: NEVER drop directly on top of an enemy-occupied tile (free get-up stun damage).
+            if (onEnemy > 0) {
+                score -= 900 * onEnemy;
+            }
+            if (role == DropRole::RangedOrMagic) {
+                // Ranged/Magic: stand 2-3 tiles back/aside behind melee and toward Heart.
+                if (adjEnemy > 0) score -= 260 * adjEnemy;
+                if (distFromThreat == 2 || distFromThreat == 3) score += 160;
+                else if (distFromThreat == 1) score -= 80;
+                else if (distFromThreat == 0) score -= 400;
+                int relX = tx - threatX;
+                int relY = ty - threatY;
+                if (relX * toHeartX + relY * toHeartY > 0) score += 90;
+            } else {
+                int relX = tx - threatX;
+                int relY = ty - threatY;
+                bool towardHeart = (relX * toHeartX + relY * toHeartY > 0);
+                if (waveRallyStage) {
+                    // Anti-trickle wave rally: against a large enemy pack (>= 4) when no allies
+                    // have formed a line yet, stage 2-3 tiles toward Heart instead of diving solo.
+                    if (adjEnemy > 0) score -= 240 * adjEnemy;
+                    if (distFromThreat == 2 || distFromThreat == 3) score += 170;
+                    else if (distFromThreat == 1) score -= 60;
+                    else if (distFromThreat == 0) score -= 450;
+                    if (towardHeart) score += 150;
+                } else {
+                    // Melee: drop 1-2 tiles off the enemy so get-up completes safely before contact.
+                    if (distFromThreat == 1) score += 150;
+                    else if (distFromThreat == 2) score += 120;
+                    else if (distFromThreat == 0) score -= 350;
+                    if (adjEnemy >= 3) score -= 180;  // avoid dropping solo melee straight into enemy crowd
+                    if (towardHeart) score += 70;
+
+                    // Pincer / flank / cut-off bonus: if allies already engage from one side,
+                    // drop on the opposite side or narrow corridor to block enemy retreat.
+                    if (allyNearCount >= 1 && (allyVecX != 0 || allyVecY != 0)) {
+                        int dotAlly = relX * allyVecX + relY * allyVecY;
+                        if (dotAlly < 0 && onEnemy == 0) {
+                            score += 140;  // pincer flank behind/opposite the enemy
+                        }
+                    }
+                }
+                if (isNarrowCorridor(tx, ty) && onEnemy == 0) {
+                    score += 90;  // seal narrow corridor
+                }
+            }
+
+            if (candCount < 49) {
+                cands[candCount++] = {(uint16_t) tx, (uint16_t) ty, score};
+            }
+        }
+    }
+
+    if (candCount == 0) {
+        return computeRoleDropPositions(creature, baseX, baseY, out, capacity);
+    }
+
+    std::sort(cands, cands + candCount,
+              [](const ScoredTile &a, const ScoredTile &b) { return a.score > b.score; });
+
+    int outCount = std::min(candCount, capacity);
+    for (int i = 0; i < outCount; ++i) {
+        out[i].x = cands[i].x;
+        out[i].y = cands[i].y;
+        out[i].role = role;
+    }
+    return outCount;
+}
+
+bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
+                                                 const dk2::CCreature *creature,
+                                                 uint16_t threatX, uint16_t threatY,
+                                                 int maxRadius,
+                                                 uint16_t &outX, uint16_t &outY) {
+    if (!cp || !cp->cplayer || !cp->world || !creature || maxRadius <= 0) return false;
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    int bestDistSq = INT32_MAX;
+    bool found = false;
+
+    for (int r = 1; r <= maxRadius; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                int tx = (int) threatX + dx;
+                int ty = (int) threatY + dy;
+                if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
+                if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                if (me->sub_454110()) continue;
+                if (cp->world->cmap.pNavigationSystem
+                    && (cp->world->cmap.pNavigationSystem->map.mapBuf[
+                            ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
+                    continue;
+                }
+                if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) creature, tx, ty)) continue;
+                int dSq = dx * dx + dy * dy;
+                if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    outX = (uint16_t) tx;
+                    outY = (uint16_t) ty;
+                    found = true;
+                }
+            }
+        }
+        if (found) break;
+    }
+    return found;
+}
+
+void patch::smart_ai::logRoleDrop(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                                  uint16_t baseX, uint16_t baseY,
+                                  uint16_t dropX, uint16_t dropY,
+                                  bool adjusted, bool fallback) {
+    if (!cp || !creature) return;
+    if (!enabled() || !roleAwareDrop()) return;
+    DropRole role = creatureDropRole(creature);
+    if (role == DropRole::Melee && !adjusted && !fallback) return;
+
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    if (tactics && !shouldLogRole(*tactics, creature->f0_tagId, tick)) return;
+
+    aiLog("[smart_ai] role drop: tick=%u creature tag %d role=%s hp=%d%% level=%d rangeSq=%d "
+          "base=%d,%d drop=%d,%d%s%s",
+          tick,
+          creature->f0_tagId, dropRoleName(role),
+          creatureHealthPercent(creature), (int) creature->level,
+          creature->fight.attackRangeSquared,
+          (int) baseX, (int) baseY, (int) dropX, (int) dropY,
+          adjusted ? " (offset used)" : "",
+          fallback ? " (fallback to safe tile)" : "");
+}
+
+int patch::smart_ai::distanceToThreatSq(const dk2::CCreature *creature, uint16_t threatX, uint16_t threatY) {
+    if (!creature) return 0x7FFFFFFF;
+    int64_t centerX = ((int64_t) threatX << 12) + 2048;
+    int64_t centerY = ((int64_t) threatY << 12) + 2048;
+    int64_t deltaX = (int64_t) creature->f16_pos.x - centerX;
+    int64_t deltaY = (int64_t) creature->f16_pos.y - centerY;
+    int64_t distanceSq = ((deltaX * deltaX) >> 24) + ((deltaY * deltaY) >> 24);
+    return (int) std::min<int64_t>(distanceSq, INT32_MAX);
+}
+
+bool patch::smart_ai::isGarrisonReserve(dk2::MyComputerPlayer *cp, const dk2::CCreature *candidate,
+                                        uint16_t threatX, uint16_t threatY) {
+    if (!enabled()) return false;
+    int garrison = getAdaptedHeartGarrison(cp);
+    if (garrison <= 0) return false;
+    int radius = heartRadius();
+    if (isNearTile(candidate, threatX, threatY, radius)) return false;
+    if (!cp || !cp->cplayer) return false;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return false;
+    return isNearTile(candidate, heart->x, heart->y, radius);
+}
+
+bool patch::smart_ai::shouldGarrisonSkip(dk2::MyComputerPlayer *cp, const dk2::CCreature *candidate,
+                                         uint16_t threatX, uint16_t threatY) {
+    if (!isGarrisonReserve(cp, candidate, threatX, threatY)) return false;
+    if (!cp || !cp->cplayer) return false;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return false;
+
+    int radius = heartRadius();
+    int garrison = getAdaptedHeartGarrison(cp);
+    int nearHeart = 0;
+    for (dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         creature;
+         creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        // Stop as soon as the reserve is already over strength: in that case
+        // one reservist can be released without dropping below the request.
+        if (nearHeart > garrison) break;
+        if (isNearTile(creature, heart->x, heart->y, radius)) ++nearHeart;
+    }
+    return nearHeart <= garrison;
+}
+
+bool patch::smart_ai::creatureIsRecovering(const dk2::CCreature *creature) {
+    return creatureAlreadyInRecoveryRoom(creature);
+}
+
+bool patch::smart_ai::shouldEvacuateWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
+    if (!enabled() || !woundedEvacToLair()) return false;
+    if (!cp || !cp->cplayer || !creature || !creature->creatureData) return false;
+    if (creature->f3C_health <= 0) return false;
+    if (!creature->_belongsTo(cp->cplayer->f0_tagId)) return false;
+    int threshold = woundedHpPercent();
+    if (threshold <= 0) return false;
+    // A creature inside its post-evacuation grace must not be evacuated again
+    // on the next retreat tick.
+    if (isWoundedRecoveryActive(cp, creature)) return false;
+    return creatureHealthPercent(creature) <= threshold;
+}
+
+bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCreature *creature,
+                                            WoundedMoveResult &result) {
+    result = WoundedMoveResult();
+    if (!enabled() || !woundedEvacToLair()) return false;
+    if (!cp || !cp->cplayer || !creature || !creature->creatureData) return false;
+    if (creature->f3C_health <= 0) return false;
+    if (!creature->_belongsTo(cp->cplayer->f0_tagId)) return false;
+    if (cp->cplayer->hasThingInHand(creature->f0_tagId)) return false;
+    if (creatureAlreadyInRecoveryRoom(creature)) return false;
+    if (isWoundedRecoveryActive(cp, creature)) return false;
+
+    int healthPercent = creatureHealthPercent(creature);
+    if (healthPercent > woundedHpPercent()) return false;
+
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return false;
+    if (wasRecentlyEvacuated(*tactics, creature->f0_tagId, tick)) return false;
+
+    dk2::CRoom *recoveryRoom = nullptr;
+    int recoveryRoomType = 0;
+    const int roomTypes[] = {kRoomLair, kRoomTemple};
+    for (int roomType : roomTypes) {
+        dk2::CRoom *room = nullptr;
+        if (cp->cplayer->findRoomOfType((char) roomType, &room) == 0 || !room) continue;
+        if (room->beingDeleted || room->destroyed) continue;
+        if (!roomHasFreeSpot(room)) {
+            aiLog("[smart_ai] wounded evacuation: tick=%u %s room type %d is full "
+                  "(used=%u capacity=%u), trying the next recovery room",
+                  tick, recoveryRoomName(roomType), roomType,
+                  (unsigned int) room->usedCreatureCapacity,
+                  (unsigned int) room->totalCapacity);
+            continue;
+        }
+        if (creature->roomId == room->f0_tagId) continue;  // already there
+        recoveryRoom = room;
+        recoveryRoomType = roomType;
+        break;
+    }
+
+    // Resolve the destination before touching the creature so a missing
+    // heart or room can never leave it stuck in the player's hand.
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!recoveryRoom && !heart) {
+        rememberEvacAttempt(*tactics, creature->f0_tagId, tick, false);
+        aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% has no free "
+              "Lair/Temple and no dungeon heart, keeping the original retreat",
+              tick, creature->f0_tagId, healthPercent);
+        return false;
+    }
+
+    if (!pickUpCreature(cp, creature)) {
+        rememberEvacAttempt(*tactics, creature->f0_tagId, tick, false);
+        aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% could not be picked up",
+              tick, creature->f0_tagId, healthPercent);
+        return false;
+    }
+
+    if (recoveryRoom) {
+        result.roomType = recoveryRoomType;
+        result.tileX = recoveryRoom->centrePos.x;
+        result.tileY = recoveryRoom->centrePos.y;
+        if (result.tileX || result.tileY) {
+            result.moved = dropCreatureAt(cp, creature, result.tileX, result.tileY);
+            result.usedRoom = result.moved;
+        }
+        if (!result.moved) {
+            result.fallback = true;
+            aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% could not be "
+                  "dropped into %s room type %d at %d,%d, falling back to the dungeon heart "
+                  "or the original tile",
+                  tick, creature->f0_tagId, healthPercent,
+                  recoveryRoomName(recoveryRoomType), recoveryRoomType,
+                  (int) result.tileX, (int) result.tileY);
+        }
+    }
+
+    if (!result.moved && heart) {
+        result.tileX = heart->x;
+        result.tileY = heart->y;
+        result.moved = dropCreatureAt(cp, creature, heart->x, heart->y);
+        result.usedHeart = result.moved;
+        if (recoveryRoom && result.moved) {
+            // handled below
+        } else if (!recoveryRoom && result.moved) {
+            aiLog("[smart_ai] wounded evacuation: tick=%u no free Lair/Temple, creature tag %d "
+                  "hp=%d%% moved to the dungeon heart %d,%d",
+                  tick, creature->f0_tagId, healthPercent, (int) heart->x, (int) heart->y);
+        }
+    }
+
+    if (!result.moved) {
+        // Last resort: put the creature back on its own tile instead of
+        // keeping it in hand and breaking the owned-creature iteration.
+        uint16_t homeX = (uint16_t) (creature->f16_pos.x >> 12);
+        uint16_t homeY = (uint16_t) (creature->f16_pos.y >> 12);
+        result.tileX = homeX;
+        result.tileY = homeY;
+        result.moved = dropCreatureAt(cp, creature, homeX, homeY);
+        result.usedRoom = false;
+        result.usedHeart = false;
+    }
+
+    rememberEvacAttempt(*tactics, creature->f0_tagId, tick, result.moved);
+    if (!result.moved) {
+        aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% could not be dropped "
+              "at a recovery room, the dungeon heart or its original tile",
+              tick, creature->f0_tagId, healthPercent);
+        return false;
+    }
+
+    if (result.usedRoom || result.usedHeart) {
+        aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% -> %s %d at %d,%d%s",
+              tick, creature->f0_tagId, healthPercent,
+              result.usedRoom ? recoveryRoomName(result.roomType) : "DungeonHeart",
+              result.usedRoom ? result.roomType : 0,
+              (int) result.tileX, (int) result.tileY,
+              result.fallback ? " (fallback)" : "");
+        int graceTicks = woundedRecoveryGraceTicks();
+        if (graceTicks > 0) {
+            rememberWoundedRecovery(*tactics, creature->f0_tagId, tick, graceTicks);
+            aiLog("[smart_ai] wounded recovery grace: tick=%u creature tag %d started for %d ticks "
+                  "after evacuation to %s %d at %d,%d",
+                  tick, creature->f0_tagId, graceTicks,
+                  result.usedRoom ? recoveryRoomName(result.roomType) : "DungeonHeart",
+                  result.usedRoom ? result.roomType : 0,
+                  (int) result.tileX, (int) result.tileY);
+        }
+    } else {
+        aiLog("[smart_ai] wounded evacuation: tick=%u creature tag %d hp=%d%% restored to its "
+              "original tile %d,%d after every recovery drop failed",
+              tick, creature->f0_tagId, healthPercent,
+              (int) result.tileX, (int) result.tileY);
+    }
+    return true;
+}
+
+void patch::smart_ai::logThreatChoice(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                                      int distanceSq, const ThreatScanInfo &scan,
+                                      bool distanceFallback, bool heldFallback,
+                                      bool recoveryFallback) {
+    if (!creature) return;
+    int task = getCurrentEventTask(cp);
+    uint16_t tx = cp->respondToAttack[task].x;
+    uint16_t ty = cp->respondToAttack[task].y;
+    rememberThreatScan(cp, tx, ty, scan);
+
+    uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    int suppressed = 0;
+    if (tactics) {
+        bool criticalFallback = heldFallback || recoveryFallback;
+        bool nearPrev = tactics->threatLogUsed
+                        && std::max(std::abs((int) tx - (int) tactics->threatLogX),
+                                    std::abs((int) ty - (int) tactics->threatLogY)) <= 4;
+        uint32_t dt = (tactics->threatLogUsed && tick >= tactics->threatLogTick)
+                      ? (tick - tactics->threatLogTick) : 9999u;
+        if (!criticalFallback && nearPrev
+            && (dt < 30u || (dt < 60u && distanceFallback == tactics->threatLogLastFallback))) {
+            ++tactics->threatLogSuppressed;
+            return;
+        }
+        suppressed = tactics->threatLogSuppressed;
+        tactics->threatLogUsed = true;
+        tactics->threatLogTick = tick;
+        tactics->threatLogX = tx;
+        tactics->threatLogY = ty;
+        tactics->threatLogCreatureTag = creature->f0_tagId;
+        tactics->threatLogLastFallback = distanceFallback;
+        tactics->threatLogSuppressed = 0;
+    }
+
+    int penalty = scan.smartScoring ? targetScoringPenalty(creature) : 0;
+    int cost = scan.smartScoring ? targetScoringCost(creature, distanceSq) : distanceSq;
+    aiLog(
+        "[smart_ai] threat tick=%u %d,%d -> creature tag %d at %d,%d distance^2=%d "
+        "hp=%d%% level=%d defence=%d score=%d rangeSq=%d penalty=%d cost=%d "
+        "maxDist=%d considered=%d tooFar=%d reserved=%d reserveHeld=%d "
+        "recoveryHeld=%d reserveGuard=%d qualityBand=%d suppressed=%d%s%s%s%s%s",
+        tick,
+        tx,
+        ty,
+        creature->f0_tagId,
+        creature->f16_pos.x >> 12,
+        creature->f16_pos.y >> 12,
+        distanceSq,
+        creatureHealthPercent(creature),
+        (int) creature->level,
+        defenceFor(creature),
+        creatureCombatScore(creature),
+        creature->fight.attackRangeSquared,
+        penalty,
+        cost,
+        scan.maxDistance,
+        scan.considered,
+        scan.tooFar,
+        scan.garrisonReserved,
+        scan.reserveHeld,
+        scan.recoveryHeld,
+        (int) scan.reserveGuard,
+        scan.qualityBand,
+        suppressed,
+        scan.qualityBandUsed ? " (quality band)" : "",
+        scan.smartScoring ? " (smart scoring)" : "",
+        distanceFallback ? " (distance fallback)" : "",
+        heldFallback ? " (held-back fallback)" : "",
+        recoveryFallback ? " (recovery grace fallback)" : ""
+    );
+}
+
+void patch::smart_ai::logNoSuitableDefender(dk2::MyComputerPlayer *cp, uint16_t threatX,
+                                            uint16_t threatY, const ThreatScanInfo &scan) {
+    uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    int suppressed = 0;
+    if (tactics) {
+        NoDefenderLog &last = tactics->noDefenderLog;
+        int cooldown = noDefenderLogCooldown();
+        bool sameThreat = last.used && last.x == threatX && last.y == threatY;
+        if (sameThreat && cooldown > 0 && tick >= last.tick
+            && tick - last.tick < (uint32_t) cooldown) {
+            ++last.suppressed;
+            rememberThreatScan(cp, threatX, threatY, scan);
+            return;
+        }
+        // Carry the hidden-repeat count into the next emitted line, even if
+        // the threat tile changed in the meantime.
+        suppressed = last.suppressed;
+        last.x = threatX;
+        last.y = threatY;
+        last.tick = tick;
+        last.suppressed = 0;
+        last.used = true;
+    }
+    rememberThreatScan(cp, threatX, threatY, scan);
+    aiLog(
+        "[smart_ai] no suitable defender tick=%u for threat %d,%d "
+        "(maxDist=%d, considered=%d, tooFar=%d, reserved=%d, reserveHeld=%d, "
+        "recoveryHeld=%d, reserveGuard=%d, scoring=%d, suppressed=%d)",
+        tick, threatX, threatY, scan.maxDistance, scan.considered, scan.tooFar,
+        scan.garrisonReserved, scan.reserveHeld, scan.recoveryHeld,
+        (int) scan.reserveGuard, (int) scan.smartScoring, suppressed
+    );
+}
+
+void patch::smart_ai::logRetreatChoice(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                                       int radius, bool woundedPriority) {
+    if (!creature) return;
+    int task = getCurrentEventTask(cp);
+    uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0u;
+    aiLog(
+        "[smart_ai] retreat threat tick=%u %d,%d -> creature tag %d at %d,%d "
+        "hp=%d%% level=%d defence=%d threatLevel=%d radius=%d%s",
+        tick,
+        cp->respondToAttack[task].x,
+        cp->respondToAttack[task].y,
+        creature->f0_tagId,
+        creature->f16_pos.x >> 12,
+        creature->f16_pos.y >> 12,
+        creatureHealthPercent(creature),
+        (int) creature->level,
+        defenceFor(creature),
+        (int) cp->respondToAttack[task]._threatLevel,
+        radius,
+        woundedPriority ? " (wounded first)" : ""
+    );
+}
+
+void patch::smart_ai::logRetreatNone(dk2::MyComputerPlayer *cp, uint16_t threatX,
+                                     uint16_t threatY, int radius, int inRadius) {
+    if (!cp || !cp->world) return;
+    int tick = cp->world->getGameTick();
+    RetreatNoneKey &last = g_aiState.lastRetreatNone;
+    if (last.cp == cp && last.x == threatX && last.y == threatY
+        && tick >= last.tick && tick - last.tick < 600) {
+        return;
+    }
+    last.cp = cp;
+    last.x = threatX;
+    last.y = threatY;
+    last.tick = tick;
+
+    int task = getCurrentEventTask(cp);
+    aiLog(
+        "[smart_ai] no evacuable creature tick=%d within retreat radius %d for threat %d,%d "
+        "(inRadius=%d, threatLevel=%d, countOnlyOnSuccess=%d)",
+        tick, radius, threatX, threatY, inRadius,
+        (int) cp->respondToAttack[task]._threatLevel,
+        (int) countOnlyOnSuccess()
+    );
+}
+
+void patch::smart_ai::logDefenderMoved(const dk2::CCreature *creature, bool moved,
+                                       int threatBefore, int threatAfter) {
+    if (!creature) return;
+    uint32_t tick = g_aiState.lastObservedWorldTick;
+    PlayerTactics *tactics = nullptr;
+    uint16_t ownerTag = (uint16_t) creature->f24_playerId;
+    for (PlayerTactics &entry : g_aiState.tactics) {
+        if (entry.cp && entry.cp->cplayer && entry.cp->cplayer->f0_tagId == ownerTag) {
+            tactics = &entry;
+            if (entry.cp->world) tick = entry.cp->world->getGameTick();
+            break;
+        }
+    }
+    int suppressed = 0;
+    if (tactics) {
+        uint32_t minGap = moved ? 15u : 60u;
+        if (tactics->defenderLogUsed && tick >= tactics->defenderLogTick
+            && (tick - tactics->defenderLogTick) < minGap) {
+            ++tactics->defenderLogSuppressed;
+            return;
+        }
+        suppressed = tactics->defenderLogSuppressed;
+        tactics->defenderLogUsed = true;
+        tactics->defenderLogTick = tick;
+        tactics->defenderLogSuppressed = 0;
+    }
+    if (moved) {
+        aiLog(
+            "[smart_ai] defender tick=%u tag %d moved, threat %d -> %d "
+            "(hp=%d%%, level=%d, defence=%d, suppressed=%d)",
+            tick, creature->f0_tagId, threatBefore, threatAfter,
+            creatureHealthPercent(creature), (int) creature->level, defenceFor(creature), suppressed
+        );
+    } else {
+        aiLog(
+            "[smart_ai] defender tick=%u tag %d was not moved, threat counter unchanged "
+            "(threat=%d, hp=%d%%, level=%d, defence=%d, suppressed=%d)",
+            tick, creature->f0_tagId, threatBefore,
+            creatureHealthPercent(creature), (int) creature->level, defenceFor(creature), suppressed
+        );
+    }
+}
+
+void patch::smart_ai::logCreatureRetreated(const dk2::CCreature *creature, bool moved,
+                                           int threatBefore, int threatAfter,
+                                           bool woundedPriority) {
+    if (!creature) return;
+    uint32_t tick = dk2::g_pCWorld ? dk2::g_pCWorld->getGameTick() : 0u;
+    if (moved) {
+        aiLog(
+            "[smart_ai] creature tick=%u tag %d retreated, threat %d -> %d "
+            "(hp=%d%%, level=%d, defence=%d)%s",
+            tick, creature->f0_tagId, threatBefore, threatAfter,
+            creatureHealthPercent(creature), (int) creature->level, defenceFor(creature),
+            woundedPriority ? " (wounded first)" : ""
+        );
+    } else {
+        aiLog(
+            "[smart_ai] creature tick=%u tag %d was not retreated, threat counter unchanged "
+            "(threat=%d, hp=%d%%, level=%d, defence=%d)%s",
+            tick, creature->f0_tagId, threatBefore,
+            creatureHealthPercent(creature), (int) creature->level, defenceFor(creature),
+            woundedPriority ? " (wounded first)" : ""
+        );
+    }
+}
+
+void patch::smart_ai::logRoomIndexFix(dk2::MyComputerPlayer *cp, int loopIndex,
+                                      int fixedRoomType, int originalRoomType) {
+    if (!cp) return;
+    uint32_t tick = cp->world ? cp->world->getGameTick() : 0u;
+    aiLog(
+        "[smart_ai] room-index-fix: tick=%u loop=%d picked room type %d from roomList[%d] "
+        "(original index would read %d)",
+        tick, loopIndex, fixedRoomType, loopIndex - 1, originalRoomType
+    );
+}
+
