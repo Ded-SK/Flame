@@ -3452,11 +3452,11 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         int tieOrder = 0;
         char (*fn)(dk2::MyComputerPlayer *, char) = nullptr;
     };
-    BusEntry entries[12];
+    BusEntry entries[13];
     int count = 0;
 
     auto add = [&](int urgency, char (*fn)(dk2::MyComputerPlayer *, char)) {
-        if (urgency > 0 && count < 12) {
+        if (urgency > 0 && count < 13) {
             entries[count].urgency = urgency;
             entries[count].tieOrder = count;
             entries[count].fn = fn;
@@ -3506,6 +3506,22 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
             || (int32_t) (tick - tactics->lastScoutingTick) >= scoutingIntervalTicks())) {
         bool needExplore = (sit.observedEnemyContacts == 0) || (money < 3000) || (tactics->goldStallRecoveries > 0);
         add(needExplore ? 790 : 600, &tickSmartScouting);
+    }
+
+    // 5b. v15.3 Neutral Recruitment & Hero Harvest (O(1) gated: zero cost when no neutrals/heroes seen!)
+    if (!combatNow) {
+        bool hasNeutralSight = false;
+        for (int ni = 0; ni < 8; ++ni) {
+            if (tactics->discoveredNeutrals[ni].used) {
+                hasNeutralSight = true;
+                break;
+            }
+        }
+        bool hasHeroOpportunity = tactics->goodHeroesSeen
+                                  && inv.prison.rooms > 0 && inv.prison.used < inv.prison.capacity;
+        if (hasNeutralSight || hasHeroOpportunity) {
+            add(hasNeutralSight ? 795 : 745, &tickNeutralAndHeroHarvest);
+        }
     }
 
     // 6. BridgeBuilder: water/lava expansion & gold bridges (760)

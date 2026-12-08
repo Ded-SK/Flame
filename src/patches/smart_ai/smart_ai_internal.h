@@ -818,6 +818,32 @@ namespace patch::smart_ai::detail {
 
         std::vector<DiscoveredTile> discoveredGoldAnchors;
         std::vector<DiscoveredTile> discoveredNeutralRooms;
+        struct NeutralCreatureSight {
+            uint16_t tag = 0;
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint8_t level = 1;
+            uint8_t attempts = 0;
+            uint32_t seenTick = 0;
+            uint32_t lastDispatchTick = 0;
+            bool used = false;
+        };
+        NeutralCreatureSight discoveredNeutrals[8];
+        uint32_t discoveredNeutralNext = 0;
+        bool goodHeroesSeen = false;
+        int goodHeroCount = 0;
+        int goodHeroPower = 0;
+        int goodHeroMaxLevel = 0;
+        uint16_t goodHeroX = 0;
+        uint16_t goodHeroY = 0;
+        uint16_t lastHeroBreachX = 0;
+        uint16_t lastHeroBreachY = 0;
+        uint8_t goodHeroBreachAttempts = 0;
+        uint32_t goodHeroLastSeenTick = 0;
+        uint32_t lastNeutralRecruitTick = 0;
+        uint32_t lastHeroHarvestTick = 0;
+        int neutralRecruitDispatches = 0;
+        int heroHarvestDispatches = 0;
         bool goldProspectAttempted = false;
         uint32_t lastGoldProspectTick = 0;
         int goldProspectDir = 0;

@@ -987,6 +987,10 @@ namespace patch::smart_ai::detail {
                 && hasLib && (rooms.combatPit.rooms > 0 || hasTrain)) {
                 score += 120;
             }
+            // v15.3: when Good/Hero forces are fairly discovered, prioritize Prison early to capture & convert them!
+            if (tactics.goodHeroesSeen && rooms.prison.rooms == 0 && hasLib) {
+                score += 190;
+            }
             break;
         case CRoom_typeId_TortureRoom:
             score = (rooms.torture.rooms == 0)
@@ -1002,6 +1006,10 @@ namespace patch::smart_ai::detail {
                 } else {
                     score -= 180;  // always build Prison before TortureRoom
                 }
+            }
+            // v15.3: complete TortureRoom rapidly once Prison exists & Good/Hero forces are spotted.
+            if (tactics.goodHeroesSeen && rooms.prison.rooms > 0 && rooms.torture.rooms == 0) {
+                score += 220;
             }
             break;
         case CRoom_typeId_CombatPit:
@@ -1659,8 +1667,11 @@ namespace patch::smart_ai::detail {
         }
         if (patch::smart_ai::smartEndgameEconomy()) {
             if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0
-                && inv.prison.rooms > 0 && (inv.prison.used > 0 || gold >= 13500)) {
-                s += (inv.prison.used > 0 ? 380 : 180);
+                && inv.prison.rooms > 0 && (inv.prison.used > 0 || gold >= 13500 || tactics.goodHeroesSeen)) {
+                s += (inv.prison.used > 0 ? 380 : (tactics.goodHeroesSeen ? 240 : 180));
+            } else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0
+                       && tactics.goodHeroesSeen && libReady) {
+                s += 210;
             } else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple
                        && (gold >= 48000 || stats.unhappyCount >= 3)) {
                 s += 140;

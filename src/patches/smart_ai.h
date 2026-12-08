@@ -907,6 +907,7 @@ namespace patch::smart_ai {
      * enemy territory or unexplored land across liquid barriers.
      */
     char tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     /**
      * Evaluates whether moveCreaturesToThreat() should unleash a coordinated

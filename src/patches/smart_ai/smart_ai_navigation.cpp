@@ -1560,13 +1560,11 @@ bool patch::smart_ai::computeFairImprisonWant(dk2::MyComputerPlayer *cp) {
         if (!hasAnySlot) return false;
     }
 
-    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-    if (heart) {
-        HotPoint hotPoints[16];
-        int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
-        if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 5)) {
-            return false;
-        }
+    // v15.3: Only turn Imprison OFF under a real Heart-in-danger siege (not minor skirmishes
+    // near the Heart), so Heroes & invaders get knocked out and captured whenever Prison has space!
+    PlayerTactics *tactics = findTactics(cp);
+    if (tactics && tactics->situation.valid && tactics->situation.heartInDanger) {
+        return false;
     }
     return true;
 }
@@ -1684,12 +1682,83 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
         bool sawLib[16] = {};
         bool sawPit[16] = {};
 
+        // v15.3: Fair-vision Neutral Creature discovery (g_neutralPlayerId) — zero maphack (visGrid only!).
+        // Prune already-claimed/dead neutrals and record any newly seen unclaimed creatures.
+        for (int ni = 0; ni < 8; ++ni) {
+            auto &ns = tactics->discoveredNeutrals[ni];
+            if (!ns.used) continue;
+            if (!isValidCreatureTag(ns.tag)) {
+                ns.used = false;
+                continue;
+            }
+            const dk2::CCreature *nc = (const dk2::CCreature *) dk2::sceneObjects[ns.tag];
+            if (!nc || nc->f3C_health <= 0 || nc->f24_playerId != dk2::g_neutralPlayerId) {
+                ns.used = false;
+            }
+        }
+        dk2::CPlayer *neutralPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId);
+        if (neutralPl) {
+            int nGuard = 0;
+            for (dk2::CCreature *nc = (dk2::CCreature *) dk2::sceneObjects[neutralPl->ownedCreature_first];
+                 nc && nGuard < 256;
+                 ++nGuard) {
+                uint16_t nextNTag = nc->fC_playerNodeY;
+                if (nc->f3C_health > 0 && nc->creatureData && !isWorker(nc)
+                    && (nc->stateFlags & 0x00200001u) == 0 && !neutralPl->hasThingInHand(nc->f0_tagId)) {
+                    int nx = (int) (nc->f16_pos.x >> 12);
+                    int ny = (int) (nc->f16_pos.y >> 12);
+                    if (isGridCellVisible(visGrid, visW, visH, nx, ny)) {
+                        int slotIdx = -1;
+                        for (int ni = 0; ni < 8; ++ni) {
+                            if (tactics->discoveredNeutrals[ni].used && tactics->discoveredNeutrals[ni].tag == nc->f0_tagId) {
+                                slotIdx = ni;
+                                break;
+                            }
+                            if (slotIdx < 0 && !tactics->discoveredNeutrals[ni].used) {
+                                slotIdx = ni;
+                            }
+                        }
+                        if (slotIdx < 0) {
+                            slotIdx = (int) (tactics->discoveredNeutralNext & 7u);
+                            tactics->discoveredNeutralNext = (tactics->discoveredNeutralNext + 1u) & 7u;
+                        }
+                        auto &ns = tactics->discoveredNeutrals[slotIdx];
+                        if (!ns.used || ns.tag != nc->f0_tagId) {
+                            ns.attempts = 0;
+                            ns.lastDispatchTick = 0;
+                        }
+                        ns.tag = nc->f0_tagId;
+                        ns.x = (uint16_t) nx;
+                        ns.y = (uint16_t) ny;
+                        ns.level = (uint8_t) std::clamp((int) nc->level, 1, 10);
+                        ns.seenTick = tick;
+                        ns.used = true;
+                    }
+                }
+                if (nextNTag == 0 || nextNTag == nc->f0_tagId || nextNTag >= 4096u || !dk2::sceneObjectsPresent[nextNTag]) {
+                    break;
+                }
+                nc = (dk2::CCreature *) dk2::sceneObjects[nextNTag];
+            }
+        }
+
+        // v15.3: Track visible conscious Good/Hero forces (g_goodPlayerId) separately from own prisoners.
+        int curGoodCount = 0;
+        int curGoodPower = 0;
+        int curGoodMaxLv = 0;
+        int bestGoodDistSq = INT32_MAX;
+        uint16_t curGoodX = 0;
+        uint16_t curGoodY = 0;
+        dk2::Pos2us *ownHeartVis = cp->cplayer->getDungeonHeartPosition();
+        uint16_t myVisTag = cp->cplayer->f0_tagId;
+
         for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
             pTag = other->nextIdx;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             int idx = (int) (other->playerNumber & 15u);
+            bool isGoodPl = (other->f0_tagId == dk2::g_goodPlayerId);
 
             for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
                  ec;
@@ -1698,6 +1767,31 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                if (isGoodPl && ec->cstate.currentStateId != 0xD8 && ec->cstate.currentStateId != 0x4C
+                    && (ec->stateFlags & 0x00200001u) == 0) {
+                    bool inOwnCaptiveRoom = false;
+                    if (isValidRoomTag(ec->roomId)) {
+                        const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
+                        if (er && er->playerId == myVisTag
+                            && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                            inOwnCaptiveRoom = true;
+                        }
+                    }
+                    if (!inOwnCaptiveRoom && !isWorker(ec)) {
+                        ++curGoodCount;
+                        curGoodPower += std::max(50, defenceFor(ec));
+                        curGoodMaxLv = std::max(curGoodMaxLv, (int) ec->level);
+                        int dSq = ownHeartVis
+                                  ? ((ex - (int) ownHeartVis->x) * (ex - (int) ownHeartVis->x)
+                                     + (ey - (int) ownHeartVis->y) * (ey - (int) ownHeartVis->y))
+                                  : 0;
+                        if (dSq < bestGoodDistSq) {
+                            bestGoodDistSq = dSq;
+                            curGoodX = (uint16_t) ex;
+                            curGoodY = (uint16_t) ey;
+                        }
+                    }
+                }
                 sawContactNow[idx] = true;
                 currentContactX[idx] = (uint16_t) ex;
                 currentContactY[idx] = (uint16_t) ey;
@@ -1828,6 +1922,25 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                     mem.lastPowerDecayTick = tick;
                 }
             }
+        }
+
+        // v15.3: Update fair-vision Good/Hero tactical memory.
+        if (curGoodCount > 0) {
+            tactics->goodHeroesSeen = true;
+            tactics->goodHeroCount = curGoodCount;
+            tactics->goodHeroPower = curGoodPower;
+            tactics->goodHeroMaxLevel = curGoodMaxLv;
+            tactics->goodHeroX = curGoodX;
+            tactics->goodHeroY = curGoodY;
+            tactics->goodHeroLastSeenTick = tick;
+        } else if (tactics->goodHeroesSeen && tick >= tactics->goodHeroLastSeenTick
+                   && (tick - tactics->goodHeroLastSeenTick) > 3600u) {
+            tactics->goodHeroesSeen = false;
+            tactics->goodHeroCount = 0;
+            tactics->goodHeroPower = 0;
+            tactics->goodHeroMaxLevel = 0;
+            tactics->goodHeroX = 0;
+            tactics->goodHeroY = 0;
         }
     }
 }
@@ -2172,11 +2285,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         return 0;
     }
     // v15.1b: finish core Library (when available on map) before committing to offensive attacks.
-    {
-        RoomInventory atkInv;
-        collectRoomInventory(cp, atkInv);
-        if (!hasLibraryOrUnavailable(cp, atkInv)) return 0;
-    }
+    RoomInventory atkInv;
+    collectRoomInventory(cp, atkInv);
+    if (!hasLibraryOrUnavailable(cp, atkInv)) return 0;
+    bool prisonBuildableForHeroes = (cp->cplayer->fun_4BAB20(CRoom_typeId_Prison) == 3
+                                     && !isRoomBuildDisabled(cp, CRoom_typeId_Prison));
+    bool prisonReadyForHeroes = (atkInv.prison.rooms > 0 && atkInv.prison.used < atkInv.prison.capacity);
 
     uint32_t tick = cp->world->getGameTick();
     if (smartOperationalPlanner()) {
@@ -2233,12 +2347,27 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         if (enemy->status == 1 || enemy->status == 3) continue;
 
         int idx = (int) (enemy->playerNumber & 15u);
+        bool isGoodHeroPlayer = (enemy->f0_tagId == dk2::g_goodPlayerId);
         bool hasBreach = cp->enemyBreaches[idx].tunnelsLeft > 0;
         const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[idx];
         if (!mem.seen && !hasBreach) continue;
 
+        // v15.3: Smart Hero Capture Readiness Gate — do not slaughter Good Heroes before Prison
+        // is built (if Prison is buildable on map & no urgent breach), so AI captures & converts them!
+        if (isGoodHeroPlayer && prisonBuildableForHeroes && atkInv.prison.rooms == 0
+            && !hasBreach && tick < 7200u) {
+            continue;
+        }
+
         int estEnemyPower = std::max(400, mem.observedPower);
+        if (isGoodHeroPlayer && tactics->goodHeroesSeen && tactics->goodHeroPower > 0) {
+            estEnemyPower = std::max(350, tactics->goodHeroPower);
+        }
         int reqSuperiority = (int) std::max<uint16_t>(100u, cp->iAThreatSuperiority);
+        if (isGoodHeroPlayer) {
+            if (ownCount < 6) continue;
+            reqSuperiority = std::max(reqSuperiority, 130);
+        }
         if (smartOperationalPlanner()) {
             if (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) {
                 reqSuperiority = std::min(reqSuperiority, 105);
@@ -2271,6 +2400,9 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         if (smartOutcomeReflection() && tactics->outcome.confCombat < 0) {
             reqSuperiority += std::min(25, -tactics->outcome.confCombat);
         }
+        if (isGoodHeroPlayer) {
+            reqSuperiority = std::max(reqSuperiority, 130);
+        }
         if (ownPower * 100 < estEnemyPower * reqSuperiority) {
             continue;
         }
@@ -2298,7 +2430,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 if (isCtaTargetBlocked(*tactics, cx, cy, tick)) return false;
                 return isTileReachableByOpenGrid(cp, *attackVisGrid, attackVisW, attackVisH, cx, cy);
             };
-            if (mem.hasDiscoveredRoom && isAttackTargetUsable(mem.discoveredRoomX, mem.discoveredRoomY)) {
+            if (isGoodHeroPlayer && tactics->goodHeroesSeen
+                && (tactics->goodHeroX || tactics->goodHeroY)
+                && isAttackTargetUsable(tactics->goodHeroX, tactics->goodHeroY)) {
+                tx = tactics->goodHeroX;
+                ty = tactics->goodHeroY;
+            } else if (mem.hasDiscoveredRoom && isAttackTargetUsable(mem.discoveredRoomX, mem.discoveredRoomY)) {
                 tx = mem.discoveredRoomX;
                 ty = mem.discoveredRoomY;
             } else if ((mem.lastContactX || mem.lastContactY)
@@ -2310,7 +2447,9 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
             }
         }
 
-        int score = (breachSlot >= 0 ? 50000 : 0) + (mem.hasDiscoveredRoom ? 10000 : 0) - estEnemyPower;
+        int heroHarvestBonus = (isGoodHeroPlayer && prisonReadyForHeroes && tactics->goodHeroesSeen) ? 18000 : 0;
+        int score = (breachSlot >= 0 ? 50000 : 0) + (mem.hasDiscoveredRoom ? 10000 : 0)
+                    + heroHarvestBonus - estEnemyPower;
         if (score > bestScore) {
             bestScore = score;
             bestEnemyIdx = idx;

@@ -1428,6 +1428,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                 int level = 1;
                 int combatScore = 0;
                 int hpPercent = 100;
+                bool isGoodHero = false;
             };
             std::vector<PrisonerChoice> candidates;
             for (dk2::CRoom *prison : prisons) {
@@ -1448,6 +1449,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                         choice.level = (int) creature->level;
                         choice.combatScore = creatureCombatScore(creature);
                         choice.hpPercent = creatureHealthPercent(creature);
+                        choice.isGoodHero = (creature->f24_playerId == dk2::g_goodPlayerId);
                         candidates.push_back(choice);
                     }
                     if (nextCTag == cTag) break;
@@ -1465,7 +1467,9 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                 } else {
                     std::sort(candidates.begin(), candidates.end(),
                               [](const PrisonerChoice &a, const PrisonerChoice &b) {
-                                  if (a.level != b.level) return a.level > b.level;
+                                  int aEff = a.level + (a.isGoodHero ? 2 : 0);
+                                  int bEff = b.level + (b.isGoodHero ? 2 : 0);
+                                  if (aEff != bEff) return aEff > bEff;
                                   if (a.combatScore != b.combatScore) return a.combatScore > b.combatScore;
                                   return a.hpPercent > b.hpPercent;
                               });
@@ -4329,11 +4333,19 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
             }
             dk2::MyMapElement *me = cp->world->v_getMapElem(ex, ey);
             bool onOwn = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
-            if (!onOwn && !isNearOwnTerritory(cp->world, myTag, ex, ey, 2)) continue;
-            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, 6) > 0) continue;
+            bool isGoodHero = (other->f0_tagId == dk2::g_goodPlayerId);
+            bool nearOwn = onOwn || isNearOwnTerritory(cp->world, myTag, ex, ey, isGoodHero ? 6 : 4);
+            if (!nearOwn) {
+                // v15.3: allow hauling knocked-out Heroes/enemies lying on cleared neutral/Hero floor
+                // as long as the tile is open-reachable from our territory and safe.
+                if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) ex, (uint16_t) ey)) {
+                    continue;
+                }
+            }
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, 5) > 0) continue;
 
             int score = (int) ec->level * 120 + (creatureDropRole(ec) == DropRole::RangedOrMagic ? 80 : 30)
-                        + (onOwn ? 50 : 0);
+                        + (isGoodHero ? 120 : 0) + (onOwn ? 50 : 0);
             if (score > bestScore) {
                 bestScore = score;
                 bestPrisoner = ec;
@@ -4361,7 +4373,31 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     dk2::CCreature *bestImp = pickNearestIdleImp(
         cp, *tactics, freeImps, tactics->prisonerImpCooldowns, 8, bestX, bestY, tick);
     uint16_t dropX = 0, dropY = 0;
-    if (bestImp && findValidDropTileAroundPoint(cp->world, myTag, bestImp, bestX, bestY, 2, dropX, dropY)) {
+    bool haveDrop = false;
+    if (bestImp) {
+        if (findValidDropTileAroundPoint(cp->world, myTag, bestImp, bestX, bestY, 3, dropX, dropY)) {
+            haveDrop = true;
+        } else {
+            // v15.3: Prisoner lies on neutral/Hero floor away from claimed territory — drop an idle imp
+            // on the closest safe own claimed frontier tile toward (bestX, bestY) so it walks out & hauls!
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (heart) {
+                int steps = 16;
+                for (int s = 1; s <= steps && !haveDrop; ++s) {
+                    int px = (int) bestX + (((int) heart->x - (int) bestX) * s) / steps;
+                    int py = (int) bestY + (((int) heart->y - (int) bestY) * s) / steps;
+                    if (px < 1 || py < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) px, (uint32_t) py)) continue;
+                    if (findValidDropTileAroundPoint(cp->world, myTag, bestImp, (uint16_t) px, (uint16_t) py, 2, dropX, dropY)) {
+                        int dToP = std::max(std::abs((int) dropX - (int) bestX), std::abs((int) dropY - (int) bestY));
+                        if (dToP <= 18) {
+                            haveDrop = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (bestImp && haveDrop) {
         bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "prisoner-haul-imp");
         recordTagCooldown(tactics->prisonerHaulCooldowns, 12, tactics->prisonerHaulCooldownNext,
                           bestPrisoner->f0_tagId, tick, moved);
@@ -4607,6 +4643,9 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                     && lOwner != dk2::g_goodPlayerId
                                     && lOwner < 4096u && dk2::sceneObjectsPresent[lOwner]
                                     && cp->cplayer->fun_4BF390(lOwner) != 0);
+                    bool isReadyHeroShore = (lOwner == dk2::g_goodPlayerId
+                                             && bridgeInv.prison.rooms > 0
+                                             && bridgeArmy >= 6);
                     if (goldHintHasRemainingGold(cp->world, landX, landY, 3)) {
                         if (!allowGoldBridges) continue;
                         shoreValue = 620;
@@ -4619,6 +4658,10 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         if (!allowExpansionBridges) continue;
                         shoreValue = 540;
                         reason = (lRoom != 0) ? "enemy-room" : "enemy-flank";
+                    } else if (isReadyHeroShore) {
+                        if (!allowExpansionBridges) continue;
+                        shoreValue = 510;
+                        reason = "hero-island";
                     } else if (lRoom != 0 && lOwner == dk2::g_neutralPlayerId) {
                         if (!allowExpansionBridges) continue;
                         shoreValue = 500;
@@ -4700,5 +4743,177 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
               bestStartX, bestStartY, bestDx, bestDy, bestReason, tactics->bridgesBuiltSlabs);
         return (char) (tendancySpeedLeft - 1);
     }
+    return tendancySpeedLeft;
+}
+
+// ============================================================================
+// v15.3: Fair Neutral Creature Recruitment & Controlled Good/Hero Chamber Harvest
+// ============================================================================
+
+char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+    if (tactics->situation.heartInDanger || hasRealCombatImpl(cp) || tactics->siegeAlarmActive) {
+        return tendancySpeedLeft;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    // Part A: Recruit fairly-discovered Neutral (unowned) creatures (g_neutralPlayerId).
+    // In DK2, neutral creatures join the first Keeper who reaches/claims adjacent to them!
+    if (tactics->lastNeutralRecruitTick == 0u || tick < tactics->lastNeutralRecruitTick
+        || (tick - tactics->lastNeutralRecruitTick) >= 90u) {
+        int bestIdx = -1;
+        int bestDistSq = INT32_MAX;
+        uint16_t bestNx = 0, bestNy = 0;
+        for (int ni = 0; ni < 8; ++ni) {
+            auto &ns = tactics->discoveredNeutrals[ni];
+            if (!ns.used) continue;
+            if (!isValidCreatureTag(ns.tag)) {
+                ns.used = false;
+                continue;
+            }
+            const dk2::CCreature *nc = (const dk2::CCreature *) dk2::sceneObjects[ns.tag];
+            if (!nc || nc->f3C_health <= 0 || nc->f24_playerId != dk2::g_neutralPlayerId) {
+                ns.used = false;
+                continue;
+            }
+            if (ns.attempts >= 3u) continue;
+            uint32_t retryCd = 300u << std::min<uint32_t>(ns.attempts, 2u);
+            if (ns.lastDispatchTick != 0u && tick >= ns.lastDispatchTick
+                && (tick - ns.lastDispatchTick) < retryCd) {
+                continue;
+            }
+            int nx = (int) (nc->f16_pos.x >> 12);
+            int ny = (int) (nc->f16_pos.y >> 12);
+            if (nx < 1 || ny < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) nx, (uint32_t) ny)) continue;
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, nx, ny, 5) > 0) continue;
+            int dx = nx - (int) heart->x;
+            int dy = ny - (int) heart->y;
+            int dSq = dx * dx + dy * dy;
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestIdx = ni;
+                bestNx = (uint16_t) nx;
+                bestNy = (uint16_t) ny;
+            }
+        }
+
+        if (bestIdx >= 0) {
+            auto &ns = tactics->discoveredNeutrals[bestIdx];
+            tactics->lastNeutralRecruitTick = tick;
+            ns.lastDispatchTick = tick;
+
+            bool openReach = isTileReachableByOpenGrid(cp, visGrid, visW, visH, bestNx, bestNy);
+            if (openReach) {
+                HotPoint hotPoints[16];
+                int hotCount = collectHotPoints(cp, hotPoints, 16);
+                std::vector<dk2::CCreature *> freeImps;
+                collectFreeIdleImps(cp, hotPoints, hotCount, freeImps);
+                dk2::CCreature *imp = freeImps.empty()
+                                      ? nullptr
+                                      : pickNearestIdleImp(cp, *tactics, freeImps, tactics->prisonerImpCooldowns,
+                                                           8, bestNx, bestNy, tick);
+                if (imp) {
+                    uint16_t dropX = 0, dropY = 0;
+                    bool foundDrop = findValidDropTileAroundPoint(cp->world, myTag, imp, bestNx, bestNy, 3, dropX, dropY);
+                    if (!foundDrop) {
+                        for (int s = 1; s <= 16 && !foundDrop; ++s) {
+                            int px = (int) bestNx + (((int) heart->x - (int) bestNx) * s) / 16;
+                            int py = (int) bestNy + (((int) heart->y - (int) bestNy) * s) / 16;
+                            if (px < 1 || py < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) px, (uint32_t) py)) continue;
+                            if (findValidDropTileAroundPoint(cp->world, myTag, imp, (uint16_t) px, (uint16_t) py, 2, dropX, dropY)) {
+                                foundDrop = true;
+                            }
+                        }
+                    }
+                    if (foundDrop && safeMoveCreatureToTile(cp, imp, dropX, dropY, "neutral-recruit-imp")) {
+                        ++ns.attempts;
+                        ++tactics->neutralRecruitDispatches;
+                        aiLog("[smart_ai] neutral-recruit: player=%d tick=%u mode=imp-claim target=%u(lvl=%u) at (%u,%u) -> imp=%d drop=(%u,%u) (attempt=%u total=%d)",
+                              (int) myTag, tick, (unsigned) ns.tag, (unsigned) ns.level,
+                              (unsigned) bestNx, (unsigned) bestNy, (int) imp->f0_tagId,
+                              (unsigned) dropX, (unsigned) dropY, (unsigned) ns.attempts,
+                              tactics->neutralRecruitDispatches);
+                        return (char) (tendancySpeedLeft - 1);
+                    }
+                }
+            } else {
+                // Neutral creature sits behind diggable earth — carve a direct 6-tile shaft to claim it!
+                ++ns.attempts;
+                int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, (int) bestNx, (int) bestNy, 6, digX, digY, fDistSq);
+                if (tagged > 0) {
+                    ++tactics->neutralRecruitDispatches;
+                    aiLog("[smart_ai] neutral-recruit: player=%d tick=%u mode=dig-breach target=%u(lvl=%u) at (%u,%u) tagged=%d at (%d,%d) (attempt=%u total=%d)",
+                          (int) myTag, tick, (unsigned) ns.tag, (unsigned) ns.level,
+                          (unsigned) bestNx, (unsigned) bestNy, tagged, digX, digY,
+                          (unsigned) ns.attempts, tactics->neutralRecruitDispatches);
+                    return (char) (tendancySpeedLeft - 1);
+                }
+            }
+        }
+    }
+
+    // Part B: Controlled Good/Hero Chamber Breach (only AFTER Library + functional 3x3 Prison + 1.4x power!).
+    if (tactics->goodHeroesSeen
+        && (tactics->goodHeroX || tactics->goodHeroY)
+        && tick >= tactics->goodHeroLastSeenTick
+        && (tick - tactics->goodHeroLastSeenTick) <= 1800u
+        && (tactics->lastHeroHarvestTick == 0u || tick < tactics->lastHeroHarvestTick
+            || (tick - tactics->lastHeroHarvestTick) >= 240u)) {
+        if (std::max(std::abs((int) tactics->goodHeroX - (int) tactics->lastHeroBreachX),
+                     std::abs((int) tactics->goodHeroY - (int) tactics->lastHeroBreachY)) > 6) {
+            tactics->goodHeroBreachAttempts = 0;
+        }
+        RoomInventory inv;
+        collectRoomInventory(cp, inv);
+        if (tactics->goodHeroBreachAttempts < 3u
+            && hasLibraryOrUnavailable(cp, inv)
+            && inv.prison.rooms > 0 && inv.prison.capacity >= 4 && inv.prison.used < inv.prison.capacity
+            && tactics->situation.valid
+            && tactics->situation.combatCount >= 7
+            && tactics->situation.avgHpPct >= 75) {
+            int ownPower = 0;
+            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+                 c;
+                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
+                ownPower += std::max(50, defenceFor(c));
+            }
+            int heroPwr = std::max(350, tactics->goodHeroPower);
+            if (ownPower * 100 >= heroPwr * 140) {
+                tactics->lastHeroHarvestTick = tick;
+                tactics->lastHeroBreachX = tactics->goodHeroX;
+                tactics->lastHeroBreachY = tactics->goodHeroY;
+                if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, tactics->goodHeroX, tactics->goodHeroY)) {
+                    ++tactics->goodHeroBreachAttempts;
+                    int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                    int tagged = dispatchDigCorridorToward(cp, (int) tactics->goodHeroX, (int) tactics->goodHeroY,
+                                                           6, digX, digY, fDistSq);
+                    if (tagged > 0) {
+                        ++tactics->heroHarvestDispatches;
+                        aiLog("[smart_ai] hero-harvest: player=%d tick=%u mode=breach-chamber heroes=%d(pwr=%d,maxLv=%d) at (%u,%u) ownPwr=%d prison=%d/%d tagged=%d at (%d,%d) (attempt=%u total=%d)",
+                              (int) myTag, tick, tactics->goodHeroCount, heroPwr, tactics->goodHeroMaxLevel,
+                              (unsigned) tactics->goodHeroX, (unsigned) tactics->goodHeroY,
+                              ownPower, inv.prison.used, inv.prison.capacity,
+                              tagged, digX, digY, (unsigned) tactics->goodHeroBreachAttempts,
+                              tactics->heroHarvestDispatches);
+                        return (char) (tendancySpeedLeft - 1);
+                    }
+                }
+            }
+        }
+    }
+
     return tendancySpeedLeft;
 }
