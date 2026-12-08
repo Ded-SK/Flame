@@ -55,6 +55,19 @@ namespace patch::smart_ai::detail {
         slot.valid = true;
 
         std::vector<uint8_t> &grid = slot.grid;
+        if (tactics.revealMapSpecialActive) {
+            std::fill(grid.begin(), grid.end(), 1u);
+            if (tactics.exploredW != w || tactics.exploredH != h || tactics.exploredGrid.size() != cellCount) {
+                tactics.exploredW = w;
+                tactics.exploredH = h;
+                tactics.exploredGrid.assign(cellCount, 1u);
+            } else {
+                std::fill(tactics.exploredGrid.begin(), tactics.exploredGrid.end(), 1u);
+            }
+            outW = w;
+            outH = h;
+            return grid;
+        }
         auto markBox = [&](int cx, int cy, int r) {
             int x0 = std::max(0, cx - r);
             int y0 = std::max(0, cy - r);
@@ -1942,6 +1955,150 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             tactics->goodHeroX = 0;
             tactics->goodHeroY = 0;
         }
+
+        // v15.4: Fair-vision Magic Special Box discovery & guard assessment (visGrid ONLY — zero maphack!).
+        // 1. Check whether AI already has an owned Magic Special Box sitting on own claimed floor (O(1) flag).
+        bool foundOwnedBox = false;
+        {
+            int16_t objTag = cp->cplayer->ownedObject_first;
+            for (int guard = 0; guard < 512 && objTag > 0 && objTag < 4096; ++guard) {
+                if (!dk2::sceneObjectsPresent[objTag]) break;
+                dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[objTag];
+                if (!th) break;
+                int16_t nextObj = (int16_t) th->fC_playerNodeY;
+                if (th->fE_type == 2) {
+                    const dk2::CObject *obj = (const dk2::CObject *) th;
+                    if (isMagicSpecialObject(obj) && (obj->flags & 2u) == 0
+                        && !cp->cplayer->hasThingInHand(obj->f0_tagId)) {
+                        int ox = (int) (obj->f16_pos.x >> 12);
+                        int oy = (int) (obj->f16_pos.y >> 12);
+                        if (ox >= 1 && oy >= 1 && cp->world->v_testCoordsInBounds_509090((uint32_t) ox, (uint32_t) oy)) {
+                            dk2::MyMapElement *ome = cp->world->v_getMapElem(ox, oy);
+                            if (ome && (ome->_playerIdFFF & 0x0FFFu) == myVisTag) {
+                                foundOwnedBox = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (nextObj == objTag) break;
+                objTag = nextObj;
+            }
+        }
+        tactics->hasOwnedSpecialBox = foundOwnedBox;
+
+        // 2. Prune discoveredSpecials entries that are gone or already claimed on own floor.
+        for (int si = 0; si < 16; ++si) {
+            auto &ss = tactics->discoveredSpecials[si];
+            if (!ss.used) continue;
+            if (ss.tag == 0 || ss.tag >= 4096u || !dk2::sceneObjectsPresent[ss.tag]) {
+                ss.used = false;
+                continue;
+            }
+            const dk2::CThing *th = (const dk2::CThing *) dk2::sceneObjects[ss.tag];
+            if (!th || th->fE_type != 2 || !isMagicSpecialObject((const dk2::CObject *) th)) {
+                ss.used = false;
+                continue;
+            }
+            int ox = (int) (th->f16_pos.x >> 12);
+            int oy = (int) (th->f16_pos.y >> 12);
+            dk2::MyMapElement *ome = (ox >= 1 && oy >= 1 && cp->world->v_testCoordsInBounds_509090((uint32_t) ox, (uint32_t) oy))
+                                     ? cp->world->v_getMapElem(ox, oy) : nullptr;
+            if (ome && (ome->_playerIdFFF & 0x0FFFu) == myVisTag) {
+                tactics->hasOwnedSpecialBox = true;
+                ss.used = false;
+                continue;
+            }
+        }
+
+        // 3. Scan unclaimed/neutral/Hero/enemy Magic Boxes visible in fair visGrid and measure local guard power.
+        auto computeVisibleGuardPower = [&](int bx, int by) -> int {
+            int gPwr = 0;
+            for (uint16_t hpTag = cp->world->playerList.allocatedList; hpTag != 0; ) {
+                dk2::CPlayer *hp = (dk2::CPlayer *) getSceneObjectSafe(hpTag);
+                if (!hp) break;
+                hpTag = hp->nextIdx;
+                if (hp == cp->cplayer || !cp->cplayer->fun_4BF390(hp->f0_tagId)) continue;
+                int cg = 0;
+                for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[hp->ownedCreature_first];
+                     ec && cg < 256;
+                     ++cg) {
+                    uint16_t nextC = ec->fC_playerNodeY;
+                    if (ec->f3C_health > 0 && ec->creatureData && !isWorker(ec)
+                        && ec->cstate.currentStateId != 0xD8 && ec->cstate.currentStateId != 0x4C
+                        && (ec->stateFlags & 0x00200001u) == 0) {
+                        int ex = (int) (ec->f16_pos.x >> 12);
+                        int ey = (int) (ec->f16_pos.y >> 12);
+                        if (std::max(std::abs(ex - bx), std::abs(ey - by)) <= 6
+                            && isGridCellVisible(visGrid, visW, visH, ex, ey)) {
+                            gPwr += std::max(50, defenceFor(ec));
+                        }
+                    }
+                    if (nextC == 0 || nextC == ec->f0_tagId || nextC >= 4096u || !dk2::sceneObjectsPresent[nextC]) break;
+                    ec = (dk2::CCreature *) dk2::sceneObjects[nextC];
+                }
+            }
+            return gPwr;
+        };
+
+        for (uint16_t opTag = cp->world->playerList.allocatedList; opTag != 0; ) {
+            dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(opTag);
+            if (!op) break;
+            opTag = op->nextIdx;
+            if (op == cp->cplayer) continue;
+            int16_t objTag = op->ownedObject_first;
+            for (int guard = 0; guard < 512 && objTag > 0 && objTag < 4096; ++guard) {
+                if (!dk2::sceneObjectsPresent[objTag]) break;
+                dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[objTag];
+                if (!th) break;
+                int16_t nextObj = (int16_t) th->fC_playerNodeY;
+                if (th->fE_type == 2) {
+                    const dk2::CObject *obj = (const dk2::CObject *) th;
+                    if (isMagicSpecialObject(obj) && (obj->flags & 2u) == 0) {
+                        int bx = (int) (obj->f16_pos.x >> 12);
+                        int by = (int) (obj->f16_pos.y >> 12);
+                        if (bx >= 1 && by >= 1 && cp->world->v_testCoordsInBounds_509090((uint32_t) bx, (uint32_t) by)
+                            && isGridCellVisible(visGrid, visW, visH, bx, by)) {
+                            dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
+                            if (bme && (bme->_playerIdFFF & 0x0FFFu) == myVisTag) {
+                                tactics->hasOwnedSpecialBox = true;
+                            } else {
+                                int slotIdx = -1;
+                                for (int si = 0; si < 16; ++si) {
+                                    if (tactics->discoveredSpecials[si].used && tactics->discoveredSpecials[si].tag == obj->f0_tagId) {
+                                        slotIdx = si;
+                                        break;
+                                    }
+                                    if (slotIdx < 0 && !tactics->discoveredSpecials[si].used) {
+                                        slotIdx = si;
+                                    }
+                                }
+                                if (slotIdx < 0) {
+                                    slotIdx = (int) (tactics->discoveredSpecialNext & 15u);
+                                    tactics->discoveredSpecialNext = (tactics->discoveredSpecialNext + 1u) & 15u;
+                                }
+                                auto &ss = tactics->discoveredSpecials[slotIdx];
+                                if (!ss.used || ss.tag != obj->f0_tagId) {
+                                    ss.attempts = 0;
+                                    ss.lastDispatchTick = 0;
+                                }
+                                int gPwr = computeVisibleGuardPower(bx, by);
+                                ss.tag = obj->f0_tagId;
+                                ss.x = (uint16_t) bx;
+                                ss.y = (uint16_t) by;
+                                ss.typeId = obj->typeId;
+                                ss.guarded = (gPwr > 0);
+                                ss.guardPower = gPwr;
+                                ss.seenTick = tick;
+                                ss.used = true;
+                            }
+                        }
+                    }
+                }
+                if (nextObj == objTag) break;
+                objTag = nextObj;
+            }
+        }
     }
 }
 
@@ -2448,8 +2605,46 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         }
 
         int heroHarvestBonus = (isGoodHeroPlayer && prisonReadyForHeroes && tactics->goodHeroesSeen) ? 18000 : 0;
+        // v15.4: Guarded Magic Box Assault — if a high-value guarded Magic Special Box lies near
+        // this enemy's forces and our army has >= 1.35x power over its guards, prioritize clearing
+        // the guards directly at the box to seize the Special!
+        int guardedBoxBonus = 0;
+        if (breachSlot < 0 && ownCount >= 6) {
+            for (int si = 0; si < 16; ++si) {
+                const auto &ss = tactics->discoveredSpecials[si];
+                if (!ss.used || !ss.guarded || ss.guardPower <= 0) continue;
+                if (tick >= ss.seenTick && (tick - ss.seenTick) > 1800u) continue;
+                if (ownPower * 100 < ss.guardPower * 135) continue;
+                if (!attackVisGrid) {
+                    attackVisGrid = &getFairVisibilityGrid(cp, *tactics, 3, 5, attackVisW, attackVisH);
+                }
+                if (isCtaTargetBlocked(*tactics, ss.x, ss.y, tick)) continue;
+                if (!isTileReachableByOpenGrid(cp, *attackVisGrid, attackVisW, attackVisH, ss.x, ss.y)) continue;
+                // Confirm this enemy owns guards near the box
+                bool enemyGuardsBox = false;
+                for (dk2::CCreature *gc = (dk2::CCreature *) dk2::sceneObjects[enemy->ownedCreature_first];
+                     gc;
+                     gc = (dk2::CCreature *) dk2::sceneObjects[gc->fC_playerNodeY]) {
+                    if (gc->f3C_health <= 0 || isWorker(gc) || gc->cstate.currentStateId == 0xD8) continue;
+                    int gx = (int) (gc->f16_pos.x >> 12);
+                    int gy = (int) (gc->f16_pos.y >> 12);
+                    if (std::max(std::abs(gx - (int) ss.x), std::abs(gy - (int) ss.y)) <= 6) {
+                        enemyGuardsBox = true;
+                        break;
+                    }
+                }
+                if (enemyGuardsBox) {
+                    int valBonus = 16000 + magicSpecialValue(ss.typeId) * 6;
+                    if (valBonus > guardedBoxBonus) {
+                        guardedBoxBonus = valBonus;
+                        tx = ss.x;
+                        ty = ss.y;
+                    }
+                }
+            }
+        }
         int score = (breachSlot >= 0 ? 50000 : 0) + (mem.hasDiscoveredRoom ? 10000 : 0)
-                    + heroHarvestBonus - estEnemyPower;
+                    + heroHarvestBonus + guardedBoxBonus - estEnemyPower;
         if (score > bestScore) {
             bestScore = score;
             bestEnemyIdx = idx;

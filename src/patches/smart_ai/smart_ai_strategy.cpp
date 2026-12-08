@@ -3452,11 +3452,11 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         int tieOrder = 0;
         char (*fn)(dk2::MyComputerPlayer *, char) = nullptr;
     };
-    BusEntry entries[13];
+    BusEntry entries[14];
     int count = 0;
 
     auto add = [&](int urgency, char (*fn)(dk2::MyComputerPlayer *, char)) {
-        if (urgency > 0 && count < 13) {
+        if (urgency > 0 && count < 14) {
             entries[count].urgency = urgency;
             entries[count].tieOrder = count;
             entries[count].fn = fn;
@@ -3521,6 +3521,16 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
                                   && inv.prison.rooms > 0 && inv.prison.used < inv.prison.capacity;
         if (hasNeutralSight || hasHeroOpportunity) {
             add(hasNeutralSight ? 795 : 745, &tickNeutralAndHeroHarvest);
+        }
+        bool hasUnguardedSpecial = false;
+        bool hasGuardedSpecial = false;
+        for (int si = 0; si < 16; ++si) {
+            if (!tactics->discoveredSpecials[si].used) continue;
+            if (tactics->discoveredSpecials[si].guarded) hasGuardedSpecial = true;
+            else hasUnguardedSpecial = true;
+        }
+        if (hasUnguardedSpecial || hasGuardedSpecial) {
+            add(hasUnguardedSpecial ? 810 : 755, &tickSmartSpecialBoxManager);
         }
     }
 

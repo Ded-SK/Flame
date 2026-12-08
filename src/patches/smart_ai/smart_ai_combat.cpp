@@ -4917,3 +4917,483 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
 
     return tendancySpeedLeft;
 }
+
+// ============================================================================
+// v15.4: Tactical Magic Special Box Acquisition (Unguarded & Guarded) + Virtuoso Activation
+// ============================================================================
+
+char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+    if (tactics->situation.heartInDanger || hasRealCombatImpl(cp) || tactics->siegeAlarmActive) {
+        return tendancySpeedLeft;
+    }
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->lastSpecialManageTick != 0u && tick >= tactics->lastSpecialManageTick
+        && (tick - tactics->lastSpecialManageTick) < 75u) {
+        return tendancySpeedLeft;
+    }
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    int bestIdx = -1;
+    int bestScore = INT32_MIN;
+    for (int si = 0; si < 16; ++si) {
+        auto &ss = tactics->discoveredSpecials[si];
+        if (!ss.used) continue;
+        if (ss.attempts >= 3u) continue;
+        if (wasTagOnCooldown(tactics->specialTagCooldowns, 16, ss.tag, tick, 480u)) continue;
+        uint32_t retryCd = 240u << std::min<uint32_t>(ss.attempts, 2u);
+        if (ss.lastDispatchTick != 0u && tick >= ss.lastDispatchTick
+            && (tick - ss.lastDispatchTick) < retryCd) {
+            continue;
+        }
+        if (ss.tag == 0 || ss.tag >= 4096u || !dk2::sceneObjectsPresent[ss.tag]) {
+            ss.used = false;
+            continue;
+        }
+        const dk2::CThing *th = (const dk2::CThing *) dk2::sceneObjects[ss.tag];
+        if (!th || th->fE_type != 2 || !isMagicSpecialObject((const dk2::CObject *) th)) {
+            ss.used = false;
+            continue;
+        }
+        int bx = (int) (th->f16_pos.x >> 12);
+        int by = (int) (th->f16_pos.y >> 12);
+        if (bx < 1 || by < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) bx, (uint32_t) by)) continue;
+        ss.x = (uint16_t) bx;
+        ss.y = (uint16_t) by;
+        dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
+        if (bme && (bme->_playerIdFFF & 0x0FFFu) == myTag) {
+            tactics->hasOwnedSpecialBox = true;
+            ss.used = false;
+            continue;
+        }
+        int dist = std::max(std::abs(bx - (int) heart->x), std::abs(by - (int) heart->y));
+        int score = magicSpecialValue(ss.typeId) + (ss.guarded ? -350 : 400) - dist * 8;
+        if (score > bestScore) {
+            bestScore = score;
+            bestIdx = si;
+        }
+    }
+    if (bestIdx < 0) return tendancySpeedLeft;
+
+    auto &ss = tactics->discoveredSpecials[bestIdx];
+    bool openReach = isTileReachableByOpenGrid(cp, visGrid, visW, visH, ss.x, ss.y);
+    int liveEnemyNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) ss.x, (int) ss.y, 6);
+    bool isGuarded = ss.guarded || (liveEnemyNear > 0);
+
+    // Case A: Unguarded Magic Special Box — claim immediately via Imp or short dig tunnel!
+    if (!isGuarded) {
+        tactics->lastSpecialManageTick = tick;
+        ss.lastDispatchTick = tick;
+        if (openReach) {
+            HotPoint hotPoints[16];
+            int hotCount = collectHotPoints(cp, hotPoints, 16);
+            std::vector<dk2::CCreature *> freeImps;
+            collectFreeIdleImps(cp, hotPoints, hotCount, freeImps);
+            dk2::CCreature *imp = freeImps.empty()
+                                  ? nullptr
+                                  : pickNearestIdleImp(cp, *tactics, freeImps, tactics->prisonerImpCooldowns,
+                                                       8, ss.x, ss.y, tick);
+            if (imp) {
+                uint16_t dropX = 0, dropY = 0;
+                bool foundDrop = false;
+                auto isOwnClaimedDrop = [&](uint16_t dx, uint16_t dy) -> bool {
+                    dk2::MyMapElement *dme = cp->world->v_getMapElem((int) dx, (int) dy);
+                    return dme && ((dme->_playerIdFFF & 0x0FFFu) == myTag);
+                };
+                if (findValidDropTileAroundPoint(cp->world, myTag, imp, ss.x, ss.y, 3, dropX, dropY)
+                    && isOwnClaimedDrop(dropX, dropY)) {
+                    foundDrop = true;
+                }
+                if (!foundDrop) {
+                    for (int s = 1; s <= 16 && !foundDrop; ++s) {
+                        int px = (int) ss.x + (((int) heart->x - (int) ss.x) * s) / 16;
+                        int py = (int) ss.y + (((int) heart->y - (int) ss.y) * s) / 16;
+                        if (px < 1 || py < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) px, (uint32_t) py)) continue;
+                        if (findValidDropTileAroundPoint(cp->world, myTag, imp, (uint16_t) px, (uint16_t) py, 2, dropX, dropY)
+                            && isOwnClaimedDrop(dropX, dropY)) {
+                            foundDrop = true;
+                        }
+                    }
+                }
+                if (foundDrop && safeMoveCreatureToTile(cp, imp, dropX, dropY, "special-collect-imp")) {
+                    ++ss.attempts;
+                    recordTagCooldown(tactics->specialTagCooldowns, 16, tactics->specialTagCooldownNext,
+                                      ss.tag, tick, true);
+                    ++tactics->specialCollectDispatches;
+                    aiLog("[smart_ai] special-collect: player=%d tick=%u mode=imp-claim box=%s(id=%u,tag=%u) at (%u,%u) -> imp=%d drop=(%u,%u) (attempt=%u total=%d)",
+                          (int) myTag, tick, magicSpecialName(ss.typeId), (unsigned) ss.typeId, (unsigned) ss.tag,
+                          (unsigned) ss.x, (unsigned) ss.y, (int) imp->f0_tagId,
+                          (unsigned) dropX, (unsigned) dropY, (unsigned) ss.attempts,
+                          tactics->specialCollectDispatches);
+                    return (char) (tendancySpeedLeft - 1);
+                }
+            }
+        } else {
+            ++ss.attempts;
+            recordTagCooldown(tactics->specialTagCooldowns, 16, tactics->specialTagCooldownNext,
+                              ss.tag, tick, true);
+            int digX = -1, digY = -1, fDistSq = INT32_MAX;
+            int tagged = dispatchDigCorridorToward(cp, (int) ss.x, (int) ss.y, 6, digX, digY, fDistSq);
+            if (tagged > 0) {
+                ++tactics->specialCollectDispatches;
+                aiLog("[smart_ai] special-collect: player=%d tick=%u mode=dig-breach box=%s(id=%u,tag=%u) at (%u,%u) tagged=%d at (%d,%d) (attempt=%u total=%d)",
+                      (int) myTag, tick, magicSpecialName(ss.typeId), (unsigned) ss.typeId, (unsigned) ss.tag,
+                      (unsigned) ss.x, (unsigned) ss.y, tagged, digX, digY, (unsigned) ss.attempts,
+                      tactics->specialCollectDispatches);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+        return tendancySpeedLeft;
+    }
+
+    // Case B: Guarded Magic Special Box — ZERO imp suicide! Hold until army has >= 1.4x power over guards!
+    RoomInventory inv;
+    collectRoomInventory(cp, inv);
+    int ownCount = 0;
+    int ownPower = 0;
+    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         c;
+         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
+        ++ownCount;
+        ownPower += std::max(50, defenceFor(c));
+    }
+    int guardPwr = std::max(350, ss.guardPower);
+    bool libOk = hasLibraryOrUnavailable(cp, inv);
+    int minHpNeed = (ownPower * 100 >= guardPwr * 200) ? 68 : 75;
+    bool hpOk = (!tactics->situation.valid || tactics->situation.avgHpPct >= minHpNeed);
+    bool pwrOk = (ownPower * 100 >= guardPwr * 140);
+    bool armyReady = libOk && ownCount >= 6 && hpOk && pwrOk;
+    if (!armyReady) {
+        if (shouldLogThrottled(tactics->specialHoldLogged, tactics->lastSpecialHoldLogTick, tick, 600u)) {
+            const char *holdReason = !libOk ? "no-library"
+                                     : (ownCount < 6 ? "small-army"
+                                        : (!hpOk ? "low-army-hp" : "need-1.4x-power"));
+            aiLog("[smart_ai] special-guarded: player=%d tick=%u holding box=%s(id=%u) at (%u,%u) guardPwr=%d ownPwr=%d army=%d reason=%s",
+                  (int) myTag, tick, magicSpecialName(ss.typeId), (unsigned) ss.typeId,
+                  (unsigned) ss.x, (unsigned) ss.y, guardPwr, ownPower, ownCount, holdReason);
+        }
+        return tendancySpeedLeft;
+    }
+
+    // Army IS ready (>= 1.4x guards): if walled off, carve a controlled breach shaft!
+    // (If open-reachable, planFairAttack automatically launches a coordinated CTA onto the guards!)
+    if (!openReach) {
+        tactics->lastSpecialManageTick = tick;
+        ss.lastDispatchTick = tick;
+        ++ss.attempts;
+        recordTagCooldown(tactics->specialTagCooldowns, 16, tactics->specialTagCooldownNext,
+                          ss.tag, tick, true);
+        int digX = -1, digY = -1, fDistSq = INT32_MAX;
+        int tagged = dispatchDigCorridorToward(cp, (int) ss.x, (int) ss.y, 6, digX, digY, fDistSq);
+        if (tagged > 0) {
+            ++tactics->specialCollectDispatches;
+            aiLog("[smart_ai] special-assault: player=%d tick=%u mode=breach-guarded box=%s(id=%u) at (%u,%u) guardPwr=%d ownPwr=%d tagged=%d at (%d,%d) (attempt=%u)",
+                  (int) myTag, tick, magicSpecialName(ss.typeId), (unsigned) ss.typeId,
+                  (unsigned) ss.x, (unsigned) ss.y, guardPwr, ownPower, tagged, digX, digY,
+                  (unsigned) ss.attempts);
+            return (char) (tendancySpeedLeft - 1);
+        }
+    }
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics || !tactics->hasOwnedSpecialBox) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->lastSpecialUseTick != 0u && tick >= tactics->lastSpecialUseTick
+        && (tick - tactics->lastSpecialUseTick) < 20u) {
+        return tendancySpeedLeft;
+    }
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    std::vector<dk2::CObject *> ownedBoxes;
+    ownedBoxes.reserve(8);
+
+    auto collectBoxesFromPlayer = [&](dk2::CPlayer *pl) {
+        if (!pl) return;
+        int16_t objTag = pl->ownedObject_first;
+        for (int guard = 0; guard < 512 && objTag > 0 && objTag < 4096; ++guard) {
+            if (!dk2::sceneObjectsPresent[objTag]) break;
+            dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[objTag];
+            if (!th) break;
+            int16_t nextObj = (int16_t) th->fC_playerNodeY;
+            if (th->fE_type == 2) {
+                dk2::CObject *obj = (dk2::CObject *) th;
+                if (isMagicSpecialObject(obj) && (obj->flags & 2u) == 0
+                    && !cp->cplayer->hasThingInHand(obj->f0_tagId)) {
+                    int ox = (int) (obj->f16_pos.x >> 12);
+                    int oy = (int) (obj->f16_pos.y >> 12);
+                    if (ox >= 1 && oy >= 1 && cp->world->v_testCoordsInBounds_509090((uint32_t) ox, (uint32_t) oy)) {
+                        dk2::MyMapElement *ome = cp->world->v_getMapElem(ox, oy);
+                        if (ome && (ome->_playerIdFFF & 0x0FFFu) == myTag) {
+                            ownedBoxes.push_back(obj);
+                        }
+                    }
+                }
+            }
+            if (nextObj == objTag) break;
+            objTag = nextObj;
+        }
+    };
+    collectBoxesFromPlayer(cp->cplayer);
+    if (ownedBoxes.empty()) {
+        // Also check neutral list in case tile was just claimed on this tick before object ownership flipped
+        collectBoxesFromPlayer((dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId));
+    }
+    if (ownedBoxes.empty()) {
+        tactics->hasOwnedSpecialBox = false;
+        return tendancySpeedLeft;
+    }
+
+    // Gather live combat & economy context (O(1) cached inventory/stats + battle HP telemetry)
+    RoomInventory inv;
+    collectRoomInventory(cp, inv);
+    PlayerEconomyStats stats = computePlayerEconomyStats(cp->world, cp->cplayer);
+
+    bool combatNow = hasRealCombatImpl(cp) || tactics->siegeAlarmActive;
+    bool ctaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
+    int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
+    int money = cp->cplayer->money;
+    int maxMana = std::max(1, cp->cplayer->maxMana);
+    int manaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / maxMana), 0, 100);
+    int contacts = countSeenEnemyContacts(*tactics);
+
+    int fightingCount = 0;
+    int fightHpSum = 0;
+    int woundedInBattle = 0;
+    int woundedTotal = 0;
+    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         c;
+         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
+        int hp = creatureHealthPercent(c);
+        if (hp < 70) ++woundedTotal;
+        if (c->isInBattleFlag != 0) {
+            ++fightingCount;
+            fightHpSum += hp;
+            if (hp < 65) ++woundedInBattle;
+        }
+    }
+    int avgFightHp = (fightingCount > 0) ? (fightHpSum / fightingCount) : 100;
+
+    // Pre-scan best visible enemy creature ONLY if we hold a KillCreatures (127) box!
+    bool haveKillBox = false;
+    for (dk2::CObject *o : ownedBoxes) {
+        if (o->typeId == 127u) {
+            haveKillBox = true;
+            break;
+        }
+    }
+    dk2::CCreature *bestSnipeTarget = nullptr;
+    int bestSnipeScore = INT32_MIN;
+    int bestSnipeLevel = 0;
+    if (haveKillBox) {
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+                 ec;
+                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+                if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
+                if ((ec->creatureData->flags & 0x4000) != 0) continue;  // skip Reaper/invulnerable
+                if (ec->f0_tagId == tactics->lastKillSpecialTargetTag
+                    && tick >= tactics->lastKillSpecialTargetTick
+                    && (tick - tactics->lastKillSpecialTargetTick) < 240u) {
+                    continue;
+                }
+                if (ec->cstate.currentStateId == 0xD8 || ec->cstate.currentStateId == 0x4C) continue;
+                if ((ec->stateFlags & 0x00200001u) != 0) continue;
+                if (isValidRoomTag(ec->roomId)) {
+                    const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
+                    if (er && er->playerId == myTag
+                        && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                        continue;
+                    }
+                }
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                int s = (int) ec->level * 250 + defenceFor(ec) + (ec->isInBattleFlag != 0 ? 400 : 0);
+                if (s > bestSnipeScore) {
+                    bestSnipeScore = s;
+                    bestSnipeTarget = ec;
+                    bestSnipeLevel = (int) ec->level;
+                }
+            }
+        }
+    }
+
+    dk2::CObject *bestObj = nullptr;
+    uint16_t bestTargetTag = 0;
+    const char *bestReason = nullptr;
+    int bestUrgency = 0;
+
+    auto typeOnCooldown = [&](uint8_t tid, uint32_t cd) -> bool {
+        if (tid < 117u || tid > 128u) return false;
+        uint32_t lastT = tactics->lastSpecialTypeTick[tid - 117u];
+        return (lastT != 0u && tick >= lastT && (tick - lastT) < cd);
+    };
+
+    for (dk2::CObject *obj : ownedBoxes) {
+        int urg = 0;
+        uint16_t tgt = 0;
+        const char *rsn = nullptr;
+
+        switch (obj->typeId) {
+        case 128u:  // HealAll: combat trump card!
+            if (typeOnCooldown(128u, 240u)) break;
+            if (tactics->situation.heartInDanger) {
+                urg = 1000; rsn = "heart-siege-heal";
+            } else if (fightingCount >= 3 && (avgFightHp <= 68 || woundedInBattle >= 2)) {
+                urg = 990; rsn = "mid-battle-heal";
+            } else if (!combatNow && woundedTotal >= 4 && stats.avgHpPercent <= 72) {
+                urg = 840; rsn = "post-battle-recovery";
+            }
+            break;
+        case 127u:  // KillCreatures: snipe strongest visible enemy combat creature!
+            if (bestSnipeTarget) {
+                if (bestSnipeLevel >= 4 || (bestSnipeLevel >= 2 && (combatNow || ctaActive))
+                    || (tick >= 7200u && bestSnipeTarget->isInBattleFlag != 0)) {
+                    urg = 960;
+                    tgt = bestSnipeTarget->f0_tagId;
+                    rsn = (bestSnipeLevel >= 4) ? "snipe-elite-enemy" : "snipe-combat-enemy";
+                }
+            }
+            break;
+        case 117u:  // IncreaseLevel: hold until full army mass OR decisive clash!
+            if (stats.combatCount >= 10
+                || (stats.combatCount >= 6 && stats.combatCount * 100 >= maxCap * 70)) {
+                urg = 920; rsn = "full-army-levelup";
+            } else if (fightingCount >= 5) {
+                urg = 940; rsn = "decisive-battle-levelup";
+            } else if (ctaActive && stats.combatCount >= 7) {
+                urg = 910; rsn = "attack-push-levelup";
+            } else if (tick >= 9000u && stats.combatCount >= 6) {
+                urg = 860; rsn = "lategame-levelup";
+            }
+            break;
+        case 118u:  // RevealMap: activate once per match (never waste a 2nd RevealMap!)
+            if (!tactics->revealMapSpecialActive) {
+                urg = 900; rsn = "legal-map-reveal";
+            }
+            break;
+        case 122u:  // ManaBoost: use when mana drops below 50% (or 68% in combat)
+            if (manaPct <= 50 || (combatNow && manaPct <= 68)) {
+                urg = combatNow ? 890 : 830;
+                rsn = combatNow ? "combat-mana-refill" : "low-mana-refill";
+            }
+            break;
+        case 121u:  // IncreaseGold: use when cash is tight without overflowing Treasury
+            if (money < 12000 || tactics->paydayTight
+                || (money < 22000 && (inv.treasury.capacity == 0 || inv.treasury.capacity - money >= 5000))) {
+                urg = (money < 6000 || tactics->paydayTight) ? 880 : 810;
+                rsn = tactics->paydayTight ? "payday-gold-boost" : "economy-gold-boost";
+            }
+            break;
+        case 125u:  // MakeHappy: use when creatures are actually unhappy
+            if (typeOnCooldown(125u, 240u)) break;
+            if (stats.unhappyCount >= 2 || (stats.unhappyCount >= 1 && (combatNow || ctaActive))) {
+                urg = 850; rsn = "restore-morale";
+            }
+            break;
+        case 124u:  // ReceiveImps: use when below target imp roster
+            if (stats.impCount < std::min(16, (int) cp->maximumImps) || stats.impCount < 10) {
+                urg = 820; rsn = "reinforce-imps";
+            }
+            break;
+        case 119u:  // MakeSafe: fortify dungeon once base rooms are carved (2400t per-type cooldown)
+            if (typeOnCooldown(119u, 2400u)) break;
+            if (stats.dungeonArea >= 120 || tick >= 2400u || contacts > 0) {
+                urg = 790; rsn = "fortify-dungeon-walls";
+            }
+            break;
+        case 120u:  // WeakenWalls: fire when enemy is known & pushing/breaching (never stack 3x in 40 ticks!)
+            if (typeOnCooldown(120u, 2400u)) break;
+            if (contacts > 0 && (ctaActive || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage || tick >= 6000u)) {
+                urg = 780; rsn = "breach-enemy-walls";
+            }
+            break;
+        case 123u:  // StunImps: disrupt enemy economy/hauling during pressure or battle
+            if (typeOnCooldown(123u, 600u)) break;
+            if (contacts > 0 && (combatNow || ctaActive || tick >= 3000u)) {
+                urg = 770; rsn = "disrupt-enemy-imps";
+            }
+            break;
+        case 126u:  // MakeUnhappy: sabotage enemy morale right before/during fight
+            if (typeOnCooldown(126u, 600u)) break;
+            if (contacts > 0 && (combatNow || ctaActive || tick >= 3600u)) {
+                urg = 760; rsn = "sabotage-enemy-morale";
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (urg > bestUrgency) {
+            bestUrgency = urg;
+            bestObj = obj;
+            bestTargetTag = tgt;
+            bestReason = rsn;
+        }
+    }
+
+    if (!bestObj || !bestReason) return tendancySpeedLeft;
+
+    uint8_t actType = bestObj->typeId;
+    uint16_t actTag = bestObj->f0_tagId;
+    // Exact GameActionHandler_N58 (0x00513760) activation sequence:
+    if (bestObj->f188 != 0 && cp->world->currentNoOfGeneratedSpecialsOnLevel > 0) {
+        --cp->world->currentNoOfGeneratedSpecialsOnLevel;
+    }
+    bestObj->sub_4A3FC0(cp->cplayer, bestTargetTag);
+    bestObj->v_f20_setHealth0();
+
+    tactics->lastSpecialUseTick = tick;
+    if (actType >= 117u && actType <= 128u) {
+        tactics->lastSpecialTypeTick[actType - 117u] = tick;
+    }
+    if (actType == 127u && bestTargetTag != 0) {
+        tactics->lastKillSpecialTargetTag = bestTargetTag;
+        tactics->lastKillSpecialTargetTick = tick;
+    }
+    ++tactics->specialActivatedCount;
+    invalidateTickCaches(cp);
+
+    if (actType == 118u) {
+        // RevealMap legitimately reveals the entire map for the activating Keeper!
+        tactics->revealMapSpecialActive = true;
+        tactics->fairVisibilityUpdated = false;
+        invalidateFairVisibilityCache(*tactics);
+        updateFairVisibilityAndMemory(cp);
+    }
+
+    aiLog("[smart_ai] magic-special: player=%d tick=%u ACTIVATED %s(id=%u,tag=%u) target=%u reason=%s "
+          "(army=%d fight=%d avgHp=%d%% gold=%d mana=%d%% total=%d)",
+          (int) myTag, tick, magicSpecialName(actType), (unsigned) actType, (unsigned) actTag,
+          (unsigned) bestTargetTag, bestReason,
+          stats.combatCount, fightingCount, combatNow ? avgFightHp : stats.avgHpPercent,
+          money, manaPct, tactics->specialActivatedCount);
+
+    return (char) (tendancySpeedLeft - 1);
+}

@@ -498,6 +498,51 @@ namespace patch::smart_ai::detail {
                || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Library);
     }
 
+    // v15.4: Magic Special Box helpers (object->typeObj->flags & 0x04, typeId 117..128)
+    inline bool isMagicSpecialObject(const dk2::CObject *obj) {
+        if (!obj || obj->fE_type != 2 || !obj->typeObj) return false;
+        if ((obj->typeObj->flags & 0x04) == 0) return false;
+        if (obj->f3C_health <= 0) return false;
+        // 117..128 = all 12 Skirmish Specials; skip 129 (Locate Hidden Land, campaign-only)
+        return (obj->typeId >= 117u && obj->typeId <= 128u);
+    }
+
+    inline const char *magicSpecialName(uint8_t typeId) {
+        switch (typeId) {
+        case 117u: return "IncreaseLevel";
+        case 118u: return "RevealMap";
+        case 119u: return "MakeSafe";
+        case 120u: return "WeakenWalls";
+        case 121u: return "IncreaseGold";
+        case 122u: return "ManaBoost";
+        case 123u: return "StunImps";
+        case 124u: return "ReceiveImps";
+        case 125u: return "MakeHappy";
+        case 126u: return "MakeUnhappy";
+        case 127u: return "KillCreatures";
+        case 128u: return "HealAll";
+        default: return "Special";
+        }
+    }
+
+    inline int magicSpecialValue(uint8_t typeId) {
+        switch (typeId) {
+        case 117u: return 1000;  // IncreaseLevel (+1 lvl entire army!)
+        case 128u: return 950;   // HealAll (full army combat heal)
+        case 127u: return 920;   // KillCreatures (insta-snipe strongest enemy!)
+        case 118u: return 860;   // RevealMap (legal full-map reveal)
+        case 121u: return 840;   // IncreaseGold
+        case 122u: return 820;   // ManaBoost
+        case 119u: return 800;   // MakeSafe
+        case 124u: return 760;   // ReceiveImps
+        case 125u: return 740;   // MakeHappy
+        case 120u: return 720;   // WeakenWalls
+        case 123u: return 700;   // StunImps
+        case 126u: return 680;   // MakeUnhappy
+        default: return 500;
+        }
+    }
+
     struct PlayerEconomyStats {
         int totalWage = 0;
         int ticksToPayday = 0;
@@ -844,6 +889,33 @@ namespace patch::smart_ai::detail {
         uint32_t lastHeroHarvestTick = 0;
         int neutralRecruitDispatches = 0;
         int heroHarvestDispatches = 0;
+        struct SpecialBoxSight {
+            uint16_t tag = 0;
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint8_t typeId = 0;
+            uint8_t attempts = 0;
+            bool guarded = false;
+            int guardPower = 0;
+            uint32_t seenTick = 0;
+            uint32_t lastDispatchTick = 0;
+            bool used = false;
+        };
+        SpecialBoxSight discoveredSpecials[16];
+        uint32_t discoveredSpecialNext = 0;
+        RecentEvacAttempt specialTagCooldowns[16];
+        uint32_t specialTagCooldownNext = 0;
+        uint32_t lastSpecialTypeTick[16] = {};
+        uint16_t lastKillSpecialTargetTag = 0;
+        uint32_t lastKillSpecialTargetTick = 0;
+        bool hasOwnedSpecialBox = false;
+        bool revealMapSpecialActive = false;
+        uint32_t lastSpecialManageTick = 0;
+        uint32_t lastSpecialUseTick = 0;
+        uint32_t lastSpecialHoldLogTick = 0;
+        bool specialHoldLogged = false;
+        int specialCollectDispatches = 0;
+        int specialActivatedCount = 0;
         bool goldProspectAttempted = false;
         uint32_t lastGoldProspectTick = 0;
         int goldProspectDir = 0;
