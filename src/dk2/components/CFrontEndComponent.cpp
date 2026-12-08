@@ -10,6 +10,7 @@
 #include <dk2/network/MLDPLAY_SESSIONDESC.h>
 #include <dk2/network/protocol/NetMessage_65.h>
 #include <patches/auto_network.h>
+#include <patches/ai_sandbox.h>
 #include <patches/big_resolution_fix/screen_resolution.h>
 #include <weanetr_dll/MLDPlay.h>
 #include "dk2/CListBox_ItemHeightCfg.h"
@@ -563,8 +564,10 @@ int dk2::CFrontEndComponent::launchGame() {
             genericParams.dwCallback = 0;
             mciSendCommandA(openParams.wDeviceID, MCI_CLOSE, 2u, (DWORD_PTR) &genericParams);
         }
-        this->showBullfrogIntro();
-        this->showIntro();
+        if (!patch::ai_sandbox::skipIntro()) {
+            this->showBullfrogIntro();
+            this->showIntro();
+        }
         is_welcome_shown = 1;
     }
     CWorld_instance.showLoadingScreen();

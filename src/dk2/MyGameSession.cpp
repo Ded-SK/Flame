@@ -9,6 +9,8 @@
 #include "dk2/entities/CPlayer.h"
 #include "dk2/MyFoundThingResult.h"
 #include "math/q12_utils.h"
+#include "patches/ai_sandbox.h"
+#include "patches/smart_ai.h"
 
 
 int dk2::MyGameSession::tick(int a2_isNeedBlt) {
@@ -219,8 +221,13 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                     ++this->f292;
                     this->saveTick288 += 30 * this->gameTicksPerSecond;
                 }
+                for (unsigned int i = 0; i < actions.actionArr_count; ++i) {
+                    patch::smart_ai::noteHumanGameAction(this->pWorld, actions.actionArr[i]);
+                }
                 DWORD v25 = getTimeMs();
                 unsigned int v26 = this->pWorld->v_tick(&actions);
+                patch::smart_ai::tickHumanPlayerTelemetry(this->pWorld);
+                patch::ai_sandbox::onWorldTick(this->pWorld);
                 unsigned int v27 = getTimeMs() - v25;
                 if (v27 > GameSession_worldHighestTickTime)
                     GameSession_worldHighestTickTime = v27;
@@ -282,8 +289,24 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
         }
         try_level = -1;
         for_each_destruct<GameAction, true>(actions.actionArr, 16);
+
+        if (patch::ai_sandbox::enabled() && this->pWorld && !this->inMenu) {
+            int ffTicks = patch::ai_sandbox::fastForwardTicks();
+            GameActionCtx ffActions;
+            memset(&ffActions, 0, sizeof(GameActionCtx));
+            for_each_construct<GameAction, true>(ffActions.actionArr, 16);
+            for (int ff = 0; ff < ffTicks; ++ff) {
+                if (!this->pWorld->v_tick(&ffActions)) {
+                    for_each_destruct<GameAction, true>(ffActions.actionArr, 16);
+                    return 0;
+                }
+                ++this->gameTick;
+                patch::ai_sandbox::onWorldTick(this->pWorld);
+            }
+            for_each_destruct<GameAction, true>(ffActions.actionArr, 16);
+        }
     }
-    if (this->pBridge) {
+    if (this->pBridge && !patch::ai_sandbox::enabled()) {
         DWORD TimeMs = getTimeMs();
         CBridge *v39 = this->pBridge;
         DWORD f284_inMenu_ = TimeMs;

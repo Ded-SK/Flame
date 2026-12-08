@@ -155,6 +155,7 @@ add_library(${TARGET} SHARED
         patches/replace_mouse_dinput_to_user32.cpp
         patches/use_wheel_to_zoom.cpp
         patches/micro_patches.cpp
+        patches/smart_ai.cpp
         patches/game_version_patch.cpp
         patches/logging.cpp
         patches/inspect_tools.cpp
@@ -163,6 +164,7 @@ add_library(${TARGET} SHARED
         patches/registry_to_config.cpp
         patches/limit_tps.cpp
         patches/auto_network.cpp
+        patches/ai_sandbox.cpp
         patches/scheduler.cpp
         patches/replace_heap.cpp
         patches/remember_window_location_and_size.cpp

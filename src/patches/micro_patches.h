@@ -106,6 +106,14 @@ namespace bumpmapping_luminance_fix {
     extern bool enabled;
 }
 
+namespace audio_thread_race_fix {
+    extern bool enabled;
+}
+
+namespace mp2_decoder_fix {
+    extern bool enabled;
+}
+
 namespace null_surf_fix {
     extern bool enabled;
     extern dk2::MySurface emptySurf;

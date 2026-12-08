@@ -3,15 +3,20 @@
 //
 #include "dk2/MyComputerPlayer.h"
 
+#include <algorithm>
+#include <vector>
+
 #include <patches/logging.h>
 
 #include "MyComputerPlayer_drop_condition.h"
 #include "computer_player_flags.h"
+#include "dk2/CWorld.h"
 #include "dk2/entities/CCreature.h"
 #include "dk2/entities/CCreatureExtended.h"
 #include "dk2/entities/CPlayer.h"
 #include "dk2/entities/CRoom.h"
 #include "dk2/entities/data/MyCreatureDataObj.h"
+#include "dk2/entities/data/MyTerrainDataObj.h"
 #include "dk2/entities/player/MyTask.h"
 #include "dk2/entities/player/MyTaskStack.h"
 #include "dk2/utils/Pos2us.h"
@@ -20,6 +25,8 @@
 #include "dk2_functions.h"
 #include "dk2_globals.h"
 #include "patches/micro_patches.h"
+#include "patches/ai_sandbox.h"
+#include "patches/smart_ai.h"
 #include "room_type.h"
 
 int abs32(int v) {
@@ -64,28 +71,95 @@ namespace dk2 {
         return defenceLevel;
     }
 
+    /**
+     * Same tile conditions that drop_condition() uses, but checked for one
+     * concrete tile. This lets the role-aware offset reject unsafe tiles
+     * without running the original expanding search a second time.
+     */
+    bool dropTileSafe(dk2::MyComputerPlayer *cp, uint16_t tileX, uint16_t tileY) {
+        if (!cp || !cp->world || !cp->cplayer) return false;
+        if (!cp->world->v_testCoordsInBounds_509090(tileX, tileY)) return false;
+        CWorld *world = cp->world;
+        MyMapElement *mapElem = &world->cmap.mapElements[tileX + tileY * world->cmap.width];
+        if ((world->cmap.pNavigationSystem->map.mapBuf[
+                     tileY * world->cmap.pNavigationSystem->map.width + tileX] & 8) != 0) return false;
+        if (mapElem->sub_454110()) return false;
+        return (mapElem->_playerIdFFF & 0xFFF) == cp->cplayer->f0_tagId;
+    }
+
     void moveCreaturesToThreat(dk2::MyComputerPlayer *cp, char a2_tendancySpeed) {
+        if (a2_tendancySpeed > 0 && patch::smart_ai::enabled() && patch::smart_ai::smartBurstWaveDrop()) {
+            uint16_t initThreatX = cp->respondToAttack[getCurrentEventTask(cp)].x;
+            uint16_t initThreatY = cp->respondToAttack[getCurrentEventTask(cp)].y;
+            bool initHeartThreat = patch::smart_ai::isThreatNearHeart(cp, initThreatX, initThreatY);
+            int burstBonus = patch::smart_ai::computeBurstDefenseBonus(cp, initThreatX, initThreatY, initHeartThreat);
+            if (burstBonus > 0) {
+                a2_tendancySpeed = (char) std::min<int>(6, (int) a2_tendancySpeed + burstBonus);
+            }
+        }
         while (a2_tendancySpeed) {
             int totalNumberOfOwnedCreatures = cp->cplayer->totalNumberOfOwnedThings[0];
             if (!totalNumberOfOwnedCreatures) {
                 updateFlags_finishTask(cp);
                 return;
             }
-            CCreature *i_creature;
+            CCreature *i_creature = nullptr;
+            bool nearest = patch::smart_ai::enabled() && patch::smart_ai::threatNearest();
+            CCreature *bestCreature = nullptr;
+            int bestDistanceSq = 0x7FFFFFFF;
+            int bestCost = 0x7FFFFFFF;
+            int bestQuality = -1;
+            CCreature *fallbackCreature = nullptr;
+            int fallbackDistanceSq = 0x7FFFFFFF;
+            CCreature *lastResortCreature = nullptr;
+            int lastResortDistanceSq = 0x7FFFFFFF;
+            CCreature *recoveryResortCreature = nullptr;
+            int recoveryResortDistanceSq = 0x7FFFFFFF;
+            uint16_t threatTileX = cp->respondToAttack[getCurrentEventTask(cp)].x;
+            uint16_t threatTileY = cp->respondToAttack[getCurrentEventTask(cp)].y;
+            int threatMaxDistance = patch::smart_ai::threatMaxDistance();
+            int qualityBand = patch::smart_ai::enabled() ? patch::smart_ai::defenderQualityBand() : 0;
+            bool smartScoring = patch::smart_ai::enabled() && patch::smart_ai::smartTargetScoring();
+            bool countOnlyOnSuccess = patch::smart_ai::enabled() && patch::smart_ai::countOnlyOnSuccess();
+            patch::smart_ai::ThreatScanInfo scan;
+            scan.maxDistance = threatMaxDistance;
+            scan.qualityBand = qualityBand;
+            scan.smartScoring = smartScoring;
+            scan.reserveGuard = patch::smart_ai::reservePreserveActive(cp);
+            struct DefenderCandidate {
+                CCreature *creature;
+                int distanceSq;
+                int quality;
+                int cost;
+            };
+            std::vector<DefenderCandidate> qualityCandidates;
+            std::vector<CCreature *> attempted;
+            bool heartUnderAttack = patch::smart_ai::enabled()
+                                    && patch::smart_ai::isThreatNearHeart(cp, threatTileX, threatTileY);
+            bool criticalDefense = patch::smart_ai::enabled()
+                                   && (patch::smart_ai::isSiegeCombatAlarmActive(cp) || heartUnderAttack);
+            bool allowPitPull = patch::smart_ai::enabled()
+                                && (patch::smart_ai::smartArenaTactics() || heartUnderAttack);
             for(
                     i_creature = (CCreature *) sceneObjects[cp->cplayer->ownedCreature_first];
                     i_creature;
                     i_creature = (CCreature *) sceneObjects[i_creature->fC_playerNodeY]) {
+                if (countOnlyOnSuccess
+                    && std::find(attempted.begin(), attempted.end(), i_creature) != attempted.end()) continue;
                 uint32_t dataFlags = i_creature->creatureData->flags;
                 if ((dataFlags & 1) != 0) continue;
                 if ((dataFlags & 0x4000) != 0) continue;
                 if (i_creature->fun_4888C0_checkState()) continue;
                 if (!i_creature->fun_45A6D0(0)) continue;
-                if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / 4)) continue;
+                int hardHpDiv = heartUnderAttack ? 8 : 4;
+                if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / hardHpDiv)) continue;
+                bool inPit = allowPitPull && patch::smart_ai::isCreatureInCombatPit(i_creature)
+                             && i_creature->_belongsTo(cp->cplayer->f0_tagId);
                 char v25 = g_stateEntries[i_creature->cstate.currentStateId].f16;
-                if (v25 == 7 || v25 == 3) continue;
-                if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / 2)) continue;
-                if (i_creature->cstate.fun_478050() == 22) continue;
+                if (!inPit && (v25 == 7 || v25 == 3)) continue;
+                int hpFloorDiv = heartUnderAttack ? 8 : (criticalDefense ? 3 : 2);
+                if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / hpFloorDiv)) continue;
+                if (!inPit && i_creature->cstate.fun_478050() == 22) continue;
                 if (cp->cplayer->hasThingInHand(i_creature->f0_tagId)) continue;
                 if (i_creature->cstate.currentStateId == 76) continue;
                 if (i_creature->fun_48F350()) continue;
@@ -96,7 +170,133 @@ namespace dk2 {
                     if(((dk2ex::CCreatureExtended *) i_creature)->decrementDropSelectPenalty(totalNumberOfOwnedCreatures)) continue;
 #endif
                 }
+                if (nearest) {
+                    ++scan.considered;
+                    int distanceSq = patch::smart_ai::distanceToThreatSq(i_creature, threatTileX, threatTileY);
+                    // Full mobilization on Dungeon Heart attack: never withhold reserves,
+                    // garrison, recovery units or distant fighters while the Heart is threatened.
+                    if (!heartUnderAttack && patch::smart_ai::shouldHoldReserve(cp, i_creature, threatTileX, threatTileY)) {
+                        ++scan.reserveHeld;
+                        if (distanceSq < lastResortDistanceSq) {
+                            lastResortDistanceSq = distanceSq;
+                            lastResortCreature = i_creature;
+                        }
+                        continue;
+                    }
+                    if (!heartUnderAttack && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
+                        ++scan.recoveryHeld;
+                        if (distanceSq < recoveryResortDistanceSq) {
+                            recoveryResortDistanceSq = distanceSq;
+                            recoveryResortCreature = i_creature;
+                        }
+                        continue;
+                    }
+                    bool garrisonSkip = !heartUnderAttack
+                                        && patch::smart_ai::shouldGarrisonSkip(cp, i_creature, threatTileX, threatTileY);
+                    if (garrisonSkip) {
+                        ++scan.garrisonReserved;
+                        // Explicit last resort: keep the closest reservist in case
+                        // nobody else can be sent to the threat at all.
+                        if (distanceSq < lastResortDistanceSq) {
+                            lastResortDistanceSq = distanceSq;
+                            lastResortCreature = i_creature;
+                        }
+                        continue;
+                    }
+                    // the distance fallback still respects the garrison reserve
+                    if (distanceSq < fallbackDistanceSq) {
+                        fallbackDistanceSq = distanceSq;
+                        fallbackCreature = i_creature;
+                    }
+                    if (!heartUnderAttack && threatMaxDistance > 0 && distanceSq > threatMaxDistance * threatMaxDistance) {
+                        ++scan.tooFar;
+                        continue;
+                    }
+                    int quality = patch::smart_ai::creatureCombatScore(i_creature);
+                    int cost = smartScoring
+                               ? patch::smart_ai::targetScoringCost(i_creature, distanceSq)
+                               : distanceSq;
+                    DefenderCandidate candidate = {i_creature, distanceSq, quality, cost};
+                    qualityCandidates.push_back(candidate);
+                    if (smartScoring) {
+                        if (cost < bestCost
+                            || (cost == bestCost
+                                && (quality > bestQuality
+                                    || (quality == bestQuality && distanceSq < bestDistanceSq)))) {
+                            bestCost = cost;
+                            bestDistanceSq = distanceSq;
+                            bestQuality = quality;
+                            bestCreature = i_creature;
+                        }
+                    } else if (distanceSq < bestDistanceSq
+                               || (qualityBand > 0 && distanceSq == bestDistanceSq && quality > bestQuality)) {
+                        bestDistanceSq = distanceSq;
+                        bestQuality = quality;
+                        bestCreature = i_creature;
+                    }
+                    continue;
+                }
                 break;  // creature to drop found
+            }
+            bool lastResort = false;
+            bool distanceFallback = false;
+            bool recoveryFallback = false;
+            bool qualityBandUsed = false;
+            if (nearest) {
+                i_creature = bestCreature;
+                if (i_creature && qualityBand > 0 && !qualityCandidates.empty()) {
+                    int closest = smartScoring ? qualityCandidates[0].cost
+                                               : qualityCandidates[0].distanceSq;
+                    for (const DefenderCandidate &candidate : qualityCandidates) {
+                        int metric = smartScoring ? candidate.cost : candidate.distanceSq;
+                        if (metric < closest) closest = metric;
+                    }
+                    int bandSq = qualityBand * qualityBand;
+                    int bestMetric = smartScoring ? bestCost : bestDistanceSq;
+                    bestQuality = -1;
+                    for (const DefenderCandidate &candidate : qualityCandidates) {
+                        int metric = smartScoring ? candidate.cost : candidate.distanceSq;
+                        if (metric - closest > bandSq) continue;
+                        if (candidate.quality > bestQuality
+                            || (candidate.quality == bestQuality
+                                && metric < bestMetric)) {
+                            bestQuality = candidate.quality;
+                            bestMetric = metric;
+                            bestDistanceSq = candidate.distanceSq;
+                            i_creature = candidate.creature;
+                            qualityBandUsed = true;
+                        }
+                    }
+                    if (smartScoring) bestCost = bestMetric;
+                }
+                if (!i_creature) {
+                    i_creature = fallbackCreature;
+                    bestDistanceSq = fallbackDistanceSq;
+                    distanceFallback = i_creature && threatMaxDistance > 0;
+                }
+                if (!i_creature) {
+                    i_creature = lastResortCreature;
+                    bestDistanceSq = lastResortDistanceSq;
+                    lastResort = i_creature != nullptr;
+                }
+                if (!i_creature) {
+                    i_creature = recoveryResortCreature;
+                    bestDistanceSq = recoveryResortDistanceSq;
+                    recoveryFallback = true;
+                }
+                patch::smart_ai::logReserveHold(cp, scan);
+                if (i_creature) {
+                    scan.qualityBandUsed = qualityBandUsed;
+                    if (qualityBandUsed) {
+                        patch::log::dbg("[smart_ai] quality band %d selected creature tag %d",
+                                        qualityBand, i_creature->f0_tagId);
+                    }
+                    patch::smart_ai::logThreatChoice(cp, i_creature, bestDistanceSq, scan,
+                                                     distanceFallback, lastResort,
+                                                     recoveryFallback);
+                } else {
+                    patch::smart_ai::logNoSuitableDefender(cp, threatTileX, threatTileY, scan);
+                }
             }
             --a2_tendancySpeed;
             if (!i_creature) {
@@ -115,6 +315,7 @@ namespace dk2 {
                 }
 
                 bool doMove = false;
+                bool moved = false;
                 uint16_t playerTagId = cp->world->v_getMapElem_2(&dropLoc)->_playerIdFFF & 0xFFF;
 
                 if(patch::response_to_threat_fix::enabled) {
@@ -122,6 +323,17 @@ namespace dk2 {
                     // v1.5.1 does not have it
                     if (playerTagId == cp->cplayer->f0_tagId) {
                         doMove = drop_condition(cp, dropLoc);
+                    } else if (patch::smart_ai::enabled() && patch::smart_ai::smartWaveDefense()) {
+                        // v13.6: If the threat marker lies just outside AI territory (e.g., an enemy
+                        // attacking a border wall or door), snap to the nearest legal owned drop tile.
+                        uint16_t snapX = 0, snapY = 0;
+                        if (patch::smart_ai::findNearestSafeOwnDropTile(
+                                cp, i_creature, threatTileX, threatTileY, 3, snapX, snapY)) {
+                            dropLoc.x = ((int) snapX << 12) + 2048;
+                            dropLoc.y = ((int) snapY << 12) + 2048;
+                            dropLoc.z = 0;
+                            doMove = true;
+                        }
                     }
                 } else {
                     if (playerTagId != cp->cplayer->f0_tagId) {
@@ -129,6 +341,42 @@ namespace dk2 {
                     }
                 }
                 if (doMove) {
+                    // drop_condition() already resolved a safe tile and may
+                    // have moved the threat marker to a neighbouring tile.
+                    dk2::Vec3i safeDropLoc = dropLoc;
+                    uint16_t roleBaseX = (uint16_t) (safeDropLoc.x >> 12);
+                    uint16_t roleBaseY = (uint16_t) (safeDropLoc.y >> 12);
+                    uint16_t roleDropX = roleBaseX;
+                    uint16_t roleDropY = roleBaseY;
+                    bool roleAdjusted = false;
+                    bool roleFallback = false;
+
+                    if (patch::smart_ai::enabled()
+                        && (patch::smart_ai::smartTacticalDrop() || patch::smart_ai::roleAwareDrop())) {
+                        patch::smart_ai::DropPosition roleCandidates[6];
+                        int roleCount = patch::smart_ai::smartTacticalDrop()
+                                        ? patch::smart_ai::computeTacticalDropPositions(
+                                                cp, i_creature, roleBaseX, roleBaseY, roleCandidates, 6)
+                                        : patch::smart_ai::computeRoleDropPositions(
+                                                i_creature, roleBaseX, roleBaseY, roleCandidates, 3);
+                        for (int roleIdx = 0; roleIdx < roleCount; ++roleIdx) {
+                            if (!dropTileSafe(cp, roleCandidates[roleIdx].x, roleCandidates[roleIdx].y)) continue;
+                            dropLoc.x = ((int) roleCandidates[roleIdx].x << 12) + 2048;
+                            dropLoc.y = ((int) roleCandidates[roleIdx].y << 12) + 2048;
+                            dropLoc.z = 0;
+                            roleDropX = roleCandidates[roleIdx].x;
+                            roleDropY = roleCandidates[roleIdx].y;
+                            roleAdjusted = (roleDropX != roleBaseX || roleDropY != roleBaseY);
+                            break;
+                        }
+                        // No safe offset tile: keep the original safe tile.
+                        if (!roleAdjusted && roleCount > 0 && (roleDropX == roleBaseX && roleDropY == roleBaseY)) {
+                            roleFallback = true;
+                        }
+                    }
+
+                    uint16_t origCreatureX = (uint16_t) (i_creature->f16_pos.x >> 12);
+                    uint16_t origCreatureY = (uint16_t) (i_creature->f16_pos.y >> 12);
                     cp->cplayer->fun_4BFBD0(i_creature);
                     cp->cplayer->takeThingInHand(i_creature->f0_tagId);
                     if (cp->cplayer->hasThingInHand(i_creature->f0_tagId)) {
@@ -136,7 +384,35 @@ namespace dk2 {
                         dropLoc.y += 256;
                         uint16_t v74_direction = 0;
                         cp->cplayer->dropThingFromHand(&dropLoc, &v74_direction);
+                        moved = !cp->cplayer->hasThingInHand(i_creature->f0_tagId);
+                        if (!moved && roleAdjusted) {
+                            // The offset tile became invalid at drop time:
+                            // retry the tile that drop_condition() approved.
+                            dropLoc = safeDropLoc;
+                            dropLoc.x += 256;
+                            dropLoc.y += 256;
+                            uint16_t fallbackDirection = 0;
+                            cp->cplayer->dropThingFromHand(&dropLoc, &fallbackDirection);
+                            moved = !cp->cplayer->hasThingInHand(i_creature->f0_tagId);
+                            if (moved) {
+                                roleFallback = true;
+                                roleDropX = roleBaseX;
+                                roleDropY = roleBaseY;
+                            } else {
+                                // Both the offset and the original tile
+                                // failed; surface it as a fallback failure.
+                                roleFallback = true;
+                            }
+                        }
+                        if (!moved && cp->cplayer->hasThingInHand(i_creature->f0_tagId)) {
+                            patch::smart_ai::restoreCreatureFromHand(
+                                    cp, i_creature, origCreatureX, origCreatureY, "threat-drop-fail");
+                        }
                     }
+                    patch::smart_ai::logRoleDrop(cp, i_creature, roleBaseX, roleBaseY,
+                                                 roleDropX, roleDropY,
+                                                 roleAdjusted && moved && !roleFallback,
+                                                 roleFallback);
                 }
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
                 // patch::log::dbg("drop id=%d thr=%d def=%d dfl=%08X at %d,%d", i_creature->f0_tagId,
@@ -146,7 +422,19 @@ namespace dk2 {
                 //        i_creature->f16_pos.x >> 12,
                 //        i_creature->f16_pos.y >> 12
                 // );
-                mrta->_threatLevel -= getDefenceLevel(i_creature);
+                if (!countOnlyOnSuccess || moved) {
+                    int threatBefore = mrta->_threatLevel;
+                    mrta->_threatLevel -= getDefenceLevel(i_creature);
+                    if (countOnlyOnSuccess) {
+                        patch::smart_ai::logDefenderMoved(i_creature, true,
+                                                          threatBefore, mrta->_threatLevel);
+                    }
+                } else {
+                    // do not retry the same creature during this tick
+                    patch::smart_ai::logDefenderMoved(i_creature, false,
+                                                      mrta->_threatLevel, mrta->_threatLevel);
+                    attempted.push_back(i_creature);
+                }
             } else {
                 if(patch::blocking_response_to_threat_fix::enabled) {
 #if UseExtendedCreature
@@ -172,63 +460,152 @@ namespace dk2 {
         }
     }
     void moveCreaturesBack(dk2::MyComputerPlayer *cp, char a2_tendancySpeed) {
+        bool countOnlyOnSuccess = patch::smart_ai::enabled() && patch::smart_ai::countOnlyOnSuccess();
+        int radius = patch::smart_ai::enabled() ? patch::smart_ai::retreatRadius() : 5;
+        int woundedThreshold = patch::smart_ai::enabled() ? patch::smart_ai::woundedRetreatThreshold() : 0;
+        int woundedEvacHp = patch::smart_ai::enabled() && patch::smart_ai::woundedEvacToLair()
+                            ? patch::smart_ai::woundedHpPercent() : 0;
+        int effectiveWoundedThreshold = std::max(woundedThreshold, woundedEvacHp);
+        std::vector<CCreature *> attempted;
         while (a2_tendancySpeed) {
             if (!cp->cplayer->totalNumberOfOwnedThings[0]) {
                 updateFlags_finishTask(cp);
                 return;
             }
-            CCreature *i_creature;
+            CCreature *i_creature = nullptr;
+            CCreature *firstEligible = nullptr;
+            CCreature *woundedBest = nullptr;
+            int woundedBestHp = 101;
+            int woundedBestLevel = -1;
+            int inRadiusCount = 0;
             for (i_creature = (CCreature *) sceneObjects[cp->cplayer->ownedCreature_first];
                  i_creature;
                  i_creature = (CCreature *) sceneObjects[i_creature->fC_playerNodeY]) {
+                if (countOnlyOnSuccess
+                    && std::find(attempted.begin(), attempted.end(), i_creature) != attempted.end()) {
+                    continue;
+                }
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
                 int locY = (mrta->y << 12) + 2048;
                 int locX = (mrta->x << 12) + 2048;
 
                 int deltaX = abs32(i_creature->f16_pos.x - locX);
                 int deltaY = abs32(i_creature->f16_pos.y - locY);
-                int radius = 5;
 
                 int sqrX = (uint64_t) (deltaX * (__int64) deltaX) >> 12;
                 int sqrY = (uint64_t) (deltaY * (__int64) deltaY) >> 12;
-                int sqrR = (radius * radius) >> 12;
+                // original binary compares against (radius * radius) << 12, see 004FE166
+                int sqrR = (radius * radius) << 12;
                 bool inRadius = (sqrY + sqrX) < sqrR;
 
                 uint32_t dataFlags = i_creature->creatureData->flags;
                 if(!inRadius) continue;
+                ++inRadiusCount;
                 if((dataFlags & 0x4000) != 0) continue;
                 if(i_creature->fun_4888C0_checkState()) continue;
                 if(!(i_creature->lastDroppedCounter > 300u || cp->world->getGameTick() <= 300)) continue;
                 if(cp->cplayer->hasThingInHand(i_creature->f0_tagId)) continue;
                 if (i_creature->cstate.currentStateId == 76) continue;
+                // Skip creatures that cannot be picked up by this player (e.g.
+                // dying or standing on enemy/neutral territory) while smart_ai
+                // is enabled, so an unpickable wounded creature cannot stall
+                // retreating other creatures in radius and spam logRetreatChoice.
+                if (patch::smart_ai::enabled() && !i_creature->_belongsTo(cp->cplayer->f0_tagId)) {
+                    continue;
+                }
+                // A creature that is already inside a Lair/Temple is already
+                // recovering; leave it alone instead of bouncing it to the heart.
+                if (patch::smart_ai::enabled() && patch::smart_ai::woundedEvacToLair()
+                    && patch::smart_ai::creatureIsRecovering(i_creature)) {
+                    continue;
+                }
+                // Post-evacuation grace: do not drag the creature back into
+                // the retreat/evacuation loop while it is supposed to rest.
+                if (patch::smart_ai::enabled() && patch::smart_ai::woundedRecoveryGraceTicks() > 0
+                    && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
+                    continue;
+                }
+
+                if (!firstEligible) firstEligible = i_creature;
+                if (effectiveWoundedThreshold > 0) {
+                    int healthPercent = patch::smart_ai::creatureHealthPercent(i_creature);
+                    if (healthPercent <= effectiveWoundedThreshold) {
+                        int level = (int) i_creature->level;
+                        if (!woundedBest
+                            || healthPercent < woundedBestHp
+                            || (healthPercent == woundedBestHp && level > woundedBestLevel)) {
+                            woundedBest = i_creature;
+                            woundedBestHp = healthPercent;
+                            woundedBestLevel = level;
+                        }
+                    }
+                    continue;  // scan the full radius to find the most wounded creature
+                }
                 break;  // found creature to drop
+            }
+            bool woundedPriority = woundedBest != nullptr;
+            if (woundedPriority) {
+                i_creature = woundedBest;
+            } else {
+                i_creature = firstEligible;
             }
             --a2_tendancySpeed;
             if (!i_creature) {
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
-                // patch::log::dbg("nothing to save thr=%d", mrta->_threatLevel);
+                patch::smart_ai::logRetreatNone(cp, mrta->x, mrta->y, radius, inRadiusCount);
                 updateFlags_finishTask(cp);
                 return;
             }
+            patch::smart_ai::logRetreatChoice(cp, i_creature, radius, woundedPriority);
             if (i_creature->_belongsTo(cp->cplayer->f0_tagId)) {
-                cp->cplayer->fun_4BFBD0(i_creature);
-                cp->cplayer->takeThingInHand(i_creature->f0_tagId);
-                if (cp->cplayer->hasThingInHand(i_creature->f0_tagId)) {
-                    Vec3i dropLoc = {0, 0, 0};
-                    {
-                        Pos2us *dungeonHeartPosition = cp->cplayer->getDungeonHeartPosition();
-                        dropLoc.x = (dungeonHeartPosition->x << 12) + 2048;
-                        dropLoc.y = (dungeonHeartPosition->y << 12) + 2048;
-                        dropLoc.z = 0;
+                bool moved = false;
+                if (patch::smart_ai::shouldEvacuateWounded(cp, i_creature)) {
+                    // Try a free Lair/Temple first and let the helper fall
+                    // back to the dungeon heart when no recovery room exists
+                    // or the room drop fails.
+                    patch::smart_ai::WoundedMoveResult evacResult;
+                    moved = patch::smart_ai::moveWoundedToRecovery(cp, i_creature, evacResult);
+                } else {
+                    uint16_t origRetreatX = (uint16_t) (i_creature->f16_pos.x >> 12);
+                    uint16_t origRetreatY = (uint16_t) (i_creature->f16_pos.y >> 12);
+                    cp->cplayer->fun_4BFBD0(i_creature);
+                    cp->cplayer->takeThingInHand(i_creature->f0_tagId);
+                    if (cp->cplayer->hasThingInHand(i_creature->f0_tagId)) {
+                        Vec3i dropLoc = {0, 0, 0};
+                        {
+                            Pos2us *dungeonHeartPosition = cp->cplayer->getDungeonHeartPosition();
+                            dropLoc.x = (dungeonHeartPosition->x << 12) + 2048;
+                            dropLoc.y = (dungeonHeartPosition->y << 12) + 2048;
+                            dropLoc.z = 0;
+                        }
+                        dropLoc.x += 256;
+                        dropLoc.y += 256;
+                        uint16_t v74_direction = 0;
+                        cp->cplayer->dropThingFromHand(&dropLoc, &v74_direction);
+                        moved = !cp->cplayer->hasThingInHand(i_creature->f0_tagId);
+                        if (!moved && cp->cplayer->hasThingInHand(i_creature->f0_tagId)) {
+                            patch::smart_ai::restoreCreatureFromHand(
+                                    cp, i_creature, origRetreatX, origRetreatY, "retreat-drop-fail");
+                        }
                     }
-                    dropLoc.x += 256;
-                    dropLoc.y += 256;
-                    uint16_t v74_direction = 0;
-                    cp->cplayer->dropThingFromHand(&dropLoc, &v74_direction);
                 }
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
-                // patch::log::dbg("save thr=%d def=%d", mrta->_threatLevel, getDefenceLevel(i_creature));
-                mrta->_threatLevel += getDefenceLevel(i_creature);
+                if (!countOnlyOnSuccess || moved) {
+                    int threatBefore = mrta->_threatLevel;
+                    mrta->_threatLevel += getDefenceLevel(i_creature);
+                    if (countOnlyOnSuccess) {
+                        patch::smart_ai::logCreatureRetreated(i_creature, true, threatBefore,
+                                                             mrta->_threatLevel, woundedPriority);
+                    }
+                } else {
+                    patch::smart_ai::logCreatureRetreated(i_creature, false, mrta->_threatLevel,
+                                                          mrta->_threatLevel, woundedPriority);
+                    // Skip this creature for the rest of this tick and try the
+                    // next one instead of spending the whole tick on the same
+                    // unsuccessful pickup.
+                    attempted.push_back(i_creature);
+                    continue;
+                }
             } else {
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
                 // patch::log::dbg("!save thr=%d def=%d", mrta->_threatLevel, getDefenceLevel(i_creature));
@@ -254,9 +631,13 @@ char dk2::MyComputerPlayer::tickRespondToAttack(char a2_tendancySpeed) {
 
 int dk2::MyComputerPlayer::tick() {
     if (this->cplayer->status == 1 || this->cplayer->status == 3) return 0;
+    patch::ai_sandbox::ScopedPlayerEval sandboxEval(this->cplayer);
+    patch::smart_ai::TickScope aiTactics(this);
     uint8_t tendancySpeedLeft = this->tendancySpeed;
     this->taskTimeCounter++;
     if (((this->flags & MCPF_TimesOut) != 0) && this->taskTimeCounter > 1680) {
+        int timedOutTask = getTask(this);
+        patch::smart_ai::noteTaskTimeout(this, timedOutTask);
         this->taskTimeCounter = 0;
         this->flags = this->flags & ~MCPF_Task | task_toFlags(0);
         this->flags = this->flags & ~MCPF_NextTask | nextTask_toFlags(0);
@@ -285,9 +666,21 @@ int dk2::MyComputerPlayer::tick() {
     }
     if (this->cannotAttackCounter) this->cannotAttackCounter--;
     if (this->callToArmsCounter) this->callToArmsCounter--;
-    this->handlePlayerMessages_4FA400();
+    {
+        uint8_t savedImprisonPct = this->imprisonPercentage;
+        bool fairImprison = patch::smart_ai::enabled() && patch::smart_ai::fairImprisonToggle();
+        if (fairImprison) {
+            this->imprisonPercentage = patch::smart_ai::computeFairImprisonWant(this) ? 100 : 0;
+        }
+        this->handlePlayerMessages_4FA400();
+        if (fairImprison) {
+            this->imprisonPercentage = savedImprisonPct;
+        }
+    }
+    patch::smart_ai::sanitizeNextRoomToBuild(this);
 
     int numberOfEventTasks = getNumberOfEventTasks(this);
+    bool ranDefenseEvent = (numberOfEventTasks != 0);
     if (numberOfEventTasks != 0) {
         while (tendancySpeedLeft) {
             int cet = getCurrentEventTask(this);
@@ -299,14 +692,83 @@ int dk2::MyComputerPlayer::tick() {
             tendancySpeedLeft = this->tickRespondToAttack(tendancySpeedLeft);
         }
     }
-    if (tendancySpeedLeft) {
-        if (this->playersAttackedFlags) {
-            tendancySpeedLeft = this->fun_4FECE0(tendancySpeedLeft);
+    if (ranDefenseEvent && tendancySpeedLeft == 0
+        && patch::smart_ai::enabled() && patch::smart_ai::smartSiegeDefense()) {
+        if (patch::smart_ai::fairCallToArms() && (this->flags & MCPF_CallToArmsInUse) != 0) {
+            patch::smart_ai::tickFairCallToArmsMonitor(this);
         }
-        if (tendancySpeedLeft) {
-            if ((this->flags & MCPF_CallToArmsInUse) != 0)
-                this->fun_4FEFC0();
-            tendancySpeedLeft = this->fun_4FF260(tendancySpeedLeft);
+        if ((this->flagsFFFF & 0x10) != 0) {
+            if (patch::smart_ai::smartWaveDefense()) {
+                // v13.6: Separate siege combat-magic budget from arena/fortify care budget so
+                // emergency Heal or Summon Horny never loses its tick to CombatPit evacuation.
+                char spellBudget = 1;
+                if (patch::smart_ai::smartSpells()
+                    && (patch::smart_ai::hasRealCombat(this)
+                        || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
+                    spellBudget = (char) patch::smart_ai::castSmartCombatSpells(this, spellBudget);
+                }
+                if (spellBudget > 0 && patch::smart_ai::summonHorny()) {
+                    spellBudget = (char) patch::smart_ai::trySummonHorny(this, spellBudget);
+                }
+                char careBudget = 1;
+                if (careBudget > 0 && patch::smart_ai::smartArenaTactics()) {
+                    careBudget = (char) patch::smart_ai::tickArenaCare(this, careBudget);
+                }
+                if (careBudget > 0 && patch::smart_ai::smartChokepointDefense()) {
+                    careBudget = (char) patch::smart_ai::tickFortificationAlerts(this, careBudget);
+                }
+                if (careBudget > 0 && patch::smart_ai::smartTacticalDoors()) {
+                    careBudget = (char) patch::smart_ai::tickSmartTacticalDoors(this, careBudget);
+                }
+                if (careBudget > 0 && patch::smart_ai::smartEndgameEconomy()
+                    && patch::smart_ai::smartResourceManagement()) {
+                    careBudget = (char) patch::smart_ai::tickSmartResourceManagement(this, careBudget);
+                }
+            } else {
+                char siegeBudget = 1;
+                if (patch::smart_ai::smartSpells()
+                    && (patch::smart_ai::hasRealCombat(this)
+                        || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
+                    siegeBudget = (char) patch::smart_ai::castSmartCombatSpells(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::summonHorny()) {
+                    siegeBudget = (char) patch::smart_ai::trySummonHorny(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::smartArenaTactics()) {
+                    siegeBudget = (char) patch::smart_ai::tickArenaCare(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::smartChokepointDefense()) {
+                    siegeBudget = (char) patch::smart_ai::tickFortificationAlerts(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::smartEndgameEconomy()
+                    && patch::smart_ai::smartResourceManagement()) {
+                    siegeBudget = (char) patch::smart_ai::tickSmartResourceManagement(this, siegeBudget);
+                }
+            }
+        }
+    }
+    if (tendancySpeedLeft) {
+        bool fairCta = patch::smart_ai::enabled() && patch::smart_ai::fairCallToArms();
+        if (fairCta) {
+            if (this->playersAttackedFlags || (this->flags & MCPF_CallToArmsInUse) != 0) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFairCallToArmsStart(
+                        this, (char) tendancySpeedLeft);
+            }
+            if (tendancySpeedLeft) {
+                if ((this->flags & MCPF_CallToArmsInUse) != 0) {
+                    patch::smart_ai::tickFairCallToArmsMonitor(this);
+                }
+                tendancySpeedLeft = this->fun_4FF260(tendancySpeedLeft);
+            }
+        } else {
+            if (this->playersAttackedFlags) {
+                tendancySpeedLeft = this->fun_4FECE0(tendancySpeedLeft);
+            }
+            if (tendancySpeedLeft) {
+                if ((this->flags & MCPF_CallToArmsInUse) != 0)
+                    this->fun_4FEFC0();
+                tendancySpeedLeft = this->fun_4FF260(tendancySpeedLeft);
+            }
         }
     }
 
@@ -316,20 +778,66 @@ int dk2::MyComputerPlayer::tick() {
             "D:\\Dev\\DK2\\Projects\\Source\\Game\\ComputerPlayer.cpp", 5751);
     if (tendancySpeedLeft) {
         if (rand64 < 0x32) {
-            if ( !this->fun_4FAB10() ) {
-                tendancySpeedLeft = this->fun_4FF5C0_drop1_1(tendancySpeedLeft);
+            if (patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()) {
+                bool holdOneSlot = patch::smart_ai::smartTickBudget()
+                                   && this->tendancySpeed >= 2
+                                   && !patch::smart_ai::hasRealCombat(this);
+                if (holdOneSlot) {
+                    if (tendancySpeedLeft > 1) {
+                        char arenaLeft = (char) patch::smart_ai::dispatchSmartArenaTraining(
+                                this, (char) (tendancySpeedLeft - 1));
+                        tendancySpeedLeft = (uint8_t) std::max(1, (int) arenaLeft + 1);
+                    }
+                } else {
+                    tendancySpeedLeft = (uint8_t) patch::smart_ai::dispatchSmartArenaTraining(
+                            this, (char) tendancySpeedLeft);
+                }
+            } else if (!this->fun_4FAB10()) {
+                bool holdTrainForLib = patch::smart_ai::enabled()
+                                       && (patch::smart_ai::smartRoomPlanning() || patch::smart_ai::smartContextualStrategy())
+                                       && patch::smart_ai::shouldHoldGoldForLibrary(this);
+                if (!holdTrainForLib) {
+                    tendancySpeedLeft = this->fun_4FF5C0_drop1_1(tendancySpeedLeft);
+                }
             }
         }
 
         uint32_t rand64 = randomInt(
                 0x64u, &this->world->gameSeed,
                 "D:\\Dev\\DK2\\Projects\\Source\\Game\\ComputerPlayer.cpp", 5759);
-        if (rand64 < 0xA) {
+        if (rand64 < 0xA && !patch::smart_ai::shouldSuppressVanillaAction(this, 1)) {
             tendancySpeedLeft = this->def_5000A0(tendancySpeedLeft);
         }
         if (tendancySpeedLeft && (this->flagsFFFF & 0x10) != 0) {
-            if ((this->flags & MCPF_FightGoingOn) != 0) {
-                tendancySpeedLeft = this->def_503060(tendancySpeedLeft);
+            bool realCombatNow = patch::smart_ai::enabled()
+                                 ? patch::smart_ai::hasRealCombat(this)
+                                 : ((this->flags & MCPF_FightGoingOn) != 0);
+            if (realCombatNow) {
+                if (patch::smart_ai::enabled() && patch::smart_ai::smartSpells()) {
+                    // def_503060 skips its original combat spell selection whenever
+                    // randomInt(4) < (flags2 & 7) (0050323F). Force those 3 bits to 7
+                    // temporarily so MCPF_FightGoingOn and combat Call-to-Arms still
+                    // run natively, then execute our smart combat spell logic.
+                    uint32_t savedFlags2 = this->flags2;
+                    this->flags2 = (savedFlags2 & ~MCPF2_UseKeeperSpells) | MCPF2_UseKeeperSpells;
+                    tendancySpeedLeft = this->def_503060(tendancySpeedLeft);
+                    this->flags2 = (this->flags2 & ~MCPF2_UseKeeperSpells)
+                                   | (savedFlags2 & MCPF2_UseKeeperSpells);
+                    if (tendancySpeedLeft && patch::smart_ai::hasRealCombat(this)) {
+                        tendancySpeedLeft = (uint8_t) patch::smart_ai::castSmartCombatSpells(
+                                this, (char) tendancySpeedLeft);
+                    }
+                } else {
+                    tendancySpeedLeft = this->def_503060(tendancySpeedLeft);
+                }
+            } else if (patch::smart_ai::enabled() && patch::smart_ai::smartSpells()
+                       && patch::smart_ai::smartSiegeDefense()
+                       && patch::smart_ai::isSiegeCombatAlarmActive(this)) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::castSmartCombatSpells(
+                        this, (char) tendancySpeedLeft);
+            } else if (patch::smart_ai::enabled() && patch::smart_ai::dynamicImpControl()) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickDynamicImpControl(
+                        this, (char) tendancySpeedLeft);
             } else {
                 int v15_numberOfImps = this->cplayer->GetNumberOfCreaturesOfType(1u);
                 if ( v15_numberOfImps < this->maximumImps ) {
@@ -351,22 +859,121 @@ int dk2::MyComputerPlayer::tick() {
                     }
                 }
             }
+            if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::summonHorny()) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(
+                        this, (char) tendancySpeedLeft);
+            }
         }
+    }
+
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::stragglerSelfPreserve()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickStragglerSelfPreserve(
+                this, (char) tendancySpeedLeft);
+    }
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartStragglerPunish()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickStragglerPunish(
+                this, (char) tendancySpeedLeft);
+    }
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::unconsciousRescue()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickUnconsciousRescue(
+                this, (char) tendancySpeedLeft);
+    }
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartPrisonerHaul()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartPrisonerHaul(
+                this, (char) tendancySpeedLeft);
+    }
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartChokepointDefense()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFortificationAlerts(
+                this, (char) tendancySpeedLeft);
+    }
+    if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartTacticalDoors()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartTacticalDoors(
+                this, (char) tendancySpeedLeft);
+    }
+    int macroReserve = (patch::smart_ai::enabled() && patch::smart_ai::smartTickBudget()
+                        && this->tendancySpeed >= 2 && !patch::smart_ai::hasRealCombat(this)) ? 1 : 0;
+    if ((int) tendancySpeedLeft > macroReserve) {
+        char budgetLeft = (char) ((int) tendancySpeedLeft - macroReserve);
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()) {
+            budgetLeft = (char) patch::smart_ai::tickArenaCare(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartResourceManagement()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartResourceManagement(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartRoleMicro()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartRoleMicro(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartChokepointDefense()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartChokepointDefense(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartBridgeBuilder()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartBridgeBuilder(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartLooseGoldPickup()) {
+            budgetLeft = (char) patch::smart_ai::tickLooseGoldPickup(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartRosterCulling()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartRosterCulling(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::manaTileFocus()) {
+            budgetLeft = (char) patch::smart_ai::tickManaTileFocus(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartGraveyardVampires()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartGraveyardVampires(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartForwardTreasury()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartForwardTreasury(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartOffensiveCloser()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartOffensiveCloser(
+                    this, budgetLeft);
+        }
+        if (budgetLeft && patch::smart_ai::enabled() && patch::smart_ai::smartScouting()) {
+            budgetLeft = (char) patch::smart_ai::tickSmartScouting(
+                    this, budgetLeft);
+        }
+
+        if (budgetLeft) {
+            int drillUsed = aiTactics.drillIdleArmy((int) budgetLeft);
+            if (drillUsed > 0) {
+                budgetLeft = (char) std::max(0, (int) budgetLeft - drillUsed);
+            }
+        }
+        tendancySpeedLeft = (uint8_t) std::max(0, (int) budgetLeft + macroReserve);
     }
 
     uint32_t rand3 = randomInt(3u, &this->world->gameSeed, "D:\\Dev\\DK2\\Projects\\Source\\Game\\ComputerPlayer.cpp", 5795);
     if(tendancySpeedLeft) {
         if (rand3 >= getProbabilityOfMovingCreatureForResearch(this) && (this->flagsFFFF & 4) != 0 ) {
-            int v24_availableSpellCount = this->world->v_getAvailableSpellCount();
-            for (int i = 1; i <= v24_availableSpellCount; ++i) {
-                if (this->cplayer->fun_4BAFA0(i) != 2) continue;
-                CRoom *ignore;
-                if ( this->cplayer->findRoomOfType(6, &ignore) )
-                    this->fun_4FA8D0();
-                break;
+            if (patch::smart_ai::enabled()) {
+                if (patch::smart_ai::hasPendingResearch(this)) {
+                    CRoom *ignore;
+                    if (this->cplayer->findRoomOfType(6, &ignore))
+                        this->fun_4FA8D0();
+                }
+            } else {
+                int v24_availableSpellCount = this->world->v_getAvailableSpellCount();
+                for (int i = 1; i <= v24_availableSpellCount; ++i) {
+                    if (this->cplayer->fun_4BAFA0(i) != 2) continue;
+                    CRoom *ignore;
+                    if ( this->cplayer->findRoomOfType(6, &ignore) )
+                        this->fun_4FA8D0();
+                    break;
+                }
             }
-            if ( getNumberOfEventTasks(this) != 0 && this->eventTasks[getCurrentEventTask(this)] != 1
-                 || getNumberOfEventTasks(this) == 0 ) {
+            if ( (getNumberOfEventTasks(this) != 0 && this->eventTasks[getCurrentEventTask(this)] != 1
+                  || getNumberOfEventTasks(this) == 0)
+                 && !patch::smart_ai::shouldSuppressVanillaAction(this, 2) ) {
                 tendancySpeedLeft = this->fun_503690(tendancySpeedLeft);
             }
         }
@@ -374,36 +981,89 @@ int dk2::MyComputerPlayer::tick() {
     if (!tendancySpeedLeft) return 1;
 
     if ((this->flagsFFFF & 0x20) != 0) {
-        tendancySpeedLeft = this->fun_502F00(tendancySpeedLeft);
+        if (patch::smart_ai::enabled() && patch::smart_ai::preventFriendlySlap()) {
+            patch::smart_ai::logFriendlySlapBlocked(this);
+        } else {
+            tendancySpeedLeft = this->fun_502F00(tendancySpeedLeft);
+        }
     }
     if (!tendancySpeedLeft) return 1;
 
-    tendancySpeedLeft = this->fun_5006D0(tendancySpeedLeft);
+    if (patch::smart_ai::enabled()
+        && (patch::smart_ai::prisonTorturePipeline() || patch::smart_ai::tortureHealOnce())) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickPrisonTorturePipeline(
+                this, (char) tendancySpeedLeft);
+    }
+    if (!tendancySpeedLeft) return 1;
+
+    if (!patch::smart_ai::shouldSuppressVanillaAction(this, 3)) {
+        tendancySpeedLeft = this->fun_5006D0(tendancySpeedLeft);
+        if (!tendancySpeedLeft) return 1;
+    }
+
+    if (patch::smart_ai::enabled() && patch::smart_ai::sellContestedRooms()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSellContestedRooms(
+                this, (char) tendancySpeedLeft);
+    }
+    if (!tendancySpeedLeft) return 1;
+
+    if (patch::smart_ai::enabled() && patch::smart_ai::smartRoomGeometryFix()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickRoomGeometryRepair(
+                this, (char) tendancySpeedLeft);
+    }
     if (!tendancySpeedLeft) return 1;
 
     if ((this->flags2 & MCPF2_UseSightOfEvil) != 0) {
-        tendancySpeedLeft = this->fun_5003A0(tendancySpeedLeft);
+        if (patch::smart_ai::enabled() && patch::smart_ai::fairSightOfEvil()) {
+            tendancySpeedLeft = (uint8_t) patch::smart_ai::castFairSightOfEvil(
+                    this, (char) tendancySpeedLeft);
+        } else {
+            tendancySpeedLeft = this->fun_5003A0(tendancySpeedLeft);
+        }
     }
     while (tendancySpeedLeft) {
-        switch (getTask(this)) {
-            case 0:
+        int prevRoomTask = getTask(this);
+        switch (prevRoomTask) {
+            case 0: {
                 --tendancySpeedLeft;
-                if (!this->fun_4FAEF0() && (this->flagsFFFF & 1) != 0)
-                    this->fun_4FC690();
+                int attackStarted = (patch::smart_ai::enabled() && patch::smart_ai::fairVisionAttacks())
+                                    ? patch::smart_ai::planFairAttack(this)
+                                    : this->fun_4FAEF0();
+                if (!attackStarted && (this->flagsFFFF & 1) != 0) {
+                    patch::smart_ai::prepareRoomBuildSize(this);
+                    patch::smart_ai::runFairRoomPlanningCall(this);
+                }
                 if (getTask(this) == 0 && (this->flagsFFFF & 2) != 0) {
                     CPlayer *v28 = this->cplayer;
-                    if (v28->money < (unsigned int)this->tendancyMoney && !v28->taskStack->numberInTaskList[2]) {
+                    if (v28->money < (unsigned int) this->tendancyMoney && !v28->taskStack->numberInTaskList[2]) {
                         this->fun_4FD590();
                     }
                 }
                 break;
+            }
             case 1:
+                if (patch::smart_ai::sanitizeActiveBuildTask(this)) {
+                    --tendancySpeedLeft;
+                    break;
+                }
                 tendancySpeedLeft = this->fun_4FCE70(tendancySpeedLeft);
                 break;
             case 2:
+                if (patch::smart_ai::sanitizeActiveBuildTask(this)) {
+                    --tendancySpeedLeft;
+                    break;
+                }
                 tendancySpeedLeft = this->fun_4FD030(tendancySpeedLeft);
                 break;
             case 3:
+                if (patch::smart_ai::sanitizeActiveBuildTask(this)) {
+                    --tendancySpeedLeft;
+                    break;
+                }
+                if (patch::smart_ai::handleFairRoomPaymentWait(this)) {
+                    if (tendancySpeedLeft) --tendancySpeedLeft;
+                    break;
+                }
                 tendancySpeedLeft = this->fun_4FD2B0(tendancySpeedLeft);
                 break;
             case 4:
@@ -426,6 +1086,10 @@ int dk2::MyComputerPlayer::tick() {
                 tendancySpeedLeft = this->fun_4FD750(tendancySpeedLeft);
                 break;
             case 7:
+                if (patch::smart_ai::handleFairRoomPaymentWait(this)) {
+                    if (tendancySpeedLeft) --tendancySpeedLeft;
+                    break;
+                }
                 tendancySpeedLeft = this->fun_4FDC50(tendancySpeedLeft);
                 break;
             case 8:
@@ -437,6 +1101,7 @@ int dk2::MyComputerPlayer::tick() {
                 tendancySpeedLeft = 0;
                 break;
         }  // switch
+        patch::smart_ai::noteRoomTaskTransition(this, prevRoomTask, getTask(this));
     }  // while
     return 1;
 }
@@ -456,6 +1121,12 @@ namespace dk2 {
 int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
     if ((this->flags & 0x10) != 0) return 0;
 
+    if (patch::smart_ai::enabled() && patch::smart_ai::smartRoomPlanning()) {
+        if (patch::smart_ai::selectSmartNextRoom(this)) {
+            return 1;
+        }
+    }
+
     for (uint8_t v3_i = 1; v3_i <= 26u; ++v3_i) {
         uint8_t roomTy = v3_i <= 15u ? this->roomList[v3_i - 1] : v3_i;
         if (roomTy == 0) continue;
@@ -464,6 +1135,13 @@ int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
         if (this->cplayer->findRoomOfType(roomTy, &v12PCRoom)) continue;
         if (!RoomType_unkFilter((CRoom_typeId) roomTy)) continue;
         if (roomTy == (this->currentRoomToBuild & 0x7F)) continue;
+        // disable-casino: never hand the Casino to the build routine. Skipping
+        // it here lets the selection continue with the next preferred room
+        // instead of retrying a build that would be rejected anyway.
+        if (patch::smart_ai::isRoomBuildDisabled(this, (int) roomTy)) {
+            patch::smart_ai::logRoomBuildBlocked(this, (int) roomTy, "selection");
+            continue;
+        }
         this->flags |= 0x10;
         this->nextRoomToBuild = roomTy;
         break;
@@ -472,13 +1150,33 @@ int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
     // if room not found
     if ((this->flags & 0x10) == 0) {
         for(uint8_t v6_j = 1; v6_j <= 26u; ++v6_j) {
-            uint8_t roomTy = v6_j <= 15u ? this->roomList[v6_j] : v6_j;
+            bool fixIndex = patch::smart_ai::enabled() && patch::smart_ai::roomIndexFix();
+            uint8_t originalRoomTy;
+            uint8_t roomTy;
+            if (v6_j <= 15u) {
+                // The original second loop reads roomList[1..15]. Index 15 is
+                // past the array and reads specialFindChance instead, while
+                // roomList[0] is never considered. Make the original read
+                // explicit and use the fixed roomList[0..14] window.
+                originalRoomTy = v6_j < 15u ? this->roomList[v6_j] : this->specialFindChance;
+                roomTy = fixIndex ? this->roomList[v6_j - 1] : originalRoomTy;
+            } else {
+                originalRoomTy = v6_j;
+                roomTy = v6_j;
+            }
             if (!roomTy) continue;
             if (this->cplayer->fun_4BAB20(roomTy) != 2) continue;
             CRoom *v12_pCRoom;
             if (this->cplayer->findRoomOfType(roomTy, &v12_pCRoom) != 0) continue;
             if (!RoomType_unkFilter((CRoom_typeId) roomTy)) continue;
             if (roomTy == (this->currentRoomToBuild & 0x7F)) continue;
+            if (patch::smart_ai::isRoomBuildDisabled(this, (int) roomTy)) {
+                patch::smart_ai::logRoomBuildBlocked(this, (int) roomTy, "selection");
+                continue;
+            }
+            if (fixIndex) {
+                patch::smart_ai::logRoomIndexFix(this, (int) v6_j, (int) roomTy, (int) originalRoomTy);
+            }
             this->flags |= 0x10;
             this->nextRoomToBuild = 229;
             break;
@@ -492,4 +1190,132 @@ int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
         return 0;
     }
     return 1;
+}
+
+void dk2::MyComputerPlayer::fun_501C10() {
+    if (patch::smart_ai::enabled() && patch::smart_ai::fairVisionGold()) {
+        patch::smart_ai::scanFairGoldDeposits(this);
+        return;
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        this->goldDeposits[i].x = 0;
+        this->goldDeposits[i].y = 0;
+        this->goldDeposits[i].f4 = 0;
+    }
+    if (!this->world || !this->cplayer) return;
+
+    int w = this->world->v_getCMapWidth_508FA0();
+    int h = this->world->v_getCMapHeight_508FB0();
+    if (w <= 0 || h <= 0) return;
+
+    struct TileXY { uint16_t x; uint16_t y; };
+    std::vector<TileXY> stack;
+    stack.reserve(256);
+    std::vector<uint8_t> visited((size_t) w * (size_t) h, 0u);
+    int bestDist[4] = {0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF};
+    int foundClusters = 0;
+    static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    int maxSteps = std::max(w, h);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t sIdx = (size_t) y * (size_t) w + (size_t) x;
+            if (visited[sIdx]) continue;
+            MyTerrainDataObj *td = this->world->v_sub_509450(x, y);
+            if (!td || td->f185 == 0) continue;
+
+            visited[sIdx] = 1u;
+            stack.clear();
+            stack.push_back({(uint16_t) x, (uint16_t) y});
+            int sumX = x;
+            int sumY = y;
+            int cnt = 1;
+            int totalGold = (int) (uint16_t) td->f185;
+
+            while (!stack.empty()) {
+                TileXY cur = stack.back();
+                stack.pop_back();
+                for (int d = 0; d < 4; ++d) {
+                    int nx = (int) cur.x + kDirs[d][0];
+                    int ny = (int) cur.y + kDirs[d][1];
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    size_t nIdx = (size_t) ny * (size_t) w + (size_t) nx;
+                    if (visited[nIdx]) continue;
+                    visited[nIdx] = 1u;
+                    MyTerrainDataObj *ntd = this->world->v_sub_509450(nx, ny);
+                    if (!ntd || ntd->f185 == 0) continue;
+                    sumX += nx;
+                    sumY += ny;
+                    ++cnt;
+                    totalGold += (int) (uint16_t) ntd->f185;
+                    stack.push_back({(uint16_t) nx, (uint16_t) ny});
+                }
+            }
+
+            int cx = sumX / cnt;
+            int cy = sumY / cnt;
+            int anchorX = x;
+            int anchorY = y;
+            bool ok = false;
+
+            auto isPassable = [&](int px, int py) {
+                if (!this->world->v_testCoordsInBounds_509090((uint32_t) px, (uint32_t) py)) return false;
+                MyMapElement *me = this->world->v_getMapElem(px, py);
+                if (!me) return false;
+                MyTerrainDataObj *ptd = this->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                return ptd && (ptd->_flags & 0x03) == 0;
+            };
+
+            if (isPassable(cx, cy)) {
+                anchorX = cx;
+                anchorY = cy;
+                ok = true;
+            } else {
+                for (int r = 1; r <= maxSteps && !ok; ++r) {
+                    for (int dy = -r; dy <= r && !ok; ++dy) {
+                        for (int dx = -r; dx <= r; ++dx) {
+                            if (std::max(abs32(dx), abs32(dy)) != r) continue;
+                            if (isPassable(cx + dx, cy + dy)) {
+                                anchorX = cx + dx;
+                                anchorY = cy + dy;
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!ok) continue;
+
+            int minRoomDistSq = 0x7FFFFFFF;
+            int rGuard = 0;
+            for (uint16_t rTag = this->cplayer->roomList;
+                 rTag != 0 && rTag < 4096u && sceneObjectsPresent[rTag] && rGuard < 256;
+                 ++rGuard) {
+                CRoom *r = (CRoom *) sceneObjects[rTag];
+                if (!r) break;
+                int dx = anchorX - (int) r->centrePos.x;
+                int dy = anchorY - (int) r->centrePos.y;
+                int dSq = dx * dx + dy * dy;
+                if (dSq < minRoomDistSq) minRoomDistSq = dSq;
+                if (r->playerRoomListNodeY == rTag) break;
+                rTag = r->playerRoomListNodeY;
+            }
+
+            if (foundClusters < 4 || minRoomDistSq < bestDist[3]) {
+                int ins = std::min(foundClusters, 3);
+                while (ins > 0 && minRoomDistSq < bestDist[ins - 1]) {
+                    bestDist[ins] = bestDist[ins - 1];
+                    this->goldDeposits[ins] = this->goldDeposits[ins - 1];
+                    --ins;
+                }
+                bestDist[ins] = minRoomDistSq;
+                this->goldDeposits[ins].x = (uint16_t) anchorX;
+                this->goldDeposits[ins].y = (uint16_t) anchorY;
+                this->goldDeposits[ins].f4 = totalGold;
+                if (foundClusters < 4) ++foundClusters;
+            }
+        }
+    }
 }

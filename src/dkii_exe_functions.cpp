@@ -4,12 +4,15 @@
 #include <dk2/dk2_memory.h>
 #include <patches/logging.h>
 
+#include <intrin.h>
 #include "dk2/sound/MySnd_ListThread.h"
 #include "dk2/sound/MyBUnk673FD8.h"
 #include "dk2/MyWindow.h"
 #include "dk2/MyMouseUpdater.h"
 #include "dk2/MyObj673FD4.h"
 #include "dk2/MyUnk67457C.h"
+#include "dk2/Obj674C88.h"
+#include "dk2/Obj674978.h"
 #include "dk2/button/CTextBox.h"
 #include "dk2_functions.h"
 #include "dk2_globals.h"
@@ -107,6 +110,80 @@ void dk2::MySnd_ListThread::destructor() {
     }
     DeleteCriticalSection(&this->critSec);
     dk2::operator_delete(this->parr_34);
+}
+
+char dk2::MySnd_ListThread::thisThreadProc() {
+    if (patch::audio_thread_race_fix::enabled) {
+        while (!this->threadExit) {
+            Sleep(40);
+        }
+        this->threadStopped = 1;
+        return 1;
+    }
+    while (true) {
+        Sleep(40);
+        if (InterlockedExchange((LONG volatile *) &this->threadWorking, 0) != 1) {
+            continue;
+        }
+        while (true) {
+            if (this->threadExit) {
+                this->threadStopped = 1;
+                return 1;
+            }
+            uint32_t now = dk2::getTimeMs();
+            for (uint32_t i = 0; i < this->numberOfChannels; ++i) {
+                MyBUnk673FD8 *snd = this->pMyBUnk673FD8_arrx12_f44[i];
+                if (snd && this->dword_54) {
+                    snd->v_f1C((float *) (uintptr_t) this->dword_54);
+                    uint32_t status = 0;
+                    snd->v_f14((char *) &status, now);
+                }
+                this->pMyBUnk673FD8_arrx12_f44[i] = nullptr;
+            }
+            if (InterlockedExchange((LONG volatile *) &this->threadWorking, 0) != 1) {
+                break;
+            }
+        }
+    }
+}
+
+int dk2::MySnd_ListThread::sub_60D9C0(int a2, int a3, int a4) {
+    uint32_t slot = 0;
+    uint32_t count = this->numberOfChannels;
+    for (; slot < count; ++slot) {
+        if (this->pMyBUnk673FD8_arrx12_f44[slot] == nullptr) {
+            break;
+        }
+    }
+    if (slot >= count) {
+        return 0;
+    }
+    MyBUnk673FD8 *snd = nullptr;
+    MyBUnk673FD8 *elem = &this->pMyBUnk673FD8_arrx12[slot];
+    if (elem) {
+        snd = elem->constructor();
+    }
+    if (!snd) {
+        return 0;
+    }
+    uint32_t status = 0;
+    int *posArg = (int *) ((uintptr_t) a4 + 8);
+    float fArg = *(const float *) ((uintptr_t) a4 + 0x14);
+    uint32_t *retStatus = snd->v_f10(&status, a2, a3, posArg, fArg);
+    if (!retStatus || (int32_t) (*retStatus) < 0) {
+        return 0;
+    }
+    if (patch::audio_thread_race_fix::enabled) {
+        if (this->dword_54) {
+            snd->v_f1C((float *) (uintptr_t) this->dword_54);
+            uint32_t playStatus = 0;
+            snd->v_f14((char *) &playStatus, dk2::getTimeMs());
+        }
+        this->pMyBUnk673FD8_arrx12_f44[slot] = nullptr;
+        return 0;
+    }
+    this->pMyBUnk673FD8_arrx12_f44[slot] = snd;
+    return 1;
 }
 
 void *dk2::___onexitinit() {
@@ -303,4 +380,78 @@ BOOL dk2::MySurfDesc::eq(MySurfDesc *a2) {
       && this->dwRGBAlphaBitMask == a2->dwRGBAlphaBitMask
       && this->dwRGBBitCount == a2->dwRGBBitCount
       && (this->isBytePerPixel == 0) == (a2->isBytePerPixel == 0);
+}
+
+namespace {
+    bool isValidMpegFrameHeader(uint32_t hdr) {
+        if ((hdr & 0xFFF00000u) != 0xFFF00000u) return false;
+        uint32_t layerBits = (hdr >> 17) & 3u;
+        if (layerBits == 0) return false;
+        uint32_t bitrateIdx = (hdr >> 12) & 0xFu;
+        if (bitrateIdx == 0 || bitrateIdx == 15) return false;
+        uint32_t sampleRateIdx = (hdr >> 10) & 3u;
+        if (sampleRateIdx == 3) return false;
+        return true;
+    }
+
+    bool readExactFromEos(dk2::Obj674978 *eos, char *dst, int len) {
+        if (!eos || !dst || len <= 0) return false;
+        int posBefore = eos->f0_offs;
+        int posAfter = eos->v_sub_62A2E0(dst, len);
+        if (posAfter < 0) return false;
+        return (posAfter - posBefore) == len;
+    }
+}
+
+int dk2::Obj674C88::sub_623700() {
+    if (!patch::mp2_decoder_fix::enabled) {
+        uint32_t rawHdr = 0;
+        this->pObj674C78_eos->v_sub_62A2E0((char *) &rawHdr, 4);
+        return this->sub_6233F0(_byteswap_ulong(rawHdr));
+    }
+    if (!this->pObj674C78_eos) return -1;
+    uint32_t rawHdr = 0;
+    if (!readExactFromEos(this->pObj674C78_eos, (char *) &rawHdr, 4)) {
+        return -1;
+    }
+    uint32_t hdr = _byteswap_ulong(rawHdr);
+    if (!isValidMpegFrameHeader(hdr)) {
+        patch::log::dbg("[mp2_decoder_fix] rejected invalid MP2 header %08X in sub_623700", hdr);
+        return -1;
+    }
+    return this->sub_6233F0(hdr);
+}
+
+int dk2::Obj674C88::sub_623640() {
+    if (!patch::mp2_decoder_fix::enabled) {
+        uint32_t rawHdr = 0;
+        this->pObj674C78_eos->v_sub_62A2E0((char *) &rawHdr, 4);
+        if (this->sub_6233F0(_byteswap_ulong(rawHdr)) != 0) return -1;
+        this->pObj674C78_eos->v_sub_62A2E0(this->buf, (int) this->size_f2470);
+        this->f242C = 0;
+        return 0;
+    }
+    if (!this->pObj674C78_eos) return -1;
+    uint32_t rawHdr = 0;
+    if (!readExactFromEos(this->pObj674C78_eos, (char *) &rawHdr, 4)) {
+        return -1;
+    }
+    uint32_t hdr = _byteswap_ulong(rawHdr);
+    if (!isValidMpegFrameHeader(hdr)) {
+        patch::log::dbg("[mp2_decoder_fix] rejected invalid MP2 header %08X in sub_623640", hdr);
+        return -1;
+    }
+    if (this->sub_6233F0(hdr) != 0) {
+        return -1;
+    }
+    if (this->size_f2470 == 0 || this->size_f2470 > sizeof(this->buf)) {
+        patch::log::dbg("[mp2_decoder_fix] rejected invalid MP2 frame size=%u (max=%u, hdr=%08X)",
+                        this->size_f2470, (unsigned) sizeof(this->buf), hdr);
+        return -1;
+    }
+    if (!readExactFromEos(this->pObj674C78_eos, this->buf, (int) this->size_f2470)) {
+        return -1;
+    }
+    this->f242C = 0;
+    return 0;
 }

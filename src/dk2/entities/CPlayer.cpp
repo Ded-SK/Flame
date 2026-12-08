@@ -3,14 +3,18 @@
 //
 #include "dk2/entities/CPlayer.h"
 
+#include <cstring>
+
 #include <patches/logging.h>
 
 #include "dk2/CWorld.h"
+#include "dk2/MyComputerPlayer.h"
 #include "dk2/entities/CCreature.h"
 #include "dk2/entities/CRoom.h"
 #include "dk2/entities/data/MyObjectDataObj.h"
 #include "dk2_globals.h"
 #include "patches/micro_patches.h"
+#include "patches/smart_ai.h"
 
 
 BOOL dk2::MyManufactureList::testManufactureCompleted(unsigned __int16 a2_completed) {
@@ -116,5 +120,26 @@ int dk2::CPlayer::act4_dropThingFromHand() {
 
     uint16_t v5_direction = v2_direction;
     this->dropThingFromHand(&dropPos, &v5_direction);
+    return 1;
+}
+
+int dk2::CPlayer::setAiLevel(int level) {
+    if (!this->pComputerPlayer) return 0;
+    if (patch::smart_ai::enabled() && patch::smart_ai::disableMapAiLevelOverride()) {
+        CWorld *world = this->pComputerPlayer->world;
+        if (world) {
+            char mapNameCopy[64] = {};
+            std::strncpy(mapNameCopy, (const char *) world->gap9D80, sizeof(mapNameCopy) - 1);
+            uint8_t savedFirstByte = world->gap9D80[0];
+            world->gap9D80[0] = 0;
+            this->pComputerPlayer->setAiLevel(level);
+            world->gap9D80[0] = savedFirstByte;
+            patch::smart_ai::logMapAiLevelOverrideDisabled(this->pComputerPlayer, level, mapNameCopy);
+            patch::smart_ai::apply(this->pComputerPlayer);
+            return 1;
+        }
+    }
+    this->pComputerPlayer->setAiLevel(level);
+    patch::smart_ai::apply(this->pComputerPlayer);
     return 1;
 }

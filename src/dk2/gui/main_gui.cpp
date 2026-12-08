@@ -12,6 +12,7 @@
 #include <dk2_functions.h>
 #include <dk2_globals.h>
 #include <patches/auto_network.h>
+#include <patches/ai_sandbox.h>
 #include <patches/gui/main/single_player/win_custom_campaign.h>
 
 
@@ -518,6 +519,7 @@ namespace dk2 {
             break;
         case 12:  // 28 -> Main_Options.Apply
             g_pathAnimationEndSwitch = 0;
+            if (patch::ai_sandbox::onFrontEndMain(front)) break;
             if (patch::auto_network::main(front)) break;
             changeGui(1, MWID_Main, front);
             break;
@@ -621,6 +623,12 @@ void __cdecl dk2::CFrontEndComponent_subTickMainGui(CFrontEndComponent *a1_front
         v1_front->usingIme = 0;
     }
     if (!g_isMainGuiIntroduction) {
+        if (patch::ai_sandbox::enabled()) {
+            g_isMainGuiIntroduction = 1;
+            if (patch::ai_sandbox::onFrontEndMain(v1_front)) {
+                return;
+            }
+        }
         switch (MyResources_instance.playerCfg.mgIntroSwitch) {
         case 0x25:
             CFrontEndComponent_sub_538B90(0, v1_front);

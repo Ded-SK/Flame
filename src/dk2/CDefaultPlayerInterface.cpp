@@ -20,6 +20,7 @@
 #include "gog_patch.h"
 #include "patches/big_resolution_fix/expand_surf_idx_array.h"
 #include "patches/micro_patches.h"
+#include "patches/smart_ai.h"
 #include "tools/bug_hunter.h"
 #include "patches/opengl/opengl_patch.h"
 #include "tools/visual_debug.h"
@@ -438,9 +439,18 @@ BOOL dk2::CDefaultPlayerInterface::checkAllowToDrop(CThing *thingInHand, int a4_
 
 int dk2::CPlayer::dropThingFromHand(Vec3i *a2_pos, uint16_t *a3_pDirection) {
     if (this->thingsInHand_count == 0) return 0;
-    Vec3i *v5_pos = a2_pos;
+    Vec3i resolvedPos = *a2_pos;
     uint16_t v5_tagId = thingsInHand[this->thingsInHand_count - 1];
     CThing *v6_thing = (CThing *) sceneObjects[v5_tagId];
+    if (patch::smart_ai::isActiveComputerPlayer(this)
+        && patch::smart_ai::enabled()
+        && patch::smart_ai::fairHandDrops()
+        && v6_thing && v6_thing->fE_type == 0) {
+        if (!patch::smart_ai::resolveFairHandDropPos(this, v6_thing, *a2_pos, resolvedPos)) {
+            return 0;
+        }
+    }
+    Vec3i *v5_pos = &resolvedPos;
     this->thingsInHand_count--;
     v6_thing->fun_4B5560(v5_pos);
     int MapWhoType = v6_thing->getMapWhoType_except2();

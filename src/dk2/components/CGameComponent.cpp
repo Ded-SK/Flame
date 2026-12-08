@@ -24,6 +24,7 @@
 #include "patches/micro_patches.h"
 #include "patches/replace_mouse_dinput_to_user32.h"
 #include "patches/protocol_dump.h"
+#include "patches/smart_ai.h"
 #include "dk2/engine/game_engine.h"
 #include "patches/opengl/opengl_patch.h"
 
@@ -33,6 +34,9 @@
 
 
 dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
+    // A new game session means a new map (or a restarted one). Forget all
+    // per-keeper overlay state so bonuses are never applied twice.
+    patch::smart_ai::reset();
     patch::log::dbg("enter CGameComponent");
     GUID zero = {0};
     if (memcmp(&MyResources_instance.video_settings.deviceGuid, &zero, sizeof(GUID)) == 0) {

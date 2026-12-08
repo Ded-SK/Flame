@@ -13,6 +13,7 @@
 #include "dk2/world/map/MyMapElement.h"
 #include "tools/bug_hunter.h"
 #include "patches/micro_patches.h"
+#include "patches/smart_ai.h"
 #include "dk2_functions.h"
 #include "dk2_memory.h"
 
@@ -264,6 +265,40 @@ int dk2::MyRooms::createRoom(
 }
 
 
+int dk2::CPlayer::fun_4C5B40(
+        uint32_t a2_x,
+        uint32_t a3_y,
+        int a4_roomTypeId,
+        int a5_freeFlag,
+        int a6_bool) {
+    typedef uint16_t(__fastcall *FnSub4F0390)(
+            dk2::MyRooms *, int, int, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    const auto fn4F0390 = reinterpret_cast<FnSub4F0390>(0x004F0390);
+    fn4F0390(&g_pCWorld->rooms, 0, a4_roomTypeId, this->f0_tagId, a2_x, a3_y, a2_x, a3_y);
+
+    uint32_t moneyCost = (uint32_t) g_pCWorld->v_f98_50D0B0_getMyRoomDataObj(
+            (uint8_t) a4_roomTypeId)->moneyCost;
+    int freeFlag = a5_freeFlag;
+    if (moneyCost > (uint32_t) this->money) {
+        if (patch::smart_ai::isActiveComputerPlayer(this)
+            && patch::smart_ai::enabled()
+            && patch::smart_ai::fairRoomPayment()) {
+            patch::smart_ai::noteFairRoomPaymentShortfall(
+                    this->pComputerPlayer, a4_roomTypeId, moneyCost,
+                    (uint32_t) (this->money > 0 ? this->money : 0));
+        } else {
+            freeFlag = 1;
+        }
+    }
+
+    int result = this->fun_4C5C30_buildRoom(
+            (int) a2_x, (int) a3_y, a4_roomTypeId, 0, freeFlag, a6_bool, 8);
+    g_pCWorld->rooms.sub_4F04F0_bug2(
+            (char) a4_roomTypeId, this->f0_tagId, a2_x, a3_y, a2_x, a3_y);
+    return result;
+}
+
+
 int dk2::CPlayer::fun_4C5C30_buildRoom(
         int a2_x,
         int a3_y,
@@ -272,6 +307,15 @@ int dk2::CPlayer::fun_4C5C30_buildRoom(
         int a6_bool,
         int a7_bool,
         int a8_orientation) {
+    // disable-casino safety net: the AI room selection already skips the
+    // Casino, but any other path that still asks an active AI player to build
+    // it is rejected here with the same false return value as a failed
+    // placement. Human players (computerPlayerOn == 0) are never affected.
+    if (patch::smart_ai::isActiveComputerPlayer(this)
+        && patch::smart_ai::isRoomBuildDisabled(this->pComputerPlayer, a4_roomTypeId)) {
+        patch::smart_ai::logRoomBuildBlocked(this->pComputerPlayer, a4_roomTypeId, "build");
+        return 0;
+    }
     unsigned int v10_moneyCost = g_pCWorld->v_f98_50D0B0_getMyRoomDataObj(a4_roomTypeId)->moneyCost;
     if (!a6_bool && v10_moneyCost > this->money) return 0;
     if (!a7_bool) {
@@ -293,6 +337,9 @@ int dk2::CPlayer::fun_4C5C30_buildRoom(
             a8_orientation))
         return 0;
     this->numberOfRooms += roomsCountNeg;
+    if (patch::smart_ai::isHumanControlledPlayer(this)) {
+        patch::smart_ai::noteHumanRoomAction(this, a4_roomTypeId & 0x7F, a2_x, a3_y, false);
+    }
     if (a6_bool)
         return 1;
     this->moneyRoom_4BA420(-v10_moneyCost, 0, 0, 0);
@@ -353,7 +400,7 @@ int dk2::CPlayer::destroyRoom(int a2_x, int a3_y, int a4_bool) {
             visited.erase(a2_x | (a3_y << 8));
         }
         if(deltaRooms > numRoomsLeft && !visited.empty()) {
-            salePrice *= visited.size();
+            salePrice *= (int) (visited.size() + 1);
             for(auto pos : visited) {
                 uint8_t x = pos;
                 uint8_t y = pos >> 8;
@@ -367,6 +414,9 @@ int dk2::CPlayer::destroyRoom(int a2_x, int a3_y, int a4_bool) {
     }
 
     this->numberOfRooms += deltaRooms;
+    if (patch::smart_ai::isHumanControlledPlayer(this)) {
+        patch::smart_ai::noteHumanRoomAction(this, (int) (roomTypeId & 0x7F), a2_x, v6_y, a4_bool != 0);
+    }
     MyRoomDataObj *v9_roomDataObj = g_pCWorld->v_f98_50D0B0_getMyRoomDataObj(roomTypeId);
     MyTerrainDataObj *v10_terrainDataObj = g_pCWorld->v_f70_508DD0_getTerrainDataObj(v9_roomDataObj->_terrainType);
     Vec3i v15_vec;

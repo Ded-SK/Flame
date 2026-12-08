@@ -56,9 +56,11 @@
 004B75C0 int MyCreatureCollection::fun_4B75C0()
 
 # CPlayer
+004BB850 int CPlayer::setAiLevel(int)
 004BC710 int CPlayer::dropThingFromHand(Vec3i *, uint16_t *)
 004C0EE0 int CPlayer::act4_dropThingFromHand()
 004C3200 int CPlayer::creatureDidWorkshopWork(int, CCreature *)
+004C5B40 int CPlayer::fun_4C5B40(uint32_t, uint32_t, int, int, int)
 004C5C30 int CPlayer::fun_4C5C30_buildRoom(int, int, int, int, int, int, int)
 004C5DB0 int CPlayer::destroyRoom(int, int, int)
 004E8D30 void CPlayer::resetCreaturesState()
@@ -75,6 +77,7 @@
 004F93B0 int MyComputerPlayer::fun_4F93B0()
 004FE0B0 char MyComputerPlayer::tickRespondToAttack(char)
 00500C20 int MyComputerPlayer::tick()
+00501C10 void MyComputerPlayer::fun_501C10()
 
 # MyManufactureList
 00506B50 BOOL MyManufactureList::testManufactureCompleted(uint16_t)
@@ -649,9 +652,15 @@
 
 # MySnd_ListThread
 0060D630 void MySnd_ListThread::destructor()
+0060D7C0 char MySnd_ListThread::thisThreadProc()
+0060D9C0 int MySnd_ListThread::sub_60D9C0(int, int, int)
 
 # MyUnk67457C
 0061C090 int MyUnk67457C::sub_61C090()
+
+# Obj674C88
+00623640 int Obj674C88::sub_623640()
+00623700 int Obj674C88::sub_623700()
 
 # CEngineSurface
 00628BB0 void *CEngineSurface::getBuf()
