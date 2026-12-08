@@ -356,6 +356,8 @@ namespace patch::smart_ai::detail {
     constexpr uint8_t kTerrainImpenetrableRock = 1;  // 1-based Terrain.kwd #1 (Impenetrable Rock)
     constexpr uint8_t kTerrainWater = 4;             // 1-based Terrain.kwd #4 (Water)
     constexpr uint8_t kTerrainLava = 5;              // 1-based Terrain.kwd #5 (Lava)
+    constexpr uint8_t kTerrainGold = 6;              // 1-based Terrain.kwd #6 (Gold)
+    constexpr uint8_t kTerrainGems = 7;              // 1-based Terrain.kwd #7 (Gems)
     constexpr uint8_t kTerrainReinforcedWall = 9;    // 1-based Terrain.kwd #9 (Reinforced Wall)
     constexpr uint8_t kTerrainNeutralManaVault = 31; // 1-based Terrain.kwd #31 (Mana Vault -> #32 Claimed Vault)
 
@@ -488,6 +490,7 @@ namespace patch::smart_ai::detail {
         int totalSlabs = 0;
         int functional3x3Rooms = 0;
         int crooked3x3Rooms = 0;
+        int stoneBridges = 0;
     };
 
     // v15.0 Phase 2: universal Library check for maps where Library is disabled/unavailable
@@ -931,6 +934,9 @@ namespace patch::smart_ai::detail {
         bool specialHoldLogged = false;
         int specialCollectDispatches = 0;
         int specialActivatedCount = 0;
+        uint32_t lastBridgeTrapSellTick = 0;
+        int bridgeTrapCount = 0;
+        int gemTreasuryRingSlabs = 0;
         bool goldProspectAttempted = false;
         uint32_t lastGoldProspectTick = 0;
         int goldProspectDir = 0;

@@ -387,6 +387,7 @@ namespace patch::smart_ai::detail {
                 case kRoomGraveyard:   addRoomToGroup(inventory.graveyard, room); break;
                 case kRoomTemple:      addRoomToGroup(inventory.temple, room); break;
                 case kRoomHatchery:    addRoomToGroup(inventory.hatchery, room); break;
+                case CRoom_typeId__StoneBridge: ++inventory.stoneBridges; break;
                 default: break;
                 }
             }

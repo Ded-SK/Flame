@@ -879,6 +879,10 @@ int dk2::MyComputerPlayer::tick() {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartSpecialActivation(
                         this, (char) tendancySpeedLeft);
             }
+            if (tendancySpeedLeft && patch::smart_ai::enabled()) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartBridgeTrap(
+                        this, (char) tendancySpeedLeft);
+            }
         }
     }
 

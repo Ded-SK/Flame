@@ -2667,17 +2667,36 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     }
 
     // 2B. Place defensive Trap on or adjacent to prioritized chokepoint/door
-    //     (with v13.5 smart-trap-chains: multi-trap chains in series + Dungeon Heart ring,
-    //      and v13.6 adaptive cap when wide breaches / multi-approach chokepoints exist).
+    //     (with v13.5 smart-trap-chains + v15.6 Wide Open Fire-Zone Sentry/Lightning Batteries
+    //      & anti-spam Fear Trap spacing!).
     int effectiveMaxTraps = chokepointMaxTraps();
     if (smartTrapChains() && smartBreachDetection()
         && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
         effectiveMaxTraps = std::min(16, effectiveMaxTraps + 4);
     }
+    if (smartTrapChains() && spendableGold >= 6000
+        && (tactics->wideBreachCount > 0 || stats.dungeonArea >= 200)) {
+        effectiveMaxTraps = std::min(20, effectiveMaxTraps + 4);
+    }
     if (stats.trapCount < effectiveMaxTraps) {
         int trapTypesCount = cp->world->v_getAvailableTrapsCount();
         int netMana = playerNetManaPerSecond(cp);
         bool trapChains = smartTrapChains();
+        int ownedFearTraps = 0;
+        int ownedBoulders = 0;
+        {
+            uint16_t ftTag = (uint16_t) cp->cplayer->ownedTrap_first;
+            for (int guard = 0; guard < 128 && ftTag > 0 && ftTag < 4096; ++guard) {
+                dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[ftTag];
+                if (!t) break;
+                if (t->f3C_health > 0) {
+                    if (t->typeId == 8) ++ownedFearTraps;
+                    else if (t->typeId == 2) ++ownedBoulders;
+                }
+                if (t->fC_playerNodeY == ftTag) break;
+                ftTag = t->fC_playerNodeY;
+            }
+        }
         auto countTrapsNear = [&](int tx, int ty, int radius) {
             int cnt = 0;
             uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
@@ -2717,6 +2736,9 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
                 bool nearOwnedDoor = hasDoorNear(tx, ty, 2);
                 bool hasAlarmNearby = hasTrapNear(tx, ty, 5, 4);
+                bool hasFearNearby = hasTrapNear(tx, ty, 5, 8);
+                bool hasSentryNear4 = hasTrapNear(tx, ty, 4, 3);
+                bool hasLightningNear4 = hasTrapNear(tx, ty, 4, 6);
                 int adjTraps = trapChains ? countTrapsNear(tx, ty, 1) : 0;
                 int nearTraps2 = trapChains ? countTrapsNear(tx, ty, 2) : 0;
                 // Chain synergy: 2-3 traps in series on a key approach multiply lethality.
@@ -2738,33 +2760,61 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     if (tdata->_manaCost > 0 && netMana < 15) continue;
 
                     if (tt == 2) {
-                        // Boulder only in genuine straight 1-tile corridor centers with run >= 4
-                        if (!isCenterTile || corridorRun < 4) continue;
+                        // Boulder only in genuine straight 1-tile corridor centers with run >= 4, capped at 2
+                        if (!isCenterTile || corridorRun < 4 || role == 4 || ownedBoulders >= 2) continue;
+                    }
+                    // v15.6 Fear Trap discipline: NEVER place 2 Fear Traps near each other (radius 5),
+                    // cap total Fear Traps at 2, and never place Fear on open fire zones or isolated interior tiles!
+                    if (tt == 8) {
+                        if (hasFearNearby || ownedFearTraps >= 2 || role == 4) continue;
+                        if (role == 2 && !nearOwnedDoor) continue;
+                        if (!nearOwnedDoor && adjTraps == 0) continue;
+                    }
+                    // v15.6 Open Fire-Zone (role == 4): only ranged turrets / active damage traps!
+                    if (role == 4 && tt != 3 && tt != 6 && tt != 5 && tt != 7 && tt != 1 && tt != 4) {
+                        continue;
                     }
 
-                    int score = (int) tdata->health / 4 + cost / 15 + chainBonus + extraBonus;
-                    score += (role == 1) ? 140 : (role == 2) ? 115 : (role == 3) ? 95 : 25;
+                    // v15.6b fix: normalize durability & cost so high-HP Fireburst/Boulder never drown out
+                    // Sentry Cannons (3) & Lightning Traps (6) by +2000 raw health points!
+                    int baseDurability = std::min(160, (int) tdata->health / 40);
+                    int baseCostScore = std::min(120, cost / 35);
+                    int score = baseDurability + baseCostScore + chainBonus + extraBonus;
+                    score += (role == 1) ? 140 : (role == 4) ? 135 : (role == 2) ? 115 : (role == 3) ? 95 : 25;
 
-                    if (role == 1) {
-                        if (tt == 5) score += 260;
-                        else if (tt == 7) score += 240;
-                        else if (tt == 1) score += 220;
-                        else if (tt == 6 && netMana >= 20) score += 230;
-                        else if (tt == 3 && nearOwnedDoor) score += 230;
-                    } else if (role == 2) {
-                        if (tt == 7) score += 240;
-                        else if (tt == 3) score += 235;
-                        else if (tt == 8) score += 200;
-                        else if (tt == 1) score += 200;
-                    } else if (role == 3) {
-                        if (tt == 2) score += 280;
+                    if (role == 4) {
+                        // Wide open-territory Sentry + Lightning kill-zone battery!
+                        if (tt == 3) score += 330 + (hasLightningNear4 ? 130 : 0) - (hasSentryNear4 ? 45 : 0);
+                        else if (tt == 6 && netMana >= 20) score += 325 + (hasSentryNear4 ? 130 : 0) - (hasLightningNear4 ? 45 : 0);
+                        else if (tt == 5) score += 210;
+                        else if (tt == 7) score += 200;
+                        else if (tt == 1) score += 165;
+                        else if (tt == 4 && !hasAlarmNearby) score += 170;
+                    } else if (role == 1) {
+                        if (tt == 3) score += 290 + (hasLightningNear4 ? 115 : 0);
+                        else if (tt == 6 && netMana >= 20) score += 285 + (hasSentryNear4 ? 115 : 0);
+                        else if (tt == 5) score += 250;
+                        else if (tt == 7) score += 235;
                         else if (tt == 1) score += 210;
+                    } else if (role == 2) {
+                        if (tt == 3) score += 285 + (hasLightningNear4 ? 105 : 0);
+                        else if (tt == 6 && netMana >= 20) score += 280 + (hasSentryNear4 ? 105 : 0);
+                        else if (tt == 7) score += 235;
+                        else if (tt == 1) score += 195;
+                        else if (tt == 8 && nearOwnedDoor) score += 110;
+                    } else if (role == 3) {
+                        if (tt == 2) score += 250;
+                        else if (tt == 3) score += 265 + (hasLightningNear4 ? 95 : 0);
+                        else if (tt == 6 && netMana >= 20) score += 260 + (hasSentryNear4 ? 95 : 0);
+                        else if (tt == 1) score += 205;
                         else if (tt == 5) score += 210;
                         else if (tt == 10) score += 170;
                     } else {
                         if (tt == 4 && !hasAlarmNearby) score += 250;
-                        else if (tt == 8) score += 190;
+                        else if (tt == 3) score += 265 + (hasLightningNear4 ? 95 : 0);
+                        else if (tt == 6 && netMana >= 20) score += 260 + (hasSentryNear4 ? 95 : 0);
                         else if (tt == 10) score += 185;
+                        else if (tt == 8 && nearOwnedDoor) score += 95;
                     }
 
                     if (spendableGold < 3000 || mfgQueue >= 3) {
@@ -2825,6 +2875,55 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                                 if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
                                 if ((me->_roomIdFFF & 0x0FFFu) != 0) continue;  // keep traps outside room interiors
                                 evalTrapTile(tx, ty, 1u, 0, false, heartBonus);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // v15.6: Wide Open-Territory Fire-Zone Batteries (Sentry + Lightning mixed lines!)
+            // Covers wide corridors & open claimed borders where narrow chokepoints don't stop enemy imps/raiders.
+            if (trapChains && !ecoConstrained && (cp->cplayer->fun_4BAE30(3u) == 3 || cp->cplayer->fun_4BAE30(6u) == 3)) {
+                dk2::Pos2us *fzHeart = cp->cplayer->getDungeonHeartPosition();
+                if (fzHeart) {
+                    int mapW = cp->world->v_getCMapWidth_508FA0();
+                    int mapH = cp->world->v_getCMapHeight_508FB0();
+                    int fzBudget = 48;
+                    int rMin = 4, rMax = 18;
+                    for (int y = std::max(3, (int) fzHeart->y - rMax);
+                         y <= std::min(mapH - 4, (int) fzHeart->y + rMax) && fzBudget > 0;
+                         y += 2) {
+                        for (int x = std::max(3, (int) fzHeart->x - rMax);
+                             x <= std::min(mapW - 4, (int) fzHeart->x + rMax) && fzBudget > 0;
+                             x += 2) {
+                            int cheb = std::max(std::abs(x - (int) fzHeart->x), std::abs(y - (int) fzHeart->y));
+                            if (cheb < rMin || cheb > rMax) continue;
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                            if ((me->_roomIdFFF & 0x0FFFu) != 0) continue;  // never clutter rooms
+                            if (hasTrapNear(x, y, 2, 0)) continue;          // clean turret spacing!
+                            // Confirm this is a wide open frontier tile (>= 4 walkable neighbors AND near neutral/enemy/outer floor)
+                            int walkNbr = 0;
+                            bool nearFrontier = false;
+                            for (int dy = -2; dy <= 2; ++dy) {
+                                for (int dx = -2; dx <= 2; ++dx) {
+                                    if (dx == 0 && dy == 0) continue;
+                                    int nx = x + dx, ny = y + dy;
+                                    if (nx < 1 || ny < 1 || nx >= mapW - 1 || ny >= mapH - 1) continue;
+                                    dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                                    if (!nme) continue;
+                                    dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                                    if (isTerrainWalkableFloor(ntd)) {
+                                        if (std::abs(dx) <= 1 && std::abs(dy) <= 1) ++walkNbr;
+                                        uint16_t no = (uint16_t) (nme->_playerIdFFF & 0x0FFFu);
+                                        if (no != myTag) nearFrontier = true;
+                                    }
+                                }
+                            }
+                            if (walkNbr >= 4 && (nearFrontier || tactics->wideBreachCount > 0 || stats.dungeonArea >= 140)) {
+                                --fzBudget;
+                                int fzBonus = nearFrontier ? 140 : 85;
+                                evalTrapTile(x, y, 4u, 0, false, fzBonus);
                             }
                         }
                     }
@@ -3551,8 +3650,8 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         add(740, &tickSmartGraveyardVampires);
     }
 
-    // 8. ForwardTreasury: forward depot near distant gold veins (710)
-    if (smartForwardTreasury() && inv.treasury.rooms < 3 && money >= 2000
+    // 8. ForwardTreasury & Gem Seam 8-Tile Treasury Ring (710)
+    if (smartForwardTreasury() && money >= 2000
         && (tactics->lastForwardTreasuryTick == 0u || tick < tactics->lastForwardTreasuryTick
             || (tick - tactics->lastForwardTreasuryTick) >= 360u)) {
         add(710, &tickSmartForwardTreasury);

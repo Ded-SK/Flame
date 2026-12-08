@@ -910,6 +910,7 @@ namespace patch::smart_ai {
     char tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     /**
      * Evaluates whether moveCreaturesToThreat() should unleash a coordinated

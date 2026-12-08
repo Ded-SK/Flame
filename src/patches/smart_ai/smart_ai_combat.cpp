@@ -61,6 +61,7 @@ namespace patch::smart_ai::detail {
         case 1: return "MainHeartApproach";
         case 2: return "CriticalRoomGuard";
         case 3: return "NarrowBottleneck";
+        case 4: return "OpenFireZone";
         case 0:
         default: return "FlankPath";
         }
@@ -3111,10 +3112,14 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     int desiredTreasurySlabs = 9;
     int curTreasurySlabs = 0;
     int curTreasuryCap = 0;
+    int curPrisonUsed = 0;
+    int curPrisonCap = 0;
     if (paydayBudget || wkspBudgetGuard) {
         PlayerEconomyStats geoStats = computePlayerEconomyStats(cp->world, cp->cplayer);
         RoomInventory geoInv;
         collectPlayerRoomInventory(cp->world, cp->cplayer, geoInv);
+        curPrisonUsed = geoInv.prison.used;
+        curPrisonCap = geoInv.prison.capacity;
         if (wkspBudgetGuard && hasLibraryOrUnavailable(cp, geoInv) && geoInv.workshop.rooms == 0
             && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
             && cp->cplayer->money < 14000) {
@@ -3129,8 +3134,10 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             holdForFirstWorkshop = true;
         }
         if (paydayBudget) {
-            lairDemand = std::max(geoInv.lair.used, geoStats.combatCount);
-            desiredLairSlabs = (lairDemand >= 12) ? 25 : ((lairDemand >= 6) ? 16 : 9);
+            // v15.6: include prisoners sitting in Prison as anticipated Lair demand so beds are ready
+            // when converted Heroes / enemies join our army!
+            lairDemand = std::max(geoInv.lair.used, geoStats.combatCount + geoInv.prison.used);
+            desiredLairSlabs = (lairDemand >= 16) ? 25 : ((lairDemand >= 10) ? 20 : ((lairDemand >= 6) ? 16 : 9));
             curLairSlabs = geoInv.lair.slabs;
             curLairCap = geoInv.lair.capacity;
             curTreasurySlabs = geoInv.treasury.slabs;
@@ -3238,14 +3245,37 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                       && paydayBudget
                                       && room->typeId == CRoom_typeId_unk_2
                                       && (curLairSlabs < desiredLairSlabs || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
+                // v15.6: Canonical expansion for Hatchery, Prison, TortureRoom & Workshop under budget discipline
+                // (scales cleanly with army growth from converted Heroes/neutrals & Sentry/Lightning manufacturing!).
+                bool undersizedHatchery = !crooked && !paydayTight
+                                          && room->typeId == CRoom_typeId_Hatchery
+                                          && slabCount < 16
+                                          && lairDemand >= 14
+                                          && cp->cplayer->money >= 8000;
+                bool undersizedPrison = !crooked && !paydayTight
+                                        && room->typeId == CRoom_typeId_Prison
+                                        && slabCount < 16
+                                        && (curPrisonUsed >= 2
+                                            || (curPrisonCap > 0 && curPrisonUsed + 2 >= curPrisonCap))
+                                        && cp->cplayer->money >= 9000;
+                bool undersizedTorture = !crooked && !paydayTight
+                                         && room->typeId == CRoom_typeId_TortureRoom
+                                         && slabCount < 16
+                                         && curPrisonUsed >= 2
+                                         && cp->cplayer->money >= 14000;
+                bool undersizedWorkshop = !crooked && !paydayTight
+                                          && room->typeId == CRoom_typeId_Workshop
+                                          && slabCount < 16
+                                          && (cp->cplayer->money >= 12000
+                                              || (tactics->situation.valid && tactics->situation.manufactureQueue >= 2));
                 bool undersizedTreasury = !crooked && wantTreasuryExpand;
-                if (undersizedTreasury && smartForwardTreasury() && slabCount <= 6) {
+                if (undersizedTreasury && smartForwardTreasury() && slabCount <= 8) {
                     dk2::Pos2us *geoHeart = cp->cplayer->getDungeonHeartPosition();
                     if (geoHeart) {
                         int fdx = (int) room->centrePos.x - (int) geoHeart->x;
                         int fdy = (int) room->centrePos.y - (int) geoHeart->y;
                         if (fdx * fdx + fdy * fdy >= 11 * 11) {
-                            undersizedTreasury = false;  // Keep forward mining depots compact (2x2)
+                            undersizedTreasury = false;  // Keep forward depots & Gem Treasury rings compact!
                         }
                     }
                 }
@@ -3255,12 +3285,19 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 if (holdForFirstWorkshop && !crooked) {
                     undersizedTemple = false;
                     undersizedPit = false;
+                    undersizedHatchery = false;
+                    undersizedPrison = false;
+                    undersizedTorture = false;
+                    undersizedWorkshop = false;
                     if (slabCount >= 12) undersizedLibrary = false;
                     if (curTreasurySlabs >= 12) undersizedTreasury = false;
                     if (curLairCap > 0 && lairDemand + 2 < curLairCap) undersizedLair = false;
                 }
                 bool flexCapacityRoom = (undersizedLair || undersizedTreasury);
-                if (crooked || undersizedTemple || undersizedPit || undersizedLibrary || flexCapacityRoom) {
+                bool wantCanonical4x4 = (undersizedTemple || undersizedPit || undersizedLibrary
+                                         || undersizedHatchery || undersizedPrison
+                                         || undersizedTorture || undersizedWorkshop);
+                if (crooked || wantCanonical4x4 || flexCapacityRoom) {
                     struct AdjCand {
                         int x = 0;
                         int y = 0;
@@ -3280,7 +3317,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
 
                     int targetSide = ((undersizedLibrary && desiredLibSlabs >= 25)
                                       || (undersizedPit && desiredPitSlabs >= 25)) ? 5
-                                     : ((undersizedTemple || undersizedPit || undersizedLibrary) ? 4
+                                     : (wantCanonical4x4 ? 4
                                         : (undersizedLair ? (desiredLairSlabs >= 25 ? 5 : 4) : 3));
                     for (const dk2::Pos2ub &s : slabs) {
                         for (int d = 0; d < 4; ++d) {
@@ -3363,8 +3400,12 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     const char *upgradeTag = undersizedTemple ? " temple-upgrade"
                                                               : (undersizedPit ? " pit-upgrade"
                                                                  : (undersizedLibrary ? " library-upgrade"
-                                                                    : (undersizedLair ? " lair-upgrade"
-                                                                       : (undersizedTreasury ? " treasury-upgrade" : ""))));
+                                                                    : (undersizedHatchery ? " hatchery-upgrade"
+                                                                       : (undersizedPrison ? " prison-upgrade"
+                                                                          : (undersizedTorture ? " torture-upgrade"
+                                                                             : (undersizedWorkshop ? " workshop-upgrade"
+                                                                                : (undersizedLair ? " lair-upgrade"
+                                                                                   : (undersizedTreasury ? " treasury-upgrade" : ""))))))));
 
                     if (undersizedLair) {
                         tactics->lairExpandBlocked = (buildCands.empty() && digCands.empty());
@@ -4203,7 +4244,7 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
 
     RoomInventory inv;
     collectRoomInventory(cp, inv);
-    if (!hasLibraryOrUnavailable(cp, inv) || inv.treasury.rooms >= 3) return tendancySpeedLeft;
+    if (!hasLibraryOrUnavailable(cp, inv)) return tendancySpeedLeft;
     if (shouldHoldGoldForLibrary(cp)) return tendancySpeedLeft;
     if (smartWorkshopBudgetGuard() && inv.workshop.rooms == 0
         && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
@@ -4221,6 +4262,119 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
     int mapH = cp->world->v_getCMapHeight_508FB0();
     if (mapW <= 6 || mapH <= 6) return tendancySpeedLeft;
 
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    auto canBuildTreasurySlab = [&](int x, int y) -> bool {
+        if (x < 2 || y < 2 || x >= mapW - 2 || y >= mapH - 2) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+        if (!me) return false;
+        if ((me->_playerIdFFF & 0x0FFFu) != myTag) return false;
+        if ((me->_roomIdFFF & 0x0FFFu) != 0) return false;
+        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+        if (!isTerrainWalkableFloor(td)) return false;
+        if (me->sub_454110()) return false;
+        return true;
+    };
+
+    // v15.6 Lifehack #1: Gem Seam 8-Tile Treasury Ring!
+    // Surround any claimed-adjacent Gem Seam (kTerrainGems = 7) with up to 8 Treasury slabs
+    // so imps drop mined gold directly into the surrounding Treasury & stack gold endlessly!
+    if (cp->cplayer->money >= slabCost * 2 + 1200) {
+        int bestGemX = -1, bestGemY = -1;
+        int bestGemDistSq = INT32_MAX;
+        for (int gy = 2; gy < mapH - 2; ++gy) {
+            for (int gx = 2; gx < mapW - 2; ++gx) {
+                if (!isTileExplored(*tactics, gx, gy)) continue;
+                dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
+                if (!gme || gme->arr6DA4A8_idx != kTerrainGems) continue;
+                if (!isGridCellVisible(visGrid, visW, visH, gx, gy)) continue;
+                if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, gx, gy, 7) > 0) continue;
+                // Must have at least 1 own claimed adjacent tile AND at least 1 missing ring slab (buildable or diggable)
+                bool hasOwnAdj = false;
+                bool needsRingWork = false;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = gx + dx, ny = gy + dy;
+                        dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                        if (!nme) continue;
+                        if ((nme->_playerIdFFF & 0x0FFFu) == myTag) hasOwnAdj = true;
+                        uint16_t rId = (uint16_t) (nme->_roomIdFFF & 0x0FFFu);
+                        if (rId != 0 && isValidRoomTag(rId)) {
+                            const dk2::CRoom *rr = (const dk2::CRoom *) dk2::sceneObjects[rId];
+                            if (rr && rr->typeId == CRoom_typeId_Treasury && rr->playerId == myTag) continue;
+                        }
+                        if (canBuildTreasurySlab(nx, ny)) {
+                            needsRingWork = true;
+                        } else if (nme->arr6DA4A8_idx == 2 || nme->arr6DA4A8_idx == kTerrainGold) {
+                            needsRingWork = true;  // diggable earth/gold beside the gem seam
+                        }
+                    }
+                }
+                if (hasOwnAdj && needsRingWork) {
+                    int dSq = (gx - (int) heart->x) * (gx - (int) heart->x)
+                              + (gy - (int) heart->y) * (gy - (int) heart->y);
+                    if (dSq < bestGemDistSq) {
+                        bestGemDistSq = dSq;
+                        bestGemX = gx;
+                        bestGemY = gy;
+                    }
+                }
+            }
+        }
+        if (bestGemX >= 0) {
+            int ringBuilt = 0;
+            int ringDug = 0;
+            int ringTotalTreas = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    int nx = bestGemX + dx, ny = bestGemY + dy;
+                    dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                    if (!nme) continue;
+                    uint16_t rId = (uint16_t) (nme->_roomIdFFF & 0x0FFFu);
+                    if (rId != 0 && isValidRoomTag(rId)) {
+                        const dk2::CRoom *rr = (const dk2::CRoom *) dk2::sceneObjects[rId];
+                        if (rr && rr->typeId == CRoom_typeId_Treasury && rr->playerId == myTag) {
+                            ++ringTotalTreas;
+                            continue;
+                        }
+                    }
+                    if (ringBuilt < 3 && cp->cplayer->money >= slabCost + 1200 && canBuildTreasurySlab(nx, ny)) {
+                        if (cp->cplayer->fun_4C5B40((uint32_t) nx, (uint32_t) ny, CRoom_typeId_Treasury, 0, 0)) {
+                            ++ringBuilt;
+                            ++ringTotalTreas;
+                        }
+                    } else if (ringDug < 3 && cp->cplayer->taskStack
+                               && cp->cplayer->taskStack->numberOfFreeTasks > 20
+                               && (nme->arr6DA4A8_idx == 2 || nme->arr6DA4A8_idx == kTerrainGold)) {
+                        uint32_t packed = ((uint32_t) (uint16_t) ny << 16) | (uint16_t) nx;
+                        dk2::GameAction act{};
+                        act.data1 = packed;
+                        act.data2 = packed;
+                        act.data3 = 0;
+                        act.actionKind = 40;
+                        act.playerTagId = myTag;
+                        if (cp->world->callActionHandler(&act) != 0) {
+                            ++ringDug;
+                        }
+                    }
+                }
+            }
+            if (ringBuilt > 0 || ringDug > 0) {
+                invalidateTickCaches(cp);
+                tactics->gemTreasuryRingSlabs += ringBuilt;
+                aiLog("[smart_ai] gem-treasury-ring: player=%d tick=%u gem=(%d,%d) built=%d dug=%d ring=%d/8 gold=%d (totalBuilt=%d)",
+                      (int) myTag, tick, bestGemX, bestGemY, ringBuilt, ringDug, ringTotalTreas,
+                      cp->cplayer->money, tactics->gemTreasuryRingSlabs);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    if (inv.treasury.rooms >= 3) return tendancySpeedLeft;
+
     struct Pt { int x = 0; int y = 0; };
     std::vector<Pt> existingTreasuries;
     uint16_t rTag = cp->cplayer->roomList;
@@ -4235,9 +4389,6 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
         if (nextR == rTag) break;
         rTag = nextR;
     }
-
-    int visW = 0, visH = 0;
-    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
     std::vector<Pt> goldAnchors;
     if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[2] > 0) {
@@ -4263,18 +4414,6 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
         }
     }
     if (goldAnchors.empty()) return tendancySpeedLeft;
-
-    auto canBuildTreasurySlab = [&](int x, int y) -> bool {
-        if (x < 2 || y < 2 || x >= mapW - 2 || y >= mapH - 2) return false;
-        dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
-        if (!me) return false;
-        if ((me->_playerIdFFF & 0x0FFFu) != myTag) return false;
-        if ((me->_roomIdFFF & 0x0FFFu) != 0) return false;
-        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-        if (!isTerrainWalkableFloor(td)) return false;
-        if (me->sub_454110()) return false;
-        return true;
-    };
 
     for (const Pt &ga : goldAnchors) {
         int hdx = ga.x - (int) heart->x;
@@ -4502,6 +4641,10 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     if (tactics->lastBridgeBuildTick != 0u && tick >= tactics->lastBridgeBuildTick
         && (tick - tactics->lastBridgeBuildTick) < 90u) {
         return tendancySpeedLeft;
+    }
+    if (tactics->lastBridgeTrapSellTick != 0u && tick >= tactics->lastBridgeTrapSellTick
+        && (tick - tactics->lastBridgeTrapSellTick) < 360u) {
+        return tendancySpeedLeft;  // v15.6: keep collapsed lava bridge open while enemies burn / vanguard dies!
     }
     if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger || tactics->paydayTight) {
         return tendancySpeedLeft;
@@ -5461,4 +5604,250 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
           money, manaPct, tactics->specialActivatedCount);
 
     return (char) (tendancySpeedLeft - 1);
+}
+
+// ============================================================================
+// v15.6 Lifehack #2: Tactical StoneBridge Lava-Drop & Split-Army Cutoff!
+// ============================================================================
+
+char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    // Strictly O(1) fast-exit on maps/states where AI owns zero StoneBridges!
+    RoomInventory inv;
+    collectRoomInventory(cp, inv);
+    if (inv.stoneBridges <= 0) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->lastBridgeTrapSellTick != 0u && tick >= tactics->lastBridgeTrapSellTick
+        && (tick - tactics->lastBridgeTrapSellTick) < 180u) {
+        return tendancySpeedLeft;
+    }
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    if (mapW <= 6 || mapH <= 6) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+    // Collect all visible living conscious enemy combat creatures once (O(E)).
+    struct VisEnemyPt {
+        int x = 0;
+        int y = 0;
+        int level = 1;
+        int power = 0;
+        bool onOwnFloor = false;
+    };
+    std::vector<VisEnemyPt> enemies;
+    enemies.reserve(32);
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+             ec;
+             ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+            if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
+            if (ec->cstate.currentStateId == 0xD8 || ec->cstate.currentStateId == 0x4C) continue;
+            if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0) continue;
+            int ex = (int) (ec->f16_pos.x >> 12);
+            int ey = (int) (ec->f16_pos.y >> 12);
+            if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+            dk2::MyMapElement *eme = cp->world->v_getMapElem(ex, ey);
+            bool onOwn = (eme && (eme->_playerIdFFF & 0x0FFFu) == myTag);
+            enemies.push_back({ex, ey, (int) ec->level, std::max(50, defenceFor(ec)), onOwn});
+        }
+    }
+    if (enemies.empty()) return tendancySpeedLeft;
+
+    // Collect all own living creatures + imps for ABSOLUTE zero-friendly-fire safety check!
+    struct OwnUnitPt {
+        int x = 0;
+        int y = 0;
+        int power = 0;
+        bool combat = false;
+    };
+    std::vector<OwnUnitPt> ownUnits;
+    ownUnits.reserve(48);
+    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+         c;
+         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        if (!c->creatureData || c->f3C_health <= 0) continue;
+        int ox = (int) (c->f16_pos.x >> 12);
+        int oy = (int) (c->f16_pos.y >> 12);
+        bool isCbt = isLivingCombatCreature(c);
+        ownUnits.push_back({ox, oy, isCbt ? std::max(50, defenceFor(c)) : 0, isCbt});
+    }
+
+    uint16_t rTag = cp->cplayer->roomList;
+    for (int guard = 0; guard < 256 && isValidRoomTag(rTag); ++guard) {
+        dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[rTag];
+        if (!room) break;
+        uint16_t nextR = room->playerRoomListNodeY;
+
+        if (!room->destroyed && !room->beingDeleted && room->playerId == myTag
+            && room->typeId == CRoom_typeId__StoneBridge) {
+            std::vector<dk2::Pos2ub> slabs;
+            dk2::Pos2ub loc = room->firstSlab;
+            for (int steps = 0; steps < 128 && (loc.x || loc.y); ++steps) {
+                if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                dk2::MyMapElement *me = cp->world->v_getMapElem((int) loc.x, (int) loc.y);
+                if (!me) break;
+                dk2::Pos2ub nextLoc = me->nextSlab;
+                if ((me->_roomIdFFF & 0x0FFFu) == room->f0_tagId) {
+                    slabs.push_back(loc);
+                }
+                if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
+                loc = nextLoc;
+            }
+
+            if (!slabs.empty()) {
+                // Verify this StoneBridge actually spans Lava (adjacent non-bridge tiles have kTerrainLava).
+                int adjLavaCount = 0;
+                for (const dk2::Pos2ub &s : slabs) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = (int) s.x + dx, ny = (int) s.y + dy;
+                            if (nx < 1 || ny < 1 || nx >= mapW - 1 || ny >= mapH - 1) continue;
+                            dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                            if (nme && (nme->_roomIdFFF & 0x0FFFu) == 0 && nme->arr6DA4A8_idx == kTerrainLava) {
+                                ++adjLavaCount;
+                            }
+                        }
+                    }
+                }
+                if (adjLavaCount >= 2) {
+                    // ABSOLUTE SAFETY: if ANY own creature or imp is on or within 1 tile of this bridge, NEVER sell it!
+                    bool ownNearBridge = false;
+                    for (const OwnUnitPt &ou : ownUnits) {
+                        for (const dk2::Pos2ub &s : slabs) {
+                            if (std::max(std::abs(ou.x - (int) s.x), std::abs(ou.y - (int) s.y)) <= 1) {
+                                ownNearBridge = true;
+                                break;
+                            }
+                        }
+                        if (ownNearBridge) break;
+                    }
+                    if (!ownNearBridge) {
+                        // Mode A: Lava-Drop — count enemies standing DIRECTLY on this bridge's slabs!
+                        int onBridgeCnt = 0;
+                        int onBridgeMaxLv = 0;
+                        int onBridgePwr = 0;
+                        std::vector<dk2::Pos2ub> sellSlabs;
+                        for (const dk2::Pos2ub &s : slabs) {
+                            bool hasEnemyHere = false;
+                            for (const VisEnemyPt &e : enemies) {
+                                if (e.x == (int) s.x && e.y == (int) s.y) {
+                                    ++onBridgeCnt;
+                                    onBridgeMaxLv = std::max(onBridgeMaxLv, e.level);
+                                    onBridgePwr += e.power;
+                                    hasEnemyHere = true;
+                                }
+                            }
+                            if (hasEnemyHere) {
+                                sellSlabs.push_back(s);
+                            }
+                        }
+
+                        const char *trapMode = nullptr;
+                        int ourSideCnt = 0, ourSidePwr = 0, farSideCnt = 0, ownDefCnt = 0, ownDefPwr = 0;
+                        if (onBridgeCnt >= 2 || (onBridgeCnt >= 1 && onBridgeMaxLv >= 4)) {
+                            trapMode = "bridge-lava-drop";
+                            // Also include 1 adjacent bridge slab so enemies cannot instantly step onto the next tile
+                            for (const dk2::Pos2ub &s : slabs) {
+                                if (sellSlabs.size() >= 4u) break;
+                                bool already = false;
+                                bool adjToSold = false;
+                                for (const dk2::Pos2ub &ss : sellSlabs) {
+                                    if (ss.x == s.x && ss.y == s.y) { already = true; break; }
+                                    if (std::abs((int) ss.x - (int) s.x) + std::abs((int) ss.y - (int) s.y) == 1) {
+                                        adjToSold = true;
+                                    }
+                                }
+                                if (!already && adjToSold) sellSlabs.push_back(s);
+                            }
+                        } else if (slabs.size() >= 2u) {
+                            // Mode B: Split-Army Cutoff — small enemy vanguard crossed onto our side while
+                            // their main force is still on the far side, and our local army crushes the vanguard >= 2.0x!
+                            int bcx = (int) room->centrePos.x;
+                            int bcy = (int) room->centrePos.y;
+                            int bridgeHeartDistSq = (bcx - (int) heart->x) * (bcx - (int) heart->x)
+                                                    + (bcy - (int) heart->y) * (bcy - (int) heart->y);
+                            for (const VisEnemyPt &e : enemies) {
+                                int dBridge = std::max(std::abs(e.x - bcx), std::abs(e.y - bcy));
+                                if (dBridge > 14) continue;
+                                int eHeartDistSq = (e.x - (int) heart->x) * (e.x - (int) heart->x)
+                                                   + (e.y - (int) heart->y) * (e.y - (int) heart->y);
+                                if (e.onOwnFloor || eHeartDistSq + 16 < bridgeHeartDistSq) {
+                                    ++ourSideCnt;
+                                    ourSidePwr += e.power;
+                                } else {
+                                    ++farSideCnt;
+                                }
+                            }
+                            if (ourSideCnt >= 1 && ourSideCnt <= 5 && farSideCnt >= 2) {
+                                for (const OwnUnitPt &ou : ownUnits) {
+                                    if (!ou.combat) continue;
+                                    int dBridge = std::max(std::abs(ou.x - bcx), std::abs(ou.y - bcy));
+                                    if (dBridge <= 18) {
+                                        ++ownDefCnt;
+                                        ownDefPwr += ou.power;
+                                    }
+                                }
+                                if (ownDefCnt >= ourSideCnt + 2 && ownDefPwr >= std::max(400, ourSidePwr * 2)) {
+                                    trapMode = "bridge-army-cutoff";
+                                    // Sell up to 3 middle slabs of the bridge to cleanly sever the crossing
+                                    size_t mid = slabs.size() / 2;
+                                    size_t lo = (mid > 0) ? (mid - 1) : 0;
+                                    size_t hi = std::min(slabs.size(), lo + 3);
+                                    for (size_t si = lo; si < hi; ++si) {
+                                        sellSlabs.push_back(slabs[si]);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (trapMode && !sellSlabs.empty()) {
+                            int sold = 0;
+                            for (const dk2::Pos2ub &s : sellSlabs) {
+                                int sx = (int) s.x, sy = (int) s.y;
+                                if (!cp->world->fun_5092B0(sx, sy, (int16_t) myTag)) continue;
+                                cp->world->rooms.sub_4F0840(sx, sy, sx, sy);
+                                int ok = cp->cplayer->destroyRoom(sx, sy, 1);
+                                cp->world->rooms.sub_4F09B0((uint32_t) sx, (uint32_t) sy, (uint32_t) sx, (uint32_t) sy);
+                                if (ok) ++sold;
+                            }
+                            if (sold > 0) {
+                                tactics->lastBridgeTrapSellTick = tick;
+                                ++tactics->bridgeTrapCount;
+                                invalidateTickCaches(cp);
+                                aiLog("[smart_ai] bridge-trap: player=%d tick=%u mode=%s bridgeTag=%u sold=%d/%d "
+                                      "onBridge=%d(maxLv=%d,pwr=%d) ourSide=%d(pwr=%d) farSide=%d ownDef=%d(pwr=%d) (total=%d)",
+                                      (int) myTag, tick, trapMode, (unsigned) room->f0_tagId,
+                                      sold, (int) slabs.size(), onBridgeCnt, onBridgeMaxLv, onBridgePwr,
+                                      ourSideCnt, ourSidePwr, farSideCnt, ownDefCnt, ownDefPwr,
+                                      tactics->bridgeTrapCount);
+                                return (char) (tendancySpeedLeft - 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (nextR == rTag) break;
+        rTag = nextR;
+    }
+
+    return tendancySpeedLeft;
 }
