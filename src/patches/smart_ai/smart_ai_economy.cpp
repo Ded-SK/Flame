@@ -1659,8 +1659,8 @@ namespace patch::smart_ai::detail {
         }
         if (patch::smart_ai::smartEndgameEconomy()) {
             if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0
-                && inv.prison.rooms > 0 && gold >= 13500) {
-                s += (inv.prison.used > 0 ? 300 : 180);
+                && inv.prison.rooms > 0 && (inv.prison.used > 0 || gold >= 13500)) {
+                s += (inv.prison.used > 0 ? 380 : 180);
             } else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple
                        && (gold >= 48000 || stats.unhappyCount >= 3)) {
                 s += 140;
@@ -2962,7 +2962,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         bool urgentRoom = eligible[i].tier1 || eligible[i].typeId == CRoom_typeId_unk_2
                           || eligible[i].typeId == CRoom_typeId_Hatchery
                           || eligible[i].typeId == CRoom_typeId_Library;
-        int tortureWagePct = (arbRooms.prison.used > 0) ? 35 : 45;
+        int tortureWagePct = (arbRooms.prison.used > 0) ? 15 : 40;
         bool isCoreTechRoom = (eligible[i].typeId == CRoom_typeId_Workshop
                                || eligible[i].typeId == CRoom_typeId_unk_7
                                || eligible[i].typeId == CRoom_typeId_Prison
@@ -3348,6 +3348,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     bool warlockSyn = arenaWarlockResearchSynergy();
     bool pendingRes = warlockSyn && playerHasPendingResearch(cp);
     bool reserveWarlocksForLib = false;
+    // v15.2: protect researchers (Warlocks / Dark Angels / Vampires) from being pulled into
+    // CombatPit/Training until at least 3 are actively researching pending spells (e.g. Inferno).
     if (smartLibraryGrowth() && playerHasPendingResearch(cp)
         && cp->cplayer->numberOfResearchingCreatures < 3) {
         dk2::CRoom *libRoom = nullptr;
@@ -3395,14 +3397,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         if (!isCreatureEligibleForSmartTraining(cp, c, tick)) continue;
         if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
-                             c->f0_tagId, tick, 300u)) {
+                             c->f0_tagId, tick, 180u)) {
             continue;
         }
         int hp = creatureHealthPercent(c);
         int lvl = (int) c->level;
         bool isSkel = forbidSkels && isSkeletonCreature(c);
         bool isWarlock = isWarlockCreature(c);
-        if (reserveWarlocksForLib && isWarlock && creatureHasJob(c, kJobResearch)) {
+        if (reserveWarlocksForLib && creatureHasJob(c, kJobResearch)) {
             continue;
         }
         bool isEarlyFiller = (c->typeId == 7 || c->typeId == 33 || c->typeId == 12 || c->typeId == 32);
@@ -3412,7 +3414,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         bool isMistress = isMistressCreature(c);
         DropRole role = creatureDropRole(c);
         bool arenaRot = smartArenaRotation();
-        if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, c->f0_tagId, tick, 600u)) {
+        if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, c->f0_tagId, tick, 360u)) {
             continue;
         }
 
@@ -3422,7 +3424,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             forPit = false;
         } else {
             forPit = (lvl >= trainCap);
-            if (!forPit && (arenaFirstEco || arenaRot) && pitCount > 0 && hp > 80) {
+            bool hasPitHealMana = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3)
+                                  && cp->cplayer->maxMana > 0
+                                  && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 30;
+            int minPitHp = hasPitHealMana ? 72 : (arenaRot ? 80 : 75);
+            if (!forPit && (arenaFirstEco || arenaRot) && pitCount > 0 && hp > minPitHp) {
                 if (trainingCount == 0
                     || isWarlock
                     || isMistress
@@ -3433,7 +3439,6 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 }
             }
             if (forPit) {
-                int minPitHp = arenaRot ? 80 : 75;
                 if (pitCount == 0 || hp <= minPitHp) continue;
             } else {
                 if (trainingCount == 0 || hp <= 50) continue;
@@ -3860,7 +3865,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     int careManaPct = (cp->cplayer->maxMana > 0)
                       ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
                       : 0;
-    int proactiveHealCutoff = (careManaPct >= 45)
+    int proactiveHealCutoff = (careManaPct >= 35)
                               ? std::max(evacCutoff, 50)
                               : (arenaRotCare
                                  ? std::max(evacCutoff, 35)
@@ -4878,8 +4883,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     if ((smartWorkshopBudgetGuard() || smartLibraryGrowth())
         && !tactics->situation.heartInDanger
         && playerHasPendingResearch(cp)
-        && cp->cplayer->numberOfResearchingCreatures < 2) {
-        interval = std::min(interval, 45);
+        && cp->cplayer->numberOfResearchingCreatures < 3) {
+        interval = std::min(interval, 40);
     }
     if (tactics->roleMicroAttempted && tick >= tactics->lastRoleMicroTick
         && (int32_t) (tick - tactics->lastRoleMicroTick) < interval) {
@@ -4981,8 +4986,12 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     uint32_t creatureCd = (uint32_t) roleMicroCreatureCooldownTicks();
     bool pendingResearch = playerHasPendingResearch(cp);
 
+    // v15.2: keep pushing researchers into Library until at least 2 (or 3 if Inferno not yet researched)
+    // are actively researching, so late-game spells like Inferno never stall at rsch=0.
+    bool infernoPending = pendingResearch && (cp->cplayer->fun_4BAFA0(kSpellInferno) != 3);
+    int desiredResearchers = infernoPending ? 3 : 2;
     bool needLibraryBoost = (endgameEco || smartLibraryGrowth()) && pendingResearch
-                            && cp->cplayer->numberOfResearchingCreatures == 0;
+                            && cp->cplayer->numberOfResearchingCreatures < desiredResearchers;
     bool needWorkshopBoost = endgameEco && cp->cplayer->manufactures.numberOfUsedItems > 0
                              && cp->cplayer->numberOfManufacturingCreatures == 0;
     bool wantWorkshopStaff = (smartDoctrinePlanner() || endgameEco) && freeWorkshop != nullptr
@@ -4990,8 +4999,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                                  || tactics->activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer);
     bool prioritizeWorkshopFirst = freeWorkshop != nullptr
                                    && ((needWorkshopBoost
-                                        && (cp->cplayer->numberOfResearchingCreatures > 0
-                                            || tactics->lastRoleMicroWasLibrary
+                                        && (cp->cplayer->numberOfResearchingCreatures >= 2
+                                            || (cp->cplayer->numberOfResearchingCreatures >= 1 && tactics->lastRoleMicroWasLibrary)
                                             || !pendingResearch
                                             || freeLibrary == nullptr))
                                        || (wantWorkshopStaff

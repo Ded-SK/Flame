@@ -876,8 +876,13 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 "aoe-cluster");
 
             if (spellAllowTremor()) {
+                // v15.2: Tremor costs 30k mana; keep >= 25k reserve when Heart is safe so back-to-back
+                // Tremors never drain mana to 6% and starve Heal/Inferno during the decisive battle.
+                int tremorReserve = tactics->situation.heartInDanger
+                                    ? minReserve
+                                    : std::max(minReserve, 25000);
                 addSpellOption(
-                    kSpellTremor, minReserve, enemyCandidates,
+                    kSpellTremor, tremorReserve, enemyCandidates,
                     [&](const SpellCandidate &c, int manaPen) -> int {
                         if (c.nearbyEnemies < 2 || c.allyCluster > c.nearbyEnemies) return INT32_MIN;
                         int crowdBonus = (healFirstEco && c.nearbyEnemies >= 4) ? 140 : 0;
@@ -3026,6 +3031,14 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         if (wkspBudgetGuard && hasLibraryOrUnavailable(cp, geoInv) && geoInv.workshop.rooms == 0
             && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
             && cp->cplayer->money < 14000) {
+            holdForFirstWorkshop = true;
+        }
+        // v15.2: if prisoners are already sitting in Prison without a TortureRoom, hold optional
+        // slab expansions briefly so AI finishes the 13,500g TortureRoom and starts converting them.
+        if (smartEndgameEconomy() && geoInv.prison.used > 0 && geoInv.torture.rooms == 0
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
+            && cp->cplayer->money < 14500) {
             holdForFirstWorkshop = true;
         }
         if (paydayBudget) {
