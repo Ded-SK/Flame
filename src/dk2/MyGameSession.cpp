@@ -312,7 +312,8 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
             for_each_destruct<GameAction, true>(ffActions.actionArr, 16);
         }
     }
-    if (this->pBridge && !patch::ai_sandbox::enabled()) {
+    if (this->pBridge && (!patch::ai_sandbox::enabled()
+                          || GetFileAttributesA("flame\\hd_textures\\_render_in_sandbox.flag") != INVALID_FILE_ATTRIBUTES)) {
         DWORD TimeMs = getTimeMs();
         CBridge *v39 = this->pBridge;
         DWORD f284_inMenu_ = TimeMs;

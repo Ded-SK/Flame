@@ -6,9 +6,109 @@
 #include "dk2/MyStringHashMap_MyCESurfHandle_entry.h"
 #include "dk2/MyStringHashMap_entry.h"
 #include "dk2/CEngineSurface.h"
+#include "dk2/CEngineCompressedSurface.h"
 #include "dk2/CEngineSurfaceScaler.h"
 #include "dk2_functions.h"
 #include "dk2_globals.h"
+#include "tools/png_support.h"
+#include <Windows.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+    dk2::CEngineSurface *createBgraSurf(uint32_t width, uint32_t height) {
+        auto *surf = (dk2::CEngineSurface *) dk2::MyHeap_alloc(sizeof(dk2::CEngineSurface));
+        if (!surf) return nullptr;
+        *(void **) surf = dk2::CEngineSurface::vftable;
+        surf->width = width;
+        surf->height = height;
+        surf->pitch = width * dk2::MyCEngineSurfDesc_bgra32_instance.bytesPerPixel;
+        surf->pixels = dk2::MyHeap_alloc(surf->pitch * height);
+        surf->fC_desc = &dk2::MyCEngineSurfDesc_bgra32_instance;
+        return surf;
+    }
+
+    // v15.1 HD texture override helper: loads 32-bit uncompressed PNG from flame/hd_textures/<name>.png
+    // with automatic clean box-filter downsampling for mipmap levels (MM1..MM3).
+    dk2::CEngineSurface *tryLoadHdOverrideSurface(const char *baseName, int mipLevel) {
+        if (!baseName || !baseName[0]) return nullptr;
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "flame\\hd_textures\\%s.png", baseName);
+        DWORD attr = GetFileAttributesA(path);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return nullptr;
+        }
+        dk2::CEngineSurface *surf = png_support::load(path);
+        if (!surf) return nullptr;
+        if (mipLevel <= 0) return surf;
+
+        // Downsample cleanly by 2^mipLevel for mipmaps (min 16x16)
+        int dstW = surf->width;
+        int dstH = surf->height;
+        for (int m = 0; m < mipLevel && dstW > 16 && dstH > 16; ++m) {
+            dstW >>= 1;
+            dstH >>= 1;
+        }
+        if (dstW == surf->width && dstH == surf->height) return surf;
+
+        dk2::CEngineSurface *mip = createBgraSurf((uint32_t) dstW, (uint32_t) dstH);
+        if (!mip) return surf;
+        uint8_t *srcPx = (uint8_t *) surf->pixels;
+        uint8_t *dstPx = (uint8_t *) mip->pixels;
+        int scaleX = std::max(1, (int) surf->width / dstW);
+        int scaleY = std::max(1, (int) surf->height / dstH);
+        int area = scaleX * scaleY;
+        for (int y = 0; y < dstH; ++y) {
+            for (int x = 0; x < dstW; ++x) {
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                for (int sy = 0; sy < scaleY; ++sy) {
+                    uint8_t *row = srcPx + (y * scaleY + sy) * surf->pitch;
+                    for (int sx = 0; sx < scaleX; ++sx) {
+                        uint8_t *p = row + (x * scaleX + sx) * 4;
+                        c0 += p[0]; c1 += p[1]; c2 += p[2]; c3 += p[3];
+                    }
+                }
+                uint8_t *dp = dstPx + y * mip->pitch + x * 4;
+                dp[0] = (uint8_t) (c0 / area);
+                dp[1] = (uint8_t) (c1 / area);
+                dp[2] = (uint8_t) (c2 / area);
+                dp[3] = (uint8_t) (c3 / area);
+            }
+        }
+        surf->v_scalar_destructor(1);
+        return mip;
+    }
+
+    void maybeDumpOriginalHeartTexture(const char *baseName, int mipLevel, dk2::CEngineSurface *loaded) {
+        if (!baseName || !loaded) return;
+        if (GetFileAttributesA("flame\\hd_textures\\_dump_heart.flag") == INVALID_FILE_ATTRIBUTES) return;
+        if (strstr(baseName, "\\") || strstr(baseName, "/")) return;  // skip GUI subpaths
+        if (!strstr(baseName, "Heart") && !strstr(baseName, "heart")
+            && !strstr(baseName, "Sparkle") && !strstr(baseName, "sparkle")
+            && !strstr(baseName, "Glow") && !strstr(baseName, "glow")
+            && !strstr(baseName, "Flame") && !strstr(baseName, "flame")
+            && !strstr(baseName, "Smoke") && !strstr(baseName, "smoke")
+            && !strstr(baseName, "Star") && !strstr(baseName, "star")
+            && !strstr(baseName, "Orb") && !strstr(baseName, "orb")
+            && !strstr(baseName, "Mana") && !strstr(baseName, "mana")) {
+            return;
+        }
+        CreateDirectoryA("flame\\hd_textures\\_orig", nullptr);
+        char outPath[MAX_PATH];
+        snprintf(outPath, sizeof(outPath), "flame\\hd_textures\\_orig\\%s_MM%d.png", baseName, mipLevel);
+        if (GetFileAttributesA(outPath) != INVALID_FILE_ATTRIBUTES) return;
+
+        dk2::CEngineSurface *tmp = createBgraSurf(loaded->width, loaded->height);
+        if (!tmp) return;
+        memset(tmp->pixels, 0, tmp->pitch * tmp->height);
+        loaded->v_copySurf(tmp, 0, 0);
+        png_support::save_bgra32(tmp->pixels, tmp->width, tmp->height, tmp->pitch, outPath);
+        tmp->v_scalar_destructor(1);
+    }
+
+}  // namespace
 
 
 void dk2::MyCESurfHandle::resolveSurface() {
@@ -18,12 +118,26 @@ void dk2::MyCESurfHandle::resolveSurface() {
         return;
     }
     char *f0_name = MyStringHashMap_MyCESurfHandle_instance.entries.buf[this->mapIdx].name;
+    int mipLevel = this->reductionLevel_andFlags & 7;
+
+    // v15.1 HD texture override from flame/hd_textures/<name>.png (32-bit uncompressed RGBA, zero WAD edits!)
+    if (CEngineSurface *hd = tryLoadHdOverrideSurface(f0_name, mipLevel)) {
+        if (!this->surfWidth8) {
+            this->surfWidth8 = (uint8_t) std::min(128, hd->width);
+            this->surfHeight8 = (uint8_t) std::min(128, hd->height);
+            this->createReduction();
+        }
+        this->cesurf = hd;
+        return;
+    }
+
     char texName[256];
-    sprintf(texName, "%sMM%d", f0_name, this->reductionLevel_andFlags & 7);
+    sprintf(texName, "%sMM%d", f0_name, mipLevel);
     int f24_reductionLevel = MyDirectDraw_instance_devTexture.reductionLevel;
     if (this->surfWidth8) {
-        if (MyDirectDraw_instance_devTexture.reductionLevel <= (this->reductionLevel_andFlags & 7) || !this->nextByReduction) {
+        if (MyDirectDraw_instance_devTexture.reductionLevel <= mipLevel || !this->nextByReduction) {
             this->cesurf = (CEngineSurface*) MyTextures_instance.loadCompressed(texName);
+            maybeDumpOriginalHeartTexture(f0_name, mipLevel, this->cesurf);
             if (!this->cesurf) {
                 int EntryIdx = ((MyStringHashMap *)&MyStringHashMap_MyCESurfHandle_instance)->getEntryIdx(f0_name);
                 MyStringHashMap_MyCESurfHandle_instance.entries.buf[EntryIdx].value->loadPrescaled();
@@ -59,6 +173,7 @@ void dk2::MyCESurfHandle::resolveSurface() {
     this->createReduction();
     if (!f24_reductionLevel || !this->nextByReduction) {
         this->cesurf = (CEngineSurface*) MyTextures_instance.loadCompressed(texName);
+        maybeDumpOriginalHeartTexture(f0_name, mipLevel, this->cesurf);
     }
 }
 
