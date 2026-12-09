@@ -189,6 +189,9 @@ void dk2::CEngineDynamicHeightField::_addRenderObj(int _4F0, SceneObject2E *a1) 
 
     Color3f v53_color = g_color_760A98 + this->f3C_color3C;
     __renderFun_setSceneObject2E(a1, 1, NULL, NULL, this->f34__diffuseAlpha, this->f38_flags38 & 0x10000);
+    if (a1 && a1->surfhCount > 0) {
+        aaa_lighting::registerLavaTileLight(a1->surfh_x4[0], this->f1C_loc.x, this->f1C_loc.y);
+    }
 
     float progSize = 1.0 / (double) this->f4_count4;
 

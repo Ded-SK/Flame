@@ -32,6 +32,9 @@ void dk2::CEngineSprite::_addRenderObj(int _484, SceneObject2E *a1) {
     if(disable) return;
 
     __renderFun_setSceneObject2E(a1, 1, 0, 0, this->f3C__diffusionAlpha, 0);
+    if (a1 && a1->surfhCount > 0) {
+        aaa_lighting::registerSpriteEmitter(a1->surfh_x4[0], this->fl);
+    }
     Obj571B47 *f4C_pTrgObj_ = this->f4C_pTrgObj;
 
     LightSplatBuffer v25;

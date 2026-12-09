@@ -25,6 +25,7 @@
 #include "dk2/engine/scene/RenderState_flags.h"
 #include "patches/opengl/visual_value.h"
 #include "wfto_heart_style.h"
+#include "wfto_mistress_style.h"
 #include "dk2/engine/scene/aaa_lighting.h"
 
 
@@ -57,33 +58,40 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
     Color3f baseColor = v5->color21 + this->f3C_color3C;
     wfto_heart::HeartTransform hx = wfto_heart::computeHeartTransform(
             this->f50_pMeshHolder, this->f10_matrix, this->f4_vec4, baseColor);
+    wfto_mistress::MistressTransform mx = wfto_mistress::computeMistressTransform(
+            this->f50_pMeshHolder, hx.mat, hx.pos, hx.color);
+    const Mat3x3f &useMat = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.mat : hx.mat;
+    const Vec3f   &usePos = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.pos : hx.pos;
+    const Color3f &useCol = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.color : hx.color;
     __renderFun_setSceneObject2E(
             a3,
             1,
-            &hx.mat,
-            &hx.pos,
+            (Mat3x3f *) &useMat,
+            (Vec3f *) &usePos,
             this->f38__diffusionAlpha,
             this->f48_flags & 0x10000);
 
     LightSplatBuffer v63;
     v63.count = 0;
 
-    Color3f color = hx.color;
+    Color3f color = useCol;
 
     Vec3f v45;
-    hx.mat.multiplyVec(&v45, &Resource->pos);
+    ((Mat3x3f &) useMat).multiplyVec(&v45, &Resource->pos);
     if ((a3->renderFlags_x2[0] & RenderState_useLightSplat) != 0) {
         v63.build(
                 this->f58_pObj571B47,
                 this->field_68,
-                hx.mat,
-                hx.pos + v45);
+                useMat,
+                usePos + v45);
         aaa_lighting::enhanceLightSplatBuffer(v63);
     }
     auto evalHeartVert = [&](uint8_t vidx) {
         Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
         if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
             g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
+        } else if (mx.anim != wfto_mistress::MistressAnim::None) {
+            g_vec_766A78[vidx] = wfto_mistress::sculptMistressVertex(mx, g_vec_766A78[vidx]);
         }
     };
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
@@ -110,7 +118,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f a3a = g_vec_766A78[tri.i] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &a3a, &v24->vec);
-            aaa_lighting::applyEntityFillLighting(a2a);
+            aaa_lighting::applyEntityLighting(a2a, usePos);
 
             Uv2f uv = UQ15_to_Uv2f(v24->uv);
             g_Vertex_setColorUv(tri.i, &a2a, &uv);
@@ -122,7 +130,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v62 = g_vec_766A78[tri.j] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v62, &v28->vec);
-            aaa_lighting::applyEntityFillLighting(a2a);
+            aaa_lighting::applyEntityLighting(a2a, usePos);
 
             Uv2f uv = UQ15_to_Uv2f(v28->uv);
             g_Vertex_setColorUv(tri.j, &a2a, &uv);
@@ -134,7 +142,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v50 = g_vec_766A78[tri.k] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v50, &v31->vec);
-            aaa_lighting::applyEntityFillLighting(a2a);
+            aaa_lighting::applyEntityLighting(a2a, usePos);
 
             Uv2f uv = UQ15_to_Uv2f(v31->uv);
             g_Vertex_setColorUv(tri.k, &a2a, &uv);
@@ -155,17 +163,20 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
     float f38__diffusionAlpha = this->f38__diffusionAlpha;
     wfto_heart::HeartTransform hx = wfto_heart::computeHeartTransform(
             this->f50_pMeshHolder, this->f10_matrix, this->f4_vec4, this->f3C_color3C);
-    Mat3x3f &p_f10_matrix = hx.mat;
-    __renderFun_setSceneObject2E(a3, 1, &hx.mat, &hx.pos, f38__diffusionAlpha, v6);
+    wfto_mistress::MistressTransform mx = wfto_mistress::computeMistressTransform(
+            this->f50_pMeshHolder, hx.mat, hx.pos, hx.color);
+    Mat3x3f &p_f10_matrix = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.mat : hx.mat;
+    Vec3f   &usePos2      = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.pos : hx.pos;
+    __renderFun_setSceneObject2E(a3, 1, &p_f10_matrix, &usePos2, f38__diffusionAlpha, v6);
     float f1D_colorMult = MyEntryBuf_MyScaledSurface_getByIdx(pHeader->MyScaledSurface_idx)->colorMult;
 
     LightSplatBuffer v118;
     v118.count = 0;
-    Color3f color = hx.color;
+    Color3f color = (mx.anim != wfto_mistress::MistressAnim::None) ? mx.color : hx.color;
 
     Vec3f v74 = p_f10_matrix * Resource->pos;
     if ((this->f48_flags & 4) == 0) {
-        v118.build(this->f58_pObj571B47, this->field_68, p_f10_matrix, hx.pos + v74);
+        v118.build(this->f58_pObj571B47, this->field_68, p_f10_matrix, usePos2 + v74);
         aaa_lighting::enhanceLightSplatBuffer(v118);
     }
 
@@ -173,6 +184,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
         Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
         if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
             g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
+        } else if (mx.anim != wfto_mistress::MistressAnim::None) {
+            g_vec_766A78[vidx] = wfto_mistress::sculptMistressVertex(mx, g_vec_766A78[vidx]);
         }
     };
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
@@ -195,13 +208,14 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
             Vec3f *a3a = &pHeader->AnimVertEx_base[tri.i].vec;
             if (g_vertexFlags[tri.i]) evalHeartVert2(tri.i);
 
-            Vec3f v72 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.i] + hx.pos - g_activeCameraState.v3f));
+            Vec3f v72 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.i] + usePos2 - g_activeCameraState.v3f));
 
             Vec3f v82 = p_f10_matrix * *a3a * 0.5;
 
             Vec3f v99 = g_vec_766A78[tri.i] - v74;
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &v99, a3a);
+            aaa_lighting::applyEntityLighting(v63, usePos2);
             v63 = v63 * f1D_colorMult;
 
             Uv2f v93;
@@ -213,13 +227,14 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
             Vec3f *a3a = &pHeader->AnimVertEx_base[tri.j].vec;
             if (g_vertexFlags[tri.j]) evalHeartVert2(tri.j);
 
-            Vec3f v73 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.j] + hx.pos - g_activeCameraState.v3f));
+            Vec3f v73 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.j] + usePos2 - g_activeCameraState.v3f));
 
             Vec3f v85 = p_f10_matrix * *a3a * 0.5;
 
             Vec3f v96 = g_vec_766A78[tri.j] - v74;
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &v96, a3a);
+            aaa_lighting::applyEntityLighting(v63, usePos2);
             v63.r = v63.r * f1D_colorMult;
             v63.g = v63.g * f1D_colorMult;
             v63.b = v63.b * f1D_colorMult;
@@ -233,12 +248,13 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
             Vec3f *p_f0_vec = &pHeader->AnimVertEx_base[tri.k].vec;
             if (g_vertexFlags[tri.k]) evalHeartVert2(tri.k);
 
-            Vec3f v71 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.k] + hx.pos - v74 - g_activeCameraState.v3f));
+            Vec3f v71 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.k] + usePos2 - v74 - g_activeCameraState.v3f));
 
             Vec3f v88 = p_f10_matrix * *p_f0_vec * 0.5;
 
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &g_vec_766A78[tri.k], p_f0_vec);
+            aaa_lighting::applyEntityLighting(v63, usePos2);
             v63 = v63 * f1D_colorMult;
 
             Uv2f v94;

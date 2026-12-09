@@ -15,6 +15,7 @@
 #include "dk2/math/mat.h"
 #include "dk2/math/vec.h"
 #include "dk2/math/color.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 namespace dk2::wfto_heart {
 
@@ -24,6 +25,7 @@ namespace dk2::wfto_heart {
         Arches,  // DHeart Arches
         Steps,   // DHeart BigSteps
         Plug,    // DHeartPlug*
+        Portal,  // Portal Crystal / Portal Gem (emits cool ice-sapphire 3D light!)
     };
 
     inline bool containsIcase(const char *hay, const char *needle) {
@@ -69,6 +71,8 @@ namespace dk2::wfto_heart {
                            || containsIcase(name, "DUNGEON2")
                            || containsIcase(name, "DUNGEON3")) {
                     part = HeartPart::Core;
+                } else if (containsIcase(name, "Portal")) {
+                    part = HeartPart::Portal;
                 }
             }
         }
@@ -109,7 +113,12 @@ namespace dk2::wfto_heart {
         float beat = computeLubDubBeat(tSec);
         out.beat = beat;
 
+        if (part == HeartPart::Portal) {
+            aaa_lighting::registerPortalLight(basePos);
+            return out;
+        }
         if (part == HeartPart::Core) {
+            aaa_lighting::registerHeartLight(basePos, beat);
             // WFTO Underlord Core: tall slender crystal-obelisk silhouette, majestic slow Z rotation,
             // subtle hover bobbing, organic lub-dub scale pulse & restrained deep ruby inner glow.
             float angle = tSec * 0.24f;
