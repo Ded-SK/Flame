@@ -118,7 +118,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f a3a = g_vec_766A78[tri.i] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &a3a, &v24->vec);
-            aaa_lighting::applyEntityLighting(a2a, usePos);
+            Vec3f wnI = useMat * v24->vec;
+            aaa_lighting::applyEntityLighting(a2a, usePos, &wnI, g_vec_766A78[tri.i].z);
 
             Uv2f uv = UQ15_to_Uv2f(v24->uv);
             g_Vertex_setColorUv(tri.i, &a2a, &uv);
@@ -130,7 +131,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v62 = g_vec_766A78[tri.j] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v62, &v28->vec);
-            aaa_lighting::applyEntityLighting(a2a, usePos);
+            Vec3f wnJ = useMat * v28->vec;
+            aaa_lighting::applyEntityLighting(a2a, usePos, &wnJ, g_vec_766A78[tri.j].z);
 
             Uv2f uv = UQ15_to_Uv2f(v28->uv);
             g_Vertex_setColorUv(tri.j, &a2a, &uv);
@@ -142,7 +144,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v50 = g_vec_766A78[tri.k] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v50, &v31->vec);
-            aaa_lighting::applyEntityLighting(a2a, usePos);
+            Vec3f wnK = useMat * v31->vec;
+            aaa_lighting::applyEntityLighting(a2a, usePos, &wnK, g_vec_766A78[tri.k].z);
 
             Uv2f uv = UQ15_to_Uv2f(v31->uv);
             g_Vertex_setColorUv(tri.k, &a2a, &uv);
@@ -215,7 +218,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
             Vec3f v99 = g_vec_766A78[tri.i] - v74;
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &v99, a3a);
-            aaa_lighting::applyEntityLighting(v63, usePos2);
+            Vec3f wnI = p_f10_matrix * *a3a;
+            aaa_lighting::applyEntityLighting(v63, usePos2, &wnI, g_vec_766A78[tri.i].z);
             v63 = v63 * f1D_colorMult;
 
             Uv2f v93;
@@ -234,7 +238,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
             Vec3f v96 = g_vec_766A78[tri.j] - v74;
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &v96, a3a);
-            aaa_lighting::applyEntityLighting(v63, usePos2);
+            Vec3f wnJ = p_f10_matrix * *a3a;
+            aaa_lighting::applyEntityLighting(v63, usePos2, &wnJ, g_vec_766A78[tri.j].z);
             v63.r = v63.r * f1D_colorMult;
             v63.g = v63.g * f1D_colorMult;
             v63.b = v63.b * f1D_colorMult;
@@ -254,7 +259,8 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
 
             Color3f v63 = color;
             v118.accumulatePreBaked(&v63, &g_vec_766A78[tri.k], p_f0_vec);
-            aaa_lighting::applyEntityLighting(v63, usePos2);
+            Vec3f wnK = p_f10_matrix * *p_f0_vec;
+            aaa_lighting::applyEntityLighting(v63, usePos2, &wnK, g_vec_766A78[tri.k].z);
             v63 = v63 * f1D_colorMult;
 
             Uv2f v94;

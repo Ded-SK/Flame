@@ -99,7 +99,8 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f a3a = pI - v53_vec;
             v75.accumulatePreBaked(&a2a, &a3a, &vertI->vec);
-            aaa_lighting::applyEntityLighting(a2a, hx.pos);
+            Vec3f wnI = hx.mat * vertI->vec;
+            aaa_lighting::applyEntityLighting(a2a, hx.pos, &wnI, pI.z);
 
             Uv2f uv = UQ15_to_Uv2f(vertI->uv);
             g_Vertex_setColorUv(tri.i, &a2a, &uv);
@@ -108,7 +109,8 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f v71 = pJ - v53_vec;
             v75.accumulatePreBaked(&a2a, &v71, &vertJ->vec);
-            aaa_lighting::applyEntityLighting(a2a, hx.pos);
+            Vec3f wnJ = hx.mat * vertJ->vec;
+            aaa_lighting::applyEntityLighting(a2a, hx.pos, &wnJ, pJ.z);
 
             Uv2f uv = UQ15_to_Uv2f(vertJ->uv);
             g_Vertex_setColorUv(tri.j, &a2a, &uv);
@@ -118,7 +120,8 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f v59 = pK - v53_vec;
             v75.accumulatePreBaked(&a2a, &v59, &vertK->vec);
-            aaa_lighting::applyEntityLighting(a2a, hx.pos);
+            Vec3f wnK = hx.mat * vertK->vec;
+            aaa_lighting::applyEntityLighting(a2a, hx.pos, &wnK, pK.z);
 
             Uv2f uv = UQ15_to_Uv2f(vertK->uv);
             g_Vertex_setColorUv(tri.k, &a2a, &uv);
