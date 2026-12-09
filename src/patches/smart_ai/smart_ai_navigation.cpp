@@ -849,6 +849,23 @@ namespace patch::smart_ai::detail {
         int maxPendingDigTasks = (deepFog && (cp->cplayer->money < 1500 || tactics.paydayTight)) ? 14 : 8;
 
         if (candCount == 0 && deepFog) {
+            // v16.2b: On first gold-stall prospect when map center is still unexplored, probe toward center
+            // (where main gold/gem veins usually lie) before fanning out to outer map corners!
+            int midX = w / 2;
+            int midY = h / 2;
+            if (tactics.goldStallRecoveries == 0 && !isTileExplored(tactics, midX, midY)
+                && cp->cplayer->taskStack->numberOfFreeTasks > 20) {
+                int startX = -1, startY = -1, frontierDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, midX, midY, 8, startX, startY, frontierDistSq);
+                if (tagged > 0) {
+                    ++tactics.outcome.digDispatchesWindow;
+                    if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
+                        aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u center-prospect %d tile(s) at (%d,%d) toward (%d,%d MapCenter)",
+                              (int) myTag, tick, tagged, startX, startY, midX, midY);
+                    }
+                    return true;
+                }
+            }
             StrictFogTarget targets[4];
             int tCount = collectStrictFogSectorTargets(cp, tactics, 4, targets);
             for (int ti = 0; ti < tCount; ++ti) {

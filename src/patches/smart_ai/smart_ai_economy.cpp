@@ -929,8 +929,10 @@ namespace patch::smart_ai::detail {
                         // Dungeon Heart natively holds 16,000g: defer first Treasury until gold >= 10,500
                         // so Lair -> Hatchery -> Library -> CombatPit finish ~1,200 ticks faster.
                         score = 420;
-                    } else if (money < 13500 && (rooms.lair.rooms == 0 || rooms.hatchery.rooms == 0)) {
-                        score = 900;
+                    } else if (money < 14500 && (rooms.lair.rooms == 0 || rooms.hatchery.rooms == 0
+                                                 || (!hasLib && libBuildable))) {
+                        // v16.2b: Build first 3x3 Library (5,400g) before first Treasury when Heart has headroom (< 14.5k).
+                        score = 780;
                     } else {
                         score = 1120;
                     }
@@ -4496,9 +4498,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int cgArmyWage = tactics->totalArmyWage;
         bool cgHornyReady = summonHorny() && (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 3);
         bool cgEnemyPressure = (tactics->situation.observedEnemyContacts > 0 || tactics->situation.recentAttackCount > 0);
-        // v16.0 Phase 2: Allow CreateGold mana-overflow dump when mana >= 95% and gold < 15k (or >= 90% even in combat when gold < 2k!).
+        // v16.2b: Allow CreateGold overflow/bankruptcy relief cleanly:
+        // peace: gold < 4,500 & mana >= 55k (or mana >= 95% & gold < 15k);
+        // combat: gold < 2,000 & mana >= 50% (100k -> leaves >= 75k = 15x Heal!).
         bool manaOverflowDump = (!heartInDanger && ((cgCurManaPct >= 95 && curGold < 15000 && !fighting)
-                                                    || (cgCurManaPct >= 90 && curGold < 2000)));
+                                                    || (cgCurManaPct >= 50 && curGold < 2000)));
         if (tendancySpeedLeft > 0 && ((emGoldBelow > 0 && curGold < emGoldBelow) || manaOverflowDump) && !heartInDanger) {
             int emGoldCd = emergencyCreateGoldCooldownTicks();
             int peaceGoldCd = createGoldCooldownTicks();
@@ -4514,10 +4518,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 int emReserve = spellMinMana();
                 bool blockedByDiscipline = false;
                 const char *discReason = nullptr;
-                // v15.0 + v16.0 Phase 2: Unconditional bankruptcy relief when gold < 1500 & mana >= 45,000
-                // (leaves >= 20k = 4x Heal!) OR veinless map startup -> kills gold=0 + 200k mana deadlocks!
                 bool veinlessEmergency = (curGold < 1000 && cp->cplayer->statictics.goldMined == 0 && tick >= 900u);
-                bool richManaBankruptcy = (curGold < 1500 && cgCurMana >= 45000 && !fighting);
+                bool richManaBankruptcy = (curGold < 4500 && cgCurMana >= 55000 && !fighting);
                 if (veinlessEmergency) {
                     emReserve = std::min(emReserve, (int) ((int64_t) cgMaxMana * 15 / 100));
                 }
@@ -4764,7 +4766,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             needGold = false;
         }
     }
-    bool peaceRichManaBankruptcy = (gold < 1500 && mana >= 45000) || (manaPct >= 95 && gold < 15000);
+    bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000) || (manaPct >= 95 && gold < 15000);
     if (needGold && createGoldMinManaPercent() > 0 && !peaceRichManaBankruptcy) {
         int minPct = createGoldMinManaPercent();
         int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
