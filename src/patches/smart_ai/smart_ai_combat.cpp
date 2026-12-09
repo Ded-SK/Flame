@@ -922,7 +922,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                    || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                               ? 45 : 0;
                 bool allowTurncoatNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
-                                        && (combatManaPct >= 40 || tactics->situation.heartInDanger);
+                                        && (combatManaPct >= 20 || tactics->situation.heartInDanger);
                 if (allowTurncoatNow) {
                     // v16.0 Phase 4: 30k min mana guarantees >=10k (2x Heal) post-cast headroom without over-starving Turncoat!
                     int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
@@ -3268,8 +3268,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 bool undersizedTorture = !crooked && !paydayTight
                                          && room->typeId == CRoom_typeId_TortureRoom
                                          && slabCount < 16
-                                         && curPrisonUsed >= 2
-                                         && cp->cplayer->money >= 14000;
+                                         && curPrisonUsed >= 1
+                                         && cp->cplayer->money >= 10000;
                 bool undersizedWorkshop = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Workshop
                                           && slabCount < 16

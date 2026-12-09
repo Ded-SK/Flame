@@ -3103,7 +3103,13 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     uint32_t tick = cp->world->getGameTick();
     cp->callToArmsPos = pos;
     cp->flags |= MCPF_CallToArmsInUse;
-    cp->callToArmsCounter = (int) cp->removeCallToArmsAfter;
+    int ctaInitDur = (int) cp->removeCallToArmsAfter;
+    if (!isDefense && heartPosCta) {
+        int ctaDist = std::max(std::abs((int) targetX - (int) heartPosCta->x),
+                               std::abs((int) targetY - (int) heartPosCta->y));
+        ctaInitDur = std::max(ctaInitDur, std::clamp(ctaDist * 10, 360, 620));
+    }
+    cp->callToArmsCounter = ctaInitDur;
     tactics->fairCtaActive = true;
     tactics->fairCtaIsDefense = isDefense;
     tactics->fairCtaStartTick = (int) tick;
@@ -3180,10 +3186,21 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
 
     if (cp->callToArmsCounter <= 0) {
         cancelCallToArmsClean(cp);
+        bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
         if (tactics) {
             resetFairCtaState(*tactics);
-            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired)",
-                  (int) cp->cplayer->f0_tagId, tick);
+            // v16.1 fix: If an offensive CTA expired with ZERO own fighters ever arriving,
+            // blacklist the target & dig a breach shaft so AI never loops 19x timer-expired on the same wall!
+            if (!wasDefense && ownNear == 0) {
+                uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick);
+                clearBlockedAttackTarget(cp, *tactics);
+                int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, ctaX, ctaY, 6, digX, digY, fDistSq);
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted unreachable/empty target (%d,%d) for %u ticks (timer-expired own=0 breachDug=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, blkTicks, tagged);
+            }
+            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired own=%d visEnemies=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, ownNear, visibleEnemiesNear);
         }
         return 1;
     }

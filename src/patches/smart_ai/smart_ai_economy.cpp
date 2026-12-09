@@ -76,7 +76,11 @@ namespace patch::smart_ai::detail {
         int safeBuildGold = std::max(0, money - cushion);
 
         int desired = szMed;
-        if (roomType == CRoom_typeId_unk_2 && paydayBudget && tactics && tactics->needLairOrHatchery) {
+        // v16.1: Always build first Library, TortureRoom & Graveyard as a fast, reliable 3x3 (szSmall)
+        // so narrow/tight maps never stall 5,000t trying to carve a 4x4 (room-geometry-fix expands them cleanly later!).
+        if (roomType == CRoom_typeId_Library || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
+            desired = szSmall;
+        } else if (roomType == CRoom_typeId_unk_2 && paydayBudget && tactics && tactics->needLairOrHatchery) {
             int lairCost = std::max(1, slabCost);
             if (money >= szLarge * lairCost + cushion / 2 && money >= richGold) {
                 desired = szLarge;
