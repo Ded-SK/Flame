@@ -883,10 +883,11 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 kSpellInferno, infernoReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
                     if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
-                    if (c.allyCluster >= c.nearbyEnemies + 1) return INT32_MIN;
+                    int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
+                    if (c.allyCluster > maxAllies) return INT32_MIN;
                     int effPen = (c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen;
                     int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
-                    int rangedBonus = (c.role == DropRole::RangedOrMagic) ? 60 : 0;
+                    int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
                     return c.nearbyEnemies * 220 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
                            + crowdBonus - c.allyCluster * 95 + offenseMod - effPen;
                 },
@@ -923,8 +924,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 bool allowTurncoatNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
                                         && (combatManaPct >= 40 || tactics->situation.heartInDanger);
                 if (allowTurncoatNow) {
-                    int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 15000;
-                    int tcMinMana = std::max(turncoatReserve, 20000 + tcPostFloor);
+                    // v16.0 Phase 4: 30k min mana guarantees >=10k (2x Heal) post-cast headroom without over-starving Turncoat!
+                    int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
+                    int tcMinMana = std::max(minReserve, 20000 + tcPostFloor);
                     addSpellOption(
                         kSpellTurncoat, tcMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
@@ -938,11 +940,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             }
                             int stackPen = (activeTurncoats >= 2) ? 240 : (activeTurncoats == 1 ? 90 : 0);
                             int hpBonus = (c.hpPercent >= 80) ? 80 : 20;
+                            int eliteBonus = (c.level >= 5) ? 80 : 0;
                             int roleBonus = (c.role == DropRole::Melee) ? 45 : 35;
                             int chokeBonus = c.nearChoke ? 55 : 0;
                             int clutchBonus = heartClutch ? 140 : 0;
                             return c.level * 70 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 85
-                                   + hpBonus + roleBonus + chokeBonus + clutchBonus
+                                   + hpBonus + eliteBonus + roleBonus + chokeBonus + clutchBonus
                                    + offenseMod + oppBias - manaPen - stackPen;
                         },
                         "chaos-elite-turncoat");
@@ -1691,6 +1694,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                     } else {
                         int manaBefore = cp->cplayer->mana;
                         if (invokeThingTargetSpell(cp, kSpellHeal, target.creature->f0_tagId)) {
+                            invalidateTickCaches(cp);
                             markTortureHealedTag(*tactics, target.creature->f0_tagId);
                             tactics->tortureHealAttempted = true;
                             tactics->lastTortureHealTick = tick;
@@ -2733,11 +2737,14 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
 
                     int hpPct = creatureHealthPercent(c);
                     bool worker = isWorker(c);
+                    bool friendlyCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
                     const char *reason = nullptr;
                     int prio = 0;
 
+                    // v16.0 Phase 1: Stop sabotaging our own CTA waves & peaceful border-claiming imps!
                     if (worker) {
-                        if (allies == 0 && (onEnemyTile || (enemies > 0 && (distFromHeart > maxDist / 2 || hpPct <= hpThreshold)))) {
+                        if (allies == 0 && enemies > 0
+                            && (onEnemyTile || distFromHeart > maxDist / 2 || hpPct <= hpThreshold)) {
                             reason = onEnemyTile ? "imp-enemy-tile" : "imp-isolated-threat";
                             prio = 250 + (100 - hpPct) + enemies * 25 + (onEnemyTile ? 60 : 0);
                         }
@@ -2745,10 +2752,10 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
                         if (hpPct <= hpThreshold && (enemies > 0 || c->isInBattleFlag != 0 || onEnemyTile)) {
                             reason = "wounded-detached";
                             prio = 300 + (100 - hpPct) * 3 + (int) c->level * 20;
-                        } else if (enemies > allies + 1) {
+                        } else if (!friendlyCtaActive && enemies > allies + 1) {
                             reason = "outnumbered-detached";
                             prio = 220 + (enemies - allies) * 40 + (int) c->level * 20;
-                        } else if (onEnemyTile && allies == 0 && distFromHeart > maxDist) {
+                        } else if (!friendlyCtaActive && onEnemyTile && allies == 0 && distFromHeart > maxDist) {
                             reason = "deep-enemy-territory";
                             prio = 180 + distFromHeart * 4 + (int) c->level * 15;
                         }
@@ -3490,6 +3497,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                         recordTagCooldown(tactics->roomGeoCooldowns, 16,
                                           tactics->roomGeoCooldownNext, rTag, tick, sold > 0);
                         if (sold > 0) {
+                            invalidateTickCaches(cp);
                             tactics->lastAiRoomSaleTick = tick;
                             --tendancySpeedLeft;
                             aiLog("[smart_ai] room-geometry-fix: player=%d tick=%u roomTag=%u type=%u(%s) "
@@ -4646,6 +4654,10 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         && (tick - tactics->lastBridgeTrapSellTick) < 360u) {
         return tendancySpeedLeft;  // v15.6: keep collapsed lava bridge open while enemies burn / vanguard dies!
     }
+    // v16.0 Phase 2: Cap total built bridge slabs (prevents 64-slab sideways water gold drain on AI_NeonDuel!).
+    if (tactics->bridgesBuiltSlabs >= 24) {
+        return tendancySpeedLeft;
+    }
     if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger || tactics->paydayTight) {
         return tendancySpeedLeft;
     }
@@ -4724,13 +4736,12 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         if (nextR == bbRoomTag) break;
         bbRoomTag = nextR;
     }
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
         if (c->f3C_health > 0) {
             expandBb((int) (c->f16_pos.x >> 12), (int) (c->f16_pos.y >> 12), 10);
         }
-    }
+        return true;
+    });
     if (bbMinX > bbMaxX || bbMinY > bbMaxY) {
         bbMinX = 2; bbMaxX = mapW - 3;
         bbMinY = 2; bbMaxY = mapH - 3;
@@ -4960,6 +4971,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
 
 char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if ((cp->flags2 & (1u << 30)) != 0 || cp->cannotAttackCounter != 0) return tendancySpeedLeft;
 
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
@@ -5132,6 +5144,7 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
 
 char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if ((cp->flags2 & (1u << 30)) != 0 || cp->cannotAttackCounter != 0) return tendancySpeedLeft;
 
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
@@ -5679,15 +5692,14 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
     };
     std::vector<OwnUnitPt> ownUnits;
     ownUnits.reserve(48);
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-        if (!c->creatureData || c->f3C_health <= 0) continue;
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+        if (!c->creatureData || c->f3C_health <= 0) return true;
         int ox = (int) (c->f16_pos.x >> 12);
         int oy = (int) (c->f16_pos.y >> 12);
         bool isCbt = isLivingCombatCreature(c);
         ownUnits.push_back({ox, oy, isCbt ? std::max(50, defenceFor(c)) : 0, isCbt});
-    }
+        return true;
+    });
 
     uint16_t rTag = cp->cplayer->roomList;
     for (int guard = 0; guard < 256 && isValidRoomTag(rTag); ++guard) {
@@ -5728,18 +5740,19 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
                     }
                 }
                 if (adjLavaCount >= 2) {
-                    // ABSOLUTE SAFETY: if ANY own creature or imp is on or within 1 tile of this bridge, NEVER sell it!
-                    bool ownNearBridge = false;
+                    // v16.0 Phase 3: ABSOLUTE SAFETY on bridge slabs themselves (0 own units on any slab
+                    // of this StoneBridge), without blocking lava-drop when shore defenders hold solid land!
+                    bool ownOnBridge = false;
                     for (const OwnUnitPt &ou : ownUnits) {
                         for (const dk2::Pos2ub &s : slabs) {
-                            if (std::max(std::abs(ou.x - (int) s.x), std::abs(ou.y - (int) s.y)) <= 1) {
-                                ownNearBridge = true;
+                            if (ou.x == (int) s.x && ou.y == (int) s.y) {
+                                ownOnBridge = true;
                                 break;
                             }
                         }
-                        if (ownNearBridge) break;
+                        if (ownOnBridge) break;
                     }
-                    if (!ownNearBridge) {
+                    if (!ownOnBridge) {
                         // Mode A: Lava-Drop — count enemies standing DIRECTLY on this bridge's slabs!
                         int onBridgeCnt = 0;
                         int onBridgeMaxLv = 0;

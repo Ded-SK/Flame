@@ -13,6 +13,7 @@ namespace patch::smart_ai::detail {
     void flushPendingHumanDig(uint32_t tick);
 
     void clearAllAiState(const std::wstring &newMapName) {
+        flushAiLogs();
         g_aiState = AiState();
         g_aiState.mapName = newMapName;
         clearRetreatNoneKey();
@@ -458,19 +459,19 @@ namespace patch::smart_ai::detail {
         stats.researchingCount = std::max(0, player->numberOfResearchingCreatures);
         stats.manufacturingCount = std::max(0, player->numberOfManufacturingCreatures);
 
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[player->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-            if (!c->creatureData) continue;
-            if ((c->stateFlags & 0x00200000u) != 0) continue;
-            if (c->f24_playerId != (int16_t) player->f0_tagId) continue;
-            if (c->cstate.currentStateId == 0xD8 && (c->creatureData->flags & 1) == 0) {
+        forEachOwnedCreatureSafe(player, [&](dk2::CCreature *c) -> bool {
+            if (!c->creatureData) return true;
+            if (c->f24_playerId != (int16_t) player->f0_tagId) return true;
+            // v16.0 Phase 1 fix: count 0xD8 unconscious BEFORE skipping bit 0x00200000 (which IS Unconscious!).
+            if (c->cstate.currentStateId == 0xD8 && (c->creatureData->flags & 1) == 0 && c->f3C_health > 0) {
                 ++stats.unconsciousCount;
+                return true;
             }
-            if (c->f3C_health <= 0) continue;
+            if ((c->stateFlags & 0x00200000u) != 0) return true;
+            if (c->f3C_health <= 0) return true;
             if ((c->creatureData->flags & 1) != 0 || c->typeId == 1) {
                 ++stats.impCount;
-                continue;
+                return true;
             }
             ++stats.combatCount;
             int hpPct = patch::smart_ai::creatureHealthPercent(c);
@@ -514,7 +515,8 @@ namespace patch::smart_ai::detail {
                        : 100;
             int wage = (lvl <= 1) ? baseWage : (baseWage * mult) / 100;
             stats.totalWage += std::max(0, wage) + std::max(0, c->paymentNeeded);
-        }
+            return true;
+        });
         if (stats.combatCount > 0) {
             stats.avgLevelTenths = (stats.levelSum * 10) / stats.combatCount;
             stats.avgHpPercent = stats.hpPercentSum / stats.combatCount;
@@ -813,16 +815,15 @@ namespace patch::smart_ai::detail {
         }
         // Own creatures that are already fighting mark the rest of the combat
         // zone. This also covers a fight that moved away from the last report.
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             creature && count < capacity;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
-            if (!isLivingCombatCreature(creature)) continue;
-            if (!isRealCombatFighter(cp->cplayer, creature)) continue;
+        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *creature) -> bool {
+            if (count >= capacity) return false;
+            if (!isLivingCombatCreature(creature)) return true;
+            if (!isRealCombatFighter(cp->cplayer, creature)) return true;
             points[count].x = (uint16_t) (creature->f16_pos.x >> 12);
             points[count].y = (uint16_t) (creature->f16_pos.y >> 12);
             ++count;
-        }
+            return true;
+        });
         return count;
     }
 
@@ -2662,8 +2663,8 @@ void patch::smart_ai::logNoSuitableDefender(dk2::MyComputerPlayer *cp, uint16_t 
     if (tactics) {
         NoDefenderLog &last = tactics->noDefenderLog;
         int cooldown = noDefenderLogCooldown();
-        bool sameThreat = last.used && last.x == threatX && last.y == threatY;
-        if (sameThreat && cooldown > 0 && tick >= last.tick
+        // v16.0 Phase 1: Throttle globally per player (not just exact threat tile) to kill 14k+ spam lines.
+        if (last.used && cooldown > 0 && tick >= last.tick
             && tick - last.tick < (uint32_t) cooldown) {
             ++last.suppressed;
             rememberThreatScan(cp, threatX, threatY, scan);

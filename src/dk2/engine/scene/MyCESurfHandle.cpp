@@ -13,8 +13,11 @@
 #include "tools/png_support.h"
 #include <Windows.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 
 namespace {
 
@@ -26,21 +29,66 @@ namespace {
         surf->height = height;
         surf->pitch = width * dk2::MyCEngineSurfDesc_bgra32_instance.bytesPerPixel;
         surf->pixels = dk2::MyHeap_alloc(surf->pitch * height);
+        if (!surf->pixels) {
+            dk2::MyHeap_free(surf);
+            return nullptr;
+        }
         surf->fC_desc = &dk2::MyCEngineSurfDesc_bgra32_instance;
         return surf;
     }
 
-    // v15.1 HD texture override helper: loads 32-bit uncompressed PNG from flame/hd_textures/<name>.png
+    // v16.0 Phase 4: One-time case-insensitive directory cache for flame/hd_textures/
+    // (0 per-texture GetFileAttributesA syscalls during gameplay + 100% Wine/Proton/Linux safe!).
+    struct HdTextureIndex {
+        bool initialized = false;
+        bool dumpFlagEnabled = false;
+        std::unordered_map<std::string, std::string> pngByLowerStem;
+
+        static std::string toLowerAscii(const char *s) {
+            std::string out;
+            if (!s) return out;
+            out.reserve(std::strlen(s));
+            for (const unsigned char *p = (const unsigned char *) s; *p; ++p) {
+                out.push_back((char) std::tolower(*p));
+            }
+            return out;
+        }
+
+        void ensureInit() {
+            if (initialized) return;
+            initialized = true;
+            DWORD dumpAttr = GetFileAttributesA("flame/hd_textures/_dump_heart.flag");
+            dumpFlagEnabled = (dumpAttr != INVALID_FILE_ATTRIBUTES && (dumpAttr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+            WIN32_FIND_DATAA fd{};
+            HANDLE hFind = FindFirstFileA("flame/hd_textures/*.png", &fd);
+            if (hFind == INVALID_HANDLE_VALUE) return;
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                std::string fname(fd.cFileName);
+                if (fname.size() > 4) {
+                    std::string stem = fname.substr(0, fname.size() - 4);
+                    pngByLowerStem[toLowerAscii(stem.c_str())] = "flame/hd_textures/" + fname;
+                }
+            } while (FindNextFileA(hFind, &fd));
+            FindClose(hFind);
+        }
+    };
+
+    HdTextureIndex &getHdTextureIndex() {
+        static HdTextureIndex idx;
+        idx.ensureInit();
+        return idx;
+    }
+
+    // v15.1 + v16.0 HD texture override helper: loads 32-bit uncompressed PNG from flame/hd_textures/<name>.png
     // with automatic clean box-filter downsampling for mipmap levels (MM1..MM3).
     dk2::CEngineSurface *tryLoadHdOverrideSurface(const char *baseName, int mipLevel) {
         if (!baseName || !baseName[0]) return nullptr;
-        char path[MAX_PATH];
-        snprintf(path, sizeof(path), "flame\\hd_textures\\%s.png", baseName);
-        DWORD attr = GetFileAttributesA(path);
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            return nullptr;
-        }
-        dk2::CEngineSurface *surf = png_support::load(path);
+        HdTextureIndex &idx = getHdTextureIndex();
+        if (idx.pngByLowerStem.empty()) return nullptr;
+        auto it = idx.pngByLowerStem.find(HdTextureIndex::toLowerAscii(baseName));
+        if (it == idx.pngByLowerStem.end()) return nullptr;
+        dk2::CEngineSurface *surf = png_support::load(it->second.c_str());
         if (!surf) return nullptr;
         if (mipLevel <= 0) return surf;
 
@@ -83,7 +131,7 @@ namespace {
 
     void maybeDumpOriginalHeartTexture(const char *baseName, int mipLevel, dk2::CEngineSurface *loaded) {
         if (!baseName || !loaded) return;
-        if (GetFileAttributesA("flame\\hd_textures\\_dump_heart.flag") == INVALID_FILE_ATTRIBUTES) return;
+        if (!getHdTextureIndex().dumpFlagEnabled) return;
         if (strstr(baseName, "\\") || strstr(baseName, "/")) return;  // skip GUI subpaths
         if (!strstr(baseName, "Heart") && !strstr(baseName, "heart")
             && !strstr(baseName, "Sparkle") && !strstr(baseName, "sparkle")

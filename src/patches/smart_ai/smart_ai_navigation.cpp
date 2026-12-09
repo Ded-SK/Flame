@@ -92,14 +92,13 @@ namespace patch::smart_ai::detail {
             }
         }
 
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-            if (c->f3C_health <= 0 || !c->_belongsTo((int16_t) myTag)) continue;
+        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+            if (c->f3C_health <= 0 || !c->_belongsTo((int16_t) myTag)) return true;
             int cx = (int) (c->f16_pos.x >> 12);
             int cy = (int) (c->f16_pos.y >> 12);
             markBox(cx, cy, unitRadius);
-        }
+            return true;
+        });
 
         for (const PlayerTactics::SightReveal &sr : tactics.sightReveals) {
             if (!sr.used || (int32_t) (tick - sr.expireTick) > 0) continue;
@@ -275,7 +274,8 @@ namespace patch::smart_ai::detail {
         for (int y = y0; y <= y1; ++y) {
             for (int x = x0; x <= x1; ++x) {
                 dk2::MyTerrainDataObj *td = world->v_sub_509450(x, y);
-                if (td && td->f185 > 0) ++count;
+                dk2::MyMapElement *me = world->v_getMapElem(x, y);
+                if ((td && td->f185 > 0) || (me && me->arr6DA4A8_idx == kTerrainGems)) ++count;
             }
         }
         return count;
@@ -936,8 +936,8 @@ namespace patch::smart_ai::detail {
                     int proj = (nx - (int) heart->x) * dx + (ny - (int) heart->y) * dy;
                     int score = proj * 4;
                     int lookDist = deepFog ? 4 : 2;
-                    int lookX = std::clamp(nx + dx * lookDist, 0, w - 1);
-                    int lookY = std::clamp(ny + dy * lookDist, 0, h - 1);
+                    int lookX = std::clamp(nx + dx * lookDist, 0, std::max(0, w - 1));
+                    int lookY = std::clamp(ny + dy * lookDist, 0, std::max(0, h - 1));
                     if (!isTileExplored(tactics, lookX, lookY)) score += deepFog ? 80 : 40;
                     if (deepFog) {
                         int midPull = (midX - nx) * dx + (midY - ny) * dy;
@@ -1008,31 +1008,39 @@ namespace patch::smart_ai::detail {
         if (!cp || !cp->world || !cp->cplayer) return 0;
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
         int visibleEnemies = 0;
+        uint16_t myTag = cp->cplayer->f0_tagId;
         for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
             pTag = other->nextIdx;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
-            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-                 ec;
-                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
-                if (ec->f3C_health <= 0) continue;
-                if (isWorker(ec)) continue;
-                if ((ec->stateFlags & 0x00200001u) != 0) continue;  // CreatureDying | InHand
+            forEachOwnedCreatureSafe(other, [&](dk2::CCreature *ec) -> bool {
+                if (ec->f3C_health <= 0) return true;
+                if (isWorker(ec)) return true;
+                if ((ec->stateFlags & 0x00200001u) != 0) return true;  // CreatureDying | InHand
                 if (ec->cstate.currentStateId == 0xD8
+                    || ec->cstate.currentStateId == 0x4C
                     || ec->cstate.currentStateId == 51
                     || ec->cstate.currentStateId == 52) {
-                    continue;  // Unconscious / Imprisoned / BeingTortured — not an active combat threat
+                    return true;  // Unconscious / InHand / Teleporting — not an active combat threat
+                }
+                if (isValidRoomTag(ec->roomId)) {
+                    const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
+                    if (er && er->playerId == myTag
+                        && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                        return true;  // v16.0: our own captive in Prison/TortureRoom is NOT a threat!
+                    }
                 }
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
-                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) return true;
                 int64_t dx = (int64_t) ex - centerX;
                 int64_t dy = (int64_t) ey - centerY;
                 if (dx * dx + dy * dy <= maxDistSq) {
                     ++visibleEnemies;
                 }
-            }
+                return true;
+            });
         }
         return visibleEnemies;
     }
@@ -1041,10 +1049,8 @@ namespace patch::smart_ai::detail {
         if (!cp || !cp->cplayer) return 0;
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
         int count = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-            if (!isLivingCombatCreature(c)) continue;
+        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+            if (!isLivingCombatCreature(c)) return true;
             int cx = (int) (c->f16_pos.x >> 12);
             int cy = (int) (c->f16_pos.y >> 12);
             int64_t dx = (int64_t) cx - centerX;
@@ -1052,7 +1058,8 @@ namespace patch::smart_ai::detail {
             if (dx * dx + dy * dy <= maxDistSq) {
                 ++count;
             }
-        }
+            return true;
+        });
         return count;
     }
 
@@ -1107,7 +1114,7 @@ namespace patch::smart_ai::detail {
         b.x = x;
         b.y = y;
         b.used = true;
-        uint32_t dur = 1200u * std::min<uint32_t>(4u, b.failCount);
+        uint32_t dur = 600u * std::min<uint32_t>(3u, b.failCount);
         b.expireTick = tick + dur;
         return dur;
     }
@@ -2165,7 +2172,9 @@ void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
             size_t startIdx = (size_t) y * (size_t) w + (size_t) x;
             if (visited[startIdx]) continue;
             dk2::MyTerrainDataObj *td = cp->world->v_sub_509450(x, y);
-            if (!td || td->f185 <= 0) continue;
+            dk2::MyMapElement *gme = cp->world->v_getMapElem(x, y);
+            bool isGem = (gme && gme->arr6DA4A8_idx == kTerrainGems);
+            if (!isGem && (!td || td->f185 <= 0)) continue;
 
             bool visNow = true;
             if (tactics) {
@@ -2181,7 +2190,7 @@ void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
             int64_t sumX = x;
             int64_t sumY = y;
             int tileCount = 1;
-            int totalGold = (int) (uint16_t) td->f185;
+            int totalGold = isGem ? 12000 : (int) (uint16_t) td->f185;
 
             while (!stack.empty()) {
                 auto cur = stack.back();
@@ -2194,11 +2203,13 @@ void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
                     if (visited[nIdx]) continue;
                     visited[nIdx] = 1u;
                     dk2::MyTerrainDataObj *ntd = cp->world->v_sub_509450(nx, ny);
-                    if (!ntd || ntd->f185 <= 0) continue;
+                    dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                    bool nGem = (nme && nme->arr6DA4A8_idx == kTerrainGems);
+                    if (!nGem && (!ntd || ntd->f185 <= 0)) continue;
                     sumX += nx;
                     sumY += ny;
                     ++tileCount;
-                    totalGold += (int) (uint16_t) ntd->f185;
+                    totalGold += nGem ? 12000 : (int) (uint16_t) ntd->f185;
                     stack.push_back({(int16_t) nx, (int16_t) ny});
                 }
             }
@@ -2364,7 +2375,9 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
             if (tactics->roomBuildFailCount[plannedRoom] < 250u) {
                 ++tactics->roomBuildFailCount[plannedRoom];
             }
-            tactics->roomBuildCooldownUntil[plannedRoom] = planTick + 450u;
+            // v16.0 Phase 2: Exponential backoff (450 -> 900 -> 1800) kills 40x same-room selection thrashing!
+            uint32_t roomBackoff = 450u << std::min<uint32_t>(tactics->roomBuildFailCount[plannedRoom] > 0 ? tactics->roomBuildFailCount[plannedRoom] - 1u : 0u, 2u);
+            tactics->roomBuildCooldownUntil[plannedRoom] = planTick + roomBackoff;
             cp->flags &= ~MCPF_NextRoomToBuildSet;
             if (smartEndgameEconomy()) {
                 cp->currentRoomToBuild = 0;
@@ -2849,8 +2862,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             int cdx = (int) topChoke.x - (int) heart->x;
             int cdy = (int) topChoke.y - (int) heart->y;
             int mag = std::max(1, std::max(std::abs(cdx), std::abs(cdy)));
-            int candX = std::clamp((int) topChoke.x + (cdx * 8) / mag, 2, w - 3);
-            int candY = std::clamp((int) topChoke.y + (cdy * 8) / mag, 2, h - 3);
+            int candX = std::clamp((int) topChoke.x + (cdx * 8) / mag, 2, std::max(2, w - 3));
+            int candY = std::clamp((int) topChoke.y + (cdy * 8) / mag, 2, std::max(2, h - 3));
             // v15.5b: ONLY cast ChokeApproach if the target is NOT currently visible AND uncovers >= 14 dark tiles!
             if (!isGridCellVisible(visGrid, visW, visH, candX, candY)
                 && countUnexploredNear(*tactics, candX, candY, 4) >= 14) {
@@ -3328,8 +3341,18 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         tactics->fairCtaNoEnemySinceTick = -1;
     }
 
-    int forceDepletedGrace = (smartOffensiveCloser() && tactics && !tactics->fairCtaIsDefense) ? 260 : 160;
-    int stalledNoContactGrace = (smartOffensiveCloser() && tactics && !tactics->fairCtaIsDefense) ? 340 : 240;
+    // v16.0 Phase 1: Distance-adaptive CTA march grace so far-away enemy bases (50+ tiles away)
+    // are never cancelled as force-depleted & blacklisted while our army is still marching!
+    int ctaDistFromHeart = 20;
+    if (dk2::Pos2us *ctaHeart = cp->cplayer->getDungeonHeartPosition()) {
+        ctaDistFromHeart = std::max(std::abs(ctaX - (int) ctaHeart->x), std::abs(ctaY - (int) ctaHeart->y));
+    }
+    int forceDepletedGrace = (tactics && tactics->fairCtaIsDefense)
+                             ? 160
+                             : std::clamp(ctaDistFromHeart * 9, 240, 660);
+    int stalledNoContactGrace = (tactics && tactics->fairCtaIsDefense)
+                                ? 240
+                                : std::max(340, forceDepletedGrace + 80);
     if (!cancelReason && activeDuration >= forceDepletedGrace && ownNear < (int) cp->removeCallToArmsOwnCreatures) {
         cancelReason = "force-depleted";
     }

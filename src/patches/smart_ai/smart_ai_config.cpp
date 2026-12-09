@@ -1279,6 +1279,30 @@ namespace patch::smart_ai::detail {
     );
 
 
+    namespace {
+        FILE *g_aiLogFp = nullptr;
+        std::string g_aiLogPath;
+        bool g_aiLogAtExitRegistered = false;
+        uint32_t g_aiLogLinesSinceFlush = 0;
+
+        void __cdecl closeAiLogFile() {
+            if (g_aiLogFp) {
+                std::fflush(g_aiLogFp);
+                std::fclose(g_aiLogFp);
+                g_aiLogFp = nullptr;
+            }
+            g_aiLogPath.clear();
+            g_aiLogLinesSinceFlush = 0;
+        }
+    }  // namespace
+
+    void flushAiLogs() {
+        if (g_aiLogFp) {
+            std::fflush(g_aiLogFp);
+            g_aiLogLinesSinceFlush = 0;
+        }
+    }
+
     void aiLog(const char *format, ...) {
         char msg[2048];
         va_list args;
@@ -1288,9 +1312,24 @@ namespace patch::smart_ai::detail {
         patch::log::dbg("%s", msg);
         const std::string &path = o_log_file.get();
         if (path.empty()) return;
-        std::ofstream ofs(path.c_str(), std::ios::out | std::ios::app);
-        if (!ofs) return;
-        ofs << msg << '\n';
+        // v16.0 Phase 4: Persistent 8KB buffered FILE* replaces 233k CreateFile/CloseHandle syscalls!
+        if (!g_aiLogFp || g_aiLogPath != path) {
+            closeAiLogFile();
+            g_aiLogFp = std::fopen(path.c_str(), "a");
+            if (!g_aiLogFp) return;
+            std::setvbuf(g_aiLogFp, nullptr, _IOFBF, 8192);
+            g_aiLogPath = path;
+            if (!g_aiLogAtExitRegistered) {
+                g_aiLogAtExitRegistered = true;
+                std::atexit(closeAiLogFile);
+            }
+        }
+        std::fputs(msg, g_aiLogFp);
+        std::fputc('\n', g_aiLogFp);
+        if (++g_aiLogLinesSinceFlush >= 64u) {
+            std::fflush(g_aiLogFp);
+            g_aiLogLinesSinceFlush = 0;
+        }
     }
 
     uint8_t clampUnsignedByte(int value, int minValue) {

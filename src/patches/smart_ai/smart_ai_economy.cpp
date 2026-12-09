@@ -689,13 +689,13 @@ namespace patch::smart_ai::detail {
             minManaPct = std::min(minManaPct, 5);
         }
 
-        // v14.0 Stage 2: After dangerous dig tasks are untagged, let a peaceful worker-starved
-        // dungeon (<= 5 Imps) recover back to 6 Imps at >= 20% mana instead of starving.
+        // v16.0 Phase 2: Raise safe worker recovery ceiling from <=5 to <8 (even underFire at >=35% mana
+        // when not in an imp meatgrinder) to eliminate the 60.7% <=4 imps collapse!
         bool safeWorkerRecovery = patch::smart_ai::smartImpDangerUntag()
-                                  && !underFire
                                   && !tactics.situation.heartInDanger
-                                  && currentImps <= 5
-                                  && manaPct >= 20;
+                                  && currentImps < 8
+                                  && ((!underFire && manaPct >= 20)
+                                      || (underFire && manaPct >= 35 && outLosses300 < 3));
 
         if (!safeWorkerRecovery && outLosses300 >= 3 && tactics.lastImpLossTick != 0u
             && tick >= tactics.lastImpLossTick
@@ -704,7 +704,8 @@ namespace patch::smart_ai::detail {
             return false;
         }
         bool safeHighManaLull = (manaPct >= 55 && outLosses300 == 0 && !recentLoss);
-        if (underFire && recentSpawns >= (safeHighManaLull ? 3 : 2)) {
+        int combatCap = (currentImps < 8 && manaPct >= 35) ? 4 : (safeHighManaLull ? 3 : 2);
+        if (underFire && recentSpawns >= combatCap) {
             outReason = "combat-spawn-rate-cap";
             return false;
         }
@@ -712,11 +713,11 @@ namespace patch::smart_ai::detail {
             outReason = "peace-spawn-rate-cap";
             return false;
         }
-        if (underFire && currentImps >= 4 && manaPct < minManaPct) {
+        if (underFire && !safeWorkerRecovery && currentImps >= 8 && manaPct < minManaPct) {
             outReason = "combat-low-mana";
             return false;
         }
-        if (!isEmergency && !safeWorkerRecovery && currentImps >= 4 && manaPct < minManaPct) {
+        if (!isEmergency && !safeWorkerRecovery && currentImps >= 8 && manaPct < minManaPct) {
             outReason = "low-mana-preserve";
             return false;
         }
@@ -1040,7 +1041,7 @@ namespace patch::smart_ai::detail {
             if (patch::smart_ai::smartGraveyardVampires() && rooms.graveyard.rooms == 0
                 && hasLib && rooms.workshop.rooms > 0
                 && (contacts > 0 || tactics.situation.killsTotal >= 2 || tactics.totalArmyLosses >= 2)) {
-                score = 760;
+                score = (money >= 22000 && (tactics.situation.killsTotal + tactics.totalArmyLosses >= 4)) ? 820 : 760;
             }
             break;
         default:
@@ -1937,8 +1938,8 @@ namespace patch::smart_ai::detail {
             changed = true;
         } else if (bestIdx != curIdx) {
             bool emergencyJump = (bestPlan == PlayerTactics::OpPlan::EmergencyDefense && heartThreat);
-            bool cooldownOk = (tick < tactics.opPlanChangeTick) || ((tick - tactics.opPlanChangeTick) >= 300u);
-            if (emergencyJump || (cooldownOk && scores[bestIdx] >= scores[curIdx] + 10)) {
+            bool cooldownOk = (tick < tactics.opPlanChangeTick) || ((tick - tactics.opPlanChangeTick) >= 600u);
+            if (emergencyJump || (cooldownOk && scores[bestIdx] >= scores[curIdx] + 18)) {
                 PlayerTactics::OpPlan prevPlan = tactics.activeOpPlan;
                 tactics.activeOpPlan = bestPlan;
                 tactics.opPlanChangeTick = tick;
@@ -2154,9 +2155,9 @@ namespace patch::smart_ai::detail {
             bool urgentEco = (bestPat == PlayerTactics::TacticalPattern::ResourcePush)
                              && (!heartThreat && !fighting && gold < 1200);
             bool outcomeForced = patch::smart_ai::smartOutcomeReflection() && tactics.outcome.forcePatternReeval;
-            bool cooldownOk = (tick < tactics.patternChangeTick) || ((tick - tactics.patternChangeTick) >= 240u);
+            bool cooldownOk = (tick < tactics.patternChangeTick) || ((tick - tactics.patternChangeTick) >= 480u);
             if (urgentRecover || urgentEco || outcomeForced
-                || (cooldownOk && scores[bestIdx] >= scores[curIdx] + 12)) {
+                || (cooldownOk && scores[bestIdx] >= scores[curIdx] + 20)) {
                 PlayerTactics::TacticalPattern prevPat = tactics.activePattern;
                 tactics.activePattern = bestPat;
                 tactics.patternChangeTick = tick;
@@ -2845,6 +2846,11 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
 
     for (int i = 0; i < candidateCount; ++i) {
         uint8_t roomTy = orderedCandidates[i];
+        // v16.0 Phase 2: Never select unbuildable special rooms (fixes HeroPortal=25 selected 61x!).
+        if (roomTy == 0 || roomTy > 16u || roomTy == CRoom_typeId_Entrance
+            || roomTy == CRoom_typeId_DungeonHeart || roomTy == CRoom_typeId_WoodenBridge) {
+            continue;
+        }
         if (cp->cplayer->fun_4BAB20(roomTy) != 3) continue;
         dk2::CRoom *existing = nullptr;
         bool hasExisting = (cp->cplayer->findRoomOfType((char) roomTy, &existing) != 0);
@@ -4492,7 +4498,10 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int cgArmyWage = tactics->totalArmyWage;
         bool cgHornyReady = summonHorny() && (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 3);
         bool cgEnemyPressure = (tactics->situation.observedEnemyContacts > 0 || tactics->situation.recentAttackCount > 0);
-        if (tendancySpeedLeft > 0 && emGoldBelow > 0 && curGold < emGoldBelow && !heartInDanger) {
+        // v16.0 Phase 2: Allow CreateGold mana-overflow dump when mana >= 95% and gold < 15k (or >= 90% even in combat when gold < 2k!).
+        bool manaOverflowDump = (!heartInDanger && ((cgCurManaPct >= 95 && curGold < 15000 && !fighting)
+                                                    || (cgCurManaPct >= 90 && curGold < 2000)));
+        if (tendancySpeedLeft > 0 && ((emGoldBelow > 0 && curGold < emGoldBelow) || manaOverflowDump) && !heartInDanger) {
             int emGoldCd = emergencyCreateGoldCooldownTicks();
             int peaceGoldCd = createGoldCooldownTicks();
             bool emOffCooldown = !tactics->emergencyCreateGoldAttempted
@@ -4507,13 +4516,14 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 int emReserve = spellMinMana();
                 bool blockedByDiscipline = false;
                 const char *discReason = nullptr;
-                // v15.0 Phase 2 (Bilekeep / veinless maps): if no gold has been mined by tick 900
-                // and treasury is nearly empty, relax CreateGold mana discipline floor to 15% so AI survives.
+                // v15.0 + v16.0 Phase 2: Unconditional bankruptcy relief when gold < 1500 & mana >= 45,000
+                // (leaves >= 20k = 4x Heal!) OR veinless map startup -> kills gold=0 + 200k mana deadlocks!
                 bool veinlessEmergency = (curGold < 1000 && cp->cplayer->statictics.goldMined == 0 && tick >= 900u);
+                bool richManaBankruptcy = (curGold < 1500 && cgCurMana >= 45000 && !fighting);
                 if (veinlessEmergency) {
                     emReserve = std::min(emReserve, (int) ((int64_t) cgMaxMana * 15 / 100));
                 }
-                if (cgMinManaPct > 0) {
+                if (cgMinManaPct > 0 && !manaOverflowDump && !richManaBankruptcy) {
                     int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
                     int postPct = (int) ((int64_t) std::max(0, cgCurMana - estCost) * 100 / cgMaxMana);
                     if (fighting) {
@@ -4524,7 +4534,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                             blockedByDiscipline = true;
                             discReason = "veinless-mana-floor";
                         }
-                    } else if (cgHornyReady && cgEnemyPressure && (cgCurMana - estCost) < summonHornyMinMana()) {
+                    } else if (cgHornyReady && cgEnemyPressure && cgCurMana >= 85000
+                               && (cgCurMana - estCost) < summonHornyMinMana()) {
                         blockedByDiscipline = true;
                         discReason = "preserve-horny";
                     } else if (cgArmyWage >= 3500 && postPct < cgMinManaPct) {
@@ -4755,7 +4766,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             needGold = false;
         }
     }
-    if (needGold && createGoldMinManaPercent() > 0) {
+    bool peaceRichManaBankruptcy = (gold < 1500 && mana >= 45000) || (manaPct >= 95 && gold < 15000);
+    if (needGold && createGoldMinManaPercent() > 0 && !peaceRichManaBankruptcy) {
         int minPct = createGoldMinManaPercent();
         int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
         int effMaxMana = std::max(1, maxMana);
@@ -5197,54 +5209,56 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         runWorkshopPhase();
     }
 
-    // Phase 2: Send mana-generating creatures (creatureData->f6A2 > 0) to pray in the Temple when mana is low.
-    if (movesDone < maxMoves && tendancySpeedLeft > 0 && templeManaMicro()
-        && freeTemple != nullptr && templeMaxPrayers() > 0 && isTempleManaRecoveryActive(cp, false)) {
+    // Phase 2: Send mana-generating creatures (f6A2 > 0) when mana is low, OR angry minions (anger.state > 0)
+    // to calm down in the Temple (v16.0 Phase 3 — prevents strikes & desertion!).
+    bool wantTempleMana = templeManaMicro() && templeMaxPrayers() > 0 && isTempleManaRecoveryActive(cp, false);
+    bool wantTempleCalm = (freeTemple != nullptr && !hasRealCombatImpl(cp));
+    if (movesDone < maxMoves && tendancySpeedLeft > 0 && freeTemple != nullptr
+        && (wantTempleMana || wantTempleCalm)) {
         int prayingNow = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-            if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
+        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+            if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) return true;
             if (isValidRoomTag(c->roomId)) {
                 const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
                 if (r && r->typeId == CRoom_typeId_Temple) {
                     ++prayingNow;
                 }
             }
-        }
+            return true;
+        });
 
-        int maxPrayers = templeMaxPrayers();
+        int maxPrayers = std::max(1, templeMaxPrayers());
         while (movesDone < maxMoves && tendancySpeedLeft > 0 && prayingNow < maxPrayers) {
             dk2::CCreature *bestPrayer = nullptr;
             int bestScore = INT32_MIN;
             int bestPrayMana = 0;
 
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-                if (!isCommonEligible(c, creatureCd)) continue;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!isCommonEligible(c, creatureCd)) return true;
                 int prayMana = creaturePrayerMana(c);
-                if (prayMana <= 0) continue;
+                bool isAngry = (c->cstate.anger.state > 0);
+                if (!(wantTempleMana && prayMana > 0) && !(wantTempleCalm && isAngry)) return true;
                 int hp = creatureHealthPercent(c);
-                if (hp <= 40) continue;
+                if (hp <= 40) return true;
 
                 bool isIdle = (c->cstate.sub_478A20() == 5);
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *curRoom = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-                    if (curRoom && curRoom->typeId == CRoom_typeId_Temple) continue;
-                    if (curRoom && curRoom->typeId == CRoom_typeId_Library && pendingResearch) continue;
-                    if (curRoom && (curRoom->typeId == kRoomTraining || curRoom->typeId == kRoomCombatPit) && !isIdle) {
-                        continue;
+                    if (curRoom && curRoom->typeId == CRoom_typeId_Temple) return true;
+                    if (curRoom && curRoom->typeId == CRoom_typeId_Library && pendingResearch && !isAngry) return true;
+                    if (curRoom && (curRoom->typeId == kRoomTraining || curRoom->typeId == kRoomCombatPit) && !isIdle && !isAngry) {
+                        return true;
                     }
                 }
 
-                int score = (isIdle ? 500 : 0) + prayMana * 10 + (int) c->level * 20;
+                int score = (isIdle ? 500 : 0) + (isAngry ? 600 : 0) + prayMana * 10 + (int) c->level * 20;
                 if (!bestPrayer || score > bestScore) {
                     bestPrayer = c;
                     bestScore = score;
                     bestPrayMana = prayMana;
                 }
-            }
+                return true;
+            });
 
             if (!bestPrayer) break;
 
@@ -5528,7 +5542,7 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     int tasksPerImp = impWorkloadTasksPerImp();
     int idleCap = std::min(impIdleCap(), maxImps);
     if (smartMacroStrategy() && tactics->macroPhase == PlayerTactics::MacroPhase::Lategame) {
-        idleCap = std::min(idleCap, 6);
+        idleCap = std::min(idleCap, 8);
     }
 
     int desiredImps = floorImps;

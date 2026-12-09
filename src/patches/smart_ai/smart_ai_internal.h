@@ -560,6 +560,22 @@ namespace patch::smart_ai::detail {
         return (c->turncoatTimer != 0 || c->chickenTimer != 0);
     }
 
+    // v16.0 Phase 1: Cycle-safe & bounds-safe owned-creature iterator (eliminates hang/0xC0000005 vectors).
+    template <typename Fn>
+    inline void forEachOwnedCreatureSafe(const dk2::CPlayer *player, Fn &&fn) {
+        if (!player) return;
+        uint16_t tag = (uint16_t) player->ownedCreature_first;
+        for (int guard = 0; guard < 512 && tag > 0 && tag < 4096u; ++guard) {
+            if (!dk2::sceneObjectsPresent[tag]) break;
+            dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[tag];
+            if (!c) break;
+            uint16_t nextTag = c->fC_playerNodeY;
+            if (!fn(c)) break;
+            if (nextTag == tag) break;
+            tag = nextTag;
+        }
+    }
+
     struct PlayerEconomyStats {
         int totalWage = 0;
         int ticksToPayday = 0;
@@ -1611,6 +1627,7 @@ namespace patch::smart_ai::detail {
 
     // ---- Internal cross-module function declarations ----
     void aiLog(const char *format, ...);
+    void flushAiLogs();
     uint8_t clampUnsignedByte(int value, int minValue);
     bool isNearTile(const dk2::CCreature *creature, uint16_t tileX, uint16_t tileY, int radius);
     int levelIndex(const dk2::CCreature *creature);

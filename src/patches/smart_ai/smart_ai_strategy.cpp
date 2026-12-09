@@ -4,6 +4,23 @@ using namespace patch::smart_ai::detail;
 
 namespace patch::smart_ai::detail {
 
+    namespace {
+        FILE *g_teleLogFp = nullptr;
+        std::string g_teleLogPath;
+        bool g_teleAtExitRegistered = false;
+        uint32_t g_teleLinesSinceFlush = 0;
+
+        void __cdecl closeTeleLogFile() {
+            if (g_teleLogFp) {
+                std::fflush(g_teleLogFp);
+                std::fclose(g_teleLogFp);
+                g_teleLogFp = nullptr;
+            }
+            g_teleLogPath.clear();
+            g_teleLinesSinceFlush = 0;
+        }
+    }  // namespace
+
     void telemetryLog(const char *format, ...) {
         const std::string &path = o_player_telemetry_log.get();
         if (path.empty()) return;
@@ -12,9 +29,23 @@ namespace patch::smart_ai::detail {
         va_start(args, format);
         vsnprintf(msg, sizeof(msg), format, args);
         va_end(args);
-        std::ofstream ofs(path.c_str(), std::ios::out | std::ios::app);
-        if (!ofs) return;
-        ofs << msg << '\n';
+        if (!g_teleLogFp || g_teleLogPath != path) {
+            closeTeleLogFile();
+            g_teleLogFp = std::fopen(path.c_str(), "a");
+            if (!g_teleLogFp) return;
+            std::setvbuf(g_teleLogFp, nullptr, _IOFBF, 8192);
+            g_teleLogPath = path;
+            if (!g_teleAtExitRegistered) {
+                g_teleAtExitRegistered = true;
+                std::atexit(closeTeleLogFile);
+            }
+        }
+        std::fputs(msg, g_teleLogFp);
+        std::fputc('\n', g_teleLogFp);
+        if (++g_teleLinesSinceFlush >= 32u) {
+            std::fflush(g_teleLogFp);
+            g_teleLinesSinceFlush = 0;
+        }
     }
 
     const char *macroPhaseName(PlayerTactics::MacroPhase phase) {
@@ -305,10 +336,12 @@ namespace patch::smart_ai::detail {
             if (t > 0u && tick >= t && (tick - t) <= 2400u) ++s.recentAttackCount;
         }
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        // v16.0 Phase 1: heartInDanger ONLY on real visible enemy combat creatures within 8 tiles of Heart
+        // OR actual heart-damaged siege alarm (eliminates 471x false Imprison OFF & permanent UnderSiege locks!).
         if (heart) {
-            HotPoint hotPoints[16];
-            int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
-            if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 8)) {
+            int visW = 0, visH = 0;
+            const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) heart->x, (int) heart->y, 8) >= 1) {
                 s.heartInDanger = true;
             }
         }
@@ -1324,11 +1357,15 @@ namespace patch::smart_ai::detail {
         } else {
             dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
             if (heart) {
-                HotPoint hotPoints[16];
-                int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
-                if (hotCount > 0 && isTileNearAnyHotPoint(heart->x, heart->y, hotPoints, hotCount, 8)) {
+                int visW = 0, visH = 0;
+                const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+                if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) heart->x, (int) heart->y, 8) >= 1) {
                     underSiege = true;
                 }
+            }
+            if (patch::smart_ai::smartSiegeDefense() && tactics.siegeAlarmActive
+                && std::strcmp(tactics.siegeAlarmReason, "heart-damaged") == 0) {
+                underSiege = true;
             }
         }
 
@@ -2611,6 +2648,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             }
             if (bestDoorType > 0 && bestChoke
                 && cp->cplayer->sub_4C33B0((int) bestChoke->x, (int) bestChoke->y, bestDoorType)) {
+                invalidateTickCaches(cp);
                 ++tactics->outcome.fortifyPlacedWindow;
                 aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed door type=%d(%s) "
                       "role=%s cost=%d score=%d at (%u,%u) totalDoors=%d",
@@ -2655,6 +2693,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
                     if (!cp->world->v_sub_5093E0((int) cpTile.x, (int) cpTile.y, (int16_t) myTag, bestDoorFlag)) continue;
                     if (cp->cplayer->sub_4C33B0((int) cpTile.x, (int) cpTile.y, bestDoorType)) {
+                        invalidateTickCaches(cp);
                         aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed door type=%d "
                               "cost=%d at (%u,%u) totalDoors=%d",
                               (int) myTag, tick, bestDoorType, bestDoorCost,
@@ -2684,6 +2723,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         bool trapChains = smartTrapChains();
         int ownedFearTraps = 0;
         int ownedBoulders = 0;
+        int ownedSentries = 0;
+        int ownedLightnings = 0;
         {
             uint16_t ftTag = (uint16_t) cp->cplayer->ownedTrap_first;
             for (int guard = 0; guard < 128 && ftTag > 0 && ftTag < 4096; ++guard) {
@@ -2692,6 +2733,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                 if (t->f3C_health > 0) {
                     if (t->typeId == 8) ++ownedFearTraps;
                     else if (t->typeId == 2) ++ownedBoulders;
+                    else if (t->typeId == 3) ++ownedSentries;
+                    else if (t->typeId == 6) ++ownedLightnings;
                 }
                 if (t->fC_playerNodeY == ftTag) break;
                 ftTag = t->fC_playerNodeY;
@@ -2817,7 +2860,13 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         else if (tt == 8 && nearOwnedDoor) score += 95;
                     }
 
-                    if (spendableGold < 3000 || mfgQueue >= 3) {
+                    // v16.0 Phase 3: Exempt Lightning (6) from mfgQueue>=3 penalty when Sentries outnumber
+                    // Lightnings >= 2:1 (with healthy mana >= 25), creating true 1:1-2:1 mixed batteries!
+                    bool wantMixedLightning = (tt == 6 && netMana >= 25 && spendableGold >= cost
+                                               && ownedSentries >= 2 && ownedLightnings * 2 < ownedSentries);
+                    if (wantMixedLightning) {
+                        score += 85;
+                    } else if (spendableGold < 3000 || mfgQueue >= 3) {
                         score -= ((int) tdata->manufactureRequired / 10 + cost / 15);
                     }
                     if (fairOpponentProfiling()) {
@@ -2931,6 +2980,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             }
 
             if (bestTrapType > 0 && cp->cplayer->sub_4C3860(bestTx, bestTy, bestTrapType)) {
+                invalidateTickCaches(cp);
                 ++tactics->nextTrapCategory;
                 ++tactics->outcome.fortifyPlacedWindow;
                 aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed trap type=%d(%s) "
@@ -2982,6 +3032,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                             if (hasDoorNear(tx, ty, 0) || hasTrapNear(tx, ty, 1, 0)) continue;
                             if (!cp->world->v_sub_509430(tx, ty, (int16_t) myTag)) continue;
                             if (cp->cplayer->sub_4C3860(tx, ty, bestTrapType)) {
+                                invalidateTickCaches(cp);
                                 ++tactics->nextTrapCategory;
                                 aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed trap type=%d "
                                       "cost=%d at (%d,%d) totalTraps=%d",
