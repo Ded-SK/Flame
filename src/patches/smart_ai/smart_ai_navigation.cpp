@@ -1166,7 +1166,20 @@ namespace patch::smart_ai::detail {
                 if (!me) continue;
                 uint8_t terrIdx = me->arr6DA4A8_idx;
                 dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(terrIdx);
-                if (!isTerrainPassableOrBridgeable(td, terrIdx, canBridge)) continue;
+                // v16.2 fix: NEVER treat unbridged open Water/Lava as walkable floor!
+                // Only actual walkable floor OR an already-built WoodenBridge/StoneBridge slab is walkable!
+                bool walkable = isTerrainWalkableFloor(td);
+                if (!walkable) {
+                    uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                    if (isValidRoomTag(rTag)) {
+                        const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+                        if (br && !br->destroyed && !br->beingDeleted
+                            && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                            walkable = true;
+                        }
+                    }
+                }
+                if (!walkable) continue;
                 uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
                 if (owner != myTag && !isGridCellVisible(visGrid, visW, visH, nx, ny)) continue;
                 if (std::max(std::abs(nx - (int) targetX), std::abs(ny - (int) targetY)) <= 3) {
@@ -2521,6 +2534,8 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
     int bestEnemyIdx = -1;
     uint16_t bestTargetX = 0;
     uint16_t bestTargetY = 0;
+    uint16_t unreachBreachX = 0;
+    uint16_t unreachBreachY = 0;
     int bestBreachSlot = -1;
     int bestScore = INT32_MIN;
 
@@ -2632,6 +2647,16 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 tx = mem.lastContactX;
                 ty = mem.lastContactY;
             } else {
+                // v16.2: Remember discovered enemy behind earth/walls so we dig a breach shaft toward them!
+                if (unreachBreachX == 0 && unreachBreachY == 0) {
+                    if (mem.hasDiscoveredRoom && (mem.discoveredRoomX || mem.discoveredRoomY)) {
+                        unreachBreachX = mem.discoveredRoomX;
+                        unreachBreachY = mem.discoveredRoomY;
+                    } else if (mem.lastContactX || mem.lastContactY) {
+                        unreachBreachX = mem.lastContactX;
+                        unreachBreachY = mem.lastContactY;
+                    }
+                }
                 continue;
             }
         }
@@ -2688,11 +2713,24 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
 
     if (bestEnemyIdx < 0) {
         if (ownCount >= std::max(4, (int) cp->iAMinimumCreatures)) {
-            if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 360u)) {
+            if (unreachBreachX || unreachBreachY) {
+                if (tactics->lastFlankDigTick == 0u || tick < tactics->lastFlankDigTick
+                    || (tick - tactics->lastFlankDigTick) >= 240u) {
+                    int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                    int tagged = dispatchDigCorridorToward(cp, (int) unreachBreachX, (int) unreachBreachY,
+                                                           6, digX, digY, fDistSq);
+                    if (tagged > 0) {
+                        tactics->lastFlankDigTick = tick;
+                        aiLog("[smart_ai] fair-vision-attacks: player=%d tick=%u breaching earth toward unreachable enemy (%u,%u) tagged=%d at (%d,%d)",
+                              (int) cp->cplayer->f0_tagId, tick, (unsigned) unreachBreachX, (unsigned) unreachBreachY,
+                              tagged, digX, digY);
+                    }
+                }
+            } else if (shouldLogThrottled(tactics->fairAttackLogSet, tactics->lastFairAttackLogTick, tick, 360u)) {
                 aiLog("[smart_ai] fair-vision-attacks: player=%d tick=%u holding attack (no fairly discovered enemy target; ownArmy=%d)",
                       (int) cp->cplayer->f0_tagId, tick, ownCount);
             }
-            if (fairVisionGold()) {
+            if (fairVisionGold() && !unreachBreachX && !unreachBreachY) {
                 tryDispatchProspectDig(cp, *tactics, tick);
             }
         }
@@ -3406,12 +3444,18 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
         if (tactics) {
             resetFairCtaState(*tactics);
-            if ((std::strcmp(cancelReason, "force-depleted") == 0 && ownNear == 0 && visibleEnemiesNear == 0)
+            // v16.2 fix: Blacklist & dig breach whenever force-depleted has ownNear==0 (EVEN if visEnemies>0!),
+            // preventing 15x loops on enemy islands/locked doors!
+            if ((std::strcmp(cancelReason, "force-depleted") == 0 && ownNear == 0)
                 || std::strcmp(cancelReason, "stalled-no-contact") == 0
                 || (!wasDefense && smartRollingCta() && std::strcmp(cancelReason, "area-cleared") == 0)) {
                 uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick);
                 if (!wasDefense) {
                     clearBlockedAttackTarget(cp, *tactics);
+                    if (ownNear == 0) {
+                        int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                        dispatchDigCorridorToward(cp, ctaX, ctaY, 6, digX, digY, fDistSq);
+                    }
                 } else {
                     tactics->fairCtaTargetX = 0;
                     tactics->fairCtaTargetY = 0;

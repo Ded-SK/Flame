@@ -1845,20 +1845,10 @@ namespace patch::smart_ai::detail {
         const PlayerEconomyStats &stats = cachedStats ? *cachedStats
                                                       : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
 
-        bool heartThreat = false;
-        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-        if (heart) {
-            for (int ti = 0; ti < 3; ++ti) {
-                if (cp->respondToAttack[ti]._threatLevel > 0) {
-                    int dx = (int) cp->respondToAttack[ti].x - (int) heart->x;
-                    int dy = (int) cp->respondToAttack[ti].y - (int) heart->y;
-                    if (dx * dx + dy * dy <= 14 * 14) {
-                        heartThreat = true;
-                        break;
-                    }
-                }
-            }
-        }
+        // v16.2 fix: Use exact fair-vision heartInDanger (same as updateTacticalPattern),
+        // eliminating 10,000-tick false EmergencyDefense locks on stale respondToAttack slots (FaceOff!).
+        bool heartThreat = tactics.situation.valid ? tactics.situation.heartInDanger
+                                                   : (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege);
 
         int ownPower = 0;
         for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
@@ -3263,6 +3253,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;
+    // v16.2 fix: NEVER pull marching fighters off an active Call to Arms push back into CombatPit/Training!
+    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) {
+        return tendancySpeedLeft;
+    }
 
     uint32_t tick = cp->world->getGameTick();
     if (!g_aiState.arenaTacticsInitLogged) {
