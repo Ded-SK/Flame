@@ -24,6 +24,7 @@
 #include "dk2/engine/scene/Vertex_flags.h"
 #include "dk2/engine/scene/RenderState_flags.h"
 #include "patches/opengl/visual_value.h"
+#include "wfto_heart_style.h"
 
 
 namespace dk2 {
@@ -52,49 +53,57 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
 
     SprsAnimHeader *pHeader = &Resource->buf[a2];
     MyScaledSurface *v5 = MyEntryBuf_MyScaledSurface_getByIdx(pHeader->MyScaledSurface_idx);
+    Color3f baseColor = v5->color21 + this->f3C_color3C;
+    wfto_heart::HeartTransform hx = wfto_heart::computeHeartTransform(
+            this->f50_pMeshHolder, this->f10_matrix, this->f4_vec4, baseColor);
     __renderFun_setSceneObject2E(
             a3,
             1,
-            &this->f10_matrix,
-            &this->f4_vec4,
+            &hx.mat,
+            &hx.pos,
             this->f38__diffusionAlpha,
             this->f48_flags & 0x10000);
 
     LightSplatBuffer v63;
     v63.count = 0;
 
-    Color3f color = v5->color21 + this->f3C_color3C;
+    Color3f color = hx.color;
 
     Vec3f v45;
-    this->f10_matrix.multiplyVec(&v45, &Resource->pos);
+    hx.mat.multiplyVec(&v45, &Resource->pos);
     if ((a3->renderFlags_x2[0] & RenderState_useLightSplat) != 0) {
         v63.build(
                 this->f58_pObj571B47,
                 this->field_68,
-                this->f10_matrix,
-                this->f4_vec4 + v45);
+                hx.mat,
+                hx.pos + v45);
     }
+    auto evalHeartVert = [&](uint8_t vidx) {
+        Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
+        if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
+            g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
+        }
+    };
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
         Idx3ub tri = pHeader->plod_list[this->field_78][i];
 
         if (!g_vertexFlags[tri.i]) {
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.i, &g_vec_766A78[tri.i]);
+            evalHeartVert(tri.i);
             g_RenderData_addViewProj(tri.i, &g_vec_766A78[tri.i]);
         }
         if (!g_vertexFlags[tri.j]) {
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.j, &g_vec_766A78[tri.j]);
+            evalHeartVert(tri.j);
             g_RenderData_addViewProj(tri.j, &g_vec_766A78[tri.j]);
         }
         if (!g_vertexFlags[tri.k]) {
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.k, &g_vec_766A78[tri.k]);
+            evalHeartVert(tri.k);
             g_RenderData_addViewProj(tri.k, &g_vec_766A78[tri.k]);
         }
         g_RenderData_apply(tri.i, tri.j, tri.k);
 
         if ((g_vertexFlags[tri.i] & Vertex_unvisitedColorUv) != 0) {
             AnimVertEx *v24 = &pHeader->AnimVertEx_base[tri.i];
-            if (g_vertexFlags[tri.i])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.i, &g_vec_766A78[tri.i]);
+            if (g_vertexFlags[tri.i]) evalHeartVert(tri.i);
 
             Vec3f a3a = g_vec_766A78[tri.i] - v45;
             Color3f a2a = color;
@@ -105,8 +114,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
         }
         if ((g_vertexFlags[tri.j] & Vertex_unvisitedColorUv) != 0) {
             AnimVertEx *v28 = &pHeader->AnimVertEx_base[tri.j];
-            if (g_vertexFlags[tri.j])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.j, &g_vec_766A78[tri.j]);
+            if (g_vertexFlags[tri.j]) evalHeartVert(tri.j);
 
             Vec3f v62 = g_vec_766A78[tri.j] - v45;
             Color3f a2a = color;
@@ -117,8 +125,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
         }
         if ((g_vertexFlags[tri.k] & Vertex_unvisitedColorUv) != 0) {
             AnimVertEx *v31 = &pHeader->AnimVertEx_base[tri.k];
-            if (g_vertexFlags[tri.k])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.k, &g_vec_766A78[tri.k]);
+            if (g_vertexFlags[tri.k]) evalHeartVert(tri.k);
 
             Vec3f v50 = g_vec_766A78[tri.k] - v45;
             Color3f a2a = color;
@@ -141,47 +148,48 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
     SprsAnimHeader *pHeader = &Resource->buf[a2];
 
     float f38__diffusionAlpha = this->f38__diffusionAlpha;
-    Mat3x3f &p_f10_matrix = this->f10_matrix;
-    __renderFun_setSceneObject2E(a3, 1, &this->f10_matrix, &this->f4_vec4, f38__diffusionAlpha, v6);
+    wfto_heart::HeartTransform hx = wfto_heart::computeHeartTransform(
+            this->f50_pMeshHolder, this->f10_matrix, this->f4_vec4, this->f3C_color3C);
+    Mat3x3f &p_f10_matrix = hx.mat;
+    __renderFun_setSceneObject2E(a3, 1, &hx.mat, &hx.pos, f38__diffusionAlpha, v6);
     float f1D_colorMult = MyEntryBuf_MyScaledSurface_getByIdx(pHeader->MyScaledSurface_idx)->colorMult;
 
     LightSplatBuffer v118;
-//    for (int i = 0; i < 24; ++i) {
-//        ret_this_0args(&v118.items[i]);
-//    }
     v118.count = 0;
-    Color3f color = this->f3C_color3C;
+    Color3f color = hx.color;
 
     Vec3f v74 = p_f10_matrix * Resource->pos;
     if ((this->f48_flags & 4) == 0) {
-        v118.build(this->f58_pObj571B47, this->field_68, p_f10_matrix, this->f4_vec4 + v74);
+        v118.build(this->f58_pObj571B47, this->field_68, p_f10_matrix, hx.pos + v74);
     }
 
+    auto evalHeartVert2 = [&](uint8_t vidx) {
+        Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
+        if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
+            g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
+        }
+    };
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
         Idx3ub tri = pHeader->plod_list[this->field_78][i];
 
         if (!g_vertexFlags[tri.i]) {
-            Vec3f *a3a = &g_vec_766A78[tri.i];
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.i, a3a);
-            g_RenderData_addViewProj(tri.i, a3a);
+            evalHeartVert2(tri.i);
+            g_RenderData_addViewProj(tri.i, &g_vec_766A78[tri.i]);
         }
         if (!g_vertexFlags[tri.j]) {
-            Vec3f *a3a = &g_vec_766A78[tri.j];
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.j, a3a);
-            g_RenderData_addViewProj(tri.j, a3a);
+            evalHeartVert2(tri.j);
+            g_RenderData_addViewProj(tri.j, &g_vec_766A78[tri.j]);
         }
         if (!g_vertexFlags[tri.k]) {
-            Vec3f *a3a = &g_vec_766A78[tri.k];
-            Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.k, a3a);
-            g_RenderData_addViewProj(tri.k, a3a);
+            evalHeartVert2(tri.k);
+            g_RenderData_addViewProj(tri.k, &g_vec_766A78[tri.k]);
         }
         g_RenderData_apply(tri.i, tri.j, tri.k);
         if ((g_vertexFlags[tri.i] & Vertex_unvisitedColorUv) != 0) {
             Vec3f *a3a = &pHeader->AnimVertEx_base[tri.i].vec;
-            if (g_vertexFlags[tri.i])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.i, &g_vec_766A78[tri.i]);
+            if (g_vertexFlags[tri.i]) evalHeartVert2(tri.i);
 
-            Vec3f v72 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.i] + this->f4_vec4 - g_activeCameraState.v3f));
+            Vec3f v72 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.i] + hx.pos - g_activeCameraState.v3f));
 
             Vec3f v82 = p_f10_matrix * *a3a * 0.5;
 
@@ -197,10 +205,9 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
         }
         if ((g_vertexFlags[tri.j] & Vertex_unvisitedColorUv) != 0) {
             Vec3f *a3a = &pHeader->AnimVertEx_base[tri.j].vec;
-            if (g_vertexFlags[tri.j])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.j, &g_vec_766A78[tri.j]);
+            if (g_vertexFlags[tri.j]) evalHeartVert2(tri.j);
 
-            Vec3f v73 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.j] + this->f4_vec4 - g_activeCameraState.v3f));
+            Vec3f v73 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.j] + hx.pos - g_activeCameraState.v3f));
 
             Vec3f v85 = p_f10_matrix * *a3a * 0.5;
 
@@ -218,10 +225,9 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
         }
         if ((g_vertexFlags[tri.k] & Vertex_unvisitedColorUv) != 0) {
             Vec3f *p_f0_vec = &pHeader->AnimVertEx_base[tri.k].vec;
-            if (g_vertexFlags[tri.k])
-                Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, tri.k, &g_vec_766A78[tri.k]);
+            if (g_vertexFlags[tri.k]) evalHeartVert2(tri.k);
 
-            Vec3f v71 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.k] + this->f4_vec4 - v74 - g_activeCameraState.v3f));
+            Vec3f v71 = norm(g_activeCameraState.viewMat * (p_f10_matrix * g_vec_766A78[tri.k] + hx.pos - v74 - g_activeCameraState.v3f));
 
             Vec3f v88 = p_f10_matrix * *p_f0_vec * 0.5;
 
