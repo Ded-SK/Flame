@@ -19,6 +19,7 @@
 #include "Vertex_flags.h"
 #include "RenderState_flags.h"
 #include "patches/opengl/visual_value.h"
+#include "aaa_lighting.h"
 #include <cmath>
 
 
@@ -107,10 +108,19 @@ void __cdecl dk2::Vertex_setColorUv_Hardware_m1(uint32_t vertIndex, Color3f *col
 
         {  // calc diffuse color
             Color3f &pCol3F = cols[stage];
+            float colR = pCol3F.r;
+            float colG = pCol3F.g;
+            float colB = pCol3F.b;
 
-            int32_t u32R = strangeOptimizedMultiplyAddCast(pCol3F.r, 1, 0);
-            int32_t u32G = strangeOptimizedMultiplyAddCast(pCol3F.g, 1, 0);
-            int32_t u32B = strangeOptimizedMultiplyAddCast(pCol3F.b, 1, 0);
+            // Native AAA HDR ACES Filmic Tonemapping + Shadow Lift + Split Toning (3D lit geometry only, never 2D HUD or additive particles!)
+            const uint32_t rFlags = g_pSceneObject2E->renderFlags_x2[0];
+            if ((rFlags & RenderState_zEnable) != 0 && (rFlags & RenderState_alphaBlendOne) == 0) {
+                aaa_lighting::tonemapVertexColor3d(colR, colG, colB);
+            }
+
+            int32_t u32R = strangeOptimizedMultiplyAddCast(colR, 1, 0);
+            int32_t u32G = strangeOptimizedMultiplyAddCast(colG, 1, 0);
+            int32_t u32B = strangeOptimizedMultiplyAddCast(colB, 1, 0);
 
             if (vertFlags & Vertex_hasBrightness) {
                 int brightnessFl16 = pRenderData->_brightness_fl16;
@@ -118,6 +128,9 @@ void __cdecl dk2::Vertex_setColorUv_Hardware_m1(uint32_t vertIndex, Color3f *col
                 u32G = (brightnessFl16 * u32G) >> 16;
                 u32B = (brightnessFl16 * u32B) >> 16;
             }
+            if (u32R < 0) u32R = 0;
+            if (u32G < 0) u32G = 0;
+            if (u32B < 0) u32B = 0;
             if (u32R > 255) u32R = 255;
             if (u32G > 255) u32G = 255;
             if (u32B > 255) u32B = 255;

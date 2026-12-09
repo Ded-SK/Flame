@@ -15,6 +15,7 @@
 #include "tools/visual_debug.h"
 #include "dk2/engine/scene/Vertex_flags.h"
 #include "patches/opengl/visual_value.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 void dk2::CEngineStaticMesh::_addRenderObj(int a2, dk2::SceneObject2E *a3_obj2E) {
     this->pObj57AD20->_addRenderObj(
@@ -83,6 +84,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
     LightSplatBuffer v64;
     v64.count = 0;
     v64.constructor(a5_pObj571B47, f4_MyScaledSurface_idx);
+    aaa_lighting::enhanceLightSplatBuffer(v64);
 
     for (int i = 0; i < objPos->_trisCount; ++i) {
         Vec3ub *triPos = &objPos->pVerticeList_start[i];
@@ -116,6 +118,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
         if ((g_vertexFlags[xIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = xObj->color1C + v31;
             v64.accumulateDirectionalLight(&color, &xObj->vec0, &xObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, xObj->vec0, xObj->vec10);
 
             Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);
 
@@ -126,6 +129,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
         if ((g_vertexFlags[yIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = yObj->color1C + v31;
             v64.accumulateDirectionalLight(&color, &yObj->vec0, &yObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, yObj->vec0, yObj->vec10);
 
             Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);
 
@@ -136,6 +140,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
         if ((g_vertexFlags[zIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = zObj->color1C + v31;
             v64.accumulateDirectionalLight(&color, &zObj->vec0, &zObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, zObj->vec0, zObj->vec10);
 
             Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);
 
@@ -168,6 +173,7 @@ void dk2::Obj57AD20::_addRenderObj_sub2(
     LightSplatBuffer v52;
     v52.count = 0;
     v52.constructor(a5_pObj571B47, this->f2C);
+    aaa_lighting::enhanceLightSplatBuffer(v52);
 
     for (int i = 0; i < objPos->_trisCount; ++i) {
         Vec3ub *triPos = &objPos->pVerticeList_start[i];
@@ -189,6 +195,7 @@ void dk2::Obj57AD20::_addRenderObj_sub2(
         if ((g_vertexFlags[xIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = xObj->color1C + v29;
             v52.accumulateDirectionalLight(&color, &xObj->vec0, &xObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, xObj->vec0, xObj->vec10);
             Uv2f uv = UQ15_to_Uv2f(xObj->uv_UQ15);
 
             Color3f cols[2] {color, color};
@@ -198,6 +205,7 @@ void dk2::Obj57AD20::_addRenderObj_sub2(
         if ((g_vertexFlags[yIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = yObj->color1C + v29;
             v52.accumulateDirectionalLight(&color, &yObj->vec0, &yObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, yObj->vec0, yObj->vec10);
             Uv2f uv = UQ15_to_Uv2f(yObj->uv_UQ15);
 
             Color3f cols[2] {color, color};
@@ -207,6 +215,7 @@ void dk2::Obj57AD20::_addRenderObj_sub2(
         if ((g_vertexFlags[zIdx] & Vertex_unvisitedColorUv) != 0) {
             Color3f color = zObj->color1C + v29;
             v52.accumulateDirectionalLight(&color, &zObj->vec0, &zObj->vec10);
+            aaa_lighting::applyArchitectureLighting(color, zObj->vec0, zObj->vec10);
             Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);;
 
             Color3f cols[2] {color, color};

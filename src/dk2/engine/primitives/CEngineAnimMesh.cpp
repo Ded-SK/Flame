@@ -25,6 +25,7 @@
 #include "dk2/engine/scene/RenderState_flags.h"
 #include "patches/opengl/visual_value.h"
 #include "wfto_heart_style.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 
 namespace dk2 {
@@ -77,6 +78,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
                 this->field_68,
                 hx.mat,
                 hx.pos + v45);
+        aaa_lighting::enhanceLightSplatBuffer(v63);
     }
     auto evalHeartVert = [&](uint8_t vidx) {
         Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
@@ -108,6 +110,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f a3a = g_vec_766A78[tri.i] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &a3a, &v24->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(v24->uv);
             g_Vertex_setColorUv(tri.i, &a2a, &uv);
@@ -119,6 +122,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v62 = g_vec_766A78[tri.j] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v62, &v28->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(v28->uv);
             g_Vertex_setColorUv(tri.j, &a2a, &uv);
@@ -130,6 +134,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Vec3f v50 = g_vec_766A78[tri.k] - v45;
             Color3f a2a = color;
             v63.accumulatePreBaked(&a2a, &v50, &v31->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(v31->uv);
             g_Vertex_setColorUv(tri.k, &a2a, &uv);
@@ -161,6 +166,7 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
     Vec3f v74 = p_f10_matrix * Resource->pos;
     if ((this->f48_flags & 4) == 0) {
         v118.build(this->f58_pObj571B47, this->field_68, p_f10_matrix, hx.pos + v74);
+        aaa_lighting::enhanceLightSplatBuffer(v118);
     }
 
     auto evalHeartVert2 = [&](uint8_t vidx) {

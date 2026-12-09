@@ -14,6 +14,7 @@
 #include "dk2/math/vec.h"
 #include "dk2/engine/scene/Vertex_flags.h"
 #include "patches/opengl/visual_value.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 
 namespace dk2 {
@@ -37,6 +38,7 @@ void dk2::CEngineSprite::_addRenderObj(int _484, SceneObject2E *a1) {
 //    objarr_init(v25.items, sizeof(LightSplatBuffer_item), 24, (int (__thiscall *)(int)) ret_this_0args);
     v25.count = 0;
     v25.constructor(f4C_pTrgObj_, -1);
+    aaa_lighting::enhanceLightSplatBuffer(v25);
     Color3f color = this->color34;
     v25.accumulatePointLight(&color, this->fl);
 

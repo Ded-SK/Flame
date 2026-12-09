@@ -11,6 +11,7 @@
 #include "dk2/utils/Color3ub.h"
 #include "tools/visual_debug.h"
 #include "dk2/LightSplatBuffer.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 #include "dk2/math/vec.h"
 #include "dk2/math/color.h"
 #include "dk2/math/uv.h"
@@ -194,6 +195,7 @@ void dk2::CEngineDynamicHeightField::_addRenderObj(int _4F0, SceneObject2E *a1) 
     LightSplatBuffer lightSplat;
     lightSplat.count = 0;
     lightSplat.constructor(this->f4C_pObj571B47, -1);
+    aaa_lighting::enhanceLightSplatBuffer(lightSplat);
 
     static VisualFloat _scale("CEngineDynamicHeightField_scale", 4.f);
     float scale = 12.f;

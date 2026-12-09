@@ -14,6 +14,7 @@
 #include "dk2/math/vec.h"
 #include "dk2/engine/scene/Vertex_flags.h"
 #include "patches/opengl/visual_value.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 
 namespace dk2 {
@@ -38,6 +39,7 @@ void dk2::CEngineQuadPlane::_addRenderObj(int _498, SceneObject2E *a1) {
 //    objarr_init(v23.items, 0x28, 24, (int (__thiscall *)(int)) ret_this_0args);
     v23.count = 0;
     v23.constructor(this->f34_pObj571B47, -1);
+    aaa_lighting::enhanceLightSplatBuffer(v23);
     v23.accumulatePointLight(&color, &this->field_C);
 
     Vec3f topLeft{-this->f4_xyScale, -this->f4_xyScale, 0.0};

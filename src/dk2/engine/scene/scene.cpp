@@ -13,6 +13,8 @@
 #include "MyDirectDraw_flags.h"
 #include "dk2/engine/game_engine.h"
 #include "tools/visual_debug.h"
+#include "aaa_lighting.h"
+#include "aaa_postprocess.h"
 #include <exception>
 
 int dk2::configureFlagsAndTexturesCount() {
@@ -94,6 +96,7 @@ int dk2::configureFlagsAndTexturesCount() {
 
 
 bool __cdecl dk2::engine_drawScene(char a1) {
+    aaa_lighting::beginFrame();
     g_unused765204 = 0;
     engine_setViewport(0, 0, g_sc_sceneWidth, g_sc_sceneHeight);
     if(patch::opengl_patch::enabled) {
@@ -163,6 +166,10 @@ bool __cdecl dk2::engine_drawScene(char a1) {
         }
     } else {
         MyDirectDraw_instance.d3d3_halDevice->EndScene();
+        aaa_postprocess::applyEnbPostProcess(
+                MyDirectDraw_instance.ddsurf4_offScreen,
+                (int) g_sc_sceneWidth,
+                (int) g_sc_sceneHeight);
     }
     if(patch::opengl_patch::enabled && patch::opengl_patch::clearSurf2) {
 //        patch::opengl_patch::fillWithColor(dk2::g_primarySurf, NULL, dk2::Bgraf {0, 0, 0, 0, 0});

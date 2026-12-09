@@ -24,6 +24,7 @@
 #include "dk2/engine/scene/RenderState_flags.h"
 #include "patches/opengl/visual_value.h"
 #include "wfto_heart_style.h"
+#include "dk2/engine/scene/aaa_lighting.h"
 
 
 namespace dk2 {
@@ -74,6 +75,7 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
 
     if ((a3->renderFlags_x2[0] & RenderState_useLightSplat) != 0) {
         v75.build(this->f58_pObj571B47, this->field_5C, hx.mat, hx.pos + v53_vec);
+        aaa_lighting::enhanceLightSplatBuffer(v75);
     }
 
     const bool doSculpt = (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches);
@@ -97,6 +99,7 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f a3a = pI - v53_vec;
             v75.accumulatePreBaked(&a2a, &a3a, &vertI->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(vertI->uv);
             g_Vertex_setColorUv(tri.i, &a2a, &uv);
@@ -105,6 +108,7 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f v71 = pJ - v53_vec;
             v75.accumulatePreBaked(&a2a, &v71, &vertJ->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(vertJ->uv);
             g_Vertex_setColorUv(tri.j, &a2a, &uv);
@@ -114,6 +118,7 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt1000(int a2, SceneObject2E *a3) {
             Color3f a2a = v50_color;
             Vec3f v59 = pK - v53_vec;
             v75.accumulatePreBaked(&a2a, &v59, &vertK->vec);
+            aaa_lighting::applyEntityFillLighting(a2a);
 
             Uv2f uv = UQ15_to_Uv2f(vertK->uv);
             g_Vertex_setColorUv(tri.k, &a2a, &uv);
@@ -143,6 +148,7 @@ void dk2::CEngineDynamicMesh::_addRenderObj_lt2000(int a2, SceneObject2E *a3) {
     Vec3f v77 = hx.mat * Resource->pos;
     if ((this->f4C_dflags & 4) == 0) {
         v121.build(this->f58_pObj571B47, this->field_5C, hx.mat, hx.pos + v77);
+        aaa_lighting::enhanceLightSplatBuffer(v121);
     }
 
     const bool doSculpt = (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches);
