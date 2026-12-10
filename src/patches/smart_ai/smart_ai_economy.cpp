@@ -1434,6 +1434,10 @@ namespace patch::smart_ai::detail {
         tactics.taskAuditLastArea = curArea;
         tactics.taskAuditLastMoney = curMoney;
         tactics.taskAuditLastGoldMined = curGoldMined;
+        if (tick < tactics.taskAuditLastProgressTick) {
+            tactics.taskAuditLastProgressTick = tick;
+            return;
+        }
         uint32_t stallElapsed = tick - tactics.taskAuditLastProgressTick;
         if (stallElapsed >= 300u) {
             tactics.impTasksStalled = true;

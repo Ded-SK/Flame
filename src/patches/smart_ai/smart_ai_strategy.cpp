@@ -2394,7 +2394,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
             || (tick - tactics->lastTrapAlertTick) >= 120u)) {
         uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
         for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
-            dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            dk2::CTrap *trap = (dk2::CTrap *) getSceneObjectSafe(tTag);
             if (!trap) break;
             uint16_t nextTag = trap->fC_playerNodeY;
             if (trap->f3C_health > 0 && (trap->triggeringCreature != 0 || trap->beingDisarmed != 0)) {
@@ -2552,7 +2552,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     auto hasDoorNear = [&](int tx, int ty, int radius) {
         uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
         for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
-            dk2::CDoor *d = (dk2::CDoor *) dk2::sceneObjects[dTag];
+            dk2::CDoor *d = (dk2::CDoor *) getSceneObjectSafe(dTag);
             if (!d) break;
             if (d->f3C_health > 0) {
                 int dx = (int) (d->f16_pos.x >> 12) - tx;
@@ -2567,7 +2567,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     auto hasTrapNear = [&](int tx, int ty, int radius, int filterTypeId) {
         uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
         for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
-            dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            dk2::CTrap *t = (dk2::CTrap *) getSceneObjectSafe(tTag);
             if (!t) break;
             if (t->f3C_health > 0 && (filterTypeId <= 0 || (int) t->typeId == filterTypeId)) {
                 int dx = (int) (t->f16_pos.x >> 12) - tx;
@@ -2736,7 +2736,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         {
             uint16_t ftTag = (uint16_t) cp->cplayer->ownedTrap_first;
             for (int guard = 0; guard < 128 && ftTag > 0 && ftTag < 4096; ++guard) {
-                dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[ftTag];
+                dk2::CTrap *t = (dk2::CTrap *) getSceneObjectSafe(ftTag);
                 if (!t) break;
                 if (t->f3C_health > 0) {
                     if (t->typeId == 8) ++ownedFearTraps;
@@ -2752,7 +2752,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             int cnt = 0;
             uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
             for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
-                dk2::CTrap *t = (dk2::CTrap *) dk2::sceneObjects[tTag];
+                dk2::CTrap *t = (dk2::CTrap *) getSceneObjectSafe(tTag);
                 if (!t) break;
                 if (t->f3C_health > 0) {
                     int dx = (int) (t->f16_pos.x >> 12) - tx;

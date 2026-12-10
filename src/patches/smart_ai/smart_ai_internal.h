@@ -926,7 +926,7 @@ namespace patch::smart_ai::detail {
             bool valid = false;
             std::vector<uint8_t> grid;
         };
-        CachedVisGrid visCache[2];
+        CachedVisGrid visCache[3];
         uint32_t visCacheNext = 0;
         std::vector<uint8_t> exploredGrid;
         int exploredW = 0;

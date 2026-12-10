@@ -3050,6 +3050,25 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
         uint16_t dropY = 0;
         if (bestImp && findValidDropTileAroundPoint(cp->world, myTag, bestImp,
                                                     cand.tx, cand.ty, 2, dropX, dropY)) {
+            // v20.0: Verify direct open path from Imp drop tile to loose gold (never drop Imps across a solid wall/lava!).
+            bool openToGold = !hasLiquidOrImpenetrableBarrier(cp->world, (int) dropX, (int) dropY, (int) cand.tx, (int) cand.ty);
+            if (openToGold) {
+                int steps = std::max(std::abs((int) cand.tx - (int) dropX), std::abs((int) cand.ty - (int) dropY));
+                for (int s = 1; s < steps; ++s) {
+                    int mx = (int) dropX + (((int) cand.tx - (int) dropX) * s) / steps;
+                    int my = (int) dropY + (((int) cand.ty - (int) dropY) * s) / steps;
+                    if (isSolidOrBlockedTile(cp->world, mx, my)) {
+                        openToGold = false;
+                        break;
+                    }
+                }
+            }
+            if (!openToGold) {
+                recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                                  tactics->looseGoldCooldownNext,
+                                  cand.obj->f0_tagId, tick, false);
+                continue;
+            }
             bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "loose-gold-imp");
             recordTagCooldown(tactics->looseGoldCooldowns, 16,
                               tactics->looseGoldCooldownNext,

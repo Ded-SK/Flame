@@ -564,7 +564,7 @@ namespace patch::smart_ai::detail {
 
         uint16_t dTag = (uint16_t) player->ownedDoor_first;
         for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
-            dk2::CDoor *door = (dk2::CDoor *) dk2::sceneObjects[dTag];
+            dk2::CDoor *door = (dk2::CDoor *) getSceneObjectSafe(dTag);
             if (!door) break;
             if (door->f3C_health > 0) ++stats.doorCount;
             if (door->fC_playerNodeY == dTag) break;
@@ -573,7 +573,7 @@ namespace patch::smart_ai::detail {
 
         uint16_t tTag = (uint16_t) player->ownedTrap_first;
         for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
-            dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+            dk2::CTrap *trap = (dk2::CTrap *) getSceneObjectSafe(tTag);
             if (!trap) break;
             if (trap->f3C_health > 0) ++stats.trapCount;
             if (trap->fC_playerNodeY == tTag) break;

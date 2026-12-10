@@ -7,6 +7,7 @@ namespace patch::smart_ai::detail {
     void invalidateFairVisibilityCache(PlayerTactics &tactics) {
         tactics.visCache[0].valid = false;
         tactics.visCache[1].valid = false;
+        tactics.visCache[2].valid = false;
     }
 
     const std::vector<uint8_t> &getFairVisibilityGrid(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
@@ -22,7 +23,7 @@ namespace patch::smart_ai::detail {
 
         uint32_t tick = cp->world->getGameTick();
         int matchIdx = -1;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             const PlayerTactics::CachedVisGrid &slot = tactics.visCache[i];
             if (slot.valid && slot.tick == tick
                 && slot.borderRadius == borderRadius && slot.unitRadius == unitRadius
@@ -37,8 +38,8 @@ namespace patch::smart_ai::detail {
         }
 
         if (matchIdx < 0) {
-            matchIdx = (int) (tactics.visCacheNext & 1u);
-            tactics.visCacheNext = (tactics.visCacheNext + 1u) & 1u;
+            matchIdx = (int) (tactics.visCacheNext % 3u);
+            tactics.visCacheNext = (tactics.visCacheNext + 1u) % 3u;
         }
         PlayerTactics::CachedVisGrid &slot = tactics.visCache[matchIdx];
         size_t cellCount = (size_t) w * (size_t) h;
@@ -1699,7 +1700,7 @@ void patch::smart_ai::tickFairImprisonPolicy(dk2::MyComputerPlayer *cp) {
     uint16_t bitMask = (uint16_t) (1u << (playerBit & 15u));
 
     for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
-        dk2::CPlayer *other = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
         pTag = other->nextIdx;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
@@ -1910,7 +1911,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             if (fairOpponentProfiling()) {
                 uint16_t dTag = (uint16_t) other->ownedDoor_first;
                 for (int guard = 0; guard < 128 && dTag > 0 && dTag < 4096; ++guard) {
-                    dk2::CDoor *door = (dk2::CDoor *) dk2::sceneObjects[dTag];
+                    dk2::CDoor *door = (dk2::CDoor *) getSceneObjectSafe(dTag);
                     if (!door) break;
                     if (door->f3C_health > 0) {
                         int dx = (int) (door->f16_pos.x >> 12);
@@ -1922,7 +1923,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                 }
                 uint16_t tTag = (uint16_t) other->ownedTrap_first;
                 for (int guard = 0; guard < 128 && tTag > 0 && tTag < 4096; ++guard) {
-                    dk2::CTrap *trap = (dk2::CTrap *) dk2::sceneObjects[tTag];
+                    dk2::CTrap *trap = (dk2::CTrap *) getSceneObjectSafe(tTag);
                     if (!trap) break;
                     if (trap->f3C_health > 0) {
                         int tx = (int) (trap->f16_pos.x >> 12);
