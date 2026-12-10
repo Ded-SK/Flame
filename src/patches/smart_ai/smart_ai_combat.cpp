@@ -888,8 +888,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     int effPen = (c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen;
                     int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
                     int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
+                    int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                                    && c.nearbyEnemies >= 3) ? 120 : 0;
                     return c.nearbyEnemies * 220 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
-                           + crowdBonus - c.allyCluster * 95 + offenseMod - effPen;
+                           + crowdBonus + arcBonus - c.allyCluster * 95 + offenseMod - effPen;
                 },
                 "aoe-cluster");
 
@@ -924,73 +926,73 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 bool allowTurncoatNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
                                         && (combatManaPct >= 20 || tactics->situation.heartInDanger);
                 if (allowTurncoatNow) {
-                    // v16.0 Phase 4: 30k min mana guarantees >=10k (2x Heal) post-cast headroom without over-starving Turncoat!
-                    int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
+                    // v16.0 + v18.0: 26k min mana preserves Heal headroom while letting ArcaneOverlord/tactical Turncoat shine!
+                    int tcPostFloor = tactics->situation.heartInDanger ? 5000 : 6000;
                     int tcMinMana = std::max(minReserve, 20000 + tcPostFloor);
+                    int tcArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 120 : 35;
                     addSpellOption(
                         kSpellTurncoat, tcMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
                             if (isCreatureImmuneToTurncoat(c.creature)) return INT32_MIN;
                             bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
                             int minCluster = heartClutch ? 2 : 3;
-                            if (c.hpPercent < 60 || c.nearbyEnemies < minCluster) return INT32_MIN;
-                            if (c.level < 3 || (c.level < 4 && c.combatScore < 260)) return INT32_MIN;
+                            if (c.hpPercent < 55 || c.nearbyEnemies < minCluster) return INT32_MIN;
+                            if (c.level < 3 || (c.level < 4 && c.combatScore < 240)) return INT32_MIN;
                             if (wantPrisonCapture && c.onOwnTile && c.nearbyEnemies <= 2 && !heartClutch) {
-                                return INT32_MIN;  // don't spend 20k turning a lone capturable invader
+                                return INT32_MIN;
                             }
                             int stackPen = (activeTurncoats >= 2) ? 240 : (activeTurncoats == 1 ? 90 : 0);
-                            int hpBonus = (c.hpPercent >= 80) ? 80 : 20;
-                            int eliteBonus = (c.level >= 5) ? 80 : 0;
-                            int roleBonus = (c.role == DropRole::Melee) ? 45 : 35;
-                            int chokeBonus = c.nearChoke ? 55 : 0;
+                            int hpBonus = (c.hpPercent >= 80) ? 80 : 25;
+                            int eliteBonus = (c.level >= 5) ? 90 : 0;
+                            int roleBonus = (c.role == DropRole::Melee) ? 55 : 40;
+                            int chokeBonus = c.nearChoke ? 75 : 0;
                             int clutchBonus = heartClutch ? 140 : 0;
-                            return c.level * 70 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 85
+                            return c.level * 75 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 90
                                    + hpBonus + eliteBonus + roleBonus + chokeBonus + clutchBonus
-                                   + offenseMod + oppBias - manaPen - stackPen;
+                                   + tcArchBonus + offenseMod + oppBias - manaPen - stackPen;
                         },
                         "chaos-elite-turncoat");
                 }
             }
 
             {
-                // v15.5 Virtuoso Chicken (10k mana): check real DKII.EXE immunity flags (0x24008),
-                // protect Heal reserve (>= 12k except Heart siege), and REQUIRE actionable follow-through
-                // (allies nearby to slaughter the defenseless chicken, uncontested lvl 5+ backline caster,
-                // or clutch Heart-defense disable — ZERO allyClust=0 mana waste!).
+                // v15.5 + v18.0 Virtuoso Chicken (10k mana): shut down enemy Lv4+ tanks & uncontested casters!
                 int chickenReserve = tactics->situation.heartInDanger
                                      ? minReserve
-                                     : std::max(minReserve, 12000);
+                                     : std::max(minReserve, 10000);
                 int chBias = (fairOpponentProfiling()
                               && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
                                   || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                              ? 45 : 0;
+                int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 120 : 40;
                 bool allowChickenNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger);
                 if (allowChickenNow) {
-                    int chPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
+                    int chPostFloor = tactics->situation.heartInDanger ? 5000 : 6000;
                     int chMinMana = std::max(chickenReserve, 10000 + chPostFloor);
                     addSpellOption(
                         kSpellChicken, chMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
                             if (isCreatureImmuneToChicken(c.creature)) return INT32_MIN;
-                            if (c.hpPercent < 45) return INT32_MIN;  // finish wounded targets with 4k Thunderbolt
-                            if (c.level < 3 || (c.level < 4 && c.combatScore < 240)) return INT32_MIN;
+                            if (c.hpPercent < 40) return INT32_MIN;
+                            if (c.level < 3 || (c.level < 4 && c.combatScore < 220)) return INT32_MIN;
                             bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
-                            bool backlineShut = (c.role == DropRole::RangedOrMagic && c.level >= 5
-                                                 && c.attackersOnTarget == 0 && !healCandidates.empty());
+                            bool backlineShut = (c.role == DropRole::RangedOrMagic && c.level >= 4
+                                                 && c.attackersOnTarget == 0);
                             if (c.allyCluster == 0 && !heartClutch && !backlineShut) {
-                                return INT32_MIN;  // never chicken an enemy with nobody nearby to kill it
+                                return INT32_MIN;
                             }
-                            if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 55 && !heartClutch) {
-                                return INT32_MIN;  // knock out with Thunderbolt for Prison capture instead!
+                            if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 50 && !heartClutch) {
+                                return INT32_MIN;
                             }
-                            int fullHpBonus = (c.hpPercent >= 75) ? 95 : 30;
-                            int killSetupBonus = std::min(c.allyCluster, 4) * 75
-                                                 + (c.attackersOnTarget >= 1 ? 65 : 0);
-                            int backlineBonus = backlineShut ? 65 : 0;
+                            int fullHpBonus = (c.hpPercent >= 70) ? 105 : 35;
+                            int tankShutdown = (c.role == DropRole::Melee && c.level >= 4) ? 75 : 0;
+                            int killSetupBonus = std::min(c.allyCluster, 4) * 80
+                                                 + (c.attackersOnTarget >= 1 ? 75 : 0);
+                            int backlineBonus = backlineShut ? 70 : 0;
                             int clutchBonus = heartClutch ? 130 : 0;
-                            int mobPen = (c.nearbyEnemies >= 6 && c.allyCluster <= 1) ? 140 : 0;
-                            return c.level * 65 + c.combatScore / 2 + fullHpBonus + killSetupBonus
-                                   + backlineBonus + clutchBonus + offenseMod + chBias - manaPen - mobPen;
+                            int mobPen = (c.nearbyEnemies >= 6 && c.allyCluster <= 1) ? 130 : 0;
+                            return c.level * 70 + c.combatScore / 2 + fullHpBonus + tankShutdown + killSetupBonus
+                                   + backlineBonus + clutchBonus + chArchBonus + offenseMod + chBias - manaPen - mobPen;
                         },
                         "surgical-chicken-kill");
                 }
@@ -1646,6 +1648,41 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                     }
                     if (nextCTag == cTag) break;
                     cTag = nextCTag;
+                }
+            }
+
+            // v18.0 "Living Keeper": Also heal valuable starving prisoners inside Prison (Biervampir signature!)
+            // when TortureRoom exists (or DarkInquisitor archetype) so elite captives survive until conversion!
+            if (healCandidates.empty() && !prisons.empty()
+                && (!tortureRooms.empty() || tactics->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor)
+                && cp->cplayer->mana >= 45000 && !tactics->situation.heartInDanger) {
+                for (dk2::CRoom *pr : prisons) {
+                    uint16_t cTag = pr->creatureList;
+                    for (int guard = 0; guard < 128 && isValidCreatureTag(cTag); ++guard) {
+                        dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cTag];
+                        uint16_t nextCTag = creature->roomNodeY;
+                        if (creature->f3C_health > 0 && creature->creatureData
+                            && cp->cplayer->fun_4BF390(creature->f24_playerId) != 0
+                            && creature->roomId == pr->f0_tagId
+                            && (creature->stateFlags & 0x200000) == 0
+                            && !hasTortureHealedTag(*tactics, creature->f0_tagId)) {
+                            int tid = creature->typeId;
+                            bool valuable = (creature->level >= 3 || tid == 4 || tid == 5 || tid == 8
+                                             || tid == 13 || tid == 16 || tid == 19 || tid == 22 || tid == 23);
+                            int hp = creatureHealthPercent(creature);
+                            if (valuable && hp <= 34) {
+                                TortureHealCandidate cand;
+                                cand.creature = creature;
+                                cand.room = pr;
+                                cand.hpPercent = hp;
+                                cand.level = (int) creature->level;
+                                cand.combatScore = creatureCombatScore(creature);
+                                healCandidates.push_back(cand);
+                            }
+                        }
+                        if (nextCTag == cTag) break;
+                        cTag = nextCTag;
+                    }
                 }
             }
 
@@ -5889,10 +5926,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
+    // v18.0: Coordinated Wave Drop cadence (12t bursts for TempoAggressor / active skirmishes so reinforcements hit as ONE wave!)
+    uint32_t offCd = (tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? 12u : 20u;
     bool defReady = (tactics->lastDefensiveMicroTick == 0u || tick < tactics->lastDefensiveMicroTick
                      || (tick - tactics->lastDefensiveMicroTick) >= 6u);
     bool offReady = (tactics->lastCombatMicroTick == 0u || tick < tactics->lastCombatMicroTick
-                     || (tick - tactics->lastCombatMicroTick) >= 30u);
+                     || (tick - tactics->lastCombatMicroTick) >= offCd);
     if (!defReady && !offReady) return tendancySpeedLeft;
 
     const bool ctaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;

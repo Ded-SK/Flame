@@ -2860,11 +2860,19 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         else if (tt == 8 && nearOwnedDoor) score += 95;
                     }
 
+                    // v18.0 "Living Keeper": Freeze (7) + Lightning (6) / Sentry (3) deadly killbox combo!
+                    // Especially favored by Trapmaster archetype once >= 2 damage traps are deployed.
+                    bool hasFreezeNear4 = hasTrapNear(tx, ty, 4, 7);
+                    bool wantFreezeCombo = (tt == 7 && !hasFreezeNear4 && (hasSentryNear4 || hasLightningNear4)
+                                            && (ownedSentries + ownedLightnings >= 2));
+                    if (wantFreezeCombo) {
+                        score += (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? 210 : 145;
+                    }
                     // v16.0 Phase 3: Exempt Lightning (6) from mfgQueue>=3 penalty when Sentries outnumber
                     // Lightnings >= 2:1 (with healthy mana >= 25), creating true 1:1-2:1 mixed batteries!
                     bool wantMixedLightning = (tt == 6 && netMana >= 25 && spendableGold >= cost
                                                && ownedSentries >= 2 && ownedLightnings * 2 < ownedSentries);
-                    if (wantMixedLightning) {
+                    if (wantMixedLightning || wantFreezeCombo) {
                         score += 85;
                     } else if (spendableGold < 3000 || mfgQueue >= 3) {
                         score -= ((int) tdata->manufactureRequired / 10 + cost / 15);

@@ -957,6 +957,7 @@ namespace patch::smart_ai::detail {
                 score = (tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::TechLibraryFirst) ? 880 : 790;
                 if (cp && cp->cplayer && cp->cplayer->fun_4BAFA0(kSpellCreateGold) != 3) score += 80;
                 if (cp && cp->cplayer && cp->cplayer->mana >= 15000) score += 50;
+                if (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) score += 45;
             } else {
                 score = 150;
             }
@@ -984,6 +985,10 @@ namespace patch::smart_ai::detail {
                 score = std::max(score, 835);
             }
             if (contacts > 0 && rooms.workshop.rooms == 0) score += 70;
+            if (rooms.workshop.rooms == 0 && hasLib && rooms.combatPit.rooms > 0
+                && tactics.archetype == PlayerTactics::KeeperArchetype::Trapmaster) {
+                score += 110;
+            }
             break;
         case CRoom_typeId_Prison:
             score = (rooms.prison.rooms == 0)
@@ -992,6 +997,10 @@ namespace patch::smart_ai::detail {
                     : 130;
             if (patch::smart_ai::smartPrisonTorturePriority() && rooms.prison.rooms == 0
                 && hasLib && (rooms.combatPit.rooms > 0 || hasTrain)) {
+                score += 120;
+            }
+            if (rooms.prison.rooms == 0 && hasLib && rooms.combatPit.rooms > 0
+                && tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
                 score += 120;
             }
             // v15.3: when Good/Hero forces are fairly discovered, prioritize Prison early to capture & convert them!
@@ -1014,6 +1023,13 @@ namespace patch::smart_ai::detail {
                     score -= 180;  // always build Prison before TortureRoom
                 }
             }
+            if (rooms.torture.rooms == 0 && hasLib && rooms.combatPit.rooms > 0) {
+                if (tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor && rooms.prison.rooms > 0) {
+                    score += 140;
+                } else if (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor && rooms.prison.rooms > 0) {
+                    score += 65;
+                }
+            }
             // v15.3: complete TortureRoom rapidly once Prison exists & Good/Hero forces are spotted.
             if (tactics.goodHeroesSeen && rooms.prison.rooms > 0 && rooms.torture.rooms == 0) {
                 score += 220;
@@ -1024,6 +1040,10 @@ namespace patch::smart_ai::detail {
                     ? (patch::smart_ai::smartArenaFirstEconomy() ? (hasLib ? 900 : 560)
                                                                  : (tactics.macroPhase >= PlayerTactics::MacroPhase::Midgame ? 610 : 410))
                     : 140;
+            if (rooms.combatPit.rooms == 0 && hasLib
+                && tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor) {
+                score += 40;
+            }
             break;
         case CRoom_typeId_Temple:
             if (rooms.temple.rooms == 0) {
@@ -3774,6 +3794,69 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                   cand.hpPercent, dropRoleName(cand.role),
                   cand.preferPit ? "CombatPit" : "TrainingRoom",
                   (unsigned) chosenRoom->f0_tagId, (unsigned) dropX, (unsigned) dropY);
+        }
+    }
+
+    // v18.0 "Living Keeper": Pro PvP Lv4 Imp Teleport Training!
+    // In peaceful windows with healthy gold & >= 6 imps, train up to 2 spare imps (< Lv4) in Training Room
+    // until they unlock Lv4 Teleport (3x faster mining, claiming & prisoner hauling — Biervampir signature!).
+    if (tendancySpeedLeft > 0 && trainingCount > 0 && !tactics->situation.heartInDanger
+        && !tactics->paydayTight
+        && (tactics->lastImpTrainTick == 0u || tick < tactics->lastImpTrainTick
+            || (tick - tactics->lastImpTrainTick) >= 240u)) {
+        bool fastImpArch = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                            || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor);
+        int minImpTrainGold = fastImpArch ? 4200 : 5800;
+        int wantTeleportImps = fastImpArch ? 4 : 3;
+        if (cp->cplayer->money >= minImpTrainGold) {
+            int totalImps = 0, lv4Imps = 0, trainingImps = 0;
+            dk2::CCreature *bestImp = nullptr;
+            int bestImpScore = INT32_MIN;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                ++totalImps;
+                if (ic->level >= 4) {
+                    ++lv4Imps;
+                    return true;
+                }
+                if (isValidRoomTag(ic->roomId)) {
+                    const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[ic->roomId];
+                    if (rm && rm->typeId == kRoomTraining) {
+                        ++trainingImps;
+                        return true;
+                    }
+                }
+                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                if ((ic->stateFlags & 0x00200001u) != 0) return true;
+                if (ic->cstate.currentStateId == 0xD8 || ic->cstate.currentStateId == 0x4C) return true;
+                if (creatureHealthPercent(ic) < 75) return true;
+                // Pick the highest-level sub-Lv4 imp so it reaches Lv4 Teleport fastest!
+                int sc = (int) ic->level * 100 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
+                if (sc > bestImpScore) {
+                    bestImpScore = sc;
+                    bestImp = ic;
+                }
+                return true;
+            });
+            if (bestImp && totalImps >= 6 && lv4Imps < wantTeleportImps && trainingImps < 2) {
+                dk2::CRoom *trainRoom = nullptr;
+                for (int ti = 0; ti < trainingCount; ++ti) {
+                    if (roomHasFreeSpot(trainingRooms[ti])) {
+                        trainRoom = trainingRooms[ti];
+                        break;
+                    }
+                }
+                uint16_t dx = 0, dy = 0;
+                if (trainRoom && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestImp, trainRoom, dx, dy)
+                    && safeMoveCreatureToTile(cp, bestImp, dx, dy, "imp-lv4-train")) {
+                    tactics->lastImpTrainTick = tick;
+                    ++tactics->impLv4TrainDispatches;
+                    --tendancySpeedLeft;
+                    aiLog("[smart_ai] imp-lv4-train: player=%d tick=%u tag=%d lvl=%d -> TrainingRoom(%u,%u) (lv4Imps=%d/%d total=%d)",
+                          (int) cp->cplayer->f0_tagId, tick, (int) bestImp->f0_tagId, (int) bestImp->level,
+                          (unsigned) dx, (unsigned) dy, lv4Imps, wantTeleportImps, totalImps);
+                }
+            }
         }
     }
 

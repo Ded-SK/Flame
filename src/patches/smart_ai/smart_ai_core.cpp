@@ -72,9 +72,37 @@ namespace patch::smart_ai::detail {
     PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp) {
         if (!cp) return nullptr;
         PlayerTactics *existing = findTactics(cp);
-        if (existing) return existing;
+        if (existing) {
+            if (!existing->archetypeInitialized && cp->cplayer && cp->world) {
+                uint32_t seed = cp->world->gameSeed;
+                uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
+                h ^= (h >> 16);
+                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 4u);
+                existing->archetypeInitialized = true;
+                const char *aName = (existing->archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? "TempoAggressor"
+                                    : (existing->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) ? "DarkInquisitor"
+                                    : (existing->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? "Trapmaster"
+                                    : "ArcaneOverlord";
+                aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
+                      (int) cp->cplayer->f0_tagId, aName, seed);
+            }
+            return existing;
+        }
         PlayerTactics entry;
         entry.cp = cp;
+        if (cp->cplayer && cp->world) {
+            uint32_t seed = cp->world->gameSeed;
+            uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
+            h ^= (h >> 16);
+            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 4u);
+            entry.archetypeInitialized = true;
+            const char *aName = (entry.archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? "TempoAggressor"
+                                : (entry.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) ? "DarkInquisitor"
+                                : (entry.archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? "Trapmaster"
+                                : "ArcaneOverlord";
+            aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
+                  (int) cp->cplayer->f0_tagId, aName, seed);
+        }
         g_aiState.tactics.push_back(entry);
         return &g_aiState.tactics.back();
     }

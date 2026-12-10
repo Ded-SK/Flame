@@ -3249,6 +3249,69 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
     }
 
+    // v18.0 "Living Keeper" Tactical Mindgames during active offensive CTA:
+    // 1) Tactical Bait Retreat: if our offensive CTA is clearly outnumbered (enemies >= own + 4) away from Heart,
+    //    cancel the suicidal push cleanly so fighters pull back toward traps/Lair instead of feeding bad-combat-trade!
+    if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+        && activeDuration >= 60 && ownNear >= 2 && visibleEnemiesNear >= ownNear + 4
+        && (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster || tactics->situation.avgHpPct < 65)) {
+        dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
+        int dH = ownH ? std::max(std::abs(ctaX - (int) ownH->x), std::abs(ctaY - (int) ownH->y)) : 20;
+        if (dH > 10) {
+            cancelCallToArmsClean(cp);
+            resetFairCtaState(*tactics);
+            ++tactics->baitRetreatCount;
+            aiLog("[smart_ai] bait-retreat: player=%d tick=%u pulled back outnumbered offensive CTA at (%d,%d) "
+                  "(own=%d vs visEnemies=%d avgHp=%d%% total=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY,
+                  ownNear, visibleEnemiesNear, tactics->situation.avgHpPct, tactics->baitRetreatCount);
+            return 1;
+        }
+    }
+
+    // 2) Surface Area Breach (Biervampir signature!): when our army is stronger (>= 5 fighters & >= enemies + 1)
+    //    inside a tight 1-tile funnel, dig 2-3 adjacent earth flank tiles so the whole army fights simultaneously!
+    if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+        && ownNear >= 5 && visibleEnemiesNear >= 2 && ownNear >= visibleEnemiesNear + 1
+        && (tactics->lastSurfaceBreachTick == 0u || tick < tactics->lastSurfaceBreachTick
+            || (tick - tactics->lastSurfaceBreachTick) >= 240u)
+        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 24) {
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (ctaX > 2 && ctaY > 2 && ctaX < mapW - 3 && ctaY < mapH - 3) {
+            bool sN = isSolidOrBlockedTile(cp->world, ctaX, ctaY - 1);
+            bool sS = isSolidOrBlockedTile(cp->world, ctaX, ctaY + 1);
+            bool sW = isSolidOrBlockedTile(cp->world, ctaX - 1, ctaY);
+            bool sE = isSolidOrBlockedTile(cp->world, ctaX + 1, ctaY);
+            bool funnel = (sN && sS && (!sW || !sE)) || (sW && sE && (!sN || !sS));
+            if (funnel) {
+                int dug = 0;
+                uint16_t myTag = cp->cplayer->f0_tagId;
+                for (int dy = -2; dy <= 2 && dug < 3; ++dy) {
+                    for (int dx = -2; dx <= 2 && dug < 3; ++dx) {
+                        if (std::abs(dx) + std::abs(dy) < 1 || std::abs(dx) + std::abs(dy) > 3) continue;
+                        int tx = ctaX + dx, ty = ctaY + dy;
+                        if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                        if (!isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, false)) continue;
+                        if (hasTileDigTask(cp->cplayer, tx, ty)) continue;
+                        dk2::GameAction act{};
+                        act.data1 = ((uint32_t) (uint16_t) ty << 16) | (uint16_t) tx;
+                        act.data2 = act.data1;
+                        act.actionKind = 40;
+                        act.playerTagId = myTag;
+                        if (cp->world->callActionHandler(&act) != 0) ++dug;
+                    }
+                }
+                if (dug > 0) {
+                    tactics->lastSurfaceBreachTick = tick;
+                    ++tactics->surfaceBreachCount;
+                    aiLog("[smart_ai] surface-area-breach: player=%d tick=%u widened funnel at (%d,%d) dug=%d (own=%d vs visEnemies=%d)",
+                          (int) myTag, tick, ctaX, ctaY, dug, ownNear, visibleEnemiesNear);
+                }
+            }
+        }
+    }
+
     // v15.0 Phase 3 / v15.1 (Safety Contract #2): extend active winning offensive CTA only when real flag exists.
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && cp->callToArmsCounter <= 25

@@ -1481,6 +1481,22 @@ namespace patch::smart_ai::detail {
         int combatMicroKites = 0;
         int combatMicroDrops = 0;
 
+        // v18.0 "Living Keeper": 4 deterministic strategic archetypes + imp Lv4 training & tactical mindgames
+        enum class KeeperArchetype : uint8_t {
+            TempoAggressor = 0,  // Early 2nd Portal, fast CombatPit + TortureRoom, wave proxy-drops, surface-area breach
+            DarkInquisitor = 1,  // Fast Prison -> TortureRoom, heals starving prisoners in Prison, aggressive conversions
+            Trapmaster = 2,      // Early Workshop, Freeze + Lightning + Sentry killbox combos, tactical bait-retreat
+            ArcaneOverlord = 3,  // Heavy Library + Lv4 teleport imps, aggressive Chicken / Turncoat / Inferno control
+        };
+        KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
+        bool archetypeInitialized = false;
+        uint32_t lastImpTrainTick = 0;
+        uint32_t lastSurfaceBreachTick = 0;
+        int impLv4TrainDispatches = 0;
+        int prisonStarveHeals = 0;
+        int surfaceBreachCount = 0;
+        int baitRetreatCount = 0;
+
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;
         uint32_t cachedRoomInvTick = 0;
