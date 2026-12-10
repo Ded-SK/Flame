@@ -605,24 +605,31 @@ namespace patch::smart_ai::detail {
         int hotCount = patch::smart_ai::impManaDiscipline()
                        ? collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])))
                        : 0;
-        for (int r = 1; r <= 3; ++r) {
-            for (int dy = -r; dy <= r; ++dy) {
-                for (int dx = -r; dx <= r; ++dx) {
-                    if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
-                    int tx = (int) heart->x + dx;
-                    int ty = (int) heart->y + dy;
-                    if (tx < 0 || ty < 0) continue;
-                    if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
-                    if (hotCount > 0
-                        && isTileNearAnyHotPoint((uint16_t) tx, (uint16_t) ty, hotPoints, hotCount, 6)) {
-                        continue;
-                    }
-                    dk2::Vec3i cand = {(tx << 12) + 2048, (ty << 12) + 2048, 0};
-                    if (cp->cplayer->sub_4BB8A0(kSpellCreateImp, (int) (uintptr_t) &cand, 0)) {
-                        outPos = cand;
-                        outTileX = (uint16_t) tx;
-                        outTileY = (uint16_t) ty;
-                        return true;
+        // v18.3 cleanup: Search up to r=6 around Heart strictly away from hotPoints (6 tiles),
+        // then if imps <= 3 fallback to r=1..5 with tight hotRadius=2 so we never fail no-valid-tile!
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && cp->cplayer->GetNumberOfCreaturesOfType(1u) > 3u) break;
+            int maxR = (pass == 0) ? 6 : 5;
+            int hotR = (pass == 0) ? 6 : 2;
+            for (int r = 1; r <= maxR; ++r) {
+                for (int dy = -r; dy <= r; ++dy) {
+                    for (int dx = -r; dx <= r; ++dx) {
+                        if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                        int tx = (int) heart->x + dx;
+                        int ty = (int) heart->y + dy;
+                        if (tx < 1 || ty < 1) continue;
+                        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                        if (hotCount > 0
+                            && isTileNearAnyHotPoint((uint16_t) tx, (uint16_t) ty, hotPoints, hotCount, hotR)) {
+                            continue;
+                        }
+                        dk2::Vec3i cand = {(tx << 12) + 2048, (ty << 12) + 2048, 0};
+                        if (cp->cplayer->sub_4BB8A0(kSpellCreateImp, (int) (uintptr_t) &cand, 0)) {
+                            outPos = cand;
+                            outTileX = (uint16_t) tx;
+                            outTileY = (uint16_t) ty;
+                            return true;
+                        }
                     }
                 }
             }

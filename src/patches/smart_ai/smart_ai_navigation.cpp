@@ -2428,8 +2428,13 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
             if (tactics->roomBuildFailCount[plannedRoom] < 250u) {
                 ++tactics->roomBuildFailCount[plannedRoom];
             }
-            // v16.0 Phase 2: Exponential backoff (450 -> 900 -> 1800) kills 40x same-room selection thrashing!
-            uint32_t roomBackoff = 450u << std::min<uint32_t>(tactics->roomBuildFailCount[plannedRoom] > 0 ? tactics->roomBuildFailCount[plannedRoom] - 1u : 0u, 2u);
+            // v16.0 + v18.3: Cap backoff at 300t for critical core rooms (Lair/Hatchery/Library/CombatPit)
+            // so freshly carved pockets are placed immediately instead of waiting 1,800 ticks!
+            bool isCriticalPlanned = (plannedRoom == kRoomLair || plannedRoom == kRoomHatchery
+                                      || plannedRoom == kRoomLibrary || plannedRoom == kRoomCombatPit);
+            uint32_t roomBackoff = isCriticalPlanned
+                ? 300u
+                : (450u << std::min<uint32_t>(tactics->roomBuildFailCount[plannedRoom] > 0 ? tactics->roomBuildFailCount[plannedRoom] - 1u : 0u, 2u));
             tactics->roomBuildCooldownUntil[plannedRoom] = planTick + roomBackoff;
             cp->flags &= ~MCPF_NextRoomToBuildSet;
             if (smartEndgameEconomy()) {

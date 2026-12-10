@@ -1123,45 +1123,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         return (char) (tendancySpeedLeft - 1);
     }
 
-    // v13.5/v13.7: when Heal cannot fire (low mana / reserve / cooldown / not researched),
-    // pull critically wounded allies (< 25% HP) or trained veterans (lvl >= 4 at <= 32% HP
-    // when smart-elite-pullout is enabled) safely back to Lair (unless Heart is besieged).
-    bool elitePull = smartElitePullout();
-    if ((smartHealLightningSynergy() || elitePull) && !healCandidates.empty() && tendancySpeedLeft > 0
-        && !tactics->situation.heartInDanger
-        && (tactics->lastLowHpEvacTick == 0u || tick < tactics->lastLowHpEvacTick
-            || (tick - tactics->lastLowHpEvacTick) >= 60u)) {
-        for (const SpellCandidate &hc : healCandidates) {
-            int hpCutoff = (elitePull && hc.level >= 4) ? 33 : 25;
-            if (hc.hpPercent >= hpCutoff) continue;
-            dk2::CCreature *ally = hc.creature;
-            if (!ally || isWorker(ally) || !ally->_belongsTo(cp->cplayer->f0_tagId)) continue;
-            if (cp->cplayer->hasThingInHand(ally->f0_tagId)) continue;
-            if ((ally->stateFlags & 0x00200001u) != 0) continue;
-            if (isCreatureInCombatPit(ally)) continue;
-            if (ally->cstate.currentStateId == 0xD8 || ally->cstate.currentStateId == 0x4C) continue;
-            if (creatureAlreadyInRecoveryRoom(ally)) continue;
-            if (wasRecentlyEvacuated(*tactics, ally->f0_tagId, tick)) continue;
-            if (wasTagOnCooldown(tactics->lowHpEvacCooldowns, 12, ally->f0_tagId, tick, 300u)) continue;
-            if (isThreatNearHeart(cp, (uint16_t) (ally->f16_pos.x >> 12), (uint16_t) (ally->f16_pos.y >> 12))) continue;
-
-            dk2::CRoom *lair = nullptr;
-            uint16_t lx = 0, ly = 0;
-            if (cp->cplayer->findRoomOfType(kRoomLair, &lair) != 0 && lair && !lair->destroyed
-                && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, ally, lair, lx, ly)
-                && safeMoveCreatureToTile(cp, ally, lx, ly, "combat-low-hp-lair")) {
-                tactics->lastLowHpEvacTick = tick;
-                recordTagCooldown(tactics->lowHpEvacCooldowns, 12,
-                                  tactics->lowHpEvacCooldownNext, ally->f0_tagId, tick, true);
-                int grace = woundedRecoveryGraceTicks();
-                if (grace > 0) rememberWoundedRecovery(*tactics, ally->f0_tagId, tick, grace);
-                aiLog("[smart_ai] heal-fallback-lair: player=%d tick=%u tag=%d lvl=%d hp=%d%% -> Lair(%u,%u)",
-                      cp->cplayer->f0_tagId, tick, ally->f0_tagId, hc.level, hc.hpPercent,
-                      (unsigned) lx, (unsigned) ly);
-                return (char) (tendancySpeedLeft - 1);
-            }
-        }
-    }
+    // v18.3 cleanup: Removed duplicate heal-fallback-lair pullout here because tickProCombatUnitMicro()
+    // handles low-HP pull-out with unified cooldowns, Hatchery/Lair selection & frontline guard (zero ping-pong!).
 
     if (shouldLogThrottled(tactics->spellSkipLogged, tactics->lastSpellSkipLogTick, tick, 300u)) {
         const char *reason = hadReadySpell ? lastSkipReason
@@ -6427,12 +6390,22 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         int bestStragScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
             if (!a.pickable || a.isScout || a.busyEco) continue;
+            // v18.3 cleanup: Zero ping-pong! Respect recent evacuation, role-micro (Library/Workshop),
+            // arena dispatch, and keep Warlocks researching until Heal is unlocked!
+            if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 420u)) continue;
+            if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                                 (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                 a.c->f0_tagId, tick, 300u)) continue;
+            if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
+                                 (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
+                                 a.c->f0_tagId, tick, 180u)) continue;
+            if (a.c->typeId == 5 /*Warlock*/ && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) continue;
             if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;
 
             int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));
             if (a.inRecovery) {
-                if (a.level < 3 || a.hpPct < 86 || dFight < 10) continue;
+                if (a.level < 3 || a.hpPct < 88 || dFight < 10) continue;
                 int sc = 280 + a.level * 55 + dFight * 4;
                 if (sc > bestStragScore) {
                     bestStragScore = sc;
@@ -6442,7 +6415,6 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             } else {
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
                 if (a.hpPct < 75 || dFight < 14 || (a.level < 2 && !a.isElite)) continue;
-                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
                 int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
                 if (sc > bestStragScore) {
                     bestStragScore = sc;
@@ -6476,7 +6448,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) tx, (uint16_t) ty)) continue;
                     if (d <= 6 && !hasDirectOpenPath(tx, ty, fightX, fightY)) continue;
 
-                    int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65;
+                    // v18.3: Spread proxy drops cleanly instead of stacking 40 drops onto one congested tile!
+                    int crowdAllies = 0;
+                    for (const AllyInfo &o : allies) {
+                        if (std::max(std::abs(o.x - tx), std::abs(o.y - ty)) <= 1) ++crowdAllies;
+                    }
+                    if (crowdAllies >= 4) continue;
+                    int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65 - crowdAllies * 35;
                     if (sc > bestPScore) {
                         bestPScore = sc;
                         bestPX = tx;
