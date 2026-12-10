@@ -85,6 +85,11 @@ namespace {
         "Enforce fair room payment for vanilla AI Keepers as well during symmetric sandbox tests\n",
         false
     );
+    flame_config::define_flame_option<bool> o_sandbox_ally_vanilla_team(
+        "flame:sandbox:ally-vanilla-team", flame_config::OG_Config,
+        "Ally all forced-vanilla AI Keepers into a single team against Smart AI (for 1v3 team challenges)\n",
+        false
+    );
 
     struct TrackedKeeper {
         uint16_t tagId = 0;
@@ -557,6 +562,31 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
             g_sb.keepers[ki].forcedVanilla = isKeeperVanillaBySlot((int) ki);
         }
 
+        // Optional 1v3 team challenge: ally all forced-vanilla Keepers into one united team!
+        // Verified from DKII.EXE isAlly (0x004BF3D0) / isHostile (0x004BF390):
+        // player->ally[*(uint8_t*)(other + 0x10FC)] == 1 => allied, 0 => hostile.
+        if (o_sandbox_ally_vanilla_team.get()) {
+            int alliedPairs = 0;
+            for (size_t i = 0; i < g_sb.keepers.size(); ++i) {
+                if (!g_sb.keepers[i].forcedVanilla) continue;
+                dk2::CPlayer *pA = (dk2::CPlayer *) dk2::sceneObjects[g_sb.keepers[i].tagId];
+                if (!pA) continue;
+                uint8_t idxA = *((const uint8_t *) pA + 0x10FC);
+                for (size_t j = i + 1; j < g_sb.keepers.size(); ++j) {
+                    if (!g_sb.keepers[j].forcedVanilla) continue;
+                    dk2::CPlayer *pB = (dk2::CPlayer *) dk2::sceneObjects[g_sb.keepers[j].tagId];
+                    if (!pB) continue;
+                    uint8_t idxB = *((const uint8_t *) pB + 0x10FC);
+                    if (idxA < 6 && idxB < 6) {
+                        pA->ally[idxB] = 1;
+                        pB->ally[idxA] = 1;
+                        ++alliedPairs;
+                    }
+                }
+            }
+            patch::log::dbg("[ai_sandbox] ally-vanilla-team enabled: %d allied pairs locked", alliedPairs);
+        }
+
         patch::log::dbg("[ai_sandbox] match init: map=%s seed=%u keepers=%zu vanillaMask=0x%X ff=%d maxTicks=%d",
                         g_sb.mapName.c_str(), g_sb.initialSeed, g_sb.keepers.size(),
                         (unsigned) o_sandbox_vanilla_mask.get(), fastForwardTicks(), maxMatchTicks());
@@ -570,6 +600,8 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
     g_sb.lastCheckTick = tick;
 
     int aliveCount = 0;
+    int aliveSmart = 0;
+    int aliveVanilla = 0;
     for (TrackedKeeper &tk : g_sb.keepers) {
         if (!tk.alive) continue;
         dk2::CPlayer *p = (tk.tagId > 0 && tk.tagId < 4096u && dk2::sceneObjectsPresent[tk.tagId])
@@ -580,10 +612,14 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
             tk.eliminatedTick = tick;
         } else {
             ++aliveCount;
+            if (tk.forcedVanilla) ++aliveVanilla;
+            else ++aliveSmart;
         }
     }
 
-    if (g_sb.keepers.size() >= 2u && aliveCount <= 1) {
+    bool teamEnd = o_sandbox_ally_vanilla_team.get() && g_sb.keepers.size() >= 2u
+                   && (aliveSmart == 0 || aliveVanilla == 0);
+    if ((g_sb.keepers.size() >= 2u && aliveCount <= 1) || teamEnd) {
         writeMatchResultAndExit(world, tick, false);
         return;
     }
