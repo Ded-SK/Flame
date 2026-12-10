@@ -4724,9 +4724,15 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     // (v15.1b: require Library/unavailable + >=6 fighters for gold bridges, or true famine <2000g after t=1800,
     // so AI never bridges its undefended base wide open on minute 1 as on Frosty S1).
     bool libReady = hasLibraryOrUnavailable(cp, bridgeInv);
-    bool allowExpansionBridges = (libReady && bridgeArmy >= 10);
+    // v19.7 10-Map Autopsy Fix: If trapped on a tiny water/lava starting island (<= 115 tiles,
+    // unable to place Lair like FireAndWater), allow immediate expansion bridge to the mainland!
+    bool trappedOnSmallIsland = (tick >= 900u && (int) cp->cplayer->dungeonArea <= 115
+                                 && bridgeInv.lair.rooms == 0
+                                 && cp->cplayer->money >= minCost * 3 + 1200);
+    bool allowExpansionBridges = (libReady && bridgeArmy >= 10) || trappedOnSmallIsland;
     bool allowGoldBridges = (libReady && bridgeArmy >= 6)
-                            || (bridgeArmy >= 4 && cp->cplayer->money < 2000 && tick >= 1800u);
+                            || (bridgeArmy >= 4 && cp->cplayer->money < 2000 && tick >= 1800u)
+                            || trappedOnSmallIsland;
     if (!allowExpansionBridges && !allowGoldBridges) return tendancySpeedLeft;
     // v15.1: throttle starting brand-new bridges (600t, or 1200t once >=14 slabs built) while still
     // completing any partially-built bridge (fromExistingBridge) every 90 ticks.
@@ -4851,7 +4857,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         // bridge across 6-10 tile straits instead of sitting isolated for 18,000 ticks!
                         int dCurCtr = std::abs(sx - mapW / 2) + std::abs(sy - mapH / 2);
                         int dNextCtr = std::abs(px - mapW / 2) + std::abs(py - mapH / 2);
-                        int maxFogStep = (allowExpansionBridges && bridgeArmy >= 8 && dNextCtr < dCurCtr) ? 8 : 5;
+                        int maxFogStep = (allowExpansionBridges && (bridgeArmy >= 8 || trappedOnSmallIsland)
+                                          && dNextCtr < dCurCtr) ? 8 : 5;
                         if (step >= 1 && step <= maxFogStep) {
                             landX = px;
                             landY = py;

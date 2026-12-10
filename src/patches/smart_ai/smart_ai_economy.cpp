@@ -1693,6 +1693,7 @@ namespace patch::smart_ai::detail {
             s += 190 + (inv.prison.used > 0 ? 110 : 0);
         }
         if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0
+            && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
             && tactics.synergy.trapKillboxWeight >= 60) {
             s += 140;
         }
@@ -1721,11 +1722,13 @@ namespace patch::smart_ai::detail {
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 75;
             break;
         case PlayerTactics::Doctrine::FortifiedEngineer:
-            if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) s += 220;
+            if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) {
+                s += (inv.combatPit.rooms > 0 || inv.training.rooms > 0) ? 220 : 120;
+            }
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 135;
             else if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 105;
             else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
-                     && (inv.workshop.rooms > 0 || (arenaFirst && libReady))) s += (arenaFirst ? 150 : 115);
+                     && (inv.workshop.rooms > 0 || (arenaFirst && libReady))) s += (arenaFirst ? 175 : 115);
             break;
         case PlayerTactics::Doctrine::EarlyPressure:
             if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
@@ -5300,7 +5303,14 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                            && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
                            && playerHasPendingResearch(cp)
                            && cp->cplayer->numberOfResearchingCreatures < (zeroRes ? 1 : 2);
-        if (!needHealRes) {
+        // v19.7 10-Map Autopsy Fix: Even after Heal is unlocked, do not stall at res=4 for 10,000t
+        // during continuous border skirmishes — allow keeping 1 safe rear Warlock researching key spells!
+        bool needMidgameTech = !tactics->situation.heartInDanger
+                               && zeroRes
+                               && (cp->flags & MCPF_CallToArmsInUse) == 0
+                               && playerHasPendingResearch(cp)
+                               && countLivingCombatCreatures(cp) >= 8;
+        if (!needHealRes && !needMidgameTech) {
             return tendancySpeedLeft;
         }
         emergencyHealResearchOnly = true;
