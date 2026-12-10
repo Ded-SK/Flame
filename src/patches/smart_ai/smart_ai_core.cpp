@@ -1686,6 +1686,16 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, creature->f0_tagId, tick, 90u)) {
         return true;
     }
+    // v19.6 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock OUT of Library
+    // before Heal (spell 10) is researched (eliminated 99%-mana no-Heal deaths on MireDelta/BlitzRing/Hourglass!).
+    if (cp->cplayer && creature->typeId == 5 /*Warlock*/
+        && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
+        && isValidRoomTag(creature->roomId)) {
+        const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
+        if (rm && !rm->destroyed && rm->typeId == kRoomLibrary && rm->playerId == cp->cplayer->f0_tagId) {
+            return true;
+        }
+    }
     return false;
 }
 

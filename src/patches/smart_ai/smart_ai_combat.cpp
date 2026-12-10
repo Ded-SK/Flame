@@ -4846,9 +4846,13 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     bool tileKnown = isGridCellVisible(visGrid, visW, visH, px, py)
                                      || isTileExplored(*tactics, px, py);
                     if (!tileKnown) {
-                        // Allow spanning up to 5 tiles into fog from an active bridge frontier
-                        // (wider 10..14 tile straits require visible opposite shore to avoid blind bridge spam).
-                        if (step >= 1 && step <= 5) {
+                        // v19.6 Loser-Autopsy Fix: Allow up to 8-tile ocean exploration probes toward MapCenter
+                        // on wide island maps (e.g., Islands / Alcatraz) when army >= 8 so keepers fairly
+                        // bridge across 6-10 tile straits instead of sitting isolated for 18,000 ticks!
+                        int dCurCtr = std::abs(sx - mapW / 2) + std::abs(sy - mapH / 2);
+                        int dNextCtr = std::abs(px - mapW / 2) + std::abs(py - mapH / 2);
+                        int maxFogStep = (allowExpansionBridges && bridgeArmy >= 8 && dNextCtr < dCurCtr) ? 8 : 5;
+                        if (step >= 1 && step <= maxFogStep) {
                             landX = px;
                             landY = py;
                             span = step;

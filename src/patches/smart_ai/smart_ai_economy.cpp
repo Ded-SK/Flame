@@ -76,9 +76,24 @@ namespace patch::smart_ai::detail {
         int safeBuildGold = std::max(0, money - cushion);
 
         int desired = szMed;
+        // v19.6 Loser-Autopsy Fix: Keep opening Lair & Hatchery to a fast, affordable 3x3 (9 slabs = 2,700g)
+        // until core Library + CombatPit/Training are built (saves 4,200g in the first 700t so keepers never
+        // bankrupt themselves on 4x4 Lair+Hatchery before Library/CombatPit; room-geometry-fix expands them later!).
+        bool openingCompactCore = false;
+        if ((roomType == CRoom_typeId_unk_2 || roomType == CRoom_typeId_Hatchery) && cp && cp->cplayer && money < 18000) {
+            RoomInventory curInv;
+            collectPlayerRoomInventory(cp->world, cp->cplayer, curInv);
+            bool needLib = (curInv.library.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
+                            && !isRoomBuildDisabled(cp, CRoom_typeId_Library));
+            bool needArena = (curInv.combatPit.rooms == 0 && curInv.training.rooms == 0
+                              && ((cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
+                                  || (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_unk_7))));
+            openingCompactCore = (needLib || needArena);
+        }
         // v16.1: Always build first Library, TortureRoom & Graveyard as a fast, reliable 3x3 (szSmall)
         // so narrow/tight maps never stall 5,000t trying to carve a 4x4 (room-geometry-fix expands them cleanly later!).
-        if (roomType == CRoom_typeId_Library || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
+        if (openingCompactCore || roomType == CRoom_typeId_Library
+            || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
             desired = szSmall;
         } else if (roomType == CRoom_typeId_unk_2 && paydayBudget && tactics && tactics->needLairOrHatchery) {
             int lairCost = std::max(1, slabCost);
@@ -1742,6 +1757,12 @@ namespace patch::smart_ai::detail {
             else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && (inv.training.rooms > 0 || arenaFirst)) s += 95;
             break;
         }
+        // v19.6 Loser-Autopsy Fix: No archetype should skip CombatPit once Library is online
+        // (no-CombatPit was a root cause in 15/20 losers; keeping CombatPit >= +185 closes the avgLv gap
+        // for ArcaneOverlord/DarkInquisitor/Trapmaster without erasing their distinct tech identity!).
+        if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && libReady) {
+            s += 185;
+        }
         if (patch::smart_ai::smartEndgameEconomy()) {
             if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0
                 && inv.prison.rooms > 0 && (inv.prison.used > 0 || gold >= 13500 || tactics.goodHeroesSeen)) {
@@ -2700,14 +2721,16 @@ namespace patch::smart_ai::detail {
         int totObsCombat = totObsMelee + totObsRanged + totObsMagic;
         tactics.observedEnemyFortCount = totObsDoors + totObsTraps;
 
-        // v18.1/v19.5 "Grandmaster Mind": 6-archetype Living Midgame Pivot based on scouted opponent behavior!
+        // v18.1/v19.6 "Grandmaster Mind": 6-archetype Living Midgame Pivot based on real scouted opponent behavior!
+        // Raised minimum tick 2400 -> 3600 and required real scouted strength/forts so keepers finish
+        // their opening tech (Library+CombatPit) before pivoting instead of flipping over a single scout!
         if (tactics.archetypeInitialized && !tactics.archetypePivoted
-            && tick >= 2400u && tick <= 14000u && (anySeen || recentAtk > 0)) {
+            && tick >= 3600u && tick <= 14000u && (anySeen || recentAtk >= 2)) {
             PlayerTactics::KeeperArchetype oldArch = tactics.archetype;
             PlayerTactics::KeeperArchetype newArch = oldArch;
             const char *pivotReason = nullptr;
             int ownArmy = countLivingCombatCreatures(cp);
-            if ((totObsDoors + totObsTraps >= 3)
+            if ((totObsDoors + totObsTraps >= 4)
                 && (oldArch == PlayerTactics::KeeperArchetype::TempoAggressor
                     || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor
                     || oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)) {
@@ -2715,16 +2738,17 @@ namespace patch::smart_ai::detail {
                           ? PlayerTactics::KeeperArchetype::ShadowRaider
                           : PlayerTactics::KeeperArchetype::ArcaneOverlord;
                 pivotReason = "enemy-bunker";
-            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4200u
-                       && recentAtk >= 2
+            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4800u
+                       && recentAtk >= 3 && maxObsPwr >= 900
                        && (oldArch == PlayerTactics::KeeperArchetype::ArcaneOverlord
                            || oldArch == PlayerTactics::KeeperArchetype::ShadowRaider)) {
                 newArch = PlayerTactics::KeeperArchetype::Trapmaster;
                 pivotReason = "counter-rush";
-            } else if (totObsMagic >= 4 && oldArch == PlayerTactics::KeeperArchetype::BloodWarlord) {
+            } else if (totObsMagic >= 4 && maxObsPwr >= 1200
+                       && oldArch == PlayerTactics::KeeperArchetype::BloodWarlord) {
                 newArch = PlayerTactics::KeeperArchetype::ShadowRaider;
                 pivotReason = "counter-arcane";
-            } else if (ownArmy >= 10 && recentAtk == 0 && (totObsCombat == 0 || ownArmy >= totObsCombat + 4)
+            } else if (ownArmy >= 12 && recentAtk == 0 && (totObsCombat == 0 || ownArmy >= totObsCombat + 5)
                        && (oldArch == PlayerTactics::KeeperArchetype::Trapmaster
                            || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
                 newArch = (oldArch == PlayerTactics::KeeperArchetype::Trapmaster)
