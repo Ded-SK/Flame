@@ -83,6 +83,43 @@ namespace patch::smart_ai::detail {
         }
     }
 
+    // v19.8: Range-for safe iterator for all CPlayer::ownedCreature_first traversals
+    // (validates tag bounds, sceneObjectsPresent, self-cycle and 512-step guard while preserving break/return).
+    struct SafeOwnedCreatureRange {
+        const dk2::CPlayer *player = nullptr;
+        struct Iter {
+            dk2::CCreature *cur = nullptr;
+            int guard = 0;
+            dk2::CCreature *operator*() const { return cur; }
+            bool operator!=(const Iter &o) const { return cur != o.cur; }
+            Iter &operator++() {
+                if (!cur || ++guard >= 512) {
+                    cur = nullptr;
+                    return *this;
+                }
+                uint16_t nextTag = (uint16_t) cur->fC_playerNodeY;
+                if (nextTag == 0 || nextTag == cur->f0_tagId
+                    || nextTag >= 4096u || !dk2::sceneObjectsPresent[nextTag]) {
+                    cur = nullptr;
+                } else {
+                    cur = (dk2::CCreature *) dk2::sceneObjects[nextTag];
+                }
+                return *this;
+            }
+        };
+        Iter begin() const {
+            if (!player) return {nullptr, 0};
+            uint16_t tag = (uint16_t) player->ownedCreature_first;
+            if (tag == 0 || tag >= 4096u || !dk2::sceneObjectsPresent[tag]) return {nullptr, 0};
+            return {(dk2::CCreature *) dk2::sceneObjects[tag], 0};
+        }
+        Iter end() const { return {nullptr, 512}; }
+    };
+
+    inline SafeOwnedCreatureRange safeOwnedCreatures(const dk2::CPlayer *player) {
+        return {player};
+    }
+
     template <typename Fn>
     inline void forEachOwnRoom(const dk2::CPlayer *player, Fn &&fn) {
         if (!player) return;

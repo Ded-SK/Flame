@@ -114,10 +114,7 @@ namespace patch::smart_ai::detail {
 
     bool playerHasHornedReaper(dk2::CPlayer *player) {
         if (!player) return false;
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[player->ownedCreature_first];
-             creature;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        for (dk2::CCreature *creature : safeOwnedCreatures(player)) {
             if (creature->f3C_health <= 0 || !creature->creatureData) continue;
             if ((creature->creatureData->flags & 0x4000) != 0) return true;
         }
@@ -461,10 +458,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     dk2::CPlayer *enemyPlayers[8];
     int enemyPlayerCount = 0;
 
-    for (dk2::CCreature *creature =
-                 (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         creature;
-         creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+    for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
         if (creature->f3C_health <= 0 || !creature->creatureData) continue;
         if (creature->cstate.fun_478050() != 22) continue;
         if (isCreatureInCombatPit(creature)) continue;
@@ -561,10 +555,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         healThreshold = std::max(healThreshold, highOrRecov ? 65 : 55);
     }
     if (healThreshold > 0) {
-        for (dk2::CCreature *ally =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             ally;
-             ally = (dk2::CCreature *) dk2::sceneObjects[ally->fC_playerNodeY]) {
+        for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
             if (ally->f3C_health <= 0 || !ally->creatureData) continue;
             if (isWorker(ally)) continue;  // Strictly never waste Heal mana on Imps
             if ((ally->stateFlags & 0x200000) != 0) continue;  // matches 0050342B
@@ -615,10 +606,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     for (int p = 0; p < enemyPlayerCount; ++p) {
         dk2::CPlayer *enemyPlayer = enemyPlayers[p];
         if (!enemyPlayer) continue;
-        for (dk2::CCreature *enemy =
-                     (dk2::CCreature *) dk2::sceneObjects[enemyPlayer->ownedCreature_first];
-             enemy && enemyCandidates.size() < 32;
-             enemy = (dk2::CCreature *) dk2::sceneObjects[enemy->fC_playerNodeY]) {
+        for (dk2::CCreature *enemy : safeOwnedCreatures(enemyPlayer)) {
+            if (enemyCandidates.size() >= 32) break;
             if (enemy->f3C_health <= 0 || !enemy->creatureData) continue;
             // v15.2b: never cast combat spells at unconscious (0xD8) enemies or own prisoners!
             if (enemy->cstate.currentStateId == 0xD8 || enemy->cstate.currentStateId == 0x4C) continue;
@@ -705,9 +694,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     }
                 }
             } else {
-                for (dk2::CCreature *ally = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                     ally;
-                     ally = (dk2::CCreature *) dk2::sceneObjects[ally->fC_playerNodeY]) {
+                for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
                     if (ally->f3C_health <= 0 || !isLivingCombatCreature(ally)) continue;
                     if (combatDistSqQ12(enemyCandidates[i].creature, ally) < kClusterRadiusSqQ12) {
                         ++allyClust;
@@ -890,14 +877,19 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         }
 
         if (!enemyCandidates.empty() && !emergencyHealOnly) {
+            bool infernoUnlocked = (cp->cplayer->fun_4BAFA0(kSpellInferno) == 3);
             addSpellOption(
                 kSpellInferno, infernoReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
                     if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
                     int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
                     if (c.allyCluster > maxAllies) return INT32_MIN;
-                    int effPen = (c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen;
+                    // v19.8: On clean 4+ enemy clusters (<=1 ally), Inferno is a fight-winning wipe —
+                    // soften manaPen and boost value so Tremor never steals dream Inferno clusters!
+                    int effPen = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? (manaPen / 3)
+                                 : ((c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen);
                     int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
+                    int cleanWipeBonus = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 180 : 0;
                     int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
                     int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                     && c.nearbyEnemies >= 3) ? 120 : 0;
@@ -905,8 +897,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     // when allies are already knocking them unconscious for Prison capture!
                     int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                   && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 160 : 0;
-                    return c.nearbyEnemies * 220 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
-                           + crowdBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
+                    return c.nearbyEnemies * 260 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
+                           + crowdBonus + cleanWipeBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
                 },
                 "aoe-cluster");
 
@@ -924,8 +916,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                         int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                       && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 140 : 0;
                         int fortBonus = (tactics->synergy.flankBreachBias >= 55) ? 55 : 0;
+                        // v19.8: When Inferno is unlocked and we're close to casting it (>= 52k mana)
+                        // on a clean 4+ enemy pack, let Inferno take the wipe instead of burning 30k on Tremor!
+                        int yieldToInferno = (infernoUnlocked && playerManaBefore >= 52000
+                                              && c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 240 : 0;
                         return c.nearbyEnemies * 125 + (c.nearChoke ? 75 : 0)
-                               + crowdBonus + fortBonus - capPen - c.allyCluster * 60 + offenseMod - manaPen;
+                               + crowdBonus + fortBonus - capPen - yieldToInferno - c.allyCluster * 60 + offenseMod - manaPen;
                     },
                     "choke-disrupt");
             }
@@ -1240,10 +1236,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     uint16_t fightAnchorX = 0;
     uint16_t fightAnchorY = 0;
     if (inFight) {
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             creature;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
             if (creature->f3C_health <= 0) continue;
             if (creature->cstate.fun_478050() != 22) continue;
             if (isCreatureInCombatPit(creature)) continue;
@@ -2082,7 +2075,7 @@ namespace patch::smart_ai::detail {
         if (!cp || !cp->cplayer) return;
         uint16_t myTag = cp->cplayer->f0_tagId;
         int guard = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+        for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
              c && guard < 512;
              ++guard) {
             uint16_t nextTag = c->fC_playerNodeY;
@@ -2437,9 +2430,7 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
 
             // Skip if one of our healthy imps is already adjacent.
             bool impNear = false;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
                     && isNearTile(c, ve.tx, ve.ty, 2)) {
                     impNear = true;
@@ -2525,9 +2516,7 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
 
         if (smartSpellValue() && !captureCandidate && ve.hpPct <= 25 && ve.level <= 4) {
             int ownFightersNear = 0;
-            for (dk2::CCreature *oc = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 oc;
-                 oc = (dk2::CCreature *) dk2::sceneObjects[oc->fC_playerNodeY]) {
+            for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(oc) || oc->f3C_health <= 0) continue;
                 if (isNearTile(oc, ve.tx, ve.ty, 2)) ++ownFightersNear;
             }
@@ -2676,7 +2665,7 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
     std::vector<UnitPos> visibleHostiles;
 
     int ownGuard = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+    for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
          c && ownGuard < 512;
          ++ownGuard) {
         uint16_t nextTag = c->fC_playerNodeY;
@@ -2733,7 +2722,7 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
     int cooldown = stragglerPreserveCooldownTicks();
 
     ownGuard = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
+    for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
          c && ownGuard < 512;
          ++ownGuard) {
         uint16_t nextTag = c->fC_playerNodeY;
@@ -3020,9 +3009,7 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
 
         // Method 2: Dispatch an idle Imp to haul adjacent/unclaimed loose gold cleanly.
         bool impNear = false;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
                 && isNearTile(c, cand.tx, cand.ty, 2)) {
                 impNear = true;
@@ -3896,9 +3883,7 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
 
     int healthyAvailable = 0;
     uint16_t myTag = cp->cplayer->f0_tagId;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || !c->_belongsTo(myTag)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
         if ((c->stateFlags & 0x00200001u) != 0) continue;
@@ -4203,9 +4188,7 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
     if (!bestBody) return tendancySpeedLeft;
 
     // Skip if an Imp is already next to the corpse
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
             && isNearTile(c, bestX, bestY, 2)) {
             return tendancySpeedLeft;
@@ -4563,9 +4546,7 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
         pTag = other->nextIdx;
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
 
-        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-             ec;
-             ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+        for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || isWorker(ec)) continue;
             if ((ec->creatureData->flags & 0x4000) != 0) continue;
             if (ec->cstate.currentStateId != 0xD8) continue;  // Unconscious
@@ -4612,9 +4593,7 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     if (!bestPrisoner) return tendancySpeedLeft;
 
     // v15.0 Phase 3 (Safety Contract #1): skip only if an imp is already dragging this exact prisoner.
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
             && c->draggingId == bestPrisoner->f0_tagId) {
             return tendancySpeedLeft;
@@ -5158,9 +5137,7 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
             && tactics->situation.combatCount >= 7
             && tactics->situation.avgHpPct >= 75) {
             int ownPower = 0;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
                 ownPower += std::max(50, defenceFor(c));
             }
@@ -5337,9 +5314,7 @@ char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char
     collectRoomInventory(cp, inv);
     int ownCount = 0;
     int ownPower = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
         ++ownCount;
         ownPower += std::max(50, defenceFor(c));
@@ -5455,9 +5430,7 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
     int fightHpSum = 0;
     int woundedInBattle = 0;
     int woundedTotal = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
         int hp = creatureHealthPercent(c);
         if (hp < 70) ++woundedTotal;
@@ -5488,9 +5461,7 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
             if (!other) break;
             pTag = other->nextIdx;
             if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
-            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-                 ec;
-                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+            for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                 if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
                 if ((ec->creatureData->flags & 0x4000) != 0) continue;  // skip Reaper/invulnerable
                 if (ec->f0_tagId == tactics->lastKillSpecialTargetTag
@@ -5722,9 +5693,7 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
         if (!other) break;
         pTag = other->nextIdx;
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
-        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-             ec;
-             ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+        for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
             if (ec->cstate.currentStateId == 0xD8 || ec->cstate.currentStateId == 0x4C) continue;
             if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0) continue;

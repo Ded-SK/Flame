@@ -776,10 +776,7 @@ namespace patch::smart_ai::detail {
     int countLivingCombatCreatures(dk2::MyComputerPlayer *cp) {
         if (!cp || !cp->cplayer) return 0;
         int count = 0;
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             creature;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
             if (isLivingCombatCreature(creature)) ++count;
         }
         return count;
@@ -836,10 +833,7 @@ namespace patch::smart_ai::detail {
     int countIdleCombatCreatures(dk2::MyComputerPlayer *cp) {
         if (!cp || !cp->cplayer) return 0;
         int count = 0;
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             creature;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
             if (isIdleCombatCreature(cp, creature)) ++count;
         }
         return count;
@@ -1128,10 +1122,7 @@ namespace patch::smart_ai::detail {
         // so walking it while moving would risk a skipped node or a loop.
         dk2::CCreature *nearWorkers[64];
         int nearWorkerCount = 0;
-        for (dk2::CCreature *creature =
-                     (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             creature;
-             creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+        for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
             if (!isWorker(creature)) continue;
             if (creature->f3C_health <= 0) continue;
             if (!creature->_belongsTo(cp->cplayer->f0_tagId)) continue;
@@ -2253,9 +2244,7 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
     int allySumX = 0;
     int allySumY = 0;
     int allyNearCount = 0;
-    for (dk2::CCreature *ac = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         ac;
-         ac = (dk2::CCreature *) dk2::sceneObjects[ac->fC_playerNodeY]) {
+    for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(ac) || ac == creature) continue;
         if (ac->cstate.currentStateId == 0xD8) continue;
         int ax = (int) (ac->f16_pos.x >> 12);
@@ -2497,9 +2486,7 @@ bool patch::smart_ai::shouldGarrisonSkip(dk2::MyComputerPlayer *cp, const dk2::C
     int radius = heartRadius();
     int garrison = getAdaptedHeartGarrison(cp);
     int nearHeart = 0;
-    for (dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         creature;
-         creature = (dk2::CCreature *) dk2::sceneObjects[creature->fC_playerNodeY]) {
+    for (dk2::CCreature *creature : safeOwnedCreatures(cp->cplayer)) {
         // Stop as soon as the reserve is already over strength: in that case
         // one reservist can be released without dropping below the request.
         if (nearHeart > garrison) break;

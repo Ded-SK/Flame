@@ -1699,9 +1699,7 @@ void patch::smart_ai::tickFairImprisonPolicy(dk2::MyComputerPlayer *cp) {
         if (!other) break;
         pTag = other->nextIdx;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
-        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-             ec;
-             ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+        for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (want) {
                 ec->highPriorityBody |= bitMask;
             } else {
@@ -1793,7 +1791,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
         dk2::CPlayer *neutralPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId);
         if (neutralPl) {
             int nGuard = 0;
-            for (dk2::CCreature *nc = (dk2::CCreature *) dk2::sceneObjects[neutralPl->ownedCreature_first];
+            for (dk2::CCreature *nc = (dk2::CCreature *) getSceneObjectSafe(neutralPl->ownedCreature_first);
                  nc && nGuard < 256;
                  ++nGuard) {
                 uint16_t nextNTag = nc->fC_playerNodeY;
@@ -1854,9 +1852,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             int idx = (int) (other->playerNumber & 15u);
             bool isGoodPl = (other->f0_tagId == dk2::g_goodPlayerId);
 
-            for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
-                 ec;
-                 ec = (dk2::CCreature *) dk2::sceneObjects[ec->fC_playerNodeY]) {
+            for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                 if (ec->f3C_health <= 0 || !ec->creatureData) continue;
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
@@ -2101,7 +2097,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                 hpTag = hp->nextIdx;
                 if (hp == cp->cplayer || !cp->cplayer->fun_4BF390(hp->f0_tagId)) continue;
                 int cg = 0;
-                for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[hp->ownedCreature_first];
+                for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(hp->ownedCreature_first);
                      ec && cg < 256;
                      ++cg) {
                     uint16_t nextC = ec->fC_playerNodeY;
@@ -2569,9 +2565,7 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
 
     int ownCount = 0;
     int ownPower = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
         ++ownCount;
         ownPower += std::max(50, defenceFor(c));
@@ -2730,9 +2724,7 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 if (!isTileReachableByOpenGrid(cp, *attackVisGrid, attackVisW, attackVisH, ss.x, ss.y)) continue;
                 // Confirm this enemy owns guards near the box
                 bool enemyGuardsBox = false;
-                for (dk2::CCreature *gc = (dk2::CCreature *) dk2::sceneObjects[enemy->ownedCreature_first];
-                     gc;
-                     gc = (dk2::CCreature *) dk2::sceneObjects[gc->fC_playerNodeY]) {
+                for (dk2::CCreature *gc : safeOwnedCreatures(enemy)) {
                     if (gc->f3C_health <= 0 || isWorker(gc) || gc->cstate.currentStateId == 0xD8) continue;
                     int gx = (int) (gc->f16_pos.x >> 12);
                     int gy = (int) (gc->f16_pos.y >> 12);

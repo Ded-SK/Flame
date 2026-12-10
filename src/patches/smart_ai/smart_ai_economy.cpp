@@ -343,9 +343,7 @@ namespace patch::smart_ai::detail {
         if (outMinLvl) *outMinLvl = 99;
         if (outMaxLvl) *outMaxLvl = 0;
         if (!cp || !cp->cplayer || !room) return;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c)) continue;
             if (!creatureIsInRoom(cp, c, room)) continue;
             int lvl = (int) c->level;
@@ -1327,9 +1325,7 @@ namespace patch::smart_ai::detail {
         };
         std::vector<ActiveImpPos> activeImps;
         if (keepActiveNearImps) {
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isWorker(c) || c->f3C_health <= 0 || c->isInBattleFlag != 0) continue;
                 if (c->cstate.currentStateId == 0xD8 || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 activeImps.push_back({(int) (c->f16_pos.x >> 12), (int) (c->f16_pos.y >> 12)});
@@ -1836,9 +1832,7 @@ namespace patch::smart_ai::detail {
 
         int ownPower = 0;
         int crafterCount = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
             ownPower += std::max(50, defenceFor(c));
             if (creatureHasJob(c, kJobManufacture)) ++crafterCount;
@@ -2100,9 +2094,7 @@ namespace patch::smart_ai::detail {
                                                    : (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege);
 
         int ownPower = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
             ownPower += std::max(50, defenceFor(c));
         }
@@ -2247,9 +2239,7 @@ namespace patch::smart_ai::detail {
             }
         }
         int ownPower = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || c->f3C_health <= 0) continue;
             ownPower += std::max(50, defenceFor(c));
         }
@@ -3299,11 +3289,16 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         bool allowMidPaydayExit = (!tactics || !tactics->paydayTight)
                                   || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900)
                                   || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0);
-        int midTechBuffer = std::max((preStats.totalWage * wagePct) / 100,
-                                     (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500);
+        bool livePrisonerTorture = (eligible[i].typeId == CRoom_typeId_TortureRoom
+                                    && preInv.prison.rooms > 0 && arbRooms.prison.used > 0);
+        int midTechBuffer = livePrisonerTorture
+                            ? 1000
+                            : std::max((preStats.totalWage * wagePct) / 100,
+                                       (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500);
         bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && hasLibraryOrUnavailable(cp, preInv)
-                           && allowMidPaydayExit && preStats.ticksToPayday > 500
-                           && (tactics->goldNetPer300Ticks >= 0 || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
+                           && allowMidPaydayExit && preStats.ticksToPayday > (livePrisonerTorture ? 300 : 500)
+                           && (livePrisonerTorture || tactics->goldNetPer300Ticks >= 0
+                               || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
                            && (isCoreTechRoom
                                || (eligible[i].typeId == CRoom_typeId_Temple
                                    && !deferTempleNow
@@ -3694,9 +3689,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         if (cp->cplayer->findRoomOfType(CRoom_typeId_Library, &libCheck)
             && libCheck && !libCheck->destroyed && !libCheck->beingDeleted) {
             int nonFillerCombat = 0;
-            for (dk2::CCreature *cc = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 cc;
-                 cc = (dk2::CCreature *) dk2::sceneObjects[cc->fC_playerNodeY]) {
+            for (dk2::CCreature *cc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(cc)) continue;
                 uint8_t ctid = cc->typeId;
                 if (ctid != 7 && ctid != 33 && ctid != 12 && ctid != 32) {
@@ -3719,9 +3712,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     };
     std::vector<TraineeCandidate> candidates;
 
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isCreatureEligibleForSmartTraining(cp, c, tick)) continue;
         if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
@@ -3919,9 +3910,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                         && waitingRangedNovices >= 3 && waitingMeleeNovices == 0);
                 if (soloVetStuck || soloRoleBlocker) {
                     dk2::CCreature *soloVet = nullptr;
-                    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                         c;
-                         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                         if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                         if ((c->stateFlags & 0x00200001u) != 0) continue;
@@ -4060,14 +4049,15 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             if (separateRoles) {
                 chosenRoom = sameRolePit ? sameRolePit : emptyPit;
                 if (!chosenRoom && smartArenaMastery() && anyFreePit) {
-                    // Adaptive sparring: do not leave a CombatPit half-empty under role-separation
-                    // if <= 2 fighters are inside and the candidate is within +/- 2 levels.
+                    // v19.8: Adaptive sparring — when we only have 1 CombatPit, allow mixing within +/-2 levels
+                    // up to 4 fighters (instead of <=2) so ranged/magic novices aren't locked out 93x while melee trains!
+                    int maxMixCount = (pitCount == 1) ? 4 : 2;
                     for (int i = 0; i < pitCount; ++i) {
                         dk2::CRoom *pit = combatPits[i];
                         if (!roomHasFreeSpot(pit)) continue;
                         int mCnt = 0, rCnt = 0, pMin = 99, pMax = 0;
                         inspectRoomRoles(cp, pit, mCnt, rCnt, &pMin, &pMax);
-                        if (mCnt + rCnt > 0 && mCnt + rCnt <= 2
+                        if (mCnt + rCnt > 0 && mCnt + rCnt <= maxMixCount
                             && std::abs(cand.level - pMax) <= 2 && std::abs(cand.level - pMin) <= 2) {
                             chosenRoom = pit;
                             break;
@@ -4168,9 +4158,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
             };
             std::vector<PitEvacCand> pitFighters;
             int minCombatHp = (arenaLowHpPercent() > 0) ? arenaLowHpPercent() : 25;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(c)) continue;
                 if (!isCreatureInCombatPit(c)) continue;
                 if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
@@ -4283,9 +4271,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     int bestVictimPriority = -1;
     const char *bestRoomName = "arena";
 
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c)) continue;
         if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
@@ -4337,9 +4323,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
             if (!canHealNow) {
                 dk2::CCreature *critAlly = nullptr;
                 int critHp = 25;
-                for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                     c;
-                     c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                     if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
                     if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                     if ((c->stateFlags & 0x00200001u) != 0) continue;
@@ -4534,9 +4518,7 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
 
     int rescueCd = unconsciousRescueCooldownTicks();
     uint16_t myTag = cp->cplayer->f0_tagId;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!c->creatureData) continue;
         if (isWorker(c)) {
             if (c->f3C_health > 0
@@ -4588,9 +4570,7 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
                 dk2::MyMapElement *me = cp->world->v_getMapElem((int) tx, (int) ty);
                 onOwnTile = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
             }
-            for (dk2::CCreature *ally = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 ally;
-                 ally = (dk2::CCreature *) dk2::sceneObjects[ally->fC_playerNodeY]) {
+            for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(ally) || ally == c) continue;
                 if (ally->cstate.currentStateId == 0xD8 || creatureHealthPercent(ally) < 35) continue;
                 if (isNearTile(ally, tx, ty, 4)) ++alliesCovering;
@@ -4633,9 +4613,7 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
         // v15.0 Phase 3 (Safety Contract #1): skip only if an imp is already dragging this exact target
         // (do not cancel rescue just because a busy imp walked within 2 tiles).
         bool alreadyDragged = false;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isWorker(c) || c->f3C_health <= 0 || c->cstate.currentStateId == 0xD8) continue;
             if (c->draggingId == tgt.creature->f0_tagId) {
                 alreadyDragged = true;
@@ -4988,9 +4966,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                         RoomInventory resRooms;
                         collectRoomInventory(cp, resRooms);
                         int researcherCount = 0;
-                        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                             c;
-                             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                             if (c->f3C_health > 0 && isValidRoomTag(c->roomId)) {
                                 dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[c->roomId];
                                 if (r && r->playerId == cp->cplayer->f0_tagId && r->typeId == kRoomLibrary) {
@@ -5073,9 +5049,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             dk2::CCreature *bestAlly = nullptr;
             int bestHp = healThreshold + 1;
             int bestLevel = -1;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(c)) continue;
                 if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
@@ -5471,9 +5445,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             dk2::CCreature *bestResearcher = nullptr;
             int bestScore = INT32_MIN;
 
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isCommonEligible(c, creatureCd, needLibraryBoost)) continue;
                 if (!creatureHasJob(c, kJobResearch)) continue;
                 int hp = creatureHealthPercent(c);
@@ -5552,9 +5524,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             dk2::CCreature *bestCrafter = nullptr;
             int bestScore = INT32_MIN;
 
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isCommonEligible(c, creatureCd, needWorkshopBoost)) continue;
                 bool canCraft = creatureHasJob(c, kJobManufacture)
                                 || (needWorkshopBoost && c->creatureData->level1ProductionSpeed > 0);
@@ -5764,9 +5734,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     int meleeCount = 0;
     int fireflyCount = 0;
     int crafterCount = 0;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c)) continue;
         ++livingCombat;
         if (creatureDropRole(c) == DropRole::Melee) ++meleeCount;
@@ -5784,9 +5752,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     int bestScore = INT32_MIN;
     uint16_t myTag = cp->cplayer->f0_tagId;
 
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
         if ((c->creatureData->flags & 0x4000) != 0) continue;  // never Reaper/special
@@ -6153,7 +6119,8 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
         int hpPct = creatureHealthPercent(c);
         bool worker = isWorker(c);
         if (worker) {
-            if (hpPct < 80) return true;
+            // v19.8: Require >= 85% HP on Imps so a single work-slap (~20% HP on Lv1) never drops below 65%.
+            if (hpPct < 85) return true;
             if (activeImpTasks <= 0 && tick >= 3600u) return true;
             // Skip idle Imps (state 5); slap Imps actively working/digging/claiming/hauling
             if (c->cstate.sub_478A20() == 5) return true;

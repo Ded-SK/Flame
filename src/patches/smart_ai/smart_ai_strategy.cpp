@@ -1759,9 +1759,7 @@ namespace patch::smart_ai::detail {
         }
 
         dk2::CCreature *unhappy = nullptr;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
             if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
             if (c->isInBattleFlag != 0 || c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 76) continue;
@@ -2003,9 +2001,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
     bool hasRes = playerHasPendingResearch(cp);
     dk2::CCreature *bestScout = nullptr;
     int bestScoutScore = INT32_MIN;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!c->creatureData || c->f3C_health <= 0) continue;
         if (!c->_belongsTo((int16_t) cp->cplayer->f0_tagId)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
@@ -2342,9 +2338,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
             for (int tries = 0; tries < 2 && tendancySpeedLeft > 0; ++tries) {
                 dk2::CCreature *bestDef = nullptr;
                 int bestScore = INT32_MIN;
-                for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                     c;
-                     c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                     if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
                     if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                     if ((c->stateFlags & 0x00208001u) != 0) continue;
@@ -2414,9 +2408,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                 if (urgent) {
                     dk2::CCreature *bestDef = nullptr;
                     int bestScore = INT32_MIN;
-                    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                         c;
-                         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+                    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                         if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                         if ((c->stateFlags & 0x00208001u) != 0) continue;
@@ -3078,9 +3070,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         int nearChoke = 0;
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
         int nearHeart = 0;
-        for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-             c;
-             c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || c->f24_playerId != (int16_t) myTag) continue;
             if (isNearTile(c, topChoke.x, topChoke.y, 4)) ++nearChoke;
             if (heart && isNearTile(c, heart->x, heart->y, heartRadius())) ++nearHeart;
@@ -3090,9 +3080,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         if (nearChoke < chokeMax) {
             dk2::CCreature *bestGuard = nullptr;
             int bestGuardScore = INT32_MIN;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if (c->isInBattleFlag != 0 || c->carryingId != 0 || c->draggingId != 0) continue;
