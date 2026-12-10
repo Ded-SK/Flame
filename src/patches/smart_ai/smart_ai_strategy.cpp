@@ -1706,6 +1706,12 @@ namespace patch::smart_ai::detail {
                 }
                 if (patch::smart_ai::strictFogDeepExploration()) {
                     tactics.goldProspectAttempted = false;
+                    // v19.9: Rotate sector ring & direction on repeated gold-stall recovery so we NEVER
+                    // loop 15x digging into the exact same unreachable rock/lava corner (788 wasted dig tasks!).
+                    if (tactics.goldStallRecoveries >= 1) {
+                        tactics.strictScoutRing = (uint8_t) ((tactics.strictScoutRing + 1u) & 3u);
+                        tactics.goldProspectDir = (uint8_t) ((tactics.goldProspectDir + 1u) & 3u);
+                    }
                 }
                 prospectDispatched = tryDispatchProspectDig(cp, tactics, tick);
             }

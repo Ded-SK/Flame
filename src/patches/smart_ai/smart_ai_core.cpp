@@ -2023,7 +2023,7 @@ int patch::smart_ai::TickScope::drillIdleArmy(int budget) {
     // combat pit. Calling it when neither exists consumes an AI action and
     // always returns the full budget, which was visible in the battle log.
     if (idleArmyDrillRequireRoom() && !hasTrainingRoom) {
-        logDrillState(0, "no-training-room");
+        // v19.9: Skip silently when no Training/CombatPit exists (eliminated 236 idle no-training-room lines).
         return 0;
     }
 

@@ -2877,6 +2877,18 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
     tactics->looseGoldAttempted = true;
     tactics->lastLooseGoldTick = tick;
 
+    // v19.9: Stop 20-39x infinite loose-gold-pickup loops when Treasury is full or Heart is at its 16k cap!
+    RoomInventory lgInv;
+    collectRoomInventory(cp, lgInv);
+    if (lgInv.treasury.rooms == 0 && cp->cplayer->money >= 15500) {
+        return tendancySpeedLeft;
+    }
+    if (lgInv.treasury.rooms > 0 && lgInv.treasury.capacity > 0
+        && lgInv.treasury.used >= lgInv.treasury.capacity
+        && cp->cplayer->money >= 15500 + lgInv.treasury.slabs * 2500) {
+        return tendancySpeedLeft;
+    }
+
     int visW = 0;
     int visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
@@ -2984,6 +2996,13 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
         uint16_t destY = 0;
         const char *destName = "none";
         if (!findLooseGoldDropTile(cp, cand.obj, destX, destY, destName)) {
+            continue;
+        }
+        // v19.9: Never pick up a gold pile and drop it right back onto the exact same tile/Heart perimeter!
+        if (std::max(std::abs((int) cand.tx - (int) destX), std::abs((int) cand.ty - (int) destY)) <= 2) {
+            recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                              tactics->looseGoldCooldownNext,
+                              cand.obj->f0_tagId, tick, true);
             continue;
         }
 

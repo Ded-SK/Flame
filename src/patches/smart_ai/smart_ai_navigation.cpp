@@ -893,6 +893,10 @@ namespace patch::smart_ai::detail {
             int tCount = collectStrictFogSectorTargets(cp, tactics, 4, targets);
             for (int ti = 0; ti < tCount; ++ti) {
                 if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
+                // v19.9: Skip repeating the exact same prospect corner we just stalled on when alternatives exist!
+                if (tCount > 1 && targets[ti].x == tactics.lastDigTargetX && targets[ti].y == tactics.lastDigTargetY) {
+                    continue;
+                }
                 int startX = -1;
                 int startY = -1;
                 int frontierDistSq = INT32_MAX;

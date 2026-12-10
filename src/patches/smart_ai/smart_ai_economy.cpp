@@ -4481,7 +4481,16 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
     RoomInventory rooms;
     collectRoomInventory(cp, rooms);
     if (rooms.lair.rooms <= 0) {
-        if (shouldLogThrottled(tactics->rescueSkipLogged, tactics->lastRescueSkipLogTick, tick, 600u)) {
+        // v19.9: Only log no-lair skip if an owned creature is ACTUALLY unconscious (0xD8),
+        // eliminating 166 idle skip lines from tick=1 before any battle happens.
+        bool anyUnconscious = false;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (c->creatureData && !isWorker(c) && c->cstate.currentStateId == 0xD8) {
+                anyUnconscious = true;
+                break;
+            }
+        }
+        if (anyUnconscious && shouldLogThrottled(tactics->rescueSkipLogged, tactics->lastRescueSkipLogTick, tick, 600u)) {
             aiLog("[smart_ai] unconscious-rescue skip: player=%d tick=%u reason=no-lair",
                   cp->cplayer->f0_tagId, tick);
         }
@@ -6209,7 +6218,7 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
               manaTileScanRadius(), manaTileMinArmy());
     }
 
-    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0) {
+    if (tactics->situation.heartInDanger || (cp->flags & MCPF_CallToArmsInUse) != 0) {
         return tendancySpeedLeft;
     }
     bool endgameEco = smartEndgameEconomy();
@@ -6308,7 +6317,7 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
             uint16_t probeDropX = 0;
             uint16_t probeDropY = 0;
             if (!findValidDropTileAroundPoint(cp->world, cp->cplayer->f0_tagId, sampleImp,
-                                              (uint16_t) x, (uint16_t) y, 1,
+                                              (uint16_t) x, (uint16_t) y, 2,
                                               probeDropX, probeDropY)) {
                 continue;
             }
@@ -6439,7 +6448,7 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
     uint16_t dropX = 0;
     uint16_t dropY = 0;
     if (!findValidDropTileAroundPoint(cp->world, cp->cplayer->f0_tagId, bestImp,
-                                      bestVaultX, bestVaultY, 1, dropX, dropY)) {
+                                      bestVaultX, bestVaultY, 2, dropX, dropY)) {
         return tendancySpeedLeft;
     }
 
