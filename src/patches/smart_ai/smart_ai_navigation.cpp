@@ -3312,6 +3312,39 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         }
     }
 
+    // 3) v18.1 "Shadow Tactician": Shadow Flank Dig!
+    // When an offensive CTA stalls in a prolonged positional grind (>= 220 ticks, enemies holding choke),
+    // quietly dig a flanking tunnel 8 tiles perpendicular to the main push toward the enemy flank!
+    if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+        && activeDuration >= 220 && ownNear >= 3 && visibleEnemiesNear >= 2
+        && (tactics->lastShadowFlankTick == 0u || tick < tactics->lastShadowFlankTick
+            || (tick - tactics->lastShadowFlankTick) >= 480u)
+        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 28) {
+        dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (ownH && mapW > 12 && mapH > 12) {
+            int dx = ctaX - (int) ownH->x;
+            int dy = ctaY - (int) ownH->y;
+            double len = std::max(1.0, std::sqrt((double) (dx * dx + dy * dy)));
+            // Perpendicular unit vector (alternating left/right flank!)
+            double px = -dy / len;
+            double py =  dx / len;
+            if ((tactics->flankDigSideToggle & 1u) != 0) { px = -px; py = -py; }
+            tactics->flankDigSideToggle ^= 1u;
+            int flankX = std::clamp(ctaX + (int) std::lround(px * 8.0 + (dx / len) * 3.0), 3, mapW - 4);
+            int flankY = std::clamp(ctaY + (int) std::lround(py * 8.0 + (dy / len) * 3.0), 3, mapH - 4);
+            int startX = -1, startY = -1, fDistSq = INT32_MAX;
+            int tagged = dispatchDigCorridorToward(cp, flankX, flankY, 6, startX, startY, fDistSq);
+            if (tagged > 0) {
+                tactics->lastShadowFlankTick = tick;
+                ++tactics->shadowFlankDigs;
+                aiLog("[smart_ai] shadow-flank-dig: player=%d tick=%u grinding front (%d,%d) -> flanking tunnel (%d,%d)->(%d,%d) dug=%d",
+                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, startX, startY, flankX, flankY, tagged);
+            }
+        }
+    }
+
     // v15.0 Phase 3 / v15.1 (Safety Contract #2): extend active winning offensive CTA only when real flag exists.
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && cp->callToArmsCounter <= 25

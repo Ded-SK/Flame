@@ -1490,12 +1490,19 @@ namespace patch::smart_ai::detail {
         };
         KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
         bool archetypeInitialized = false;
+        bool archetypePivoted = false;
         uint32_t lastImpTrainTick = 0;
         uint32_t lastSurfaceBreachTick = 0;
+        uint32_t lastProxyHatcheryTick = 0;
+        uint32_t lastImpRaidTick = 0;
+        uint32_t lastShadowFlankTick = 0;
         int impLv4TrainDispatches = 0;
         int prisonStarveHeals = 0;
         int surfaceBreachCount = 0;
         int baitRetreatCount = 0;
+        int proxyHatcheriesBuilt = 0;
+        int impRoomRaids = 0;
+        int shadowFlankDigs = 0;
 
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;

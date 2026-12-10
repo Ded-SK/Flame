@@ -5334,12 +5334,13 @@ char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char
         ++ownCount;
         ownPower += std::max(50, defenceFor(c));
     }
-    int guardPwr = std::max(350, ss.guardPower);
+    int guardPwr = std::max(300, ss.guardPower);
     bool libOk = hasLibraryOrUnavailable(cp, inv);
-    int minHpNeed = (ownPower * 100 >= guardPwr * 200) ? 68 : 75;
+    // v18.1 "Shadow Tactician": Contest guarded Magic Special Boxes proactively (>= 1.2x power & >= 5 army!)
+    int minHpNeed = (ownPower * 100 >= guardPwr * 180) ? 62 : 70;
     bool hpOk = (!tactics->situation.valid || tactics->situation.avgHpPct >= minHpNeed);
-    bool pwrOk = (ownPower * 100 >= guardPwr * 140);
-    bool armyReady = libOk && ownCount >= 6 && hpOk && pwrOk;
+    bool pwrOk = (ownPower * 100 >= guardPwr * 120);
+    bool armyReady = libOk && ownCount >= 5 && hpOk && pwrOk;
     if (!armyReady) {
         if (shouldLogThrottled(tactics->specialHoldLogged, tactics->lastSpecialHoldLogTick, tick, 600u)) {
             const char *holdReason = !libOk ? "no-library"
@@ -6489,6 +6490,166 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                       (int) straggler->c->f0_tagId, (int) straggler->c->typeId,
                       straggler->level, straggler->hpPct, straggler->x, straggler->y,
                       bestPX, bestPY, curDist - std::max(std::abs(bestPX - fightX), std::abs(bestPY - fightY)));
+
+                // v18.1 "Shadow Tactician" (Biervampir signature!): Forward 2x2 Proxy Hatchery near frontline!
+                // When our forward staging tile is >= 20 tiles from Heart, gold >= 8,500 & area is safe,
+                // build a tiny 2x2 Hatchery (4 slabs) right at the front so pulled-out fighters heal in 3s!
+                int dProxyHeart = std::max(std::abs(bestPX - heartX), std::abs(bestPY - heartY));
+                if (dProxyHeart >= 20 && cp->cplayer->money >= 8500
+                    && tactics->proxyHatcheriesBuilt < 2
+                    && !tactics->situation.heartInDanger
+                    && (tactics->lastProxyHatcheryTick == 0u || tick < tactics->lastProxyHatcheryTick
+                        || (tick - tactics->lastProxyHatcheryTick) >= 1800u)
+                    && countEnemiesWithin(bestPX, bestPY, 3, false, true) == 0) {
+                    bool nearHatchExists = false;
+                    uint16_t rTag = cp->cplayer->roomList;
+                    for (int rg = 0; rg < 128 && isValidRoomTag(rTag); ++rg) {
+                        dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                        uint16_t nextR = rm->playerRoomListNodeY;
+                        if (!rm->destroyed && rm->typeId == kRoomHatchery) {
+                            int rx = (int) rm->centrePos.x;
+                            int ry = (int) rm->centrePos.y;
+                            if (std::max(std::abs(rx - bestPX), std::abs(ry - bestPY)) <= 14) {
+                                nearHatchExists = true;
+                                break;
+                            }
+                        }
+                        if (nextR == rTag) break;
+                        rTag = nextR;
+                    }
+                    if (!nearHatchExists) {
+                        int hx0 = -1, hy0 = -1;
+                        for (int oy = -2; oy <= 1 && hx0 < 0; ++oy) {
+                            for (int ox = -2; ox <= 1 && hx0 < 0; ++ox) {
+                                bool ok2x2 = true;
+                                for (int dy = 0; dy < 2 && ok2x2; ++dy) {
+                                    for (int dx = 0; dx < 2; ++dx) {
+                                        int tx = bestPX + ox + dx, ty = bestPY + oy + dy;
+                                        if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) { ok2x2 = false; break; }
+                                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
+                                            || (me->_roomIdFFF & 0x0FFFu) != 0
+                                            || me->sub_454110()) {
+                                            ok2x2 = false;
+                                            break;
+                                        }
+                                        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                        if (!isTerrainWalkableFloor(td)) { ok2x2 = false; break; }
+                                    }
+                                }
+                                if (ok2x2) { hx0 = bestPX + ox; hy0 = bestPY + oy; }
+                            }
+                        }
+                        if (hx0 >= 0) {
+                            int built = 0;
+                            for (int dy = 0; dy < 2; ++dy) {
+                                for (int dx = 0; dx < 2; ++dx) {
+                                    if (cp->cplayer->fun_4C5B40((uint32_t) (hx0 + dx), (uint32_t) (hy0 + dy),
+                                                                kRoomHatchery, 0, 0)) {
+                                        ++built;
+                                    }
+                                }
+                            }
+                            if (built > 0) {
+                                tactics->lastProxyHatcheryTick = tick;
+                                ++tactics->proxyHatcheriesBuilt;
+                                invalidateTickCaches(cp);
+                                aiLog("[smart_ai] proxy-hatchery: player=%d tick=%u built forward 2x2 Hatchery (%d/4 slabs) at (%d,%d) distHeart=%d",
+                                      (int) myTag, tick, built, hx0, hy0, dProxyHeart);
+                            }
+                        }
+                    }
+                }
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v18.1 "Shadow Tactician": COMBAT IMP ROOM RAID (Biervampir video #2!)
+    // While armies clash, drop 1 spare healthy Imp (preferring Lv4 Teleport Imp!) right beside an
+    // undefended fair-visible enemy Portal / Lair / Treasury / Hatchery touching our territory!
+    // ------------------------------------------------------------------------
+    if (tendancySpeedLeft > 0 && enemyCount >= 1 && !tactics->situation.heartInDanger
+        && (tactics->lastImpRaidTick == 0u || tick < tactics->lastImpRaidTick
+            || (tick - tactics->lastImpRaidTick) >= 180u)) {
+        int raidDropX = -1, raidDropY = -1;
+        uint8_t raidRoomType = 0;
+        int bestRaidScore = INT32_MIN;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other == cp->cplayer || other->status != 0) continue;
+            if (other->f0_tagId == dk2::g_goodPlayerId || other->f0_tagId == dk2::g_neutralPlayerId) continue;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            uint16_t rTag = other->roomList;
+            for (int rg = 0; rg < 64 && isValidRoomTag(rTag); ++rg) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                uint16_t nextR = rm->playerRoomListNodeY;
+                uint8_t rt = rm->typeId;
+                if (!rm->destroyed && (rt == 12 /*Portal*/ || rt == kRoomLair
+                                       || rt == kRoomTreasury || rt == kRoomHatchery)) {
+                    int rx = (int) rm->centrePos.x;
+                    int ry = (int) rm->centrePos.y;
+                    if (isGridCellVisible(visGrid, visW, visH, rx, ry)
+                        && countEnemiesWithin(rx, ry, 3, false, true) == 0) {
+                        int baseVal = (rt == 12) ? 400 : (rt == kRoomLair ? 300 : (rt == kRoomTreasury ? 260 : 220));
+                        // Look for our own valid drop tile within 3 tiles of this undefended enemy room!
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            for (int dx = -3; dx <= 3; ++dx) {
+                                int tx = rx + dx, ty = ry + dy;
+                                if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
+                                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                if (!isTerrainWalkableFloor(td)) continue;
+                                if (!hasDirectOpenPath(tx, ty, rx, ry)) continue;
+                                int sc = baseVal - (std::abs(dx) + std::abs(dy)) * 30;
+                                if (sc > bestRaidScore) {
+                                    bestRaidScore = sc;
+                                    raidDropX = tx;
+                                    raidDropY = ty;
+                                    raidRoomType = rt;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (nextR == rTag) break;
+                rTag = nextR;
+            }
+        }
+        if (raidDropX >= 0) {
+            dk2::CCreature *raidImp = nullptr;
+            int bestImpScore = INT32_MIN;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                if ((ic->stateFlags & 0x00200001u) != 0) return true;
+                if (creatureHealthPercent(ic) < 75) return true;
+                int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+                int dToRaid = std::max(std::abs(ix - raidDropX), std::abs(iy - raidDropY));
+                if (dToRaid <= 4) return true;  // already right there
+                dk2::MyMapElement *ime = cp->world->v_testCoordsInBounds_509090((uint32_t) ix, (uint32_t) iy)
+                                         ? cp->world->v_getMapElem(ix, iy) : nullptr;
+                if (!ime || (ime->_playerIdFFF & 0x0FFFu) != myTag) return true;
+                // Strongly prefer Lv4+ Teleport Imps!
+                int sc = (ic->level >= 4 ? 300 : 0) + (int) ic->level * 40 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
+                if (sc > bestImpScore) {
+                    bestImpScore = sc;
+                    raidImp = ic;
+                }
+                return true;
+            });
+            if (raidImp && isValidOwnDropTile(raidImp, raidDropX, raidDropY)
+                && safeMoveCreatureToTile(cp, raidImp, (uint16_t) raidDropX, (uint16_t) raidDropY, "imp-room-raid")) {
+                tactics->lastImpRaidTick = tick;
+                ++tactics->impRoomRaids;
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] imp-room-raid: player=%d tick=%u dropped imp tag=%d(lv%d) -> (%d,%d) to claim enemy roomType=%u",
+                      (int) myTag, tick, (int) raidImp->f0_tagId, (int) raidImp->level,
+                      raidDropX, raidDropY, (unsigned) raidRoomType);
                 return (char) (tendancySpeedLeft - 1);
             }
         }

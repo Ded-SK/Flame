@@ -2499,6 +2499,45 @@ namespace patch::smart_ai::detail {
         int totObsCombat = totObsMelee + totObsRanged + totObsMagic;
         tactics.observedEnemyFortCount = totObsDoors + totObsTraps;
 
+        // v18.1 "Shadow Tactician": Living Midgame Archetype Pivot based on scouted opponent behavior!
+        if (tactics.archetypeInitialized && !tactics.archetypePivoted
+            && tick >= 2400u && tick <= 14000u && (anySeen || recentAtk > 0)) {
+            PlayerTactics::KeeperArchetype oldArch = tactics.archetype;
+            PlayerTactics::KeeperArchetype newArch = oldArch;
+            const char *pivotReason = nullptr;
+            int ownArmy = countLivingCombatCreatures(cp);
+            if ((totObsDoors + totObsTraps >= 3)
+                && (oldArch == PlayerTactics::KeeperArchetype::TempoAggressor
+                    || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
+                newArch = PlayerTactics::KeeperArchetype::ArcaneOverlord;
+                pivotReason = "enemy-bunker";
+            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4200u
+                       && recentAtk >= 2 && oldArch == PlayerTactics::KeeperArchetype::ArcaneOverlord) {
+                newArch = PlayerTactics::KeeperArchetype::Trapmaster;
+                pivotReason = "counter-rush";
+            } else if (ownArmy >= 10 && recentAtk == 0 && (totObsCombat == 0 || ownArmy >= totObsCombat + 4)
+                       && (oldArch == PlayerTactics::KeeperArchetype::Trapmaster
+                           || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
+                newArch = PlayerTactics::KeeperArchetype::TempoAggressor;
+                pivotReason = "punish-greed";
+            }
+            if (newArch != oldArch && pivotReason) {
+                tactics.archetype = newArch;
+                tactics.archetypePivoted = true;
+                auto archLabel = [](PlayerTactics::KeeperArchetype a) -> const char * {
+                    switch (a) {
+                    case PlayerTactics::KeeperArchetype::TempoAggressor: return "TempoAggressor";
+                    case PlayerTactics::KeeperArchetype::DarkInquisitor: return "DarkInquisitor";
+                    case PlayerTactics::KeeperArchetype::Trapmaster:     return "Trapmaster";
+                    default:                                             return "ArcaneOverlord";
+                    }
+                };
+                aiLog("[smart_ai] midgame-pivot: player=%d tick=%u %s -> %s (reason=%s fort=%d obsPwr=%d ownArmy=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, archLabel(oldArch), archLabel(newArch),
+                      pivotReason, totObsDoors + totObsTraps, maxObsPwr, ownArmy);
+            }
+        }
+
         PlayerTactics::OpponentProfile cand = PlayerTactics::OpponentProfile::Unknown;
         int conf = 0;
         if (anySeen || recentAtk > 0) {
