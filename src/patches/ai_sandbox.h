@@ -16,6 +16,7 @@ namespace patch::ai_sandbox {
     bool fairPaymentAll();
     int fastForwardTicks();
     int maxMatchTicks();
+    int seedOverride();
 
     void reset();
 

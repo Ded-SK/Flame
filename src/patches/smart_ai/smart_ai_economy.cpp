@@ -1062,8 +1062,11 @@ namespace patch::smart_ai::detail {
                     : 140;
             if (rooms.combatPit.rooms == 0 && hasLib
                 && (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor
-                    || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord)) {
-                score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95 : 40;
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord)) {
+                score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95
+                         : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 85);
             }
             break;
         case CRoom_typeId_Temple:
@@ -1086,11 +1089,16 @@ namespace patch::smart_ai::detail {
         case CRoom_typeId_Graveyard:
             score = (rooms.graveyard.rooms == 0) ? 430 : 110;
             if (patch::smart_ai::smartGraveyardVampires() && rooms.graveyard.rooms == 0
-                && hasLib && (rooms.workshop.rooms > 0 || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord)
-                && (contacts > 0 || tactics.situation.killsTotal >= 2 || tactics.totalArmyLosses >= 2)) {
+                && hasLib && (rooms.workshop.rooms > 0
+                              || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                              || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord)
+                && (contacts > 0 || tactics.situation.killsTotal >= 2 || tactics.totalArmyLosses >= 2
+                    || (tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord && rooms.combatPit.rooms > 0))) {
                 score = (money >= 22000 && (tactics.situation.killsTotal + tactics.totalArmyLosses >= 4)) ? 820 : 760;
-                if (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
-                    || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
+                if (tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord) {
+                    score += 150;
+                } else if (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                           || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
                     score += 85;
                 }
             }
@@ -1689,17 +1697,29 @@ namespace patch::smart_ai::detail {
         // v19.0 Unified Tactical Synergy: align room priorities with active synergy chains
         // so DarkInquisitor reliably completes Prison->TortureRoom and Trapmaster completes Workshop.
         if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0
-            && tactics.synergy.captureWeight >= 55) {
+            && (tactics.synergy.captureWeight >= 55 || tactics.synergy.assassinWeight >= 55)) {
             s += 190 + (inv.prison.used > 0 ? 110 : 0);
         }
         if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0
             && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
-            && tactics.synergy.trapKillboxWeight >= 60) {
+            && (tactics.synergy.trapKillboxWeight >= 60 || tactics.synergy.bastionWeight >= 55 || tactics.synergy.pyroWeight >= 55)) {
             s += 140;
         }
         if (roomType == CRoom_typeId_Library && inv.library.rooms == 0
-            && tactics.synergy.casterPreserveWeight >= 60) {
+            && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55)) {
             s += 110;
+        }
+        if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && hasCoreRoomsBeforeTemple(cp, inv)
+            && (tactics.synergy.bastionWeight >= 55 || tactics.synergy.tycoonWeight >= 55) && gold >= 26000) {
+            s += 135;
+        }
+        if (roomType == CRoom_typeId_Graveyard && inv.graveyard.rooms == 0 && inv.combatPit.rooms > 0
+            && tactics.synergy.necroWeight >= 55) {
+            s += 240;
+        }
+        if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && inv.combatPit.rooms > 0
+            && tactics.synergy.necroWeight >= 55) {
+            s += 135;
         }
 
         // Functional 0-capacity / missing recovery bias
@@ -1916,6 +1936,30 @@ namespace patch::smart_ai::detail {
             scores[3] += 14;
             scores[4] += 10;
             break;
+        case PlayerTactics::KeeperArchetype::NecroLord:
+            scores[0] += 16;
+            scores[1] += 12;
+            break;
+        case PlayerTactics::KeeperArchetype::IronBastion:
+            scores[2] += 22;
+            scores[4] += 10;
+            break;
+        case PlayerTactics::KeeperArchetype::CrimsonAssassin:
+            scores[3] += 18;
+            scores[0] += 12;
+            break;
+        case PlayerTactics::KeeperArchetype::PyroDespot:
+            scores[1] += 20;
+            scores[3] += 12;
+            break;
+        case PlayerTactics::KeeperArchetype::GoldenTycoon:
+            scores[4] += (gold < 16000 ? 18 : 6);
+            scores[0] += 16;
+            break;
+        case PlayerTactics::KeeperArchetype::SiegeBreaker:
+            scores[3] += 20;
+            scores[0] += 10;
+            break;
         }
         if (patch::smart_ai::fairOpponentProfiling() && tactics.opponentConfidence >= 55) {
             switch (tactics.opponentProfile) {
@@ -1986,6 +2030,7 @@ namespace patch::smart_ai::detail {
 
             syn.trapKillboxWeight = 20
                 + (arch == PlayerTactics::KeeperArchetype::Trapmaster ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::IronBastion ? 25 : 0)
                 + (tactics.activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer ? 25 : 0)
                 + (stats.trapCount + stats.doorCount >= 2 ? 15 : (inv.workshop.rooms > 0 ? 10 : 0))
                 + ((opp == PlayerTactics::OpponentProfile::EarlyRaider
@@ -1994,12 +2039,14 @@ namespace patch::smart_ai::detail {
 
             syn.captureWeight = 15
                 + (arch == PlayerTactics::KeeperArchetype::DarkInquisitor ? 50 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::NecroLord ? 15 : 0)
                 + (inv.prison.rooms > 0 ? 20 : 0)
                 + (inv.torture.rooms > 0 ? 15 : 0)
                 + (tactics.goodHeroesSeen ? 15 : 0);
 
             syn.casterPreserveWeight = 20
                 + (arch == PlayerTactics::KeeperArchetype::ArcaneOverlord ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::NecroLord ? 20 : 0)
                 + (tactics.activeDoctrine == PlayerTactics::Doctrine::ArcaneResearch ? 20 : 0)
                 + (casterPct >= 35 ? 20 : (casterPct >= 20 ? 10 : 0))
                 + (tactics.tempoState == PlayerTactics::TempoState::Recovering ? 15 : 0)
@@ -2007,6 +2054,7 @@ namespace patch::smart_ai::detail {
 
             syn.tempoBlitzWeight = 20
                 + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 25 : 0)
                 + (arch == PlayerTactics::KeeperArchetype::BloodWarlord && tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
                 + (tactics.activeDoctrine == PlayerTactics::Doctrine::EarlyPressure ? 20 : 0)
                 + (tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
@@ -2014,28 +2062,67 @@ namespace patch::smart_ai::detail {
                 + (opp == PlayerTactics::OpponentProfile::EcoBoomer ? 15 : 0)
                 - (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege ? 25 : 0);
 
-            // v19.5: BloodWarlord veteran snowball & ShadowRaider guerilla raid weights
+            // v19.5/v21.0 Twelve Keepers specialized synergy weights
             syn.veteranSnowballWeight = 15
                 + (arch == PlayerTactics::KeeperArchetype::BloodWarlord ? 55 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 20 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::GoldenTycoon && inv.combatPit.rooms >= 2 ? 25 : 0)
                 + (inv.combatPit.rooms > 0 ? 15 : 0)
                 + (stats.maxLevel >= 5 ? 15 : 0)
                 + (inv.graveyard.rooms > 0 ? 10 : 0);
 
             syn.guerillaRaidWeight = 15
                 + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 55 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 30 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::CrimsonAssassin ? 20 : 0)
                 + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0)
                 + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 20 : 0)
                 + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 15 : 0)
                 + (tactics.activeOpPlan == PlayerTactics::OpPlan::FlankProbe ? 15 : 0);
 
+            syn.necroWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::NecroLord ? 65 : 0)
+                + (inv.graveyard.rooms > 0 ? 15 : 0)
+                + (inv.prison.rooms > 0 ? 10 : 0);
+
+            syn.bastionWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::IronBastion ? 65 : 0)
+                + (inv.workshop.rooms > 0 ? 10 : 0)
+                + (inv.temple.rooms > 0 ? 15 : 0)
+                + ((opp == PlayerTactics::OpponentProfile::EarlyRaider
+                    || opp == PlayerTactics::OpponentProfile::HeavySiege) ? 10 : 0);
+
+            syn.assassinWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::CrimsonAssassin ? 65 : 0)
+                + (inv.torture.rooms > 0 ? 15 : 0)
+                + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 15 : 0);
+
+            syn.pyroWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::PyroDespot ? 65 : 0)
+                + (cp->cplayer->fun_4BAFA0(kSpellInferno) == 3 ? 15 : 0)
+                + ((opp == PlayerTactics::OpponentProfile::HeavySiege
+                    || opp == PlayerTactics::OpponentProfile::TurtleFortifier) ? 10 : 0);
+
+            syn.tycoonWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::GoldenTycoon ? 65 : 0)
+                + (gold >= 16000 ? 15 : 0)
+                + (inv.combatPit.rooms >= 2 ? 15 : 0);
+
+            syn.siegeWeight = 10
+                + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 65 : 0)
+                + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 25 : 0)
+                + (tactics.observedEnemyFortCount >= 2 ? 15 : 0);
+
             syn.antiCasterFocus = 15
                 + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 55 : 0)
-                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0)
-                + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 25 : 0);
+                + (arch == PlayerTactics::KeeperArchetype::CrimsonAssassin ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 25 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0);
 
             syn.flankBreachBias = 20
-                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 35 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 45 : 0)
                 + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 40 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 35 : 0)
                 + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 40 : 0)
                 + (tactics.activeOpPlan == PlayerTactics::OpPlan::FlankProbe ? 20 : 0);
 
@@ -2045,18 +2132,31 @@ namespace patch::smart_ai::detail {
             syn.tempoBlitzWeight = std::clamp(syn.tempoBlitzWeight, 0, 100);
             syn.veteranSnowballWeight = std::clamp(syn.veteranSnowballWeight, 0, 100);
             syn.guerillaRaidWeight = std::clamp(syn.guerillaRaidWeight, 0, 100);
+            syn.necroWeight = std::clamp(syn.necroWeight, 0, 100);
+            syn.bastionWeight = std::clamp(syn.bastionWeight, 0, 100);
+            syn.assassinWeight = std::clamp(syn.assassinWeight, 0, 100);
+            syn.pyroWeight = std::clamp(syn.pyroWeight, 0, 100);
+            syn.tycoonWeight = std::clamp(syn.tycoonWeight, 0, 100);
+            syn.siegeWeight = std::clamp(syn.siegeWeight, 0, 100);
             syn.antiCasterFocus = std::clamp(syn.antiCasterFocus, 0, 100);
             syn.flankBreachBias = std::clamp(syn.flankBreachBias, 0, 100);
-            syn.captureModeActive = (syn.captureWeight >= 45 && prisonHasRoom);
+            syn.captureModeActive = (syn.captureWeight >= 45 && prisonHasRoom && syn.necroWeight < 65);
             tactics.synergy = syn;
 
-            int dom = 0;
-            int domVal = syn.trapKillboxWeight;
-            if (syn.captureWeight > domVal) { dom = 1; domVal = syn.captureWeight; }
-            if (syn.casterPreserveWeight > domVal) { dom = 2; domVal = syn.casterPreserveWeight; }
-            if (syn.tempoBlitzWeight > domVal) { dom = 3; domVal = syn.tempoBlitzWeight; }
-            if (syn.veteranSnowballWeight > domVal) { dom = 4; domVal = syn.veteranSnowballWeight; }
-            if (syn.guerillaRaidWeight > domVal) { dom = 5; domVal = syn.guerillaRaidWeight; }
+            const int domVals[12] = {
+                syn.trapKillboxWeight, syn.captureWeight, syn.casterPreserveWeight, syn.tempoBlitzWeight,
+                syn.veteranSnowballWeight, syn.guerillaRaidWeight, syn.necroWeight, syn.bastionWeight,
+                syn.assassinWeight, syn.pyroWeight, syn.tycoonWeight, syn.siegeWeight
+            };
+            static const char *kDomNames[12] = {
+                "TrapKillbox", "InquisitorCapture", "ArcanePreserve", "TempoBlitz",
+                "BloodWarlord", "ShadowRaider", "NecroLord", "IronBastion",
+                "CrimsonAssassin", "PyroDespot", "GoldenTycoon", "SiegeBreaker"
+            };
+            int dom = 0, domVal = domVals[0];
+            for (int di = 1; di < 12; ++di) {
+                if (domVals[di] > domVal) { dom = di; domVal = domVals[di]; }
+            }
             bool logDue = !tactics.synergyLogged
                           || (dom != tactics.lastDominantSynergy
                               && (tick < tactics.lastSynergyLogTick || (tick - tactics.lastSynergyLogTick) >= 300u))
@@ -2065,17 +2165,14 @@ namespace patch::smart_ai::detail {
                 tactics.synergyLogged = true;
                 tactics.lastSynergyLogTick = tick;
                 tactics.lastDominantSynergy = dom;
-                static const char *kDomNames[] = {
-                    "TrapKillbox", "InquisitorCapture", "ArcanePreserve",
-                    "TempoBlitz", "BloodWarlord", "ShadowRaider"
-                };
                 aiLog("[smart_ai] tactical-synergy: player=%d tick=%u focus=%s(w=%d) "
-                      "weights=(trap=%d cap=%d(%d) cast=%d blitz=%d vet=%d raid=%d antiCast=%d flank=%d)",
+                      "weights=(trap=%d cap=%d(%d) cast=%d blitz=%d vet=%d raid=%d necro=%d bast=%d assn=%d pyro=%d tyc=%d siege=%d)",
                       (int) cp->cplayer->f0_tagId, tick, kDomNames[dom], domVal,
                       syn.trapKillboxWeight, syn.captureWeight, (int) syn.captureModeActive,
                       syn.casterPreserveWeight, syn.tempoBlitzWeight,
                       syn.veteranSnowballWeight, syn.guerillaRaidWeight,
-                      syn.antiCasterFocus, syn.flankBreachBias);
+                      syn.necroWeight, syn.bastionWeight, syn.assassinWeight,
+                      syn.pyroWeight, syn.tycoonWeight, syn.siegeWeight);
             }
         }
     }
@@ -2300,9 +2397,13 @@ namespace patch::smart_ai::detail {
         if (tactics.activeDoctrine == PlayerTactics::Doctrine::EconomyBoom) scores[4] += 14;
         if (gold >= 16000 && !tactics.paydayTight && payRisk < 20) scores[4] -= 35;
 
-        // v19.0 Unified Tactical Synergy nudges for TacticalPattern coherence
+        // v19.0/v21.1 Unified Tactical Synergy nudges for TacticalPattern coherence
         if (tactics.synergy.trapKillboxWeight >= 60) scores[0] += 14;
         if (tactics.synergy.captureModeActive) scores[0] += 10;
+        if (tactics.synergy.bastionWeight >= 55 && !heartThreat && stats.combatCount >= 12 && stats.avgLevelTenths >= 25) {
+            // IronBastion endgame steamroller: push out with fortified rich army once leveled!
+            scores[1] += 24;
+        }
         if (tactics.synergy.tempoBlitzWeight >= 60 && !heartThreat && stats.avgHpPercent >= 65) {
             scores[1] += 14;
             scores[2] += 8;
@@ -2718,37 +2819,49 @@ namespace patch::smart_ai::detail {
         int totObsCombat = totObsMelee + totObsRanged + totObsMagic;
         tactics.observedEnemyFortCount = totObsDoors + totObsTraps;
 
-        // v18.1/v19.6 "Grandmaster Mind": 6-archetype Living Midgame Pivot based on real scouted opponent behavior!
-        // Raised minimum tick 2400 -> 3600 and required real scouted strength/forts so keepers finish
-        // their opening tech (Library+CombatPit) before pivoting instead of flipping over a single scout!
+        // v18.1/v21.2 "Twelve Keepers": Living Midgame Pivot based on real scouted opponent behavior!
+        // Minimum tick 5400 so every keeper completes its own signature opening + midgame tech first!
         if (tactics.archetypeInitialized && !tactics.archetypePivoted
-            && tick >= 3600u && tick <= 14000u && (anySeen || recentAtk >= 2)) {
+            && tick >= 5400u && tick <= 14000u && (anySeen || recentAtk >= 2)) {
             PlayerTactics::KeeperArchetype oldArch = tactics.archetype;
             PlayerTactics::KeeperArchetype newArch = oldArch;
             const char *pivotReason = nullptr;
             int ownArmy = countLivingCombatCreatures(cp);
-            if ((totObsDoors + totObsTraps >= 4)
+            if ((totObsDoors + totObsTraps >= 6 && maxObsPwr >= 1200)
                 && (oldArch == PlayerTactics::KeeperArchetype::TempoAggressor
                     || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor
-                    || oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)) {
-                newArch = (oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)
-                          ? PlayerTactics::KeeperArchetype::ShadowRaider
-                          : PlayerTactics::KeeperArchetype::ArcaneOverlord;
+                    || oldArch == PlayerTactics::KeeperArchetype::BloodWarlord
+                    || oldArch == PlayerTactics::KeeperArchetype::CrimsonAssassin)) {
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::TempoAggressor
+                           || oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)
+                          ? PlayerTactics::KeeperArchetype::SiegeBreaker
+                          : PlayerTactics::KeeperArchetype::PyroDespot;
                 pivotReason = "enemy-bunker";
-            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4800u
-                       && recentAtk >= 3 && maxObsPwr >= 900
+            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 5400u
+                       && recentAtk >= 3 && maxObsPwr >= 1100
+                       && (tactics.situation.heartInDanger || (tactics.totalArmyLosses >= 8 && ownArmy <= 7))
                        && (oldArch == PlayerTactics::KeeperArchetype::ArcaneOverlord
-                           || oldArch == PlayerTactics::KeeperArchetype::ShadowRaider)) {
-                newArch = PlayerTactics::KeeperArchetype::Trapmaster;
+                           || oldArch == PlayerTactics::KeeperArchetype::ShadowRaider
+                           || oldArch == PlayerTactics::KeeperArchetype::GoldenTycoon
+                           || oldArch == PlayerTactics::KeeperArchetype::NecroLord)) {
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::GoldenTycoon)
+                          ? PlayerTactics::KeeperArchetype::IronBastion
+                          : PlayerTactics::KeeperArchetype::Trapmaster;
                 pivotReason = "counter-rush";
-            } else if (totObsMagic >= 4 && maxObsPwr >= 1200
-                       && oldArch == PlayerTactics::KeeperArchetype::BloodWarlord) {
-                newArch = PlayerTactics::KeeperArchetype::ShadowRaider;
+            } else if (totObsMagic >= 7 && totObsMagic * 2 >= std::max(1, totObsCombat) && maxObsPwr >= 1500
+                       && (oldArch == PlayerTactics::KeeperArchetype::BloodWarlord
+                           || oldArch == PlayerTactics::KeeperArchetype::PyroDespot)) {
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)
+                          ? PlayerTactics::KeeperArchetype::CrimsonAssassin
+                          : PlayerTactics::KeeperArchetype::ShadowRaider;
                 pivotReason = "counter-arcane";
             } else if (ownArmy >= 12 && recentAtk == 0 && (totObsCombat == 0 || ownArmy >= totObsCombat + 5)
                        && (oldArch == PlayerTactics::KeeperArchetype::Trapmaster
-                           || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
-                newArch = (oldArch == PlayerTactics::KeeperArchetype::Trapmaster)
+                           || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor
+                           || oldArch == PlayerTactics::KeeperArchetype::IronBastion
+                           || oldArch == PlayerTactics::KeeperArchetype::GoldenTycoon)) {
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::Trapmaster
+                           || oldArch == PlayerTactics::KeeperArchetype::IronBastion)
                           ? PlayerTactics::KeeperArchetype::BloodWarlord
                           : PlayerTactics::KeeperArchetype::TempoAggressor;
                 pivotReason = "punish-greed";
@@ -3166,13 +3279,24 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         if (hasExisting && smartArenaRotation() && roomTy == CRoom_typeId_CombatPit
             && preInv.combatPit.rooms == 1 && preInv.combatPit.slabs < 16
             && preStats.combatCount >= 12 && hasLibraryOrUnavailable(cp, preInv)
-            && (preInv.workshop.rooms > 0 || money >= 16000)
+            && (preInv.workshop.rooms > 0 || money >= (tactics && tactics->synergy.tycoonWeight >= 55 ? 12000 : 16000))
             && !paydayTight) {
             allowSecondPit = true;
         }
         if (hasExisting && !allowSecondLair && !allowSecondPit) continue;
         if (roomTy == (cp->currentRoomToBuild & 0x7F)) continue;
         if (roomTy == CRoom_typeId_Temple && deferTempleNow) continue;
+        // v21.2 NecroLord: save up 18,000g for signature Graveyard once Library + CombatPit + Prison are online!
+        if (tactics && tactics->synergy.necroWeight >= 55
+            && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
+            && preInv.library.rooms > 0 && preInv.prison.rooms > 0
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_Graveyard) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_Graveyard)
+            && money >= 8500 && money < 18500
+            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
+                || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
+            continue;
+        }
         // v13.7 smart-prison-torture-priority: never let TortureRoom (13500g) stall
         // room selection before Prison (6750g) is built when Prison is buildable.
         if (smartPrisonTorturePriority() && roomTy == CRoom_typeId_TortureRoom
@@ -3295,15 +3419,22 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                   || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0);
         bool livePrisonerTorture = (eligible[i].typeId == CRoom_typeId_TortureRoom
                                     && preInv.prison.rooms > 0 && arbRooms.prison.used > 0);
+        // v21.1 NecroLord: allow early Graveyard through midTechExit once CombatPit is online so NecroLord actually builds Graveyards!
+        bool necroGraveyardExit = (eligible[i].typeId == CRoom_typeId_Graveyard
+                                   && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
+                                   && tactics && tactics->synergy.necroWeight >= 55);
         int midTechBuffer = livePrisonerTorture
                             ? 1000
-                            : std::max((preStats.totalWage * wagePct) / 100,
-                                       (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500);
+                            : (necroGraveyardExit ? 1500
+                               : std::max((preStats.totalWage * wagePct) / 100,
+                                          (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500));
         bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && hasLibraryOrUnavailable(cp, preInv)
-                           && allowMidPaydayExit && preStats.ticksToPayday > (livePrisonerTorture ? 300 : 500)
-                           && (livePrisonerTorture || tactics->goldNetPer300Ticks >= 0
+                           && (allowMidPaydayExit || necroGraveyardExit)
+                           && preStats.ticksToPayday > (livePrisonerTorture ? 300 : 500)
+                           && (livePrisonerTorture || necroGraveyardExit || tactics->goldNetPer300Ticks >= 0
                                || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
                            && (isCoreTechRoom
+                               || necroGraveyardExit
                                || (eligible[i].typeId == CRoom_typeId_Temple
                                    && !deferTempleNow
                                    && (tactics->unhappyCount >= 3 || (smartEndgameEconomy() && money >= eligible[i].minCost + (preStats.totalWage * 50) / 100)))
@@ -3805,10 +3936,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             }
             bool fastImpArch = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                 || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor
-                                || tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider);
-            int minImpTrainGold = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider) ? 3600
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker);
+            int minImpTrainGold = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider
+                                   || tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 3600
                                   : (fastImpArch ? 4200 : 5800);
-            int wantTeleportImps = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider) ? 5
+            int wantTeleportImps = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider
+                                    || tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 5
                                    : (fastImpArch ? 4 : 3);
             if (cp->cplayer->money < minImpTrainGold) return;
 
@@ -5966,9 +6101,12 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         desiredImps = std::min(maxImps, std::max(desiredImps, workFloor));
     }
     if (dynFighting) {
-        // v18.5: During ongoing distant skirmishes, maintain 6-10 working imps smoothly
-        // without over-spawning to 22 and draining Heal mana.
-        desiredImps = std::min(desiredImps, std::min(maxImps, 10));
+        // v18.5/v21.0: During ongoing distant skirmishes, maintain 6-10 working imps smoothly
+        // (up to 14 for GoldenTycoon when mana >= 25% & Heart safe!) without draining Heal mana.
+        int maxFightImps = (tactics->synergy.tycoonWeight >= 55 && !tactics->situation.heartInDanger
+                            && cp->cplayer->maxMana > 0
+                            && (int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana >= 25) ? 14 : 10;
+        desiredImps = std::min(desiredImps, std::min(maxImps, maxFightImps));
     }
     if (manaExpansionFocus() && cp->cplayer->maxManaGainPerSecond > 0u
         && netMana < (int) cp->cplayer->maxManaGainPerSecond - 40
@@ -6107,7 +6245,8 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
     uint32_t tick = cp->world->getGameTick();
     if (tactics->situation.heartInDanger) return tendancySpeedLeft;
     // Human-like rhythmic slap cadence (1 slap every 55t max; faster 40t in Opening / ShadowRaider)
-    uint32_t slapCadence = (tick < 3600u || tactics->synergy.guerillaRaidWeight >= 55) ? 40u : 55u;
+    uint32_t slapCadence = (tactics->synergy.tycoonWeight >= 55) ? 35u
+                           : ((tick < 3600u || tactics->synergy.guerillaRaidWeight >= 55) ? 40u : 55u);
     if (tactics->lastWorkSlapTick != 0u && tick >= tactics->lastWorkSlapTick
         && (tick - tactics->lastWorkSlapTick) < slapCadence) {
         return tendancySpeedLeft;

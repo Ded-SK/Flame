@@ -29,6 +29,70 @@
 #include "patches/welcome_window/welcome_window.h"
 #include "patches/wine_support.h"
 #include "dk2_functions.h"
+#include <cstring>
+
+namespace {
+
+    // v21.2: Surgical null-pointer guards for two verified stock DKII-DX.exe v1.7 crashes:
+    //  1) CState_leavingDungeon_195_45A000 @ 0x0045A059: dereferences [eax+0x27] when 0x004559B0 returns NULL (no Portal)
+    //  2) sub_512D20 @ 0x00512DD6: dereferences [eax+0x17B] when arr6DA4A8[terrainIdx] is NULL
+    const uintptr_t kLeaveOk   = 0x0045A05Cu;
+    const uintptr_t kLeaveNull = 0x0045A0C7u;
+    __declspec(naked) void leavingDungeon_195_nullGuard() {
+        __asm {
+            mov [esp + 0x1C], ebx
+            test eax, eax
+            jz null_room
+            mov eax, [eax + 0x27]
+            jmp dword ptr [kLeaveOk]
+        null_room:
+            jmp dword ptr [kLeaveNull]
+        }
+    }
+
+    const uintptr_t kSub512Ok   = 0x00512DE3u;
+    const uintptr_t kSub512Null = 0x00512EC1u;
+    __declspec(naked) void sub_512D20_nullGuard() {
+        __asm {
+            test eax, eax
+            jz null_terrain
+            test byte ptr [eax + 0x17B], 8
+            jz null_terrain
+            jmp dword ptr [kSub512Ok]
+        null_terrain:
+            jmp dword ptr [kSub512Null]
+        }
+    }
+
+    bool patch7ByteJmp(uintptr_t addr, const uint8_t expected[7], void *target) {
+        auto *dst = reinterpret_cast<uint8_t *>(addr);
+        if (std::memcmp(dst, expected, 7) != 0) return false;
+        DWORD oldProt = 0;
+        if (!VirtualProtect(dst, 7, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+        dst[0] = 0xE9;
+        int32_t rel = (int32_t) ((uintptr_t) target - (addr + 5u));
+        std::memcpy(dst + 1, &rel, 4);
+        dst[5] = 0x90;
+        dst[6] = 0x90;
+        DWORD dummy = 0;
+        VirtualProtect(dst, 7, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), dst, 7);
+        return true;
+    }
+
+    void installStockEngineNullGuards() {
+        static bool installed = false;
+        if (installed) return;
+        installed = true;
+        static const uint8_t kExpLeave[7]  = {0x89, 0x5C, 0x24, 0x1C, 0x8B, 0x40, 0x27};
+        static const uint8_t kExpSub512[7] = {0xF6, 0x80, 0x7B, 0x01, 0x00, 0x00, 0x08};
+        bool okLeave  = patch7ByteJmp(0x0045A055u, kExpLeave,  (void *) &leavingDungeon_195_nullGuard);
+        bool okSub512 = patch7ByteJmp(0x00512DD6u, kExpSub512, (void *) &sub_512D20_nullGuard);
+        patch::log::dbg("[engine_guards] v21.2 stock null guards: leavingDungeon_195=%d sub_512D20=%d",
+                        (int) okLeave, (int) okSub512);
+    }
+
+}  // namespace
 
 
 flame_config::define_flame_option<bool> o_console(
@@ -125,6 +189,7 @@ void patch::flameInit(int argc, const char **argv) {
     patch::original_compatible::init();
     patch::protocol_dump::init();
     patch::screen_resolution::init();
+    installStockEngineNullGuards();
 
 #if __has_include(<dk2_research.h>)
     bug_hunter::init_keyWatcher();

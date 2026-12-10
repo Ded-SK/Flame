@@ -894,7 +894,12 @@ namespace patch::smart_ai::detail {
             int tCount = collectStrictFogSectorTargets(cp, tactics, 4, targets);
             for (int ti = 0; ti < tCount; ++ti) {
                 if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
-                // v19.9: Skip repeating the exact same prospect corner we just stalled on when alternatives exist!
+                // v19.9/v21.1: Skip recently stalled prospect targets (1800t cooldown) unconditionally
+                // so ring rotation triggers even when tCount == 1 (kills 15-34x unreachable corner loops)!
+                uint16_t packedTgt = (uint16_t) (((targets[ti].x & 0xFF) << 8) | (targets[ti].y & 0xFF));
+                if (packedTgt != 0 && wasTagOnCooldown(tactics.failedProspectTargets, 8, packedTgt, tick, 1800u)) {
+                    continue;
+                }
                 if (tCount > 1 && targets[ti].x == tactics.lastDigTargetX && targets[ti].y == tactics.lastDigTargetY) {
                     continue;
                 }
@@ -1027,6 +1032,8 @@ namespace patch::smart_ai::detail {
                             : 1u;
                     tactics.lastProspectX = (uint16_t) bestX;
                     tactics.lastProspectY = (uint16_t) bestY;
+                    tactics.lastDigTargetX = bestX;
+                    tactics.lastDigTargetY = bestY;
                     if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
                         aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u prospecting %d tile(s) at (%d,%d) dir=(%d,%d)",
                               (int) myTag, tick, tagged, bestX, bestY, dx, dy);
@@ -3263,7 +3270,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     //    into Freeze+Sentry+Lightning!) or cancel the suicidal push cleanly!
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && activeDuration >= 60 && ownNear >= 2 && visibleEnemiesNear >= ownNear + 4
-        && (tactics->synergy.trapKillboxWeight >= 50 || tactics->synergy.casterPreserveWeight >= 60
+        && (tactics->synergy.trapKillboxWeight >= 55 || tactics->synergy.casterPreserveWeight >= 60
+            || (tactics->synergy.tycoonWeight >= 55 && ownNear < 12)
             || tactics->situation.avgHpPct < 65)) {
         dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
         int dH = ownH ? std::max(std::abs(ctaX - (int) ownH->x), std::abs(ctaY - (int) ownH->y)) : 20;
@@ -3340,15 +3348,17 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         }
     }
 
-    // 2) Surface Area Breach (Biervampir signature + v19.0 flankBreachBias synergy!):
+    // 2) Surface Area Breach (Biervampir signature + v19.0/v21.0 flankBreachBias & SiegeBreaker synergy!):
     //    when our army is stronger inside a tight 1-tile funnel, dig 2-3 adjacent earth flank tiles!
-    int minBreachOwn = (tactics && tactics->synergy.flankBreachBias >= 55) ? 4 : 5;
-    int minBreachLead = (tactics && tactics->synergy.flankBreachBias >= 55) ? 0 : 1;
+    int minBreachOwn = (tactics && tactics->synergy.siegeWeight >= 55) ? 3
+                       : ((tactics && tactics->synergy.flankBreachBias >= 55) ? 4 : 5);
+    int minBreachLead = (tactics && (tactics->synergy.flankBreachBias >= 55 || tactics->synergy.siegeWeight >= 55)) ? 0 : 1;
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && ownNear >= minBreachOwn && visibleEnemiesNear >= 2 && ownNear >= visibleEnemiesNear + minBreachLead
         && (tactics->lastSurfaceBreachTick == 0u || tick < tactics->lastSurfaceBreachTick
             || (tick - tactics->lastSurfaceBreachTick) >= 240u)
-        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 24) {
+        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 24
+        && cp->cplayer->taskStack->numberInTaskList[1] < 24) {
         int mapW = cp->world->v_getCMapWidth_508FA0();
         int mapH = cp->world->v_getCMapHeight_508FB0();
         if (ctaX > 2 && ctaY > 2 && ctaX < mapW - 3 && ctaY < mapH - 3) {
@@ -3392,7 +3402,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         && activeDuration >= 220 && ownNear >= 3 && visibleEnemiesNear >= 2
         && (tactics->lastShadowFlankTick == 0u || tick < tactics->lastShadowFlankTick
             || (tick - tactics->lastShadowFlankTick) >= 480u)
-        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 28) {
+        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 28
+        && cp->cplayer->taskStack->numberInTaskList[1] < 24) {
         dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
         int mapW = cp->world->v_getCMapWidth_508FA0();
         int mapH = cp->world->v_getCMapHeight_508FB0();

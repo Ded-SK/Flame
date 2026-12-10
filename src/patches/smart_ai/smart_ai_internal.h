@@ -1518,7 +1518,7 @@ namespace patch::smart_ai::detail {
         int combatMicroKites = 0;
         int combatMicroDrops = 0;
 
-        // v18.0/v19.5 "Grandmaster Mind": 6 deterministic pro-viable strategic archetypes
+        // v18.0/v21.0 "Twelve Keepers": 12 deterministic pro-viable strategic archetypes
         enum class KeeperArchetype : uint8_t {
             TempoAggressor = 0,  // Early 2nd Portal, fast CombatPit, wave proxy-drops, surface-area breach
             DarkInquisitor = 1,  // Fast Prison -> TortureRoom, heals starving prisoners, own-tile capture fights
@@ -1526,6 +1526,12 @@ namespace patch::smart_ai::detail {
             ArcaneOverlord = 3,  // Heavy Library + Lv4 teleport imps, Chicken/Turncoat/Inferno + caster preserve
             BloodWarlord = 4,    // CombatPit + Graveyard veteran snowball, Lv4+ elite preservation, PowerWindow push
             ShadowRaider = 5,    // Multi-prong guerilla: Lv4 imps, flank digs, imp room raids, VIP execute picks
+            NecroLord = 6,       // Early Graveyard + Skeleton starvation + Vampire preservation & undead attrition
+            IronBastion = 7,     // Fortified Steel/Magic doors + Temple mana + tactical-door cutoffs + Horny push
+            CrimsonAssassin = 8, // TortureRoom Mistresses, surgical VIP sniper-drops, Chicken+Bolt executes, Proxy Hatchery
+            PyroDespot = 9,      // Inferno AoE wipes, Fireburst trap batteries, StoneBridge lava pushes & bridge-lava-drop
+            GoldenTycoon = 10,   // Macro economy boom: 14+ imps, fast work-slaps, 2x CombatPit, Temple & rich army swarm
+            SiegeBreaker = 11,   // Anti-bunker multi-prong: Shadow Flank Dig + Surface Area Breach + Tremor + Imp raids
         };
         KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
         bool archetypeInitialized = false;
@@ -1543,17 +1549,23 @@ namespace patch::smart_ai::detail {
         int impRoomRaids = 0;
         int shadowFlankDigs = 0;
 
-        // v19.0/v19.5 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
+        // v19.0/v21.0 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
         // profile recomputed from already-cached state (0 extra map scans, 100% fair visGrid).
         struct SynergyProfile {
-            int trapKillboxWeight = 0;      // 0..100: Trapmaster / FortifiedEngineer / vs EarlyRaider+HeavySiege
+            int trapKillboxWeight = 0;      // 0..100: Trapmaster / IronBastion / FortifiedEngineer / vs EarlyRaider
             int captureWeight = 0;          // 0..100: DarkInquisitor / active Prison+Torture conversion engine
             int casterPreserveWeight = 0;   // 0..100: ArcaneOverlord / ArcaneResearch / caster-heavy roster
             int tempoBlitzWeight = 0;       // 0..100: TempoAggressor / EarlyPressure / PowerWindow / vs EcoBoomer
             int veteranSnowballWeight = 0;  // 0..100: BloodWarlord / high-level elite snowball & preservation
-            int guerillaRaidWeight = 0;     // 0..100: ShadowRaider / multi-prong raids, flanks & VIP executes
+            int guerillaRaidWeight = 0;     // 0..100: ShadowRaider / SiegeBreaker / multi-prong raids & flanks
+            int necroWeight = 0;            // 0..100: NecroLord / Graveyard Vampires + Skeleton attrition
+            int bastionWeight = 0;          // 0..100: IronBastion / layered doors + Temple + Horny endgame
+            int assassinWeight = 0;         // 0..100: CrimsonAssassin / surgical VIP sniper-drops & Chicken+Bolt
+            int pyroWeight = 0;             // 0..100: PyroDespot / Inferno AoE + Fireburst traps + lava bridges
+            int tycoonWeight = 0;           // 0..100: GoldenTycoon / macro imp boom + 2x Pit + Temple swarm
+            int siegeWeight = 0;            // 0..100: SiegeBreaker / anti-bunker multi-angle breach + Tremor
             int antiCasterFocus = 0;        // 0..100: Counter vs ArcaneController backline
-            int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / TempoAggressor / ShadowRaider
+            int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / Tempo / Raider / Siege
             bool captureModeActive = false; // True when Prison has free capacity & capture synergy is active
         };
         SynergyProfile synergy;
@@ -1573,6 +1585,9 @@ namespace patch::smart_ai::detail {
         uint32_t lastFightAnchorTick = 0;
         int16_t lastFightAnchorX = 0;
         int16_t lastFightAnchorY = 0;
+        // v21.1: 8-slot prospect-target cooldown (eliminates 15-34x A<->B unreachable corner dig loops!)
+        RecentEvacAttempt failedProspectTargets[8];
+        uint32_t failedProspectNext = 0;
 
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;

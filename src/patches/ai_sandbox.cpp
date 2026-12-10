@@ -445,6 +445,10 @@ int patch::ai_sandbox::maxMatchTicks() {
     return std::clamp(o_sandbox_max_ticks.get(), 600, 120000);
 }
 
+int patch::ai_sandbox::seedOverride() {
+    return o_sandbox_seed.get();
+}
+
 void patch::ai_sandbox::reset() {
     g_sb.matchInitialized = false;
     g_sb.matchFinished = false;

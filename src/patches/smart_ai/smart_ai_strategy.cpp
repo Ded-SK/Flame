@@ -1706,8 +1706,15 @@ namespace patch::smart_ai::detail {
                 }
                 if (patch::smart_ai::strictFogDeepExploration()) {
                     tactics.goldProspectAttempted = false;
-                    // v19.9: Rotate sector ring & direction on repeated gold-stall recovery so we NEVER
-                    // loop 15x digging into the exact same unreachable rock/lava corner (788 wasted dig tasks!).
+                    // v19.9/v21.1: Blacklist stalled prospect target for 1800t & rotate sector ring
+                    // so we NEVER ping-pong 15-34x between two unreachable corners!
+                    if (tactics.lastDigTargetX >= 0 && tactics.lastDigTargetY >= 0) {
+                        uint16_t packedTgt = (uint16_t) (((tactics.lastDigTargetX & 0xFF) << 8) | (tactics.lastDigTargetY & 0xFF));
+                        if (packedTgt != 0) {
+                            recordTagCooldown(tactics.failedProspectTargets, 8, tactics.failedProspectNext,
+                                              packedTgt, tick, true);
+                        }
+                    }
                     if (tactics.goldStallRecoveries >= 1) {
                         tactics.strictScoutRing = (uint8_t) ((tactics.strictScoutRing + 1u) & 3u);
                         tactics.goldProspectDir = (uint8_t) ((tactics.goldProspectDir + 1u) & 3u);
@@ -2591,7 +2598,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     bool deferDoorForTraps = smartTrapChains()
                              && stats.doorCount >= 2
                              && stats.trapCount < std::min(effectiveMaxTrapsForDoorInterleave, stats.doorCount * 2);
-    if (!deferDoorForTraps && stats.doorCount < chokepointMaxDoors()) {
+    int effectiveMaxDoors = chokepointMaxDoors() + ((tactics->synergy.bastionWeight >= 55) ? 2 : 0);
+    if (!deferDoorForTraps && stats.doorCount < effectiveMaxDoors) {
         int doorTypesCount = cp->world->v_getAvailableDoorsCount();
         if (topoMode) {
             int bestDoorScore = INT32_MIN;
@@ -2619,8 +2627,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     if (dt == 5) {
                         score += (cpTile.role == 0) ? 60 : -400;
                     } else if (cpTile.role == 1 || cpTile.role == 2) {
-                        if (dt == 4) score += 220;
-                        else if (dt == 2) score += 180;
+                        if (dt == 4) score += 220 + (tactics->synergy.bastionWeight >= 55 ? 110 : 0);
+                        else if (dt == 2) score += 180 + (tactics->synergy.bastionWeight >= 55 ? 90 : 0);
                         else if (dt == 3) score += 90;
                         else if (dt == 1 && spendableGold >= 2500) score -= 80;
                     } else {
@@ -2876,6 +2884,10 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                                             && (ownedSentries + ownedLightnings >= 2));
                     if (wantFreezeCombo) {
                         score += (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? 210 : 145;
+                    }
+                    // v21.0 PyroDespot: Fireburst (5) trap specialist in chokes & killboxes!
+                    if (tt == 5 && tactics->synergy.pyroWeight >= 55) {
+                        score += 180;
                     }
                     // v16.0 Phase 3: Exempt Lightning (6) from mfgQueue>=3 penalty when Sentries outnumber
                     // Lightnings >= 2:1 (with healthy mana >= 25), creating true 1:1-2:1 mixed batteries!

@@ -878,18 +878,21 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
 
         if (!enemyCandidates.empty() && !emergencyHealOnly) {
             bool infernoUnlocked = (cp->cplayer->fun_4BAFA0(kSpellInferno) == 3);
+            int effInfernoReserve = (tactics->synergy.pyroWeight >= 55)
+                                    ? std::min(infernoReserve, 6000) : infernoReserve;
             addSpellOption(
-                kSpellInferno, infernoReserve, enemyCandidates,
+                kSpellInferno, effInfernoReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
                     if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
                     int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
                     if (c.allyCluster > maxAllies) return INT32_MIN;
-                    // v19.8: On clean 4+ enemy clusters (<=1 ally), Inferno is a fight-winning wipe —
-                    // soften manaPen and boost value so Tremor never steals dream Inferno clusters!
+                    // v19.8/v21.0: On clean 4+ enemy clusters (<=1 ally), Inferno is a fight-winning wipe —
+                    // PyroDespot adds +200 cluster mastery so Inferno becomes its signature finisher!
                     int effPen = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? (manaPen / 3)
                                  : ((c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen);
                     int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
                     int cleanWipeBonus = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 180 : 0;
+                    int pyroBonus = (tactics->synergy.pyroWeight >= 55 && c.nearbyEnemies >= 3) ? 200 : 0;
                     int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
                     int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                     && c.nearbyEnemies >= 3) ? 120 : 0;
@@ -898,7 +901,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                   && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 160 : 0;
                     return c.nearbyEnemies * 260 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
-                           + crowdBonus + cleanWipeBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
+                           + crowdBonus + cleanWipeBonus + pyroBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
                 },
                 "aoe-cluster");
 
@@ -915,11 +918,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                         int crowdBonus = (healFirstEco && c.nearbyEnemies >= 4) ? 140 : 0;
                         int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                       && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 140 : 0;
-                        int fortBonus = (tactics->synergy.flankBreachBias >= 55) ? 55 : 0;
-                        // v19.8: When Inferno is unlocked and we're close to casting it (>= 52k mana)
-                        // on a clean 4+ enemy pack, let Inferno take the wipe instead of burning 30k on Tremor!
-                        int yieldToInferno = (infernoUnlocked && playerManaBefore >= 52000
-                                              && c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 240 : 0;
+                        int fortBonus = (tactics->synergy.siegeWeight >= 55) ? 115
+                                        : ((tactics->synergy.flankBreachBias >= 55) ? 55 : 0);
+                        // v19.8/v21.1: When Inferno is unlocked and we're close to casting it on a clean pack,
+                        // let Inferno take the wipe instead of burning 30k on Tremor! (PyroDespot holds on >=3 enemies!)
+                        int infHoldMana = (tactics->synergy.pyroWeight >= 55) ? 40000 : 52000;
+                        int infMinPack = (tactics->synergy.pyroWeight >= 55) ? 3 : 4;
+                        int yieldToInferno = (infernoUnlocked && playerManaBefore >= infHoldMana
+                                              && c.nearbyEnemies >= infMinPack && c.allyCluster <= 1) ? 280 : 0;
                         return c.nearbyEnemies * 125 + (c.nearChoke ? 75 : 0)
                                + crowdBonus + fortBonus - capPen - yieldToInferno - c.allyCluster * 60 + offenseMod - manaPen;
                     },
@@ -978,7 +984,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                               && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
                                   || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                              ? 45 : 0;
-                int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 120 : 40;
+                int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                                   || tactics->synergy.assassinWeight >= 55) ? 125 : 40;
                 bool allowChickenNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger);
                 if (allowChickenNow) {
                     int chPostFloor = tactics->situation.heartInDanger ? 5000 : 6000;
@@ -1038,8 +1045,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             synMod -= 110;
                         }
                     }
-                    // v19.5 VIP Execute-Confirm: snipe fleeing Lv4+ elites at <= 30% HP before enemy Keeper rescues!
-                    int vipExec = (c.level >= 4 && c.hpPercent <= 30 && !isWorker(c.creature)) ? 145 : 0;
+                    // v19.5/v21.0 VIP Execute-Confirm: snipe fleeing elites before enemy Keeper rescues!
+                    int vipExec = (c.level >= 4 && c.hpPercent <= 30 && !isWorker(c.creature)) ? 145
+                                  : ((tactics->synergy.assassinWeight >= 55 && c.level >= 3 && c.hpPercent <= 40 && !isWorker(c.creature)) ? 120 : 0);
                     return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0) + vipExec
                            + (c.attackersOnTarget == 0 ? 40 : 0) + offenseMod + synMod - manaPen - overkillPen;
                 },
@@ -1100,8 +1108,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     tactics->spellCastAttempted = true;
                     tactics->lastSpellCastTick = tick;
                     ++tactics->outcome.spellsCastWindow;
-                    // v19.0 Control-Spell -> Punish-Drop Synergy: open a 90-tick micro burst window!
-                    if (opt.spellId == kSpellTurncoat || opt.spellId == kSpellChicken || opt.spellId == kSpellTremor) {
+                    // v19.0/v21.0 Control-Spell -> Punish-Drop Synergy: open a 90-tick micro burst window!
+                    if (opt.spellId == kSpellTurncoat || opt.spellId == kSpellChicken
+                        || opt.spellId == kSpellTremor || opt.spellId == kSpellInferno) {
                         tactics->lastControlSpellTick = tick;
                         tactics->controlSpellX = (int16_t) (cand.creature->f16_pos.x >> 12);
                         tactics->controlSpellY = (int16_t) (cand.creature->f16_pos.y >> 12);
@@ -1651,6 +1660,12 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                             && (creature->stateFlags & 0x200000) == 0
                             && !hasTortureHealedTag(*tactics, creature->f0_tagId)) {
                             int tid = creature->typeId;
+                            // v21.0 NecroLord: deliberately let weak lv1-2 prisoners starve into free Skeletons!
+                            if (tactics->synergy.necroWeight >= 55 && creature->level <= 2) {
+                                if (nextCTag == cTag) break;
+                                cTag = nextCTag;
+                                continue;
+                            }
                             bool valuable = (creature->level >= 3 || tid == 4 || tid == 5 || tid == 8
                                              || tid == 13 || tid == 16 || tid == 19 || tid == 22 || tid == 23);
                             int hp = creatureHealthPercent(creature);
@@ -2941,7 +2956,7 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
                         && !obj->v_f74()
                         && !cp->cplayer->hasThingInHand(obj->f0_tagId)
                         && obj->gameTicksToDestination == 0
-                        && !wasTagOnCooldown(tactics->looseGoldCooldowns, 16, obj->f0_tagId, tick, 360u)
+                        && !wasTagOnCooldown(tactics->looseGoldCooldowns, 16, obj->f0_tagId, tick, 1800u)
                         && !isGoldObjectAlreadyStored(cp->world, myTag, obj)) {
                         int gx = (int) (obj->f16_pos.x >> 12);
                         int gy = (int) (obj->f16_pos.y >> 12);
@@ -4152,7 +4167,10 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
         && (tick - tactics->lastGraveyardSweepTick) < 30u) {
         return tendancySpeedLeft;
     }
-    if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger) return tendancySpeedLeft;
+    // v21.0 NecroLord: haul corpses to Graveyard even during distant non-Heart skirmishes to snowball Vampires!
+    if (tactics->situation.heartInDanger || (hasRealCombatImpl(cp) && tactics->synergy.necroWeight < 55)) {
+        return tendancySpeedLeft;
+    }
 
     // Require at least one built Graveyard with free dead-body capacity
     bool hasFreeGraveyard = false;
@@ -6282,6 +6300,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (syn.veteranSnowballWeight >= 55 && a.level >= 4) {
                 cutoff = std::max(cutoff, 36);
             }
+            // v21.0 NecroLord Vampire Preservation (<= 40% HP so Vampires never lose a level) & CrimsonAssassin Mistress save!
+            if (syn.necroWeight >= 55 && a.c->typeId == 8 /*Vampire*/) {
+                cutoff = std::max(cutoff, 40);
+            }
+            if (syn.assassinWeight >= 55 && (a.c->typeId == 4 /*Mistress*/ || a.level >= 4)) {
+                cutoff = std::max(cutoff, 35);
+            }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 240u)) continue;
@@ -6430,9 +6455,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 synTgtBonus += 160;
             }
             // VIP Low-HP Execute Finisher: jump fleeing Lv3+ enemy before rival Keeper pulls/heals it!
-            bool vipExecute = (enemies[i].level >= 3 && enemies[i].hpPct <= 38 && enemies[i].isKeeperEnemy);
+            int execHpCap = (syn.assassinWeight >= 55) ? 45 : 38;
+            bool vipExecute = (enemies[i].level >= 3 && enemies[i].hpPct <= execHpCap && enemies[i].isKeeperEnemy);
             if (vipExecute) {
-                synTgtBonus += 180 + (syn.guerillaRaidWeight >= 55 || syn.veteranSnowballWeight >= 55 ? 60 : 0);
+                synTgtBonus += 180 + (syn.assassinWeight >= 55 ? 120 : (syn.guerillaRaidWeight >= 55 || syn.veteranSnowballWeight >= 55 ? 60 : 0));
             }
             // Split-Front Home Breach Plug: if enemy is inside home perimeter while main fight is far away!
             int dEnHeart = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
@@ -6566,9 +6592,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
                 if (a.hpPct < 75 || dFight < 14 || (a.level < 2 && !a.isElite)) continue;
                 int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
-                // v19.0 Wave-Sync Blitz Synergy: drop frontline tanks FIRST until >= 3 anchor the front,
-                // then immediately follow with ranged/magic backliners behind the tank wall!
-                if (syn.tempoBlitzWeight >= 55) {
+                // v19.0/v21.0 Wave-Sync Blitz & NecroLord Undead Vanguard:
+                // drop frontline tanks (or disposable Skeletons for NecroLord) FIRST, then ranged/Vampires behind!
+                if (syn.necroWeight >= 55 && a.c->typeId == 9 /*Skeleton*/) {
+                    sc += 110;
+                }
+                if (syn.tempoBlitzWeight >= 55 || syn.siegeWeight >= 55) {
                     int frontTanks = countFriendlyTanksNear(fightX, fightY, 5, nullptr);
                     if (frontTanks < 3 && a.role == DropRole::Melee) sc += 95;
                     else if (frontTanks >= 3 && a.role == DropRole::RangedOrMagic) sc += 75;
@@ -6648,7 +6677,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // When our forward staging tile is >= 20 tiles from Heart, gold >= 8,500 & area is safe,
                 // build a tiny 2x2 Hatchery (4 slabs) right at the front so pulled-out fighters heal in 3s!
                 int dProxyHeart = std::max(std::abs(bestPX - heartX), std::abs(bestPY - heartY));
-                if (dProxyHeart >= 20 && cp->cplayer->money >= 8500
+                int minProxyDist = (syn.assassinWeight >= 55) ? 16 : 20;
+                int minProxyGold = (syn.assassinWeight >= 55 || syn.tycoonWeight >= 55) ? 6500 : 8500;
+                if (dProxyHeart >= minProxyDist && cp->cplayer->money >= minProxyGold
                     && tactics->proxyHatcheriesBuilt < 2
                     && !tactics->situation.heartInDanger
                     && (tactics->lastProxyHatcheryTick == 0u || tick < tactics->lastProxyHatcheryTick
@@ -6724,7 +6755,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     // While armies clash, drop 1 spare healthy Imp (preferring Lv4 Teleport Imp!) right beside an
     // undefended fair-visible enemy Portal / Lair / Treasury / Hatchery touching our territory!
     // ------------------------------------------------------------------------
-    uint32_t impRaidCd = (syn.guerillaRaidWeight >= 55) ? 110u : 180u;
+    uint32_t impRaidCd = (syn.siegeWeight >= 55) ? 100u : ((syn.guerillaRaidWeight >= 55) ? 110u : 180u);
     if (tendancySpeedLeft > 0 && enemyCount >= 1 && !tactics->situation.heartInDanger
         && (tactics->lastImpRaidTick == 0u || tick < tactics->lastImpRaidTick
             || (tick - tactics->lastImpRaidTick) >= impRaidCd)) {
@@ -6853,7 +6884,8 @@ char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tend
     if (tick < tactics->lastFightAnchorTick || (tick - tactics->lastFightAnchorTick) > 450u) {
         return tendancySpeedLeft;
     }
-    uint32_t claimCd = (tactics->synergy.guerillaRaidWeight >= 55 || tactics->synergy.tempoBlitzWeight >= 55) ? 180u : 260u;
+    uint32_t claimCd = (tactics->synergy.siegeWeight >= 55) ? 150u
+                       : ((tactics->synergy.guerillaRaidWeight >= 55 || tactics->synergy.tempoBlitzWeight >= 55) ? 180u : 260u);
     if (tactics->lastFrontlineClaimTick != 0u && tick >= tactics->lastFrontlineClaimTick
         && (tick - tactics->lastFrontlineClaimTick) < claimCd) {
         return tendancySpeedLeft;

@@ -41,6 +41,10 @@ namespace patch::smart_ai::detail {
     }
 
     uint32_t effectiveMatchSeed(const dk2::MyComputerPlayer *cp) {
+        if (patch::ai_sandbox::enabled()) {
+            int sbSeed = patch::ai_sandbox::seedOverride();
+            if (sbSeed != 0) return (uint32_t) sbSeed;
+        }
         uint32_t base = (cp && cp->world) ? cp->world->gameSeed : 0u;
         return base ^ g_aiState.matchEntropy;
     }
@@ -97,12 +101,18 @@ namespace patch::smart_ai::detail {
 
     const char *keeperArchetypeName(PlayerTactics::KeeperArchetype a) {
         switch (a) {
-        case PlayerTactics::KeeperArchetype::TempoAggressor: return "TempoAggressor";
-        case PlayerTactics::KeeperArchetype::DarkInquisitor: return "DarkInquisitor";
-        case PlayerTactics::KeeperArchetype::Trapmaster:     return "Trapmaster";
-        case PlayerTactics::KeeperArchetype::ArcaneOverlord: return "ArcaneOverlord";
-        case PlayerTactics::KeeperArchetype::BloodWarlord:   return "BloodWarlord";
-        case PlayerTactics::KeeperArchetype::ShadowRaider:   return "ShadowRaider";
+        case PlayerTactics::KeeperArchetype::TempoAggressor:  return "TempoAggressor";
+        case PlayerTactics::KeeperArchetype::DarkInquisitor:  return "DarkInquisitor";
+        case PlayerTactics::KeeperArchetype::Trapmaster:      return "Trapmaster";
+        case PlayerTactics::KeeperArchetype::ArcaneOverlord:  return "ArcaneOverlord";
+        case PlayerTactics::KeeperArchetype::BloodWarlord:    return "BloodWarlord";
+        case PlayerTactics::KeeperArchetype::ShadowRaider:    return "ShadowRaider";
+        case PlayerTactics::KeeperArchetype::NecroLord:       return "NecroLord";
+        case PlayerTactics::KeeperArchetype::IronBastion:     return "IronBastion";
+        case PlayerTactics::KeeperArchetype::CrimsonAssassin: return "CrimsonAssassin";
+        case PlayerTactics::KeeperArchetype::PyroDespot:      return "PyroDespot";
+        case PlayerTactics::KeeperArchetype::GoldenTycoon:    return "GoldenTycoon";
+        case PlayerTactics::KeeperArchetype::SiegeBreaker:    return "SiegeBreaker";
         }
         return "TempoAggressor";
     }
@@ -115,7 +125,9 @@ namespace patch::smart_ai::detail {
                 uint32_t seed = effectiveMatchSeed(cp);
                 uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
                 h ^= (h >> 16);
-                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
+                h *= 0x85EBCA6Bu;
+                h ^= (h >> 13);
+                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 12u);
                 existing->archetypeInitialized = true;
                 aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
                       (int) cp->cplayer->f0_tagId, keeperArchetypeName(existing->archetype), seed);
@@ -128,7 +140,9 @@ namespace patch::smart_ai::detail {
             uint32_t seed = effectiveMatchSeed(cp);
             uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
             h ^= (h >> 16);
-            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
+            h *= 0x85EBCA6Bu;
+            h ^= (h >> 13);
+            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 12u);
             entry.archetypeInitialized = true;
             aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
                   (int) cp->cplayer->f0_tagId, keeperArchetypeName(entry.archetype), seed);
