@@ -1412,9 +1412,10 @@ bool patch::smart_ai::resolveFairHandDropPos(dk2::CPlayer *player, dk2::CThing *
     // 1. If the requested tile belongs to an owned room, search valid slabs in that room.
     if (dk2::g_pCWorld->v_testCoordsInBounds_509090((uint32_t) reqX, (uint32_t) reqY)) {
         dk2::MyMapElement *reqMe = dk2::g_pCWorld->v_getMapElem(reqX, reqY);
-        if (reqMe && (reqMe->_roomIdFFF & 0x0FFFu) != 0) {
-            dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[reqMe->_roomIdFFF & 0x0FFFu];
-            if (room && room->playerId == player->f0_tagId
+        uint16_t reqRoomTag = reqMe ? (uint16_t) (reqMe->_roomIdFFF & 0x0FFFu) : 0u;
+        if (reqRoomTag != 0u && isValidRoomTag(reqRoomTag)) {
+            dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[reqRoomTag];
+            if (room && !room->destroyed && !room->beingDeleted && room->playerId == player->f0_tagId
                 && findValidRoomDropTile(dk2::g_pCWorld, player->f0_tagId, creature, room, foundX, foundY)) {
                 found = true;
                 method = "same-room";
@@ -1605,6 +1606,7 @@ void patch::smart_ai::releaseStuckHandThings(dk2::MyComputerPlayer *cp) {
     }
 
     if (released > 0 && tactics) {
+        invalidateTickCaches(cp);
         tactics->handForcedReleases += released;
         if (cp->cplayer->thingsInHand_count == 0) {
             tactics->handWatchTag = 0;
@@ -2319,14 +2321,18 @@ void patch::smart_ai::scanFairGoldDeposits(dk2::MyComputerPlayer *cp) {
 
             // Distance to AI's nearest owned room (or Dungeon Heart fallback).
             int nearestDistSq = INT32_MAX;
-            for (uint16_t rTag = cp->cplayer->roomList; rTag != 0; ) {
-                dk2::CRoom *r = (dk2::CRoom *) getSceneObjectSafe(rTag);
+            uint16_t rTag = cp->cplayer->roomList;
+            for (int rGuard = 0; rGuard < 256 && isValidRoomTag(rTag); ++rGuard) {
+                dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[rTag];
                 if (!r) break;
-                int dx = anchorX - (int) r->centrePos.x;
-                int dy = anchorY - (int) r->centrePos.y;
-                nearestDistSq = std::min(nearestDistSq, dx * dx + dy * dy);
-                if (r->playerRoomListNodeY == rTag) break;
-                rTag = r->playerRoomListNodeY;
+                uint16_t nextR = r->playerRoomListNodeY;
+                if (!r->destroyed && !r->beingDeleted) {
+                    int dx = anchorX - (int) r->centrePos.x;
+                    int dy = anchorY - (int) r->centrePos.y;
+                    nearestDistSq = std::min(nearestDistSq, dx * dx + dy * dy);
+                }
+                if (nextR == rTag) break;
+                rTag = nextR;
             }
             if (nearestDistSq == INT32_MAX) {
                 dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();

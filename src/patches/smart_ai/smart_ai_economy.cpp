@@ -2313,6 +2313,10 @@ namespace patch::smart_ai::detail {
             return;
         }
 
+        if (tick < oc.windowStartTick) {
+            oc.windowStartTick = tick;
+            return;
+        }
         if ((tick - oc.windowStartTick) < 300u) return;
 
         int dGoldMined = std::max(0, curGoldMined - oc.baseGoldMined);

@@ -722,10 +722,13 @@ namespace patch::smart_ai::detail {
     void updateFairCombatAdaptation(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
 
     bool creatureAlreadyInRecoveryRoom(const dk2::CCreature *creature) {
-        if (!creature || !creature->roomId) return false;
-        if (creature->roomId >= 4096) return false;
+        if (!creature || !isValidRoomTag(creature->roomId)) return false;
         const dk2::CRoom *room = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
-        return room && isRecoveryRoomType(room->typeId);
+        if (!room || room->destroyed || room->beingDeleted) return false;
+        if (isRecoveryRoomType(room->typeId)) return true;
+        // v18.4 legacy fix: wounded creatures eating in Hatchery are actively recovering too!
+        if (room->typeId == kRoomHatchery && creatureHealthPercent(creature) < 82) return true;
+        return false;
     }
 
     bool pickUpCreature(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
@@ -2012,6 +2015,7 @@ int patch::smart_ai::TickScope::drillIdleArmy(int budget) {
 int patch::smart_ai::creatureHealthPercent(const dk2::CCreature *creature) {
     if (!creature) return 0;
     int maxHealth = maxHealthFor(creature);
+    if (maxHealth <= 0) return 0;
     int health = creature->f3C_health;
     if (health < 0) health = 0;
     if (health > maxHealth) health = maxHealth;

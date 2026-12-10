@@ -1535,6 +1535,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                             uint16_t dir = 0;
                             cp->cplayer->dropThingFromHand(&dropPos, &dir);
                             if (!cp->cplayer->hasThingInHand(best.creature->f0_tagId)) {
+                                invalidateTickCaches(cp);
                                 ++transfersDone;
                                 --tendancySpeedLeft;
                                 aiLog("[smart_ai] prison-torture: player=%d tick=%u moved prisonerTag=%d "
@@ -2329,13 +2330,13 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
     uint16_t myTag = cp->cplayer->f0_tagId;
     int pGuard = 0;
     for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
-        dk2::CPlayer *other = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
         pTag = other->nextIdx;
         if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
 
         int cGuard = 0;
-        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+        for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(other->ownedCreature_first);
              ec && cGuard < 512;
              ++cGuard) {
             uint16_t nextCTag = ec->fC_playerNodeY;
@@ -2664,12 +2665,12 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
 
     int pGuard = 0;
     for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
-        dk2::CPlayer *other = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
         pTag = other->nextIdx;
         if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
         int cGuard = 0;
-        for (dk2::CCreature *ec = (dk2::CCreature *) dk2::sceneObjects[other->ownedCreature_first];
+        for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(other->ownedCreature_first);
              ec && cGuard < 512;
              ++cGuard) {
             uint16_t nextCTag = ec->fC_playerNodeY;
@@ -4358,6 +4359,7 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
                     }
                     if (ringBuilt < 3 && cp->cplayer->money >= slabCost + 1200 && canBuildTreasurySlab(nx, ny)) {
                         if (cp->cplayer->fun_4C5B40((uint32_t) nx, (uint32_t) ny, CRoom_typeId_Treasury, 0, 0)) {
+                            invalidateTickCaches(cp);
                             ++ringBuilt;
                             ++ringTotalTreas;
                         }
