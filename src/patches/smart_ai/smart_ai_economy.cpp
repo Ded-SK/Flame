@@ -4916,8 +4916,14 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                     int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
                     int postPct = (int) ((int64_t) std::max(0, cgCurMana - estCost) * 100 / cgMaxMana);
                     if (fighting) {
-                        blockedByDiscipline = true;
-                        discReason = "active-combat";
+                        // v20.1: Break the gold=0 anger-rebellion deadlock! When gold < 500 & unhappy/paydayTight
+                        // and mana >= 45k (leaving >= 30k = 6x Heal after 15k CreateGold), allow emergency CreateGold.
+                        bool rebellionRelief = (curGold < 500 && cgCurMana >= 45000 && !heartInDanger
+                                                && (tactics->unhappyCount > 0 || tactics->paydayTight));
+                        if (!rebellionRelief) {
+                            blockedByDiscipline = true;
+                            discReason = "active-combat";
+                        }
                     } else if (veinlessEmergency) {
                         if (postPct < 15) {
                             blockedByDiscipline = true;

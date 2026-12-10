@@ -478,6 +478,11 @@ namespace patch::smart_ai::detail {
         if (patch::smart_ai::isCreatureInCombatPit(creature)) {
             return hasEnemyTarget;
         }
+        // v20.1: An angry own creature vandalizing our rooms with no enemy target is NOT enemy combat
+        // (prevents locking CreateGold/Arena out in a gold=0 anger-rebellion death spiral!).
+        if (creature->cstate.anger.state >= 2 && !hasEnemyTarget) {
+            return false;
+        }
         return true;
     }
 
