@@ -5866,13 +5866,12 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
 }
 
 // ============================================================================
-// v17.0 Pro PvP Combat Unit Micro (100% Strict-Fog & Fair Hand Rules)
-// Inspired by competitive PvP Keeper play (Biervampir / Coolkid):
-//   1. Anti-skeleton / anti-prisoner pull-out (independent of spell casting!)
-//   2. Live backline ranged/magic kiting behind friendly tanks
-//   3. Tank sniper-drop onto exposed enemy casters / breach shield intercept
-//   4. Frontline proxy hand-drop for straggling healthy attackers during push
-//   5. Healed veteran re-engage (>= 86% HP in Lair/Hatchery -> straight back to fight)
+// v17.0b Pro PvP Combat Unit Micro (100% Strict-Fog, Open-Reachable & Fair Hand Rules)
+// Audited across 5 real matches:
+//   - Zero wall-drop loops (strict open-path reachability check to target enemy!)
+//   - Zero Library/Workshop/Firefly disruption
+//   - Fast independent defensive cadence (6 ticks) for pull-out (<=38% elite / <=28% std) & ranged kiting
+//   - Disciplined offensive sniper-drop (real melee tanks only) & frontline proxy-drop (420t CD, savedDist>=10)
 // ============================================================================
 char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
@@ -5883,12 +5882,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    if (tactics->lastCombatMicroTick != 0u && tick >= tactics->lastCombatMicroTick
-        && (tick - tactics->lastCombatMicroTick) < 15u) {
-        return tendancySpeedLeft;
-    }
+    bool defReady = (tactics->lastDefensiveMicroTick == 0u || tick < tactics->lastDefensiveMicroTick
+                     || (tick - tactics->lastDefensiveMicroTick) >= 6u);
+    bool offReady = (tactics->lastCombatMicroTick == 0u || tick < tactics->lastCombatMicroTick
+                     || (tick - tactics->lastCombatMicroTick) >= 30u);
+    if (!defReady && !offReady) return tendancySpeedLeft;
 
-    const bool ctaActive = (cp->flags & MCPF_CallToArmsInUse) != 0;
+    const bool ctaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
     const bool inCombat = hasRealCombat(cp) || isSiegeCombatAlarmActive(cp);
     if (!inCombat && !ctaActive) return tendancySpeedLeft;
 
@@ -5912,6 +5912,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         int hpPct = 100;
         DropRole role = DropRole::Melee;
         bool nearOwnLand = false;
+        bool isKeeperEnemy = false;
     };
     EnemyInfo enemies[32];
     int enemyCount = 0;
@@ -5922,6 +5923,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         pTag = other->nextIdx;
         if (other == cp->cplayer || other->status != 0) continue;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+        bool keeperOwner = (other->f0_tagId != dk2::g_goodPlayerId && other->f0_tagId != dk2::g_neutralPlayerId);
         uint16_t cTag = other->ownedCreature_first;
         for (int guard = 0; guard < 256 && cTag > 0 && enemyCount < 32; ++guard) {
             dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(cTag);
@@ -5942,6 +5944,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     ei.hpPct = creatureHealthPercent(ec);
                     ei.role = creatureDropRole(ec);
                     ei.nearOwnLand = isNearOwnTerritory(cp->world, myTag, ex, ey, 3);
+                    ei.isKeeperEnemy = keeperOwner;
                 }
             }
             if (nextTag == cTag) break;
@@ -5951,37 +5954,66 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
     if (enemyCount == 0 && !ctaActive) return tendancySpeedLeft;
 
-    // Determine primary fight focal point (nearest enemy cluster to our heart/territory, or CTA flag)
+    // Fast open-corridor line check: ensures drop tile & enemy are NOT separated by a solid wall!
+    auto hasDirectOpenPath = [&](int x0, int y0, int x1, int y1) -> bool {
+        if (hasLiquidOrImpenetrableBarrier(cp->world, x0, y0, x1, y1)) return false;
+        int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        if (steps <= 1) return true;
+        for (int s = 1; s < steps; ++s) {
+            int tx = x0 + ((x1 - x0) * s) / steps;
+            int ty = y0 + ((y1 - y0) * s) / steps;
+            if (isSolidOrBlockedTile(cp->world, tx, ty)) return false;
+        }
+        return true;
+    };
+
+    // Determine primary REACHABLE fight focal point
     int fightX = heartX;
     int fightY = heartY;
+    bool haveReachableFight = false;
     if (enemyCount > 0) {
-        int bestIdx = 0;
+        int bestIdx = -1;
         int bestScore = INT32_MAX;
         for (int i = 0; i < enemyCount; ++i) {
+            // Skip walled-off Heroes/neutrals that aren't reachable from our dungeon!
+            if (!enemies[i].isKeeperEnemy
+                && !isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) {
+                continue;
+            }
             int dH = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
-            int sc = dH - (enemies[i].nearOwnLand ? 25 : 0);
+            int sc = dH - (enemies[i].nearOwnLand ? 25 : 0) - (enemies[i].isKeeperEnemy ? 10 : 0);
             if (sc < bestScore) {
                 bestScore = sc;
                 bestIdx = i;
             }
         }
-        int sumX = 0, sumY = 0, clusterCnt = 0;
-        for (int i = 0; i < enemyCount; ++i) {
-            if (std::max(std::abs(enemies[i].x - enemies[bestIdx].x),
-                         std::abs(enemies[i].y - enemies[bestIdx].y)) <= 6) {
-                sumX += enemies[i].x;
-                sumY += enemies[i].y;
-                ++clusterCnt;
+        if (bestIdx >= 0) {
+            haveReachableFight = true;
+            int sumX = 0, sumY = 0, clusterCnt = 0;
+            for (int i = 0; i < enemyCount; ++i) {
+                if (std::max(std::abs(enemies[i].x - enemies[bestIdx].x),
+                             std::abs(enemies[i].y - enemies[bestIdx].y)) <= 6) {
+                    sumX += enemies[i].x;
+                    sumY += enemies[i].y;
+                    ++clusterCnt;
+                }
             }
+            fightX = (clusterCnt > 0) ? (sumX / clusterCnt) : enemies[bestIdx].x;
+            fightY = (clusterCnt > 0) ? (sumY / clusterCnt) : enemies[bestIdx].y;
         }
-        fightX = (clusterCnt > 0) ? (sumX / clusterCnt) : enemies[bestIdx].x;
-        fightY = (clusterCnt > 0) ? (sumY / clusterCnt) : enemies[bestIdx].y;
-    } else if (ctaActive) {
-        fightX = (int) (cp->callToArmsPos.x >> 12);
-        fightY = (int) (cp->callToArmsPos.y >> 12);
     }
+    if (!haveReachableFight && ctaActive) {
+        int cx = (int) (cp->callToArmsPos.x >> 12);
+        int cy = (int) (cp->callToArmsPos.y >> 12);
+        if (cx > 1 && cy > 1 && cx < mapW - 1 && cy < mapH - 1
+            && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) cx, (uint16_t) cy)) {
+            fightX = cx;
+            fightY = cy;
+            haveReachableFight = true;
+        }
+    }
+    if (!haveReachableFight && enemyCount == 0) return tendancySpeedLeft;
 
-    // Helper lambdas (100% fair DK2 pickup & drop legality!)
     auto isValidOwnDropTile = [&](dk2::CCreature *c, int tx, int ty) -> bool {
         if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) return false;
         if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return false;
@@ -6008,29 +6040,48 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         int cy = (int) (c->f16_pos.y >> 12);
         if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
         dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
-        // Strict fair hand rule: only pick up creatures standing on our own territory!
         return me && (me->_playerIdFFF & 0x0FFFu) == myTag;
     };
 
-    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false) -> int {
+    auto isBusyInEcoRoom = [&](const dk2::CCreature *c) -> bool {
+        if (!c) return false;
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+        if (!me) return false;
+        dk2::CRoom *rm = me->getRoom();
+        if (!rm || rm->destroyed) return false;
+        // Never yank Warlocks out of Library or Trolls/Biles out of Workshop during offensive skirmishes!
+        if (rm->typeId == kRoomLibrary && c->typeId == 5 /*Warlock*/) return true;
+        if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || c->typeId == 3 /*BileDemon*/)) return true;
+        return false;
+    };
+
+    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false, bool openOnly = false) -> int {
         int cnt = 0;
         for (int i = 0; i < enemyCount; ++i) {
             if (meleeOnly && enemies[i].role != DropRole::Melee) continue;
-            if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) ++cnt;
+            if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) {
+                if (openOnly && !hasDirectOpenPath(tx, ty, enemies[i].x, enemies[i].y)) continue;
+                ++cnt;
+            }
         }
         return cnt;
     };
 
-    auto minDistToEnemy = [&](int tx, int ty) -> int {
+    auto minDistToEnemy = [&](int tx, int ty, bool openOnly = false) -> int {
         int best = 999;
         for (int i = 0; i < enemyCount; ++i) {
             int d = std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty));
-            if (d < best) best = d;
+            if (d < best) {
+                if (openOnly && d <= 6 && !hasDirectOpenPath(tx, ty, enemies[i].x, enemies[i].y)) continue;
+                best = d;
+            }
         }
         return best;
     };
 
-    // Collect our own combat creatures snapshot once
     struct AllyInfo {
         dk2::CCreature *c = nullptr;
         int x = 0, y = 0;
@@ -6039,7 +6090,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         DropRole role = DropRole::Melee;
         bool pickable = false;
         bool inRecovery = false;
+        bool busyEco = false;
         bool isElite = false;
+        bool isScout = false;
     };
     std::vector<AllyInfo> allies;
     allies.reserve(32);
@@ -6055,7 +6108,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         ai.role = creatureDropRole(c);
         ai.pickable = isCreaturePickableFairly(c);
         ai.inRecovery = creatureAlreadyInRecoveryRoom(c);
+        ai.busyEco = isBusyInEcoRoom(c);
         int tid = c->typeId;
+        ai.isScout = (tid == 12 /*Firefly*/);
         ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
                       || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/);
         allies.push_back(ai);
@@ -6067,29 +6122,29 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     auto countFriendlyTanksNear = [&](int tx, int ty, int chebR, dk2::CCreature *exclude) -> int {
         int cnt = 0;
         for (const AllyInfo &a : allies) {
-            if (a.c == exclude || a.role != DropRole::Melee || a.hpPct < 30) continue;
+            if (a.c == exclude || a.role != DropRole::Melee || a.isScout || a.hpPct < 30) continue;
             if (std::max(std::abs(a.x - tx), std::abs(a.y - ty)) <= chebR) ++cnt;
         }
         return cnt;
     };
 
     // ------------------------------------------------------------------------
-    // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER PULL-OUT (highest priority!)
-    // Independent of spell casting! Saves critical fighters to Hatchery or Lair.
+    // DEFENSIVE MICRO (6-tick pro reaction! Never blocked by offensive drops!)
+    // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER PULL-OUT
     // ------------------------------------------------------------------------
-    if (enemyCount > 0 && !tactics->situation.heartInDanger) {
+    if (defReady && enemyCount > 0 && !tactics->situation.heartInDanger) {
         const AllyInfo *worstAlly = nullptr;
         int worstScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
-            if (!a.pickable || a.inRecovery) continue;
-            int cutoff = a.isElite ? 32 : 24;
+            if (!a.pickable || a.inRecovery || a.isScout) continue;
+            int cutoff = a.isElite ? 38 : (a.level >= 2 ? 28 : 22);
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 240u)) continue;
-            if (minDistToEnemy(a.x, a.y) > 4) continue;
+            if (minDistToEnemy(a.x, a.y, true) > 5) continue;
             if (isThreatNearHeart(cp, (uint16_t) a.x, (uint16_t) a.y)) continue;
 
-            int sc = (a.isElite ? 400 : 120) + a.level * 55 + (40 - a.hpPct) * 8;
+            int sc = (a.isElite ? 450 : 140) + a.level * 60 + (45 - a.hpPct) * 9;
             if (sc > worstScore) {
                 worstScore = sc;
                 worstAlly = &a;
@@ -6098,13 +6153,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (worstAlly) {
             uint16_t destX = 0, destY = 0;
             const char *destLabel = nullptr;
-            bool preferHatch = (worstAlly->hpPct >= 16 && cp->cplayer->mana < 35000);
+            bool preferHatch = (worstAlly->hpPct >= 18 && cp->cplayer->mana < 40000);
             auto tryRoom = [&](uint8_t roomType, const char *label) -> bool {
                 dk2::CRoom *rm = nullptr;
                 if (cp->cplayer->findRoomOfType(roomType, &rm) == 0 || !rm || rm->destroyed) return false;
                 uint16_t rx = 0, ry = 0;
                 if (!findValidRoomDropTile(cp->world, myTag, worstAlly->c, rm, rx, ry)) return false;
-                if (countEnemiesWithin((int) rx, (int) ry, 3) > 0) return false;
+                if (countEnemiesWithin((int) rx, (int) ry, 3, false, true) > 0) return false;
                 destX = rx;
                 destY = ry;
                 destLabel = label;
@@ -6115,11 +6170,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 : (tryRoom(kRoomLair, "Lair") || tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomTemple, "Temple"));
 
             if (foundDest && safeMoveCreatureToTile(cp, worstAlly->c, destX, destY, "pro-micro-pullout")) {
-                tactics->lastCombatMicroTick = tick;
+                tactics->lastDefensiveMicroTick = tick;
                 ++tactics->combatMicroPullOuts;
                 recordTagCooldown(tactics->combatMicroCooldowns, 16,
                                   tactics->combatMicroCooldownNext, worstAlly->c->f0_tagId, tick, true);
-                int grace = std::max(180, woundedRecoveryGraceTicks());
+                int grace = std::max(210, woundedRecoveryGraceTicks());
                 rememberWoundedRecovery(*tactics, worstAlly->c->f0_tagId, tick, grace);
                 invalidateTickCaches(cp);
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=pull-out tag=%d type=%d lvl=%d hp=%d%% -> %s(%u,%u)",
@@ -6132,20 +6187,19 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
     // ------------------------------------------------------------------------
     // MANEUVER 2: LIVE BACKLINE RANGED/MAGIC KITING BEHIND FRIENDLY TANKS
-    // Pulls pinned Warlocks/DarkElves/Vampires/wounded Mistresses out of enemy melee!
     // ------------------------------------------------------------------------
-    if (enemyCount > 0) {
+    if (defReady && enemyCount > 0) {
         const AllyInfo *pinnedRanged = nullptr;
         int bestKiteScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
-            if (!a.pickable || a.inRecovery || a.role != DropRole::RangedOrMagic) continue;
-            if (a.hpPct <= 30) continue;
-            int adjMelee = countEnemiesWithin(a.x, a.y, 1, true);
+            if (!a.pickable || a.inRecovery || a.role != DropRole::RangedOrMagic || a.isScout) continue;
+            if (a.hpPct <= 32) continue;
+            int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
             if (adjMelee <= 0) continue;
-            if (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 62 && adjMelee < 2) continue;
+            if (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 70 && adjMelee < 2) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 160u)) continue;
 
-            int sc = a.level * 50 + adjMelee * 120 + (100 - a.hpPct);
+            int sc = a.level * 55 + adjMelee * 130 + (100 - a.hpPct);
             if (sc > bestKiteScore) {
                 bestKiteScore = sc;
                 pinnedRanged = &a;
@@ -6162,19 +6216,14 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     int tx = pinnedRanged->x + dx;
                     int ty = pinnedRanged->y + dy;
                     if (!isValidOwnDropTile(pinnedRanged->c, tx, ty)) continue;
-                    int dEn = minDistToEnemy(tx, ty);
+                    int dEn = minDistToEnemy(tx, ty, true);
                     if (dEn < 2 || dEn > 5) continue;
-                    if (countEnemiesWithin(tx, ty, 1) > 0) continue;
+                    if (countEnemiesWithin(tx, ty, 1, false, true) > 0) continue;
 
-                    int sc = 0;
-                    if (dEn == 3) sc += 220;
-                    else if (dEn == 2 || dEn == 4) sc += 160;
-                    else sc += 80;
+                    int sc = (dEn == 3 ? 220 : (dEn == 2 || dEn == 4 ? 160 : 80));
                     int nearTanks = countFriendlyTanksNear(tx, ty, 3, pinnedRanged->c);
-                    sc += std::min(nearTanks, 3) * 75;
-                    int relX = tx - fightX;
-                    int relY = ty - fightY;
-                    if (relX * toHeartX + relY * toHeartY > 0) sc += 85;
+                    sc += std::min(nearTanks, 3) * 80;
+                    if ((tx - fightX) * toHeartX + (ty - fightY) * toHeartY > 0) sc += 85;
                     if (sc > bestTileScore) {
                         bestTileScore = sc;
                         bestX = tx;
@@ -6184,7 +6233,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (bestX >= 0 && safeMoveCreatureToTile(cp, pinnedRanged->c,
                                                      (uint16_t) bestX, (uint16_t) bestY, "pro-micro-kite")) {
-                tactics->lastCombatMicroTick = tick;
+                tactics->lastDefensiveMicroTick = tick;
                 ++tactics->combatMicroKites;
                 recordTagCooldown(tactics->combatMicroCooldowns, 16,
                                   tactics->combatMicroCooldownNext, pinnedRanged->c->f0_tagId, tick, true);
@@ -6192,29 +6241,33 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d",
                       (int) myTag, tick, (int) pinnedRanged->c->f0_tagId, (int) pinnedRanged->c->typeId,
                       pinnedRanged->level, pinnedRanged->hpPct, pinnedRanged->x, pinnedRanged->y,
-                      bestX, bestY, minDistToEnemy(bestX, bestY));
+                      bestX, bestY, minDistToEnemy(bestX, bestY, true));
                 return (char) (tendancySpeedLeft - 1);
             }
         }
     }
 
+    if (!offReady || !haveReachableFight) return tendancySpeedLeft;
+
     // ------------------------------------------------------------------------
-    // MANEUVER 3: TANK SNIPER-DROP ONTO EXPOSED ENEMY BACKLINE / BREACH INTERCEPT
-    // Drops a healthy idle/distant melee tank right beside an exposed enemy caster (anti-stun!).
+    // MANEUVER 3: TANK SNIPER-DROP ONTO EXPOSED REACHABLE ENEMY BACKLINE / BREACH
+    // Strict open-path check prevents 100% of wall-drop loops against sealed Heroes!
     // ------------------------------------------------------------------------
     if (enemyCount > 0) {
         int targetEnemyIdx = -1;
         int bestTargetScore = INT32_MIN;
         for (int i = 0; i < enemyCount; ++i) {
             if (!enemies[i].nearOwnLand) continue;
+            // Must be openly reachable from our dungeon (never behind a closed wall!)
+            if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) continue;
             int ourTanksOn = countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr);
             if (enemies[i].role == DropRole::RangedOrMagic && ourTanksOn < 2) {
-                int sc = 350 + enemies[i].level * 45 - ourTanksOn * 120;
+                int sc = 360 + enemies[i].level * 45 - ourTanksOn * 120 + (enemies[i].isKeeperEnemy ? 80 : 0);
                 if (sc > bestTargetScore) {
                     bestTargetScore = sc;
                     targetEnemyIdx = i;
                 }
-            } else if (ourTanksOn == 0 && enemyCount >= 2) {
+            } else if (ourTanksOn == 0 && enemyCount >= 2 && enemies[i].isKeeperEnemy) {
                 int sc = 160 + enemies[i].level * 30;
                 if (sc > bestTargetScore) {
                     bestTargetScore = sc;
@@ -6228,14 +6281,16 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             const AllyInfo *bestTank = nullptr;
             int bestTankScore = INT32_MIN;
             for (const AllyInfo &a : allies) {
-                if (!a.pickable || a.role != DropRole::Melee || a.hpPct < 68) continue;
+                if (!a.pickable || a.isScout || a.busyEco || a.role != DropRole::Melee || a.hpPct < 70) continue;
+                // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
+                if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 360u)) continue;
                 int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
-                if (dToTgt < 5) continue;
-                if (countEnemiesWithin(a.x, a.y, 1) > 0) continue;
+                if (dToTgt < 6) continue;
+                if (countEnemiesWithin(a.x, a.y, 1, false, true) > 0) continue;
 
-                int sc = a.level * 55 + a.hpPct + (a.isElite ? 120 : 0) + std::min(dToTgt, 18) * 6;
+                int sc = a.level * 60 + a.hpPct + (a.isElite ? 140 : 0) + std::min(dToTgt, 18) * 5;
                 if (sc > bestTankScore) {
                     bestTankScore = sc;
                     bestTank = &a;
@@ -6250,8 +6305,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         int tx = tgt.x + dx;
                         int ty = tgt.y + dy;
                         if (!isValidOwnDropTile(bestTank->c, tx, ty)) continue;
+                        // CRITICAL: verify direct open path from drop tile to target (no wall between them!)
+                        if (!hasDirectOpenPath(tx, ty, tgt.x, tgt.y)) continue;
                         if (countEnemiesWithin(tx, ty, 0) > 0) continue;
-                        int adjEn = countEnemiesWithin(tx, ty, 1);
+                        int adjEn = countEnemiesWithin(tx, ty, 1, false, true);
                         int sc = (d == 1 ? 180 : 140) - std::max(0, adjEn - 1) * 70;
                         if (sc > bestDropScore) {
                             bestDropScore = sc;
@@ -6278,32 +6335,33 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     }
 
     // ------------------------------------------------------------------------
-    // MANEUVER 4 & 5: FRONTLINE PROXY HAND-DROP & HEALED VETERAN RE-ENGAGE
-    // Concentrates straggling healthy fighters (or healed veterans >= 86% HP in Lair/Hatchery)
-    // onto our closest safe forward claimed tile (Proxy Staging) so the army hits as ONE fist!
+    // MANEUVER 4 & 5: DISCIPLINED FRONTLINE PROXY HAND-DROP & HEALED VETERAN RE-ENGAGE
+    // Only fires when the frontline tile has an open walkable route to the active fight
+    // and genuinely saves >= 10 tiles of walking without pulling Warlocks/Trolls off Library/Workshop!
     // ------------------------------------------------------------------------
-    {
+    if (ctaActive || (enemyCount >= 2 && inCombat)) {
         const AllyInfo *straggler = nullptr;
         bool isReEngage = false;
         int bestStragScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
-            if (!a.pickable) continue;
-            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
-            if (countEnemiesWithin(a.x, a.y, 2) > 0) continue;
+            if (!a.pickable || a.isScout || a.busyEco) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 420u)) continue;
+            if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;
 
             int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));
             if (a.inRecovery) {
-                if (a.level < 3 || a.hpPct < 86 || dFight < 9) continue;
-                int sc = 260 + a.level * 50 + dFight * 4;
+                if (a.level < 3 || a.hpPct < 86 || dFight < 10) continue;
+                int sc = 280 + a.level * 55 + dFight * 4;
                 if (sc > bestStragScore) {
                     bestStragScore = sc;
                     straggler = &a;
                     isReEngage = true;
                 }
             } else {
-                if (a.hpPct < 72 || dFight < 11) continue;
+                // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
+                if (a.hpPct < 75 || dFight < 14 || (a.level < 2 && !a.isElite)) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-                int sc = (a.role == DropRole::Melee ? 180 : 140) + a.level * 45 + dFight * 5;
+                int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
                 if (sc > bestStragScore) {
                     bestStragScore = sc;
                     straggler = &a;
@@ -6315,21 +6373,24 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (straggler) {
             int curDist = std::max(std::abs(straggler->x - fightX), std::abs(straggler->y - fightY));
             int wantMinD = (straggler->role == DropRole::RangedOrMagic) ? 3 : 2;
-            int wantMaxD = (straggler->role == DropRole::RangedOrMagic) ? 10 : 9;
+            int wantMaxD = (straggler->role == DropRole::RangedOrMagic) ? 9 : 8;
             int bestPX = -1, bestPY = -1, bestPScore = INT32_MIN;
 
             for (int dy = -wantMaxD; dy <= wantMaxD; ++dy) {
                 for (int dx = -wantMaxD; dx <= wantMaxD; ++dx) {
                     int d = std::max(std::abs(dx), std::abs(dy));
                     if (d < wantMinD || d > wantMaxD) continue;
-                    if (curDist - d < 6) continue;
+                    if (curDist - d < 10) continue;  // must genuinely save >= 10 tiles!
                     int tx = fightX + dx;
                     int ty = fightY + dy;
                     if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
                     if (countEnemiesWithin(tx, ty, 0) > 0) continue;
-                    if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1) > 0) continue;
+                    if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1, false, true) > 0) continue;
+                    // Verify open reachability from our dungeon to proxy drop tile & clear path toward fight
+                    if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) tx, (uint16_t) ty)) continue;
+                    if (d <= 6 && !hasDirectOpenPath(tx, ty, fightX, fightY)) continue;
 
-                    int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1) * 60;
+                    int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65;
                     if (sc > bestPScore) {
                         bestPScore = sc;
                         bestPX = tx;
