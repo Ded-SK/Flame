@@ -87,13 +87,132 @@ void dk2::CEngineAnimMesh::addRenderObj_lt1000(int a2, SceneObject2E *a3) {
         aaa_lighting::enhanceLightSplatBuffer(v63);
     }
     auto evalHeartVert = [&](uint8_t vidx) {
-        Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
+        float useTime = (mx.anim != wfto_mistress::MistressAnim::None)
+                        ? wfto_mistress::smoothAnimTime(this->field_60, this->field_64)
+                        : this->field_60;
+        Resource->sub_57E5B0(a2, useTime, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
         if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
             g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
         } else if (mx.anim != wfto_mistress::MistressAnim::None) {
             g_vec_766A78[vidx] = wfto_mistress::sculptMistressVertex(mx, g_vec_766A78[vidx]);
         }
     };
+
+    // v20.2 Option B: Real-time 4x Curved PN-Triangles Subdivision (shared vertices, single flush, Forced LOD 0)!
+    if (mx.anim != wfto_mistress::MistressAnim::None && pHeader->lod_list[0] > 0) {
+        int triCount = (int) pHeader->lod_list[0];
+        const Idx3ub *tris = pHeader->plod_list[0];
+        Vec3f basePos[256];
+        Vec3f baseNorm[256];
+        float baseU[256];
+        float baseV[256];
+        int16_t vertMap[256];
+        std::fill_n(vertMap, 256, (int16_t) -1);
+
+        Vec3f subP[256];
+        Vec3f subN[256];
+        float subU[256];
+        float subV[256];
+        int subCount = 0;
+
+        auto mapOrigVert = [&](uint8_t idx) -> int {
+            if (vertMap[idx] >= 0) return (int) vertMap[idx];
+            evalHeartVert(idx);
+            basePos[idx] = g_vec_766A78[idx];
+            AnimVertEx *av = &pHeader->AnimVertEx_base[idx];
+            baseNorm[idx] = wfto_mistress::safeNormalize(av->vec);
+            Uv2f uv = UQ15_to_Uv2f(av->uv);
+            baseU[idx] = uv.u;
+            baseV[idx] = uv.v;
+            if (subCount >= 255) return -1;
+            int slot = subCount++;
+            vertMap[idx] = (int16_t) slot;
+            subP[slot] = basePos[idx];
+            subN[slot] = baseNorm[idx];
+            subU[slot] = baseU[idx];
+            subV[slot] = baseV[idx];
+            return slot;
+        };
+
+        // Tiny open-addressed edge table (512 slots) to share PN edge midpoints cleanly (max <= 255 total verts!)
+        uint32_t edgeKey[512] = {};
+        uint8_t edgeSlot[512] = {};
+        auto mapEdgeMid = [&](uint8_t a, uint8_t b) -> int {
+            uint8_t lo = (a < b) ? a : b;
+            uint8_t hi = (a < b) ? b : a;
+            uint32_t key = (((uint32_t) lo + 1u) << 16) | ((uint32_t) hi + 1u);
+            uint32_t h = ((uint32_t) lo * 2654435761u ^ (uint32_t) hi * 40503u) & 511u;
+            for (int step = 0; step < 512; ++step) {
+                uint32_t idx = (h + (uint32_t) step) & 511u;
+                if (edgeKey[idx] == key) return (int) edgeSlot[idx];
+                if (edgeKey[idx] == 0u) {
+                    if (subCount >= 255) return -1;
+                    int slot = subCount++;
+                    edgeKey[idx] = key;
+                    edgeSlot[idx] = (uint8_t) slot;
+                    subP[slot] = wfto_mistress::pnCurvedMidpoint(basePos[lo], baseNorm[lo], basePos[hi], baseNorm[hi]);
+                    subN[slot] = wfto_mistress::safeNormalize(baseNorm[lo] + baseNorm[hi]);
+                    subU[slot] = 0.5f * (baseU[lo] + baseU[hi]);
+                    subV[slot] = 0.5f * (baseV[lo] + baseV[hi]);
+                    return slot;
+                }
+            }
+            return -1;
+        };
+
+        uint8_t outI[480], outJ[480], outK[480];
+        int outTris = 0;
+        for (int i = 0; i < triCount && outTris + 4 <= 480; ++i) {
+            uint8_t ia = tris[i].i, ib = tris[i].j, ic = tris[i].k;
+            int sa = mapOrigVert(ia);
+            int sb = mapOrigVert(ib);
+            int sc = mapOrigVert(ic);
+            if (sa < 0 || sb < 0 || sc < 0) break;
+            int mab = mapEdgeMid(ia, ib);
+            int mbc = mapEdgeMid(ib, ic);
+            int mca = mapEdgeMid(ic, ia);
+            if (mab >= 0 && mbc >= 0 && mca >= 0) {
+                outI[outTris] = (uint8_t) sa;  outJ[outTris] = (uint8_t) mab; outK[outTris] = (uint8_t) mca; ++outTris;
+                outI[outTris] = (uint8_t) mab; outJ[outTris] = (uint8_t) sb;  outK[outTris] = (uint8_t) mbc; ++outTris;
+                outI[outTris] = (uint8_t) mca; outJ[outTris] = (uint8_t) mbc; outK[outTris] = (uint8_t) sc;  ++outTris;
+                outI[outTris] = (uint8_t) mab; outJ[outTris] = (uint8_t) mbc; outK[outTris] = (uint8_t) mca; ++outTris;
+            } else {
+                outI[outTris] = (uint8_t) sa;  outJ[outTris] = (uint8_t) sb;  outK[outTris] = (uint8_t) sc;  ++outTris;
+            }
+        }
+
+        if (outTris > 0 && subCount > 0) {
+            int savedArrCount = g_RenderData_arr_count;
+            if (savedArrCount < subCount) {
+                memset(g_vertexFlags + savedArrCount, 0, (size_t) (subCount - savedArrCount));
+                for (int zi = savedArrCount; zi < subCount; ++zi) g_RenderData_instance_arr[zi].vtxIdx = -1;
+            }
+            for (int s = 0; s < subCount; ++s) {
+                g_vec_766A78[s] = subP[s];
+                g_RenderData_addViewProj((uint8_t) s, &g_vec_766A78[s]);
+            }
+            for (int t = 0; t < outTris; ++t) {
+                g_RenderData_apply(outI[t], outJ[t], outK[t]);
+            }
+            for (int s = 0; s < subCount; ++s) {
+                if ((g_vertexFlags[s] & Vertex_unvisitedColorUv) != 0) {
+                    Vec3f rel = subP[s] - v45;
+                    Color3f cOut = color;
+                    Vec3f nLocal = subN[s];
+                    v63.accumulatePreBaked(&cOut, &rel, &nLocal);
+                    Vec3f wn = useMat * nLocal;
+                    aaa_lighting::applyEntityLighting(cOut, usePos, &wn, subP[s].z);
+                    Uv2f uv{subU[s], subV[s]};
+                    g_Vertex_setColorUv((uint8_t) s, &cOut, &uv);
+                }
+            }
+            g_RenderData_arr_count = subCount;
+            applyIndxs_sub_58AC20();
+            g_RenderData_arr_count = savedArrCount;
+            this->f50_pMeshHolder->markUsed();
+            return;
+        }
+    }
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
         Idx3ub tri = pHeader->plod_list[this->field_78][i];
 
@@ -184,13 +303,124 @@ void dk2::CEngineAnimMesh::addRenderObj_lt2000(int a2, SceneObject2E *a3) {
     }
 
     auto evalHeartVert2 = [&](uint8_t vidx) {
-        Resource->sub_57E5B0(a2, this->field_60, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
+        float useTime = (mx.anim != wfto_mistress::MistressAnim::None)
+                        ? wfto_mistress::smoothAnimTime(this->field_60, this->field_64)
+                        : this->field_60;
+        Resource->sub_57E5B0(a2, useTime, (__int64) (double) this->field_64, vidx, &g_vec_766A78[vidx]);
         if (hx.part == wfto_heart::HeartPart::Core || hx.part == wfto_heart::HeartPart::Arches) {
             g_vec_766A78[vidx] = wfto_heart::sculptHeartVertex(hx.part, g_vec_766A78[vidx]);
         } else if (mx.anim != wfto_mistress::MistressAnim::None) {
             g_vec_766A78[vidx] = wfto_mistress::sculptMistressVertex(mx, g_vec_766A78[vidx]);
         }
     };
+
+    // v20.2 Option B: Real-time 4x Curved PN-Triangles EnvMap sheen (shared vertices, single flush, Forced LOD 0 + Vertex-K fix)!
+    if (mx.anim != wfto_mistress::MistressAnim::None && pHeader->lod_list[0] > 0) {
+        int triCount = (int) pHeader->lod_list[0];
+        const Idx3ub *tris = pHeader->plod_list[0];
+        Vec3f basePos[256];
+        Vec3f baseNorm[256];
+        int16_t vertMap[256];
+        std::fill_n(vertMap, 256, (int16_t) -1);
+
+        Vec3f subP[256];
+        Vec3f subN[256];
+        int subCount = 0;
+
+        auto mapOrigVert2 = [&](uint8_t idx) -> int {
+            if (vertMap[idx] >= 0) return (int) vertMap[idx];
+            evalHeartVert2(idx);
+            basePos[idx] = g_vec_766A78[idx];
+            baseNorm[idx] = wfto_mistress::safeNormalize(pHeader->AnimVertEx_base[idx].vec);
+            if (subCount >= 255) return -1;
+            int slot = subCount++;
+            vertMap[idx] = (int16_t) slot;
+            subP[slot] = basePos[idx];
+            subN[slot] = baseNorm[idx];
+            return slot;
+        };
+
+        uint32_t edgeKey[512] = {};
+        uint8_t edgeSlot[512] = {};
+        auto mapEdgeMid2 = [&](uint8_t a, uint8_t b) -> int {
+            uint8_t lo = (a < b) ? a : b;
+            uint8_t hi = (a < b) ? b : a;
+            uint32_t key = (((uint32_t) lo + 1u) << 16) | ((uint32_t) hi + 1u);
+            uint32_t h = ((uint32_t) lo * 2654435761u ^ (uint32_t) hi * 40503u) & 511u;
+            for (int step = 0; step < 512; ++step) {
+                uint32_t idx = (h + (uint32_t) step) & 511u;
+                if (edgeKey[idx] == key) return (int) edgeSlot[idx];
+                if (edgeKey[idx] == 0u) {
+                    if (subCount >= 255) return -1;
+                    int slot = subCount++;
+                    edgeKey[idx] = key;
+                    edgeSlot[idx] = (uint8_t) slot;
+                    subP[slot] = wfto_mistress::pnCurvedMidpoint(basePos[lo], baseNorm[lo], basePos[hi], baseNorm[hi]);
+                    subN[slot] = wfto_mistress::safeNormalize(baseNorm[lo] + baseNorm[hi]);
+                    return slot;
+                }
+            }
+            return -1;
+        };
+
+        uint8_t outI[480], outJ[480], outK[480];
+        int outTris = 0;
+        for (int i = 0; i < triCount && outTris + 4 <= 480; ++i) {
+            uint8_t ia = tris[i].i, ib = tris[i].j, ic = tris[i].k;
+            int sa = mapOrigVert2(ia);
+            int sb = mapOrigVert2(ib);
+            int sc = mapOrigVert2(ic);
+            if (sa < 0 || sb < 0 || sc < 0) break;
+            int mab = mapEdgeMid2(ia, ib);
+            int mbc = mapEdgeMid2(ib, ic);
+            int mca = mapEdgeMid2(ic, ia);
+            if (mab >= 0 && mbc >= 0 && mca >= 0) {
+                outI[outTris] = (uint8_t) sa;  outJ[outTris] = (uint8_t) mab; outK[outTris] = (uint8_t) mca; ++outTris;
+                outI[outTris] = (uint8_t) mab; outJ[outTris] = (uint8_t) sb;  outK[outTris] = (uint8_t) mbc; ++outTris;
+                outI[outTris] = (uint8_t) mca; outJ[outTris] = (uint8_t) mbc; outK[outTris] = (uint8_t) sc;  ++outTris;
+                outI[outTris] = (uint8_t) mab; outJ[outTris] = (uint8_t) mbc; outK[outTris] = (uint8_t) mca; ++outTris;
+            } else {
+                outI[outTris] = (uint8_t) sa;  outJ[outTris] = (uint8_t) sb;  outK[outTris] = (uint8_t) sc;  ++outTris;
+            }
+        }
+
+        if (outTris > 0 && subCount > 0) {
+            int savedArrCount = g_RenderData_arr_count;
+            if (savedArrCount < subCount) {
+                memset(g_vertexFlags + savedArrCount, 0, (size_t) (subCount - savedArrCount));
+                for (int zi = savedArrCount; zi < subCount; ++zi) g_RenderData_instance_arr[zi].vtxIdx = -1;
+            }
+            for (int s = 0; s < subCount; ++s) {
+                g_vec_766A78[s] = subP[s];
+                g_RenderData_addViewProj((uint8_t) s, &g_vec_766A78[s]);
+            }
+            for (int t = 0; t < outTris; ++t) {
+                g_RenderData_apply(outI[t], outJ[t], outK[t]);
+            }
+            for (int s = 0; s < subCount; ++s) {
+                if ((g_vertexFlags[s] & Vertex_unvisitedColorUv) != 0) {
+                    Vec3f viewDir = norm(g_activeCameraState.viewMat * (p_f10_matrix * subP[s] + usePos2 - g_activeCameraState.v3f));
+                    Vec3f wnHalf = p_f10_matrix * subN[s] * 0.5f;
+                    Vec3f rel = subP[s] - v74;
+                    Color3f cOut = color;
+                    Vec3f nLocal = subN[s];
+                    v118.accumulatePreBaked(&cOut, &rel, &nLocal);
+                    Vec3f wn = p_f10_matrix * nLocal;
+                    aaa_lighting::applyEntityLighting(cOut, usePos2, &wn, subP[s].z);
+                    cOut = cOut * f1D_colorMult;
+                    Uv2f envUv;
+                    envUv.u = wnHalf.z * viewDir.x - wnHalf.x * viewDir.z + 0.5f;
+                    envUv.v = wnHalf.z * viewDir.y - wnHalf.y * viewDir.z + 0.5f;
+                    g_Vertex_setColorUv((uint8_t) s, &cOut, &envUv);
+                }
+            }
+            g_RenderData_arr_count = subCount;
+            applyIndxs_sub_58AC20();
+            g_RenderData_arr_count = savedArrCount;
+            this->f50_pMeshHolder->markUsed();
+            return;
+        }
+    }
     for (int i = 0; i < pHeader->lod_list[this->field_78]; ++i) {
         Idx3ub tri = pHeader->plod_list[this->field_78][i];
 

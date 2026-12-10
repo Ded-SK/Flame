@@ -225,7 +225,9 @@ void dk2::group_SceneObject2E_by_AtlasMeshGroup_andDraw() {
         }
         if (meshGroup) {
             // dk2 does not want to render > 256 triangles in one draw call
-            if (sceneObj->lod__triangleCount + meshGroup->totalTriangles > 256)
+            // v20.2: Also cap per-group vertices so 4x PN-subdivided Mistress submeshes never overflow the 512-vert buffer!
+            if (sceneObj->lod__triangleCount + meshGroup->totalTriangles > 256
+                || sceneObj->numVertsEx + meshGroup->totalVertices > 200)
                 meshGroup = NULL;
         }
         if (!meshGroup) {

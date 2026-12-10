@@ -7,6 +7,7 @@
 #define FLAME_WFTO_MISTRESS_STYLE_H
 
 #include <Windows.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -184,25 +185,55 @@ namespace dk2::wfto_mistress {
     }
 
     // Procedural WFTO anatomical silhouette refinement (zero seam cracks, UV-safe):
-    // Gently refines waistline poise and upper-body elegance + living breathing contour.
+    // Verified from real dumped DK2 Mistress 3D mesh: feet sit at v.z = 0.0, head at v.z = -0.68 (-Z is UP!).
     inline Vec3f sculptMistressVertex(const MistressTransform &mx, const Vec3f &v) {
         if (mx.anim == MistressAnim::None) return v;
 
-        // Normalize height across typical DK2 humanoid mesh (~0.0 feet to ~0.75 head)
-        float h = v.z;
-        // Subtle hourglass waist refinement around mid-torso (h ~ 0.34..0.52)
-        float waistDist = (h - 0.43f) / 0.11f;
+        float h = -v.z;  // Upright height: 0.00 = feet, 0.38 = waist, 0.51 = chest, 0.68 = crown
+        // Subtle hourglass waist refinement around mid-torso (h ~ 0.34..0.44)
+        float waistDist = (h - 0.39f) / 0.08f;
         float waistCurve = std::exp(-waistDist * waistDist);
-        float xyScale = 1.0f - 0.075f * waistCurve;
+        float xyScale = 1.0f - 0.065f * waistCurve;
 
-        // Subtle upper-torso breathing expansion (chest/shoulders h ~ 0.54..0.68)
+        // Subtle upper-torso breathing expansion (chest/shoulders h ~ 0.47..0.57)
         if (mx.anim == MistressAnim::Idle || mx.anim == MistressAnim::Magic) {
-            float chestDist = (h - 0.59f) / 0.10f;
+            float chestDist = (h - 0.51f) / 0.08f;
             float chestCurve = std::exp(-chestDist * chestDist);
             float breath = std::sin(mx.tSec * 2.25f + mx.phase);
-            xyScale += 0.024f * chestCurve * breath;
+            xyScale += 0.022f * chestCurve * breath;
         }
         return Vec3f{v.x * xyScale, v.y * xyScale, v.z};
+    }
+
+    // v20.2 Option B: Smooth cubic Hermite sub-frame animation timing!
+    // In DK2, field_60 is continuous float frame time (0..frameCount-1) and field_64 is integer floor(frame),
+    // so sub_57E5B0 computes frac = field_60 - field_64. Ease ONLY the fractional part cleanly in [0, 1]!
+    inline float smoothAnimTime(float rawTime, int frameIdx) {
+        float f = std::clamp(rawTime - (float) frameIdx, 0.0f, 1.0f);
+        float hermite = f * f * (3.0f - 2.0f * f);
+        return (float) frameIdx + (f * 0.45f + hermite * 0.55f);
+    }
+
+    inline Vec3f safeNormalize(const Vec3f &n) {
+        float lenSq = n.x * n.x + n.y * n.y + n.z * n.z;
+        if (lenSq < 1e-8f) return Vec3f{0.0f, 0.0f, 1.0f};
+        float inv = 1.0f / std::sqrt(lenSq);
+        return Vec3f{n.x * inv, n.y * inv, n.z * inv};
+    }
+
+    // Vlachos Curved PN-Triangle symmetric cubic Bezier edge midpoint:
+    // Smoothly rounds curved anatomical surfaces (shoulders, hips, head, boots, hair) while keeping
+    // flat blades crisp (d.nA == d.nB -> 0 bulge) and guaranteeing ZERO seam cracks across shared edges!
+    inline Vec3f pnCurvedMidpoint(const Vec3f &pA, const Vec3f &nA, const Vec3f &pB, const Vec3f &nB) {
+        Vec3f d{pB.x - pA.x, pB.y - pA.y, pB.z - pA.z};
+        float dA = d.x * nA.x + d.y * nA.y + d.z * nA.z;
+        float dB = d.x * nB.x + d.y * nB.y + d.z * nB.z;
+        constexpr float kCurv = 0.11f;  // 0.125 * 0.88: natural smooth rounding without over-inflation
+        return Vec3f{
+            (pA.x + pB.x) * 0.5f + (dB * nB.x - dA * nA.x) * kCurv,
+            (pA.y + pB.y) * 0.5f + (dB * nB.y - dA * nA.y) * kCurv,
+            (pA.z + pB.z) * 0.5f + (dB * nB.z - dA * nA.z) * kCurv,
+        };
     }
 
 }  // namespace dk2::wfto_mistress
