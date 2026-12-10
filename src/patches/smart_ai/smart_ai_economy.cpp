@@ -1666,6 +1666,21 @@ namespace patch::smart_ai::detail {
             s += 140;
         }
 
+        // v19.0 Unified Tactical Synergy: align room priorities with active synergy chains
+        // so DarkInquisitor reliably completes Prison->TortureRoom and Trapmaster completes Workshop.
+        if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0
+            && tactics.synergy.captureWeight >= 55) {
+            s += 190 + (inv.prison.used > 0 ? 110 : 0);
+        }
+        if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0
+            && tactics.synergy.trapKillboxWeight >= 60) {
+            s += 140;
+        }
+        if (roomType == CRoom_typeId_Library && inv.library.rooms == 0
+            && tactics.synergy.casterPreserveWeight >= 60) {
+            s += 110;
+        }
+
         // Functional 0-capacity / missing recovery bias
         if (roomType >= 0 && roomType < 32 && tactics.roomBuildFailCount[roomType] > 0) {
             s -= tactics.roomBuildFailCount[roomType] * 35;
@@ -1850,6 +1865,44 @@ namespace patch::smart_ai::detail {
         if (stats.impCount < 6 && stats.dungeonArea < 120) scores[4] += 14;
         if (gold >= 18000 && inv.treasury.rooms > 0 && !tactics.paydayTight) scores[4] -= 25;
 
+        // v19.0 Unified Tactical Synergy: keep Doctrine aligned with KeeperArchetype & fair OpponentProfile
+        // (gentle nudges so survival/economy always win in crisis while every keeper plays a coherent identity).
+        switch (tactics.archetype) {
+        case PlayerTactics::KeeperArchetype::ArcaneOverlord:
+            scores[1] += 22;
+            break;
+        case PlayerTactics::KeeperArchetype::Trapmaster:
+            scores[2] += 24;
+            break;
+        case PlayerTactics::KeeperArchetype::TempoAggressor:
+            scores[3] += 20;
+            break;
+        case PlayerTactics::KeeperArchetype::DarkInquisitor:
+            scores[0] += 14;
+            scores[3] += 10;
+            break;
+        }
+        if (patch::smart_ai::fairOpponentProfiling() && tactics.opponentConfidence >= 55) {
+            switch (tactics.opponentProfile) {
+            case PlayerTactics::OpponentProfile::EarlyRaider:
+            case PlayerTactics::OpponentProfile::FlankTunneler:
+                scores[2] += 14;
+                break;
+            case PlayerTactics::OpponentProfile::TurtleFortifier:
+                scores[1] += 12;
+                break;
+            case PlayerTactics::OpponentProfile::EcoBoomer:
+                scores[3] += 14;
+                break;
+            case PlayerTactics::OpponentProfile::HeavySiege:
+                scores[2] += 10;
+                scores[1] += 8;
+                break;
+            default:
+                break;
+            }
+        }
+
         int bestIdx = 0;
         for (int i = 1; i < 5; ++i) {
             if (scores[i] > scores[bestIdx]) bestIdx = i;
@@ -1883,6 +1936,87 @@ namespace patch::smart_ai::detail {
             aiLog("[smart_ai] smart-doctrine: player=%d tick=%u doctrine=%s score=%d (Bal=%d Arc=%d Fort=%d Pres=%d Eco=%d)",
                   (int) cp->cplayer->f0_tagId, tick, doctrineName(tactics.activeDoctrine),
                   scores[(int) tactics.activeDoctrine], scores[0], scores[1], scores[2], scores[3], scores[4]);
+        }
+
+        // v19.0 Unified Tactical Synergy Profile: fuse Archetype + Doctrine + fair OpponentProfile +
+        // MacroPhase/Tempo + actual built base into cohesive weights consumed by Tactics & Combat Micro.
+        {
+            PlayerTactics::SynergyProfile syn{};
+            const auto arch = tactics.archetype;
+            const auto opp = (patch::smart_ai::fairOpponentProfiling() && tactics.opponentConfidence >= 50)
+                             ? tactics.opponentProfile
+                             : PlayerTactics::OpponentProfile::Unknown;
+            int casterPct = (stats.combatCount > 0) ? (stats.magicCount * 100 / stats.combatCount) : 0;
+            bool prisonHasRoom = (inv.prison.rooms > 0 && inv.prison.used < std::max(1, inv.prison.capacity));
+
+            syn.trapKillboxWeight = 20
+                + (arch == PlayerTactics::KeeperArchetype::Trapmaster ? 45 : 0)
+                + (tactics.activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer ? 25 : 0)
+                + (stats.trapCount + stats.doorCount >= 2 ? 15 : (inv.workshop.rooms > 0 ? 10 : 0))
+                + ((opp == PlayerTactics::OpponentProfile::EarlyRaider
+                    || opp == PlayerTactics::OpponentProfile::HeavySiege
+                    || opp == PlayerTactics::OpponentProfile::FlankTunneler) ? 15 : 0);
+
+            syn.captureWeight = 15
+                + (arch == PlayerTactics::KeeperArchetype::DarkInquisitor ? 50 : 0)
+                + (inv.prison.rooms > 0 ? 20 : 0)
+                + (inv.torture.rooms > 0 ? 15 : 0)
+                + (tactics.goodHeroesSeen ? 15 : 0);
+
+            syn.casterPreserveWeight = 20
+                + (arch == PlayerTactics::KeeperArchetype::ArcaneOverlord ? 45 : 0)
+                + (tactics.activeDoctrine == PlayerTactics::Doctrine::ArcaneResearch ? 20 : 0)
+                + (casterPct >= 35 ? 20 : (casterPct >= 20 ? 10 : 0))
+                + (tactics.tempoState == PlayerTactics::TempoState::Recovering ? 15 : 0)
+                + (opp == PlayerTactics::OpponentProfile::HeavySiege ? 10 : 0);
+
+            syn.tempoBlitzWeight = 20
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 45 : 0)
+                + (tactics.activeDoctrine == PlayerTactics::Doctrine::EarlyPressure ? 20 : 0)
+                + (tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
+                + (tactics.activeOpPlan == PlayerTactics::OpPlan::PressAdvantage ? 15 : 0)
+                + (opp == PlayerTactics::OpponentProfile::EcoBoomer ? 15 : 0)
+                - (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege ? 25 : 0);
+
+            syn.antiCasterFocus = 15
+                + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 55 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0);
+
+            syn.flankBreachBias = 20
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 35 : 0)
+                + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 40 : 0)
+                + (tactics.activeOpPlan == PlayerTactics::OpPlan::FlankProbe ? 20 : 0);
+
+            syn.trapKillboxWeight = std::clamp(syn.trapKillboxWeight, 0, 100);
+            syn.captureWeight = std::clamp(syn.captureWeight, 0, 100);
+            syn.casterPreserveWeight = std::clamp(syn.casterPreserveWeight, 0, 100);
+            syn.tempoBlitzWeight = std::clamp(syn.tempoBlitzWeight, 0, 100);
+            syn.antiCasterFocus = std::clamp(syn.antiCasterFocus, 0, 100);
+            syn.flankBreachBias = std::clamp(syn.flankBreachBias, 0, 100);
+            syn.captureModeActive = (syn.captureWeight >= 45 && prisonHasRoom);
+            tactics.synergy = syn;
+
+            int dom = 0;
+            int domVal = syn.trapKillboxWeight;
+            if (syn.captureWeight > domVal) { dom = 1; domVal = syn.captureWeight; }
+            if (syn.casterPreserveWeight > domVal) { dom = 2; domVal = syn.casterPreserveWeight; }
+            if (syn.tempoBlitzWeight > domVal) { dom = 3; domVal = syn.tempoBlitzWeight; }
+            bool logDue = !tactics.synergyLogged
+                          || (dom != tactics.lastDominantSynergy
+                              && (tick < tactics.lastSynergyLogTick || (tick - tactics.lastSynergyLogTick) >= 300u))
+                          || (tick >= tactics.lastSynergyLogTick && (tick - tactics.lastSynergyLogTick) >= 1800u);
+            if (logDue) {
+                tactics.synergyLogged = true;
+                tactics.lastSynergyLogTick = tick;
+                tactics.lastDominantSynergy = dom;
+                static const char *kDomNames[] = {"TrapKillbox", "InquisitorCapture", "ArcanePreserve", "TempoBlitz"};
+                aiLog("[smart_ai] tactical-synergy: player=%d tick=%u focus=%s(w=%d) "
+                      "weights=(trap=%d cap=%d(%d) cast=%d blitz=%d antiCast=%d flank=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, kDomNames[dom], domVal,
+                      syn.trapKillboxWeight, syn.captureWeight, (int) syn.captureModeActive,
+                      syn.casterPreserveWeight, syn.tempoBlitzWeight,
+                      syn.antiCasterFocus, syn.flankBreachBias);
+            }
         }
     }
 
@@ -2109,6 +2243,21 @@ namespace patch::smart_ai::detail {
         if (inv.treasury.rooms == 0 || patLairDemand >= inv.lair.capacity || inv.hatchery.rooms == 0) scores[4] += 30;
         if (tactics.activeDoctrine == PlayerTactics::Doctrine::EconomyBoom) scores[4] += 14;
         if (gold >= 16000 && !tactics.paydayTight && payRisk < 20) scores[4] -= 35;
+
+        // v19.0 Unified Tactical Synergy nudges for TacticalPattern coherence
+        if (tactics.synergy.trapKillboxWeight >= 60) scores[0] += 14;
+        if (tactics.synergy.captureModeActive) scores[0] += 10;
+        if (tactics.synergy.tempoBlitzWeight >= 60 && !heartThreat && stats.avgHpPercent >= 65) {
+            scores[1] += 14;
+            scores[2] += 8;
+        }
+        if (tactics.synergy.casterPreserveWeight >= 60) {
+            scores[0] += 8;
+            if (stats.avgHpPercent < 75) scores[3] += 10;
+        }
+        if (tactics.synergy.flankBreachBias >= 60 && !heartThreat) {
+            scores[2] += 12;
+        }
 
         // StyleBias modifiers: shape flavor cleanly without overriding survival
         switch (tactics.styleBias) {

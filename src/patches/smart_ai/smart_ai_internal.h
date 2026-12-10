@@ -1504,6 +1504,27 @@ namespace patch::smart_ai::detail {
         int impRoomRaids = 0;
         int shadowFlankDigs = 0;
 
+        // v19.0 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
+        // profile recomputed from already-cached state (0 extra map scans, 100% fair visGrid).
+        struct SynergyProfile {
+            int trapKillboxWeight = 0;      // 0..100: Trapmaster / FortifiedEngineer / vs EarlyRaider+HeavySiege
+            int captureWeight = 0;          // 0..100: DarkInquisitor / active Prison+Torture conversion engine
+            int casterPreserveWeight = 0;   // 0..100: ArcaneOverlord / ArcaneResearch / caster-heavy roster
+            int tempoBlitzWeight = 0;       // 0..100: TempoAggressor / EarlyPressure / PowerWindow / vs EcoBoomer
+            int antiCasterFocus = 0;        // 0..100: Counter vs ArcaneController backline
+            int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / TempoAggressor
+            bool captureModeActive = false; // True when Prison has free capacity & capture synergy is active
+        };
+        SynergyProfile synergy;
+        // Control-Spell -> Punish-Drop 90-tick micro burst window (Turncoat / Chicken / Tremor)
+        uint32_t lastControlSpellTick = 0;
+        int16_t controlSpellX = 0;
+        int16_t controlSpellY = 0;
+        uint8_t controlSpellId = 0;
+        uint32_t lastSynergyLogTick = 0;
+        bool synergyLogged = false;
+        int lastDominantSynergy = -1;
+
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;
         uint32_t cachedRoomInvTick = 0;

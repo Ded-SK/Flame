@@ -901,8 +901,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
                     int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                     && c.nearbyEnemies >= 3) ? 120 : 0;
+                    // v19.0 Inquisitor Capture Synergy: avoid burning wounded enemies on own land
+                    // when allies are already knocking them unconscious for Prison capture!
+                    int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
+                                  && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 160 : 0;
                     return c.nearbyEnemies * 220 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
-                           + crowdBonus + arcBonus - c.allyCluster * 95 + offenseMod - effPen;
+                           + crowdBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
                 },
                 "aoe-cluster");
 
@@ -917,8 +921,11 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     [&](const SpellCandidate &c, int manaPen) -> int {
                         if (c.nearbyEnemies < 2 || c.allyCluster > c.nearbyEnemies) return INT32_MIN;
                         int crowdBonus = (healFirstEco && c.nearbyEnemies >= 4) ? 140 : 0;
+                        int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
+                                      && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 140 : 0;
+                        int fortBonus = (tactics->synergy.flankBreachBias >= 55) ? 55 : 0;
                         return c.nearbyEnemies * 125 + (c.nearChoke ? 75 : 0)
-                               + crowdBonus - c.allyCluster * 60 + offenseMod - manaPen;
+                               + crowdBonus + fortBonus - capPen - c.allyCluster * 60 + offenseMod - manaPen;
                     },
                     "choke-disrupt");
             }
@@ -1095,6 +1102,13 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     tactics->spellCastAttempted = true;
                     tactics->lastSpellCastTick = tick;
                     ++tactics->outcome.spellsCastWindow;
+                    // v19.0 Control-Spell -> Punish-Drop Synergy: open a 90-tick micro burst window!
+                    if (opt.spellId == kSpellTurncoat || opt.spellId == kSpellChicken || opt.spellId == kSpellTremor) {
+                        tactics->lastControlSpellTick = tick;
+                        tactics->controlSpellX = (int16_t) (cand.creature->f16_pos.x >> 12);
+                        tactics->controlSpellY = (int16_t) (cand.creature->f16_pos.y >> 12);
+                        tactics->controlSpellId = (uint8_t) opt.spellId;
+                    }
 
                     char altsBuf[128] = "HoldMana";
                     int altOff = 0;
@@ -5910,8 +5924,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    // v18.0: Coordinated Wave Drop cadence (12t bursts for TempoAggressor / active skirmishes so reinforcements hit as ONE wave!)
-    uint32_t offCd = (tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? 12u : 20u;
+    // v19.0 Unified Tactical Synergy: dynamic wave cadence synced to TempoBlitz & Control-Spell punish window!
+    const PlayerTactics::SynergyProfile &syn = tactics->synergy;
+    bool controlPunishWindow = (tactics->lastControlSpellTick != 0u && tick >= tactics->lastControlSpellTick
+                                && (tick - tactics->lastControlSpellTick) <= 90u);
+    uint32_t offCd = (syn.tempoBlitzWeight >= 65 || controlPunishWindow) ? 10u
+                     : ((tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor || syn.tempoBlitzWeight >= 45) ? 14u : 20u);
     bool defReady = (tactics->lastDefensiveMicroTick == 0u || tick < tactics->lastDefensiveMicroTick
                      || (tick - tactics->lastDefensiveMicroTick) >= 6u);
     bool offReady = (tactics->lastCombatMicroTick == 0u || tick < tactics->lastCombatMicroTick
@@ -5942,6 +5960,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         int hpPct = 100;
         DropRole role = DropRole::Melee;
         bool nearOwnLand = false;
+        bool onOwnTile = false;
         bool isKeeperEnemy = false;
     };
     EnemyInfo enemies[32];
@@ -5974,6 +5993,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     ei.hpPct = creatureHealthPercent(ec);
                     ei.role = creatureDropRole(ec);
                     ei.nearOwnLand = isNearOwnTerritory(cp->world, myTag, ex, ey, 3);
+                    dk2::MyMapElement *eme = cp->world->v_getMapElem(ex, ey);
+                    ei.onOwnTile = (eme && (eme->_playerIdFFF & 0x0FFFu) == myTag);
                     ei.isKeeperEnemy = keeperOwner;
                 }
             }
@@ -6167,6 +6188,46 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         return cnt;
     };
 
+    // v19.0 Trap-Killbox Micro Synergy: lightweight check for nearby friendly traps/doors (only when killbox weight >= 40).
+    struct FortCoord { int16_t x; int16_t y; };
+    FortCoord ownForts[32];
+    int ownFortCount = 0;
+    if (syn.trapKillboxWeight >= 40) {
+        uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+        for (int g = 0; g < 64 && tTag > 0 && tTag < 4096 && ownFortCount < 32; ++g) {
+            dk2::CTrap *tr = (dk2::CTrap *) getSceneObjectSafe(tTag);
+            if (!tr) break;
+            if (tr->f3C_health > 0) {
+                ownForts[ownFortCount++] = {(int16_t) (tr->f16_pos.x >> 12), (int16_t) (tr->f16_pos.y >> 12)};
+            }
+            if (tr->fC_playerNodeY == tTag) break;
+            tTag = tr->fC_playerNodeY;
+        }
+        uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+        for (int g = 0; g < 64 && dTag > 0 && dTag < 4096 && ownFortCount < 32; ++g) {
+            dk2::CDoor *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+            if (!dr) break;
+            if (dr->f3C_health > 0) {
+                ownForts[ownFortCount++] = {(int16_t) (dr->f16_pos.x >> 12), (int16_t) (dr->f16_pos.y >> 12)};
+            }
+            if (dr->fC_playerNodeY == dTag) break;
+            dTag = dr->fC_playerNodeY;
+        }
+    }
+    auto countOwnFortsBehindLine = [&](int tx, int ty, int chebR) -> int {
+        if (ownFortCount <= 0) return 0;
+        int dTileHeart = std::max(std::abs(tx - heartX), std::abs(ty - heartY));
+        int cnt = 0;
+        for (int i = 0; i < ownFortCount; ++i) {
+            if (std::max(std::abs((int) ownForts[i].x - tx), std::abs((int) ownForts[i].y - ty)) <= chebR) {
+                int dFortHeart = std::max(std::abs((int) ownForts[i].x - heartX), std::abs((int) ownForts[i].y - heartY));
+                // Tile is AT or BEHIND our trap/door toward Heart (enemies must cross traps to reach it)
+                if (dTileHeart <= dFortHeart + 1) ++cnt;
+            }
+        }
+        return cnt;
+    };
+
     // ------------------------------------------------------------------------
     // DEFENSIVE MICRO (6-tick pro reaction! Never blocked by offensive drops!)
     // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER PULL-OUT
@@ -6190,6 +6251,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (localAllies <= 3) continue;
             int cutoff = a.isElite ? 30 : (a.level >= 2 ? 24 : 18);
+            // v19.0 Arcane Caster Preservation: pull back valuable backliners slightly earlier (<= 38%)
+            if (syn.casterPreserveWeight >= 55 && a.isBackliner && (a.isElite || a.level >= 3)) {
+                cutoff = std::max(cutoff, 38);
+            }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 240u)) continue;
@@ -6248,11 +6313,15 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int tid = a.c->typeId;
             if (a.hpPct <= 32) continue;
             int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
-            if (adjMelee <= 0) continue;
+            // v19.0 Arcane Caster Preservation: kite proactively if melee closes to <= 2 tiles on a wounded caster
+            if (adjMelee <= 0 && !(syn.casterPreserveWeight >= 55 && a.hpPct < 75
+                                   && countEnemiesWithin(a.x, a.y, 2, true, true) > 0)) {
+                continue;
+            }
             if (tid == 4 /*Mistress*/ && a.hpPct >= 68 && adjMelee < 2) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 160u)) continue;
 
-            int sc = a.level * 55 + adjMelee * 130 + (100 - a.hpPct);
+            int sc = a.level * 55 + std::max(1, adjMelee) * 130 + (100 - a.hpPct);
             if (sc > bestKiteScore) {
                 bestKiteScore = sc;
                 pinnedRanged = &a;
@@ -6277,6 +6346,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     int nearTanks = countFriendlyTanksNear(tx, ty, 3, pinnedRanged->c);
                     sc += std::min(nearTanks, 3) * 80;
                     if ((tx - fightX) * toHeartX + (ty - fightY) * toHeartY > 0) sc += 85;
+                    // v19.0 Trap-Killbox Anchor: kite back directly behind friendly Sentry/Freeze/Lightning traps!
+                    if (syn.trapKillboxWeight >= 40) {
+                        int forts = countOwnFortsBehindLine(tx, ty, 3);
+                        if (forts > 0) sc += std::min(forts, 2) * 115;
+                    }
                     if (sc > bestTileScore) {
                         bestTileScore = sc;
                         bestX = tx;
@@ -6314,14 +6388,28 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // Must be openly reachable from our dungeon (never behind a closed wall!)
             if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) continue;
             int ourTanksOn = countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr);
+            // v19.0 Synergy modifiers: Anti-Caster focus, Inquisitor own-tile capture, Control-Spell punish burst!
+            int synTgtBonus = 0;
+            if (syn.antiCasterFocus >= 50 && enemies[i].role == DropRole::RangedOrMagic) {
+                synTgtBonus += 140;
+            }
+            if (syn.captureModeActive && enemies[i].onOwnTile && enemies[i].hpPct <= 60) {
+                synTgtBonus += 110;
+            }
+            if (controlPunishWindow
+                && std::max(std::abs(enemies[i].x - (int) tactics->controlSpellX),
+                            std::abs(enemies[i].y - (int) tactics->controlSpellY)) <= 5) {
+                synTgtBonus += 160;
+            }
             if (enemies[i].role == DropRole::RangedOrMagic && ourTanksOn < 2) {
-                int sc = 360 + enemies[i].level * 45 - ourTanksOn * 120 + (enemies[i].isKeeperEnemy ? 80 : 0);
+                int sc = 360 + enemies[i].level * 45 - ourTanksOn * 120
+                         + (enemies[i].isKeeperEnemy ? 80 : 0) + synTgtBonus;
                 if (sc > bestTargetScore) {
                     bestTargetScore = sc;
                     targetEnemyIdx = i;
                 }
             } else if (ourTanksOn == 0 && enemyCount >= 2 && enemies[i].isKeeperEnemy) {
-                int sc = 160 + enemies[i].level * 30;
+                int sc = 160 + enemies[i].level * 30 + synTgtBonus;
                 if (sc > bestTargetScore) {
                     bestTargetScore = sc;
                     targetEnemyIdx = i;
@@ -6438,6 +6526,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
                 if (a.hpPct < 75 || dFight < 14 || (a.level < 2 && !a.isElite)) continue;
                 int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
+                // v19.0 Wave-Sync Blitz Synergy: drop frontline tanks FIRST until >= 3 anchor the front,
+                // then immediately follow with ranged/magic backliners behind the tank wall!
+                if (syn.tempoBlitzWeight >= 55) {
+                    int frontTanks = countFriendlyTanksNear(fightX, fightY, 5, nullptr);
+                    if (frontTanks < 3 && a.role == DropRole::Melee) sc += 95;
+                    else if (frontTanks >= 3 && a.role == DropRole::RangedOrMagic) sc += 75;
+                }
                 if (sc > bestStragScore) {
                     bestStragScore = sc;
                     straggler = &a;
@@ -6477,6 +6572,16 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     }
                     if (crowdAllies >= 4) continue;
                     int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65 - crowdAllies * 35;
+                    // v19.0 Trap-Killbox Anchor & Control-Spell Punish Drop synergy
+                    if (syn.trapKillboxWeight >= 45 && ownFortCount > 0) {
+                        int forts = countOwnFortsBehindLine(tx, ty, 3);
+                        if (forts > 0) sc += std::min(forts, 2) * 85;
+                    }
+                    if (controlPunishWindow
+                        && std::max(std::abs(tx - (int) tactics->controlSpellX),
+                                    std::abs(ty - (int) tactics->controlSpellY)) <= 5) {
+                        sc += 110;
+                    }
                     if (sc > bestPScore) {
                         bestPScore = sc;
                         bestPX = tx;

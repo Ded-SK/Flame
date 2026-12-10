@@ -3260,30 +3260,95 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
     }
 
-    // v18.0 "Living Keeper" Tactical Mindgames during active offensive CTA:
+    // v18.0/v19.0 Tactical Mindgames + Killbox Bait Lure during active offensive CTA:
     // 1) Tactical Bait Retreat: if our offensive CTA is clearly outnumbered (enemies >= own + 4) away from Heart,
-    //    cancel the suicidal push cleanly so fighters pull back toward traps/Lair instead of feeding bad-combat-trade!
+    //    either re-anchor a defensive lure CTA right behind our own Trap/Door killbox (pulling chasing enemies
+    //    into Freeze+Sentry+Lightning!) or cancel the suicidal push cleanly!
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
         && activeDuration >= 60 && ownNear >= 2 && visibleEnemiesNear >= ownNear + 4
-        && (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster || tactics->situation.avgHpPct < 65)) {
+        && (tactics->synergy.trapKillboxWeight >= 50 || tactics->synergy.casterPreserveWeight >= 60
+            || tactics->situation.avgHpPct < 65)) {
         dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
         int dH = ownH ? std::max(std::abs(ctaX - (int) ownH->x), std::abs(ctaY - (int) ownH->y)) : 20;
         if (dH > 10) {
-            cancelCallToArmsClean(cp);
-            resetFairCtaState(*tactics);
-            ++tactics->baitRetreatCount;
-            aiLog("[smart_ai] bait-retreat: player=%d tick=%u pulled back outnumbered offensive CTA at (%d,%d) "
-                  "(own=%d vs visEnemies=%d avgHp=%d%% total=%d)",
-                  (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY,
-                  ownNear, visibleEnemiesNear, tactics->situation.avgHpPct, tactics->baitRetreatCount);
-            return 1;
+            bool luredToKillbox = false;
+            if (ownH && tactics->synergy.trapKillboxWeight >= 45) {
+                int bestKX = -1, bestKY = -1, bestKScore = INT32_MIN;
+                int mapW = cp->world->v_getCMapWidth_508FA0();
+                int mapH = cp->world->v_getCMapHeight_508FB0();
+                uint16_t myTag = cp->cplayer->f0_tagId;
+                auto evalAnchor = [&](int fx, int fy) {
+                    int dFight = std::max(std::abs(fx - ctaX), std::abs(fy - ctaY));
+                    int dAnchorH = std::max(std::abs(fx - (int) ownH->x), std::abs(fy - (int) ownH->y));
+                    if (dFight < 4 || dFight > 22 || dAnchorH >= dH) return;
+                    // Step 2 tiles behind the trap/door toward our Heart so enemies walk THROUGH the killbox!
+                    int sx = (fx < (int) ownH->x) ? 1 : (fx > (int) ownH->x ? -1 : 0);
+                    int sy = (fy < (int) ownH->y) ? 1 : (fy > (int) ownH->y ? -1 : 0);
+                    int lx = std::clamp(fx + sx * 2, 2, std::max(2, mapW - 3));
+                    int ly = std::clamp(fy + sy * 2, 2, std::max(2, mapH - 3));
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(lx, ly);
+                    if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || isSolidOrBlockedTile(cp->world, lx, ly)) return;
+                    int sc = 300 - dFight * 12;
+                    if (sc > bestKScore) {
+                        bestKScore = sc;
+                        bestKX = lx;
+                        bestKY = ly;
+                    }
+                };
+                uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+                for (int guard = 0; guard < 64 && tTag > 0 && tTag < 4096; ++guard) {
+                    dk2::CTrap *tr = (dk2::CTrap *) getSceneObjectSafe(tTag);
+                    if (!tr) break;
+                    if (tr->f3C_health > 0) evalAnchor((int) (tr->f16_pos.x >> 12), (int) (tr->f16_pos.y >> 12));
+                    if (tr->fC_playerNodeY == tTag) break;
+                    tTag = tr->fC_playerNodeY;
+                }
+                uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+                for (int guard = 0; guard < 64 && dTag > 0 && dTag < 4096; ++guard) {
+                    dk2::CDoor *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+                    if (!dr) break;
+                    if (dr->f3C_health > 0) evalAnchor((int) (dr->f16_pos.x >> 12), (int) (dr->f16_pos.y >> 12));
+                    if (dr->fC_playerNodeY == dTag) break;
+                    dTag = dr->fC_playerNodeY;
+                }
+                if (bestKX >= 0 && bestKY >= 0) {
+                    dk2::Vec3i lurePos = {(bestKX << 12) + 2048, (bestKY << 12) + 2048, 0};
+                    if (cp->cplayer->fun_4BBD30(kSpellCallToArms, &lurePos, nullptr)) {
+                        invalidateTickCaches(cp);
+                        cp->callToArmsPos = lurePos;
+                        cp->callToArmsCounter = (int) cp->removeCallToArmsAfter;
+                        tactics->fairCtaIsDefense = true;
+                        tactics->fairCtaStartTick = (int) tick;
+                        tactics->fairCtaNoEnemySinceTick = -1;
+                        ++tactics->baitRetreatCount;
+                        luredToKillbox = true;
+                        aiLog("[smart_ai] bait-retreat: player=%d tick=%u lured outnumbered fight (%d,%d) -> killbox(%d,%d) "
+                              "(own=%d vs visEnemies=%d avgHp=%d%% total=%d)",
+                              (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, bestKX, bestKY,
+                              ownNear, visibleEnemiesNear, tactics->situation.avgHpPct, tactics->baitRetreatCount);
+                        return 1;
+                    }
+                }
+            }
+            if (!luredToKillbox) {
+                cancelCallToArmsClean(cp);
+                resetFairCtaState(*tactics);
+                ++tactics->baitRetreatCount;
+                aiLog("[smart_ai] bait-retreat: player=%d tick=%u pulled back outnumbered offensive CTA at (%d,%d) "
+                      "(own=%d vs visEnemies=%d avgHp=%d%% total=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY,
+                      ownNear, visibleEnemiesNear, tactics->situation.avgHpPct, tactics->baitRetreatCount);
+                return 1;
+            }
         }
     }
 
-    // 2) Surface Area Breach (Biervampir signature!): when our army is stronger (>= 5 fighters & >= enemies + 1)
-    //    inside a tight 1-tile funnel, dig 2-3 adjacent earth flank tiles so the whole army fights simultaneously!
+    // 2) Surface Area Breach (Biervampir signature + v19.0 flankBreachBias synergy!):
+    //    when our army is stronger inside a tight 1-tile funnel, dig 2-3 adjacent earth flank tiles!
+    int minBreachOwn = (tactics && tactics->synergy.flankBreachBias >= 55) ? 4 : 5;
+    int minBreachLead = (tactics && tactics->synergy.flankBreachBias >= 55) ? 0 : 1;
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
-        && ownNear >= 5 && visibleEnemiesNear >= 2 && ownNear >= visibleEnemiesNear + 1
+        && ownNear >= minBreachOwn && visibleEnemiesNear >= 2 && ownNear >= visibleEnemiesNear + minBreachLead
         && (tactics->lastSurfaceBreachTick == 0u || tick < tactics->lastSurfaceBreachTick
             || (tick - tactics->lastSurfaceBreachTick) >= 240u)
         && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 24) {
