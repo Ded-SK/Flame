@@ -5907,21 +5907,19 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
     int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
 
     std::vector<dk2::CCreature *> freeImps;
-    for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-         c;
-         c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-        if (!isWorker(c) || c->f3C_health <= 0) continue;
-        if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
-        if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
-        if (c->carryingId != 0 || c->draggingId != 0 || c->isInBattleFlag != 0) continue;
-        if ((c->stateFlags & 0x00200001u) != 0) continue;
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+        if (!isWorker(c) || c->f3C_health <= 0) return true;
+        if (!c->_belongsTo(cp->cplayer->f0_tagId)) return true;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+        if (c->carryingId != 0 || c->draggingId != 0 || c->isInBattleFlag != 0) return true;
+        if ((c->stateFlags & 0x00200001u) != 0) return true;
         if (c->cstate.currentStateId == 51
             || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193
             || c->cstate.currentStateId == 0xD8) {
-            continue;
+            return true;
         }
-        if (wasRecentlyImpMoved(*tactics, c->f0_tagId, tick, 300)) continue;
+        if (wasRecentlyImpMoved(*tactics, c->f0_tagId, tick, 300)) return true;
         bool onCooldown = false;
         for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
             if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 300u) {
@@ -5937,10 +5935,11 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
                 }
             }
         }
-        if (onCooldown) continue;
-        if (hotCount > 0 && isNearAnyHotPoint(c, hotPoints, hotCount, 4)) continue;
+        if (onCooldown) return true;
+        if (hotCount > 0 && isNearAnyHotPoint(c, hotPoints, hotCount, 4)) return true;
         freeImps.push_back(c);
-    }
+        return true;
+    });
 
     if (freeImps.empty()) return tendancySpeedLeft;
 
@@ -5967,15 +5966,14 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
             }
 
             bool impNearby = false;
-            for (dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[cp->cplayer->ownedCreature_first];
-                 c;
-                 c = (dk2::CCreature *) dk2::sceneObjects[c->fC_playerNodeY]) {
-                if (!isWorker(c) || c->f3C_health <= 0 || c->cstate.currentStateId == 0xD8) continue;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!isWorker(c) || c->f3C_health <= 0 || c->cstate.currentStateId == 0xD8) return true;
                 if (isNearTile(c, (uint16_t) x, (uint16_t) y, 2)) {
                     impNearby = true;
-                    break;
+                    return false;
                 }
-            }
+                return true;
+            });
             if (impNearby) continue;
 
             uint16_t probeDropX = 0;

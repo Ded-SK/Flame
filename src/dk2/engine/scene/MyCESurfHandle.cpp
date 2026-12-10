@@ -156,49 +156,10 @@ namespace {
         tmp->v_scalar_destructor(1);
     }
 
-    // One-shot batch extractor for original Mistress textures when flame/hd_textures/_dump_mistress.flag exists
-    void maybeDumpMistressOriginalsOnce() {
-        static bool s_done = false;
-        if (s_done) return;
-        s_done = true;
-        DWORD attr = GetFileAttributesA("flame/hd_textures/_dump_mistress.flag");
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return;
-
-        CreateDirectoryA("flame\\hd_textures\\_orig", nullptr);
-        static const char *kNames[] = {
-                "mistress1",
-                "Unique_mistress1",
-                "mistressbak",
-                "Unique_mistressbak",
-                "MistressEnvMap",
-                "#ADD#Mistress-Slash",
-                "Creature Bed_Mistress1",
-                "Unique_Creature Bed_Mistress1",
-        };
-        for (const char *base : kNames) {
-            char cacheName[128];
-            char outPath[MAX_PATH];
-            snprintf(cacheName, sizeof(cacheName), "%sMM0", base);
-            snprintf(outPath, sizeof(outPath), "flame\\hd_textures\\_orig\\%s_MM0.png", base);
-            if (GetFileAttributesA(outPath) != INVALID_FILE_ATTRIBUTES) continue;
-            auto *loaded = (dk2::CEngineSurface *) dk2::MyTextures_instance.loadCompressed(cacheName);
-            if (!loaded) continue;
-            dk2::CEngineSurface *tmp = createBgraSurf(loaded->width, loaded->height);
-            if (tmp) {
-                memset(tmp->pixels, 0, tmp->pitch * tmp->height);
-                loaded->v_copySurf(tmp, 0, 0);
-                png_support::save_bgra32(tmp->pixels, tmp->width, tmp->height, tmp->pitch, outPath);
-                tmp->v_scalar_destructor(1);
-            }
-            loaded->v_scalar_destructor(1);
-        }
-    }
-
 }  // namespace
 
 
 void dk2::MyCESurfHandle::resolveSurface() {
-    maybeDumpMistressOriginalsOnce();
     if (this->cesurf != nullptr) return;
     if ((this->reductionLevel_andFlags & 0x80) != 0) {
         this->create();

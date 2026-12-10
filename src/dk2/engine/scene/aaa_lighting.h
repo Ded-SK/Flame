@@ -112,26 +112,35 @@ namespace dk2::aaa_lighting {
 
     inline EmitterKind classifySurfaceEmitter(MyCESurfHandle *surfh) {
         if (!surfh) return EmitterKind::None;
+        const auto &entries = MyStringHashMap_MyCESurfHandle_instance.entries;
         uint32_t idx = surfh->mapIdx;
-        static std::unordered_map<uint32_t, EmitterKind> s_cache;
+        if (!entries.buf || idx >= entries.maxCount) return EmitterKind::None;
+        const char *name = entries.buf[idx].name;
+
+        struct CachedEmitter {
+            const char *namePtr = nullptr;
+            EmitterKind kind = EmitterKind::None;
+        };
+        static const void *s_lastBuf = nullptr;
+        static std::unordered_map<uint32_t, CachedEmitter> s_cache;
+        if (s_lastBuf != (const void *) entries.buf) {
+            s_cache.clear();
+            s_lastBuf = (const void *) entries.buf;
+        }
         auto it = s_cache.find(idx);
-        if (it != s_cache.end()) return it->second;
+        if (it != s_cache.end() && it->second.namePtr == name) return it->second.kind;
 
         EmitterKind k = EmitterKind::None;
-        const auto &entries = MyStringHashMap_MyCESurfHandle_instance.entries;
-        if (entries.buf && idx < entries.maxCount) {
-            const char *name = entries.buf[idx].name;
-            if (name && name[0]) {
-                if (startsWithIcase(name, "Flame") || startsWithIcase(name, "Torch")) {
-                    k = EmitterKind::TorchFlame;
-                } else if (containsIcase(name, "Lava")) {
-                    k = EmitterKind::Lava;
-                } else if (startsWithIcase(name, "Sparkled") || startsWithIcase(name, "Sparklee")) {
-                    k = EmitterKind::MagicSpark;
-                }
+        if (name && name[0]) {
+            if (startsWithIcase(name, "Flame") || startsWithIcase(name, "Torch")) {
+                k = EmitterKind::TorchFlame;
+            } else if (containsIcase(name, "Lava")) {
+                k = EmitterKind::Lava;
+            } else if (startsWithIcase(name, "Sparkled") || startsWithIcase(name, "Sparklee")) {
+                k = EmitterKind::MagicSpark;
             }
         }
-        s_cache.emplace(idx, k);
+        s_cache[idx] = CachedEmitter{name, k};
         return k;
     }
 

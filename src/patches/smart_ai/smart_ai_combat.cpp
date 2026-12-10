@@ -3675,8 +3675,8 @@ void patch::smart_ai::noteTaskTimeout(dk2::MyComputerPlayer *cp, int prevTask) {
         rt = (int) (cp->nextRoomToBuild & 0x7Fu);
     }
     if (rt > 0 && rt < 32 && (prevTask == 1 || prevTask == 2 || prevTask == 3 || prevTask == 7)) {
-        bool isCriticalRoom = (rt == 2 /*Lair*/ || rt == 3 /*Hatchery*/
-                               || rt == 6 /*Library*/ || rt == 13 /*CombatPit*/);
+        bool isCriticalRoom = (rt == kRoomLair || rt == kRoomHatchery
+                               || rt == kRoomLibrary || rt == kRoomCombatPit);
         // v15.0 + v17.3: For critical core rooms, try Direct 3x3 Room Placer on the VERY FIRST timeout
         // (and carve a 3x3 pocket if no open 3x3 floor exists!) instead of banning Library for 2,250 ticks!
         if ((prevTask == 1 || prevTask == 2 || prevTask == 3)
@@ -6129,6 +6129,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         return best;
     };
 
+    auto isTrueBacklinerType = [](int tid) -> bool {
+        return tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/ || tid == 8 /*Vampire*/
+               || tid == 23 /*DarkAngel*/ || tid == 4 /*Mistress*/
+               || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/;
+    };
+
     struct AllyInfo {
         dk2::CCreature *c = nullptr;
         int x = 0, y = 0;
@@ -6140,6 +6146,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         bool busyEco = false;
         bool isElite = false;
         bool isScout = false;
+        bool isBackliner = false;
     };
     std::vector<AllyInfo> allies;
     allies.reserve(32);
@@ -6152,11 +6159,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         ai.y = (int) (c->f16_pos.y >> 12);
         ai.level = std::clamp((int) c->level, 1, 10);
         ai.hpPct = creatureHealthPercent(c);
-        ai.role = creatureDropRole(c);
+        int tid = c->typeId;
+        ai.isBackliner = isTrueBacklinerType(tid);
+        // Unify role so Lv1 Warlocks/DarkElves are ALWAYS treated as RangedOrMagic before first cast!
+        ai.role = ai.isBackliner ? DropRole::RangedOrMagic : creatureDropRole(c);
         ai.pickable = isCreaturePickableFairly(c);
         ai.inRecovery = creatureAlreadyInRecoveryRoom(c);
         ai.busyEco = isBusyInEcoRoom(c);
-        int tid = c->typeId;
         ai.isScout = (tid == 12 /*Firefly*/);
         ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
                       || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/);
@@ -6252,14 +6261,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         const AllyInfo *pinnedRanged = nullptr;
         int bestKiteScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
-            if (!a.pickable || a.inRecovery || a.isScout) continue;
-            // v17.0d: Kite ONLY true ranged/caster units (never melee tanks like BlackKnight/Troll/Goblin
-            // whose self-buff spells set timeLastFiredSpell > 0!)
+            if (!a.pickable || a.inRecovery || a.isScout || !a.isBackliner) continue;
             int tid = a.c->typeId;
-            bool isTrueBackliner = (tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/ || tid == 8 /*Vampire*/
-                                    || tid == 23 /*DarkAngel*/ || tid == 4 /*Mistress*/
-                                    || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/);
-            if (!isTrueBackliner) continue;
             if (a.hpPct <= 32) continue;
             int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
             if (adjMelee <= 0) continue;
@@ -6348,7 +6351,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             const AllyInfo *bestTank = nullptr;
             int bestTankScore = INT32_MIN;
             for (const AllyInfo &a : allies) {
-                if (!a.pickable || a.isScout || a.busyEco || a.role != DropRole::Melee || a.hpPct < 70) continue;
+                if (!a.pickable || a.isScout || a.busyEco || a.hpPct < 70) continue;
+                // v18.2: Only true frontline fighters (or healthy Mistress >= 75%) qualify for sniper-drop;
+                // NEVER drop fragile Warlocks/DarkElves/Vampires into melee!
+                bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 75);
+                if (a.isBackliner && !healthyMistress) continue;
+                if (a.role != DropRole::Melee && !healthyMistress) continue;
                 // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
                 if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -6504,7 +6512,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     bool nearHatchExists = false;
                     uint16_t rTag = cp->cplayer->roomList;
                     for (int rg = 0; rg < 128 && isValidRoomTag(rTag); ++rg) {
-                        dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                        dk2::CRoom *rm = (dk2::CRoom *) getSceneObjectSafe(rTag);
+                        if (!rm) break;
                         uint16_t nextR = rm->playerRoomListNodeY;
                         if (!rm->destroyed && rm->typeId == kRoomHatchery) {
                             int rx = (int) rm->centrePos.x;
@@ -6585,16 +6594,37 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             uint16_t rTag = other->roomList;
             for (int rg = 0; rg < 64 && isValidRoomTag(rTag); ++rg) {
-                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                dk2::CRoom *rm = (dk2::CRoom *) getSceneObjectSafe(rTag);
+                if (!rm) break;
                 uint16_t nextR = rm->playerRoomListNodeY;
                 uint8_t rt = rm->typeId;
-                if (!rm->destroyed && (rt == 12 /*Portal*/ || rt == kRoomLair
-                                       || rt == kRoomTreasury || rt == kRoomHatchery)) {
+                // v18.2 fix: CRoom_typeId_Entrance (3) is the real Portal CRoom ID (12 is TortureRoom!)
+                if (!rm->destroyed && (rt == CRoom_typeId_Entrance || rt == kRoomLair
+                                       || rt == kRoomTreasury || rt == kRoomHatchery || rt == kRoomTorture)) {
                     int rx = (int) rm->centrePos.x;
                     int ry = (int) rm->centrePos.y;
                     if (isGridCellVisible(visGrid, visW, visH, rx, ry)
                         && countEnemiesWithin(rx, ry, 3, false, true) == 0) {
-                        int baseVal = (rt == 12) ? 400 : (rt == kRoomLair ? 300 : (rt == kRoomTreasury ? 260 : 220));
+                        int baseVal = (rt == CRoom_typeId_Entrance) ? 450
+                                      : (rt == kRoomLair ? 320
+                                         : (rt == kRoomTreasury ? 270
+                                            : (rt == kRoomTorture ? 250 : 220)));
+                        // Skip if one of our Imps is already claiming right next to this room!
+                        bool impAlreadyOnRoom = false;
+                        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                            if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                            int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+                            if (std::max(std::abs(ix - rx), std::abs(iy - ry)) <= 4) {
+                                impAlreadyOnRoom = true;
+                                return false;
+                            }
+                            return true;
+                        });
+                        if (impAlreadyOnRoom) {
+                            if (nextR == rTag) break;
+                            rTag = nextR;
+                            continue;
+                        }
                         // Look for our own valid drop tile within 3 tiles of this undefended enemy room!
                         for (int dy = -3; dy <= 3; ++dy) {
                             for (int dx = -3; dx <= 3; ++dx) {

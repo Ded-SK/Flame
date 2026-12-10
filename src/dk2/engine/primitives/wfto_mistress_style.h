@@ -58,42 +58,50 @@ namespace dk2::wfto_mistress {
 
     inline MistressAnim classifyMistressMesh(MyMeshResourceHolder *holder) {
         if (!holder) return MistressAnim::None;
+        const auto &entries = MyStringHashMap_MyMeshResourceHolder_instance.entries;
         uint32_t idx = holder->mapIdx;
-        static std::unordered_map<uint32_t, MistressAnim> s_cache;
+        if (!entries.buf || idx >= entries.maxCount) return MistressAnim::None;
+        const char *name = entries.buf[idx].name;
+
+        struct CachedMistress {
+            const char *namePtr = nullptr;
+            MistressAnim anim = MistressAnim::None;
+        };
+        static const void *s_lastBuf = nullptr;
+        static std::unordered_map<uint32_t, CachedMistress> s_cache;
+        if (s_lastBuf != (const void *) entries.buf) {
+            s_cache.clear();
+            s_lastBuf = (const void *) entries.buf;
+        }
         auto it = s_cache.find(idx);
-        if (it != s_cache.end()) return it->second;
+        if (it != s_cache.end() && it->second.namePtr == name) return it->second.anim;
 
         MistressAnim kind = MistressAnim::None;
-        const auto &entries = MyStringHashMap_MyMeshResourceHolder_instance.entries;
-        if (entries.buf && idx < entries.maxCount) {
-            const char *name = entries.buf[idx].name;
-            if (name && name[0]) {
-                bool isMis = startsWithIcase(name, "Mis-")
-                          || startsWithIcase(name, "Mis_")
-                          || startsWithIcase(name, "Mistress")
-                          || startsWithIcase(name, "G_Mis-")
-                          || startsWithIcase(name, "G_Mis_");
-                // Exclude Mistress bed static prop
-                if (isMis && !containsIcase(name, "BED")) {
-                    if (containsIcase(name, "Magic") || containsIcase(name, "elec")) {
-                        kind = MistressAnim::Magic;
-                    } else if (containsIcase(name, "Melee") || containsIcase(name, "Slash")
-                               || containsIcase(name, "Swing") || containsIcase(name, "whip")
-                               || containsIcase(name, "Angry")) {
-                        kind = MistressAnim::Combat;
-                    } else if (containsIcase(name, "Walk") || containsIcase(name, "Run")) {
-                        kind = MistressAnim::Move;
-                    } else if (containsIcase(name, "Idle") || containsIcase(name, "Pray")
-                               || containsIcase(name, "Research") || containsIcase(name, "dance")
-                               || containsIcase(name, "Happy") || containsIcase(name, "Entrance")) {
-                        kind = MistressAnim::Idle;
-                    } else {
-                        kind = MistressAnim::Other;
-                    }
+        if (name && name[0]) {
+            bool isMis = startsWithIcase(name, "Mis-")
+                      || startsWithIcase(name, "Mis_")
+                      || startsWithIcase(name, "Mistress")
+                      || startsWithIcase(name, "G_Mis-")
+                      || startsWithIcase(name, "G_Mis_");
+            if (isMis && !containsIcase(name, "BED")) {
+                if (containsIcase(name, "Magic") || containsIcase(name, "elec")) {
+                    kind = MistressAnim::Magic;
+                } else if (containsIcase(name, "Melee") || containsIcase(name, "Slash")
+                           || containsIcase(name, "Swing") || containsIcase(name, "whip")
+                           || containsIcase(name, "Angry")) {
+                    kind = MistressAnim::Combat;
+                } else if (containsIcase(name, "Walk") || containsIcase(name, "Run")) {
+                    kind = MistressAnim::Move;
+                } else if (containsIcase(name, "Idle") || containsIcase(name, "Pray")
+                           || containsIcase(name, "Research") || containsIcase(name, "dance")
+                           || containsIcase(name, "Happy") || containsIcase(name, "Entrance")) {
+                    kind = MistressAnim::Idle;
+                } else {
+                    kind = MistressAnim::Other;
                 }
             }
         }
-        s_cache.emplace(idx, kind);
+        s_cache[idx] = CachedMistress{name, kind};
         return kind;
     }
 

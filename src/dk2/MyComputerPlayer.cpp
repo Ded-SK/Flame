@@ -637,9 +637,12 @@ int dk2::MyComputerPlayer::tick() {
     this->taskTimeCounter++;
     int taskTimeoutLimit = 1680;
     if (patch::smart_ai::enabled()) {
+        int curTask = getTask(this);
         int curRt = (int) (this->currentRoomToBuild & 0x7Fu);
-        if (curRt == 2 || curRt == 3 || curRt == 6 || curRt == 13) {
-            taskTimeoutLimit = 720;  // v17.3: Never stall 1,680 ticks on critical Lair/Hatchery/Library/CombatPit!
+        if ((curTask == 1 || curTask == 2 || curTask == 3)
+            && (curRt == CRoom_typeId_unk_2 || curRt == CRoom_typeId_Hatchery
+                || curRt == CRoom_typeId_Library || curRt == CRoom_typeId_CombatPit)) {
+            taskTimeoutLimit = 720;  // v18.2: Never stall 1,680 ticks building critical Lair/Hatchery/Library/CombatPit!
         }
     }
     if (((this->flags & MCPF_TimesOut) != 0) && this->taskTimeCounter > taskTimeoutLimit) {

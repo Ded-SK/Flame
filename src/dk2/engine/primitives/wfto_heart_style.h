@@ -48,35 +48,44 @@ namespace dk2::wfto_heart {
 
     inline HeartPart classifyMesh(MyMeshResourceHolder *holder) {
         if (!holder) return HeartPart::None;
+        const auto &entries = MyStringHashMap_MyMeshResourceHolder_instance.entries;
         uint32_t idx = holder->mapIdx;
-        static std::unordered_map<uint32_t, HeartPart> s_cache;
+        if (!entries.buf || idx >= entries.maxCount) return HeartPart::None;
+        const char *name = entries.buf[idx].name;
+
+        struct CachedPart {
+            const char *namePtr = nullptr;
+            HeartPart part = HeartPart::None;
+        };
+        static const void *s_lastBuf = nullptr;
+        static std::unordered_map<uint32_t, CachedPart> s_cache;
+        if (s_lastBuf != (const void *) entries.buf) {
+            s_cache.clear();
+            s_lastBuf = (const void *) entries.buf;
+        }
         auto it = s_cache.find(idx);
-        if (it != s_cache.end()) return it->second;
+        if (it != s_cache.end() && it->second.namePtr == name) return it->second.part;
 
         HeartPart part = HeartPart::None;
-        const auto &entries = MyStringHashMap_MyMeshResourceHolder_instance.entries;
-        if (entries.buf && idx < entries.maxCount) {
-            const char *name = entries.buf[idx].name;
-            if (name && name[0]) {
-                if (containsIcase(name, "DHeart Arches")) {
-                    part = HeartPart::Arches;
-                } else if (containsIcase(name, "DHeart BigSteps")) {
-                    part = HeartPart::Steps;
-                } else if (containsIcase(name, "DHeartPlug")) {
-                    part = HeartPart::Plug;
-                } else if (containsIcase(name, "Dungeon centre")
-                           || containsIcase(name, "DungeonCentre")
-                           || containsIcase(name, "DUNGEON0")
-                           || containsIcase(name, "DUNGEON1")
-                           || containsIcase(name, "DUNGEON2")
-                           || containsIcase(name, "DUNGEON3")) {
-                    part = HeartPart::Core;
-                } else if (containsIcase(name, "Portal")) {
-                    part = HeartPart::Portal;
-                }
+        if (name && name[0]) {
+            if (containsIcase(name, "DHeart Arches")) {
+                part = HeartPart::Arches;
+            } else if (containsIcase(name, "DHeart BigSteps")) {
+                part = HeartPart::Steps;
+            } else if (containsIcase(name, "DHeartPlug")) {
+                part = HeartPart::Plug;
+            } else if (containsIcase(name, "Dungeon centre")
+                       || containsIcase(name, "DungeonCentre")
+                       || containsIcase(name, "DUNGEON0")
+                       || containsIcase(name, "DUNGEON1")
+                       || containsIcase(name, "DUNGEON2")
+                       || containsIcase(name, "DUNGEON3")) {
+                part = HeartPart::Core;
+            } else if (containsIcase(name, "Portal")) {
+                part = HeartPart::Portal;
             }
         }
-        s_cache.emplace(idx, part);
+        s_cache[idx] = CachedPart{name, part};
         return part;
     }
 
