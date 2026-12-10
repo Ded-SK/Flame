@@ -1021,7 +1021,7 @@ namespace patch::smart_ai::detail {
             break;
         case CRoom_typeId_CombatPit:
             score = (rooms.combatPit.rooms == 0)
-                    ? (patch::smart_ai::smartArenaFirstEconomy() ? (hasLib ? 780 : 560)
+                    ? (patch::smart_ai::smartArenaFirstEconomy() ? (hasLib ? 900 : 560)
                                                                  : (tactics.macroPhase >= PlayerTactics::MacroPhase::Midgame ? 610 : 410))
                     : 140;
             break;
@@ -3429,6 +3429,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             continue;
         }
         bool isMistress = isMistressCreature(c);
+        // v17.1 Self-Play Audit Fix: Until Heal (spell 10) is researched, keep Warlocks researching in Library
+        // instead of pulling them into CombatPit/Training (losing Heal = 100% loss in mirror PvP!).
+        if (isWarlock && pendingRes && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
+            continue;
+        }
         DropRole role = creatureDropRole(c);
         bool arenaRot = smartArenaRotation();
         if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, c->f0_tagId, tick, 360u)) {
@@ -4430,8 +4435,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int emLosses300 = 0;
         bool emDiscAllowed = updateAndCheckImpManaDiscipline(cp, *tactics, tick, currentImps, true,
                                                              underCombatStress, emDiscReason, emLosses300);
-        if (emImpTarget > 0 && currentImps < emImpTarget && !heartInDanger) {
-            if (!emDiscAllowed) {
+        // v17.1 Self-Play Audit Fix: Anti-zero-imp death spiral! When imps <= 3 & mana >= 6k,
+        // ALWAYS allow emergency CreateImp (even under combat/heart stress) so economy never paralyzes.
+        bool criticalZeroImp = (currentImps <= 3 && cp->cplayer->mana >= 6000);
+        if (emImpTarget > 0 && currentImps < emImpTarget && (!heartInDanger || criticalZeroImp)) {
+            if (!emDiscAllowed && !criticalZeroImp) {
                 if (shouldLogThrottled(tactics->impDisciplineSkipLogged,
                                        tactics->lastImpDisciplineLogTick, tick, 300u)) {
                     int manaPct = (cp->cplayer->maxMana > 0)
@@ -4443,13 +4451,14 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                           currentImps, emImpTarget, manaPct, emLosses300);
                 }
             } else {
-                int impCd = emergencyImpCooldownTicks();
+                int impCd = criticalZeroImp ? std::min(emergencyImpCooldownTicks(), 90) : emergencyImpCooldownTicks();
                 bool offCooldown = !tactics->emergencyImpAttempted || tick < tactics->lastEmergencyImpTick
                                    || (int32_t) (tick - tactics->lastEmergencyImpTick) >= impCd;
                 if (offCooldown) {
                     int spellCost = 0;
                     const char *availReason = nullptr;
-                    if (canPlayerCastSpellNow(cp, kSpellCreateImp, spellMinMana(), spellCost, availReason)) {
+                    int impReserve = criticalZeroImp ? 0 : spellMinMana();
+                    if (canPlayerCastSpellNow(cp, kSpellCreateImp, impReserve, spellCost, availReason)) {
                         dk2::Vec3i pos = {0, 0, 0};
                         uint16_t tileX = 0;
                         uint16_t tileY = 0;
@@ -4893,8 +4902,21 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
               (int) templeManaMicro(), templeManaBelowPercent(), templeMaxPrayers());
     }
 
-    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0) {
-        return tendancySpeedLeft;
+    bool inCombatOrCta = hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0;
+    // v17.2 Self-Play Audit Fix: Never starve Library research of Heal during border skirmishes!
+    // If Heal is still unresearched and Heart is safe (< 2 researchers), allow library-only role-micro
+    // for idle/safe Warlocks even while border skirmishes are active.
+    bool emergencyHealResearchOnly = false;
+    if (inCombatOrCta) {
+        bool needHealRes = !tactics->situation.heartInDanger
+                           && (cp->flags & MCPF_CallToArmsInUse) == 0
+                           && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
+                           && playerHasPendingResearch(cp)
+                           && cp->cplayer->numberOfResearchingCreatures < 2;
+        if (!needHealRes) {
+            return tendancySpeedLeft;
+        }
+        emergencyHealResearchOnly = true;
     }
     bool endgameEco = smartEndgameEconomy();
     if (endgameEco && !g_aiState.endgameEconomyInitLogged) {
@@ -5127,6 +5149,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     };
 
     auto runWorkshopPhase = [&]() {
+        if (emergencyHealResearchOnly) return;
         while (movesDone < maxMoves && wkspMovesDone < workshopBudget
                && tendancySpeedLeft > 0 && wantWorkshopStaff) {
             dk2::CCreature *bestCrafter = nullptr;

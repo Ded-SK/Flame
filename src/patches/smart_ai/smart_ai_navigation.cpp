@@ -340,6 +340,9 @@ namespace patch::smart_ai::detail {
                          || patch::smart_ai::fairVisionAttacks();
         bool avoidHostileBreach = patch::smart_ai::smartDigLogistics()
                                   && (!tactics || tactics->activeOpPlan != PlayerTactics::OpPlan::PressAdvantage);
+        // v17.1 Self-Play Audit Fix: Do not blindly breach Good/Hero outpost walls (owner == g_goodPlayerId)
+        // during opening/early scouting when our combat army is still tiny (< 6 fighters)!
+        bool avoidEarlyHeroBreach = (countLivingCombatCreatures(cp) < 6);
 
         int bestReachedIdx = -1;
         int bestReachedDistSq = outBestFrontierDistSq;
@@ -416,7 +419,27 @@ namespace patch::smart_ai::detail {
                     if (ownWalkable) {
                         stepCost = 0;
                     } else if (diggable) {
-                        if (owner == myTag && terrIdx == kTerrainReinforcedWall) {
+                        bool touchesGoodOutpost = false;
+                        if (avoidEarlyHeroBreach && dk2::g_goodPlayerId > 0) {
+                            for (int gd = 0; gd < 4; ++gd) {
+                                int gx = nx + kDirs[gd][0];
+                                int gy = ny + kDirs[gd][1];
+                                if (gx < 1 || gy < 1 || gx >= w - 1 || gy >= h - 1) continue;
+                                if (strictFog && tactics
+                                    && !isGridCellVisible(visGrid, visW, visH, gx, gy)
+                                    && !isTileExplored(*tactics, gx, gy)) {
+                                    continue;
+                                }
+                                dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
+                                if (gme && (uint16_t) (gme->_playerIdFFF & 0x0FFFu) == dk2::g_goodPlayerId) {
+                                    touchesGoodOutpost = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (touchesGoodOutpost) {
+                            stepCost = -1;
+                        } else if (owner == myTag && terrIdx == kTerrainReinforcedWall) {
                             stepCost = hasTileDigTask(cp->cplayer, nx, ny) ? 1 : 4;
                             if (isProtectedChokeWall(tactics, nx, ny)) stepCost += 10;
                         } else {

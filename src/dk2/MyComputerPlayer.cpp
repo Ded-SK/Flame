@@ -635,7 +635,14 @@ int dk2::MyComputerPlayer::tick() {
     patch::smart_ai::TickScope aiTactics(this);
     uint8_t tendancySpeedLeft = this->tendancySpeed;
     this->taskTimeCounter++;
-    if (((this->flags & MCPF_TimesOut) != 0) && this->taskTimeCounter > 1680) {
+    int taskTimeoutLimit = 1680;
+    if (patch::smart_ai::enabled()) {
+        int curRt = (int) (this->currentRoomToBuild & 0x7Fu);
+        if (curRt == 2 || curRt == 3 || curRt == 6 || curRt == 13) {
+            taskTimeoutLimit = 720;  // v17.3: Never stall 1,680 ticks on critical Lair/Hatchery/Library/CombatPit!
+        }
+    }
+    if (((this->flags & MCPF_TimesOut) != 0) && this->taskTimeCounter > taskTimeoutLimit) {
         int timedOutTask = getTask(this);
         patch::smart_ai::noteTaskTimeout(this, timedOutTask);
         this->taskTimeCounter = 0;

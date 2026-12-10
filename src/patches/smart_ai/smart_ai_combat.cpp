@@ -3638,18 +3638,25 @@ void patch::smart_ai::noteTaskTimeout(dk2::MyComputerPlayer *cp, int prevTask) {
         rt = (int) (cp->nextRoomToBuild & 0x7Fu);
     }
     if (rt > 0 && rt < 32 && (prevTask == 1 || prevTask == 2 || prevTask == 3 || prevTask == 7)) {
-        // v15.0 Phase 2 (GreatDivide / open maps): try Direct 3x3 Room Placer on repeated build timeout.
+        bool isCriticalRoom = (rt == 2 /*Lair*/ || rt == 3 /*Hatchery*/
+                               || rt == 6 /*Library*/ || rt == 13 /*CombatPit*/);
+        // v15.0 + v17.3: For critical core rooms, try Direct 3x3 Room Placer on the VERY FIRST timeout
+        // (and carve a 3x3 pocket if no open 3x3 floor exists!) instead of banning Library for 2,250 ticks!
         if ((prevTask == 1 || prevTask == 2 || prevTask == 3)
-            && tactics->roomBuildFailCount[rt] >= 1u
-            && tryBuildPlannedRoomDirectly(cp, *tactics, rt, tick)) {
-            tactics->roomBuildFailCount[rt] = 0;
-            tactics->roomBuildCooldownUntil[rt] = 0;
-            cp->currentRoomToBuild = 0;
-            cp->flags &= ~MCPF_NextRoomToBuildSet;
-            return;
+            && (isCriticalRoom || tactics->roomBuildFailCount[rt] >= 1u)) {
+            if (tryBuildPlannedRoomDirectly(cp, *tactics, rt, tick)) {
+                tactics->roomBuildFailCount[rt] = 0;
+                tactics->roomBuildCooldownUntil[rt] = 0;
+                cp->currentRoomToBuild = 0;
+                cp->flags &= ~MCPF_NextRoomToBuildSet;
+                return;
+            }
+            if (isCriticalRoom) {
+                tryCarveRoomPocketNearBase(cp, *tactics, rt, tick);
+            }
         }
         if (tactics->roomBuildFailCount[rt] < 250u) ++tactics->roomBuildFailCount[rt];
-        tactics->roomBuildCooldownUntil[rt] = tick + 450u;
+        tactics->roomBuildCooldownUntil[rt] = tick + (isCriticalRoom ? 150u : 450u);
     }
     if (smartOutcomeReflection()) {
         ++tactics->outcome.buildTimeoutsWindow;
@@ -6140,7 +6147,17 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // When Heart itself is under direct assault, keep close defenders (< 7 tiles) on duty
             int dHeart = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
             if (tactics->situation.heartInDanger && dHeart <= 7) continue;
-            int cutoff = a.isElite ? 38 : (a.level >= 2 ? 28 : 22);
+            // v17.1 Self-Play Audit Fix: Never strip a thin frontline (<= 3 allies left on this front!)
+            // and keep elite pull-out threshold disciplined (<= 30% elite, <= 24% std) so Heal gets value!
+            int localAllies = 0;
+            for (const AllyInfo &o : allies) {
+                if (!o.inRecovery && !o.isScout && o.hpPct > 25
+                    && std::max(std::abs(o.x - a.x), std::abs(o.y - a.y)) <= 5) {
+                    ++localAllies;
+                }
+            }
+            if (localAllies <= 3) continue;
+            int cutoff = a.isElite ? 30 : (a.level >= 2 ? 24 : 18);
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 240u)) continue;
@@ -6318,6 +6335,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         // CRITICAL: verify direct open path from drop tile to target (no wall between them!)
                         if (!hasDirectOpenPath(tx, ty, tgt.x, tgt.y)) continue;
                         if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                        // v17.2 Self-Play Audit Fix: Anti-suicide drop! Never drop a solo tank into >= 3 outnumbered enemies!
+                        int localEn3 = countEnemiesWithin(tx, ty, 3, false, true);
+                        int localAl3 = countFriendlyTanksNear(tx, ty, 3, bestTank->c);
+                        if (localEn3 >= localAl3 + 3) continue;
                         int adjEn = countEnemiesWithin(tx, ty, 1, false, true);
                         int sc = (d == 1 ? 180 : 140) - std::max(0, adjEn - 1) * 70;
                         if (sc > bestDropScore) {
@@ -6399,6 +6420,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
                     if (countEnemiesWithin(tx, ty, 0) > 0) continue;
                     if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1, false, true) > 0) continue;
+                    // v17.2 Self-Play Audit Fix: Never proxy-drop a lone straggler into an outnumbered enemy killbox!
+                    int localEn3 = countEnemiesWithin(tx, ty, 3, false, true);
+                    int localAl3 = countFriendlyTanksNear(tx, ty, 3, straggler->c);
+                    if (localEn3 >= localAl3 + 3) continue;
                     // Verify open reachability from our dungeon to proxy drop tile & clear path toward fight
                     if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) tx, (uint16_t) ty)) continue;
                     if (d <= 6 && !hasDirectOpenPath(tx, ty, fightX, fightY)) continue;
