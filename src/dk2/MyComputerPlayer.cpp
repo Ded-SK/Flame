@@ -191,6 +191,15 @@ namespace dk2 {
                         }
                         continue;
                     }
+                    // v18.5: Respect fresh straggler-self-preserve / pro combat-micro moves so
+                    // vanilla threat response does not immediately ping-pong the same creature back.
+                    if (!heartUnderAttack && patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
+                        if (distanceSq < lastResortDistanceSq) {
+                            lastResortDistanceSq = distanceSq;
+                            lastResortCreature = i_creature;
+                        }
+                        continue;
+                    }
                     bool garrisonSkip = !heartUnderAttack
                                         && patch::smart_ai::shouldGarrisonSkip(cp, i_creature, threatTileX, threatTileY);
                     if (garrisonSkip) {
@@ -861,10 +870,7 @@ int dk2::MyComputerPlayer::tick() {
                        && patch::smart_ai::isSiegeCombatAlarmActive(this)) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::castSmartCombatSpells(
                         this, (char) tendancySpeedLeft);
-            } else if (patch::smart_ai::enabled() && patch::smart_ai::dynamicImpControl()) {
-                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickDynamicImpControl(
-                        this, (char) tendancySpeedLeft);
-            } else {
+            } else if (!patch::smart_ai::enabled() || !patch::smart_ai::dynamicImpControl()) {
                 int v15_numberOfImps = this->cplayer->GetNumberOfCreaturesOfType(1u);
                 if ( v15_numberOfImps < this->maximumImps ) {
                     if ( this->cplayer->dungeonArea / this->tilesPerImpRatio > v15_numberOfImps ) {
@@ -884,6 +890,13 @@ int dk2::MyComputerPlayer::tick() {
                         }
                     }
                 }
+            }
+            // v18.5: Run tickDynamicImpControl independently of ongoing distant skirmishes
+            // (its internal imp-mana-discipline + mana-arbitrage already guard combat Heal mana;
+            // previously being in the `else if` branch starved keepers at 4/22 imps for 15,000+ ticks!).
+            if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::dynamicImpControl()) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickDynamicImpControl(
+                        this, (char) tendancySpeedLeft);
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::summonHorny()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(

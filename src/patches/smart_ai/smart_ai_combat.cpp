@@ -816,12 +816,23 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 SpellCandidate c;
                 int s;
             };
+            // v18.5: Pre-check read-only engine spell eligibility (sub_4BBA40 / sub_4BB8A0)
+            // BEFORE truncating to top-3 targets so spells like Thunderbolt (which require
+            // owned/valid tile) never waste their slot on 3 enemies on enemy land while
+            // other visible enemies stand right on our own tiles!
+            int isThingTarget = cp->world->v_fun_5177B0(spellId);
             std::vector<PairItem> scored;
             for (const SpellCandidate &cand : list) {
+                if (!cand.creature || !cand.creature->f0_tagId) continue;
                 int sc = scoreFn(cand, manaPen);
-                if (sc > INT32_MIN / 2) {
-                    scored.push_back({cand, sc});
+                if (sc <= INT32_MIN / 2) continue;
+                if (isThingTarget) {
+                    if (!cp->cplayer->sub_4BBA40(spellId, cand.creature->f0_tagId, 0)) continue;
+                } else {
+                    dk2::Vec3i pos = cand.creature->f16_pos;
+                    if (!cp->cplayer->sub_4BB8A0(spellId, (int) (uintptr_t) &pos, 0)) continue;
                 }
+                scored.push_back({cand, sc});
             }
             if (scored.empty()) return;
             std::sort(scored.begin(), scored.end(),
@@ -2750,7 +2761,10 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
                             prio = 250 + (100 - hpPct) + enemies * 25 + (onEnemyTile ? 60 : 0);
                         }
                     } else if (allies <= 1 && (distFromHeart > maxDist || onEnemyTile)) {
-                        if (hpPct <= hpThreshold && (enemies > 0 || c->isInBattleFlag != 0 || onEnemyTile)) {
+                        // v18.5: Don't bounce a healthy fighter back within 120t of a pro combat-micro drop.
+                        if (hpPct > 40 && wasTagOnCooldown(tactics->combatMicroCooldowns, 32, c->f0_tagId, tick, 120u)) {
+                            reason = nullptr;
+                        } else if (hpPct <= hpThreshold && (enemies > 0 || c->isInBattleFlag != 0 || onEnemyTile)) {
                             reason = "wounded-detached";
                             prio = 300 + (100 - hpPct) * 3 + (int) c->level * 20;
                         } else if (!friendlyCtaActive && enemies > allies + 1) {
@@ -2811,6 +2825,10 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
                           tactics->selfPreserveCooldownNext,
                           cand.creature->f0_tagId, tick, moved);
         if (moved) {
+            if (isWorker(cand.creature)) {
+                // v18.5: Sync worker evacuation cooldown so imp-evac doesn't re-grab the same imp 30t later.
+                rememberEvacAttempt(*tactics, cand.creature->f0_tagId, tick, true);
+            }
             ++movesDone;
             --tendancySpeedLeft;
             aiLog("[smart_ai] straggler-self-preserve: player=%d tick=%u recalled %s tag=%d(lvl=%d hp=%d%%) "
@@ -6174,7 +6192,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int cutoff = a.isElite ? 30 : (a.level >= 2 ? 24 : 18);
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 240u)) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 240u)) continue;
             if (minDistToEnemy(a.x, a.y, true) > 5) continue;
             if (isThreatNearHeart(cp, (uint16_t) a.x, (uint16_t) a.y)) continue;
 
@@ -6206,7 +6224,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (foundDest && safeMoveCreatureToTile(cp, worstAlly->c, destX, destY, "pro-micro-pullout")) {
                 tactics->lastDefensiveMicroTick = tick;
                 ++tactics->combatMicroPullOuts;
-                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                recordTagCooldown(tactics->combatMicroCooldowns, 32,
                                   tactics->combatMicroCooldownNext, worstAlly->c->f0_tagId, tick, true);
                 int grace = std::max(210, woundedRecoveryGraceTicks());
                 rememberWoundedRecovery(*tactics, worstAlly->c->f0_tagId, tick, grace);
@@ -6232,7 +6250,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
             if (adjMelee <= 0) continue;
             if (tid == 4 /*Mistress*/ && a.hpPct >= 68 && adjMelee < 2) continue;
-            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 160u)) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 160u)) continue;
 
             int sc = a.level * 55 + adjMelee * 130 + (100 - a.hpPct);
             if (sc > bestKiteScore) {
@@ -6270,7 +6288,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                                      (uint16_t) bestX, (uint16_t) bestY, "pro-micro-kite")) {
                 tactics->lastDefensiveMicroTick = tick;
                 ++tactics->combatMicroKites;
-                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                recordTagCooldown(tactics->combatMicroCooldowns, 32,
                                   tactics->combatMicroCooldownNext, pinnedRanged->c->f0_tagId, tick, true);
                 invalidateTickCaches(cp);
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d",
@@ -6325,7 +6343,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
                 if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 360u)) continue;
+                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 360u)) continue;
                 int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
                 if (dToTgt < 6) continue;
                 if (countEnemiesWithin(a.x, a.y, 1, false, true) > 0) continue;
@@ -6365,7 +6384,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                                          (uint16_t) dropX, (uint16_t) dropY, "pro-micro-sniper")) {
                     tactics->lastCombatMicroTick = tick;
                     ++tactics->combatMicroDrops;
-                    recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                    recordTagCooldown(tactics->combatMicroCooldowns, 32,
                                       tactics->combatMicroCooldownNext, bestTank->c->f0_tagId, tick, true);
                     invalidateTickCaches(cp);
                     aiLog("[smart_ai] combat-micro: player=%d tick=%u action=sniper-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) vs enemy(%s lv%d at %d,%d)",
@@ -6395,7 +6414,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // v18.3 cleanup: Zero ping-pong! Respect recent evacuation, role-micro (Library/Workshop),
             // arena dispatch, and keep Warlocks researching until Heal is unlocked!
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 420u)) continue;
+            if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 420u)) continue;
             if (wasTagOnCooldown(tactics->roleMicroCooldowns,
                                  (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
                                  a.c->f0_tagId, tick, 300u)) continue;
@@ -6470,7 +6490,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                                       isReEngage ? "pro-micro-reengage" : "pro-micro-proxy")) {
                 tactics->lastCombatMicroTick = tick;
                 ++tactics->combatMicroDrops;
-                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                recordTagCooldown(tactics->combatMicroCooldowns, 32,
                                   tactics->combatMicroCooldownNext, straggler->c->f0_tagId, tick, true);
                 invalidateTickCaches(cp);
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) savedDist=%d",

@@ -220,6 +220,7 @@ namespace patch::smart_ai {
      * defender still gets an answer.
      */
     bool shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
+    bool shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
 
     /**
      * True when the low-army reserve guard is currently active, i.e. the

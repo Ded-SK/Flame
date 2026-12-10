@@ -362,7 +362,15 @@ namespace patch::smart_ai::detail {
     void addRoomToGroup(RoomGroupInfo &group, const dk2::CRoom *room) {
         if (!room) return;
         ++group.rooms;
-        group.used += (int) room->usedCreatureCapacity;
+        int used = (int) room->usedCreatureCapacity;
+        // v18.5: In DK2, Lair beds & Treasury gold stacks are tracked in usedCapacity/usedObjectCapacity
+        // (while usedCreatureCapacity stays 0 for Lairs); Graveyard tracks corpses in usedDeadBodyCapacity.
+        if (room->typeId == kRoomLair || room->typeId == kRoomTreasury) {
+            used = std::max({used, (int) room->usedCapacity, (int) room->usedObjectCapacity});
+        } else if (room->typeId == kRoomGraveyard) {
+            used = std::max({used, (int) room->usedCapacity, (int) room->usedDeadBodyCapacity});
+        }
+        group.used += used;
         group.capacity += effectiveRoomCapacity(room);
         group.slabs += (int) room->size;
         if (isRoomRequiring3x3Core((int) room->typeId)
@@ -1631,7 +1639,16 @@ bool patch::smart_ai::isWoundedRecoveryActive(dk2::MyComputerPlayer *cp,
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return false;
     uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
-    return findWoundedRecovery(*tactics, creature->f0_tagId, tick) != nullptr;
+    WoundedRecovery *rec = findWoundedRecovery(*tactics, creature->f0_tagId, tick);
+    if (!rec) return false;
+    // v18.5: Release healed units back into battle early once HP >= 88% (after a 40t settle buffer)
+    // instead of benching 100%-HP Heal-spell recipients for 300-538 ticks!
+    if (tick >= rec->startTick && (tick - rec->startTick) >= 40u
+        && creatureHealthPercent(creature) >= 88) {
+        rec->used = false;
+        return false;
+    }
+    return true;
 }
 
 bool patch::smart_ai::shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp,
@@ -1649,6 +1666,23 @@ bool patch::smart_ai::shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp,
               (int) creature->level);
     }
     return true;
+}
+
+bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
+                                                   const dk2::CCreature *creature) {
+    if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    uint32_t tick = cp->world->getGameTick();
+    // v18.5: Unified cross-module anti-ping-pong guard so vanilla role-drop does not immediately
+    // overwrite a fresh straggler-self-preserve recall (120t) or pro combat-micro drop/kite/pull-out (90t).
+    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, creature->f0_tagId, tick, 120u)) {
+        return true;
+    }
+    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, creature->f0_tagId, tick, 90u)) {
+        return true;
+    }
+    return false;
 }
 
 bool patch::smart_ai::reservePreserveActive(dk2::MyComputerPlayer *cp) {

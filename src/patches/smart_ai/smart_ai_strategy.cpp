@@ -2495,10 +2495,18 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         && (int32_t) (tick - tactics->lastChokeTick) < interval) {
         return tendancySpeedLeft;
     }
-    if (hasRealCombatImpl(cp)) return tendancySpeedLeft;
     if (tactics->situation.heartInDanger) {
         return tendancySpeedLeft;
     }
+    // v18.5: Do not freeze ALL Workshop fortifications during distant mid-map skirmishes;
+    // collect active hot combat points and only skip blueprints within radius 6 of live fighting!
+    bool combatNow = hasRealCombatImpl(cp);
+    HotPoint hotPoints[24];
+    int hotCount = combatNow ? collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0]))) : 0;
+    auto isFortTileSafe = [&](int tx, int ty) -> bool {
+        if (hotCount <= 0) return true;
+        return !isTileNearAnyHotPoint((uint16_t) tx, (uint16_t) ty, hotPoints, hotCount, 6);
+    };
 
     tactics->chokeAttempted = true;
     tactics->lastChokeTick = tick;
@@ -2596,6 +2604,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
             for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
                 if (ecoConstrained && cpTile.role != 1 && cpTile.role != 2) continue;
+                if (!isFortTileSafe((int) cpTile.x, (int) cpTile.y)) continue;
                 if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
 
                 for (int dt = 1; dt <= std::min(6, doorTypesCount); ++dt) {
@@ -2690,6 +2699,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             }
             if (bestDoorType > 0) {
                 for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
+                    if (!isFortTileSafe((int) cpTile.x, (int) cpTile.y)) continue;
                     if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
                     if (!cp->world->v_sub_5093E0((int) cpTile.x, (int) cpTile.y, (int16_t) myTag, bestDoorFlag)) continue;
                     if (cp->cplayer->sub_4C33B0((int) cpTile.x, (int) cpTile.y, bestDoorType)) {
@@ -2767,6 +2777,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
             auto evalTrapTile = [&](int tx, int ty, uint8_t role, int corridorRun, bool isCenterTile, int extraBonus) {
                 if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return;
+                if (!isFortTileSafe(tx, ty)) return;
                 if (hasDoorNear(tx, ty, 0)) return;
                 if (trapChains) {
                     if (hasTrapNear(tx, ty, 0, 0)) return;
@@ -3037,6 +3048,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                             int tx = (int) cpTile.x + dx;
                             int ty = (int) cpTile.y + dy;
                             if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                            if (!isFortTileSafe(tx, ty)) continue;
                             if (hasDoorNear(tx, ty, 0) || hasTrapNear(tx, ty, 1, 0)) continue;
                             if (!cp->world->v_sub_509430(tx, ty, (int16_t) myTag)) continue;
                             if (cp->cplayer->sub_4C3860(tx, ty, bestTrapType)) {

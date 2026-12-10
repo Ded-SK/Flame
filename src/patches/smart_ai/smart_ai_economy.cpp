@@ -1658,7 +1658,8 @@ namespace patch::smart_ai::detail {
             && (inv.treasury.rooms == 0 || (gold > 12000 && inv.treasury.rooms < 2))) {
             s += (inv.treasury.rooms == 0) ? 160 : 75;
         }
-        if (roomType == CRoom_typeId_unk_2 && (inv.lair.rooms == 0 || inv.lair.used + 2 >= inv.lair.capacity)) {
+        int lairDemand = std::max(inv.lair.used, stats.combatCount);
+        if (roomType == CRoom_typeId_unk_2 && (inv.lair.rooms == 0 || lairDemand + 2 >= inv.lair.capacity)) {
             s += (inv.lair.rooms == 0) ? 150 : 85;
         }
         if (roomType == CRoom_typeId_Hatchery && inv.hatchery.rooms == 0) {
@@ -1844,7 +1845,8 @@ namespace patch::smart_ai::detail {
         // 4: EconomyBoom
         scores[4] = 35;
         if (gold < 4000 || tactics.paydayTight || tactics.goldNetPer300Ticks < 0) scores[4] += 26;
-        if (inv.treasury.rooms == 0 || inv.lair.used >= inv.lair.capacity || inv.hatchery.rooms == 0) scores[4] += 20;
+        int docLairDemand = std::max(inv.lair.used, stats.combatCount);
+        if (inv.treasury.rooms == 0 || docLairDemand >= inv.lair.capacity || inv.hatchery.rooms == 0) scores[4] += 20;
         if (stats.impCount < 6 && stats.dungeonArea < 120) scores[4] += 14;
         if (gold >= 18000 && inv.treasury.rooms > 0 && !tactics.paydayTight) scores[4] -= 25;
 
@@ -2103,7 +2105,8 @@ namespace patch::smart_ai::detail {
         if (gold < 2500 || tactics.paydayTight || payRisk >= 60) scores[4] += 55;
         if (gold < 1200 && !heartThreat) scores[4] += 40;
         if (flow < 0) scores[4] += 22;
-        if (inv.treasury.rooms == 0 || inv.lair.used >= inv.lair.capacity || inv.hatchery.rooms == 0) scores[4] += 30;
+        int patLairDemand = std::max(inv.lair.used, stats.combatCount);
+        if (inv.treasury.rooms == 0 || patLairDemand >= inv.lair.capacity || inv.hatchery.rooms == 0) scores[4] += 30;
         if (tactics.activeDoctrine == PlayerTactics::Doctrine::EconomyBoom) scores[4] += 14;
         if (gold >= 16000 && !tactics.paydayTight && payRisk < 20) scores[4] -= 35;
 
@@ -3578,7 +3581,77 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         candidates.push_back(cand);
     }
 
-    if (candidates.empty()) return tendancySpeedLeft;
+        // v18.5: Run Lv4 Imp Teleport Training cleanly even when there are no idle fighter trainees
+        // (previously unreachable behind `if (candidates.empty()) return;` and exhausted `tendancySpeedLeft`).
+        auto tryTrainTeleportImp = [&]() {
+            if (tendancySpeedLeft <= 0 || trainingCount <= 0 || tactics->situation.heartInDanger
+                || tactics->paydayTight) {
+                return;
+            }
+            if (tactics->lastImpTrainTick != 0u && tick >= tactics->lastImpTrainTick
+                && (tick - tactics->lastImpTrainTick) < 240u) {
+                return;
+            }
+            bool fastImpArch = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor);
+            int minImpTrainGold = fastImpArch ? 4200 : 5800;
+            int wantTeleportImps = fastImpArch ? 4 : 3;
+            if (cp->cplayer->money < minImpTrainGold) return;
+
+            int totalImps = 0, lv4Imps = 0, trainingImps = 0;
+            dk2::CCreature *bestImp = nullptr;
+            int bestImpScore = INT32_MIN;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                ++totalImps;
+                if (ic->level >= 4) {
+                    ++lv4Imps;
+                    return true;
+                }
+                if (isValidRoomTag(ic->roomId)) {
+                    const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[ic->roomId];
+                    if (rm && rm->typeId == kRoomTraining) {
+                        ++trainingImps;
+                        return true;
+                    }
+                }
+                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                if ((ic->stateFlags & 0x00200001u) != 0) return true;
+                if (ic->cstate.currentStateId == 0xD8 || ic->cstate.currentStateId == 0x4C) return true;
+                if (creatureHealthPercent(ic) < 75) return true;
+                int sc = (int) ic->level * 100 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
+                if (sc > bestImpScore) {
+                    bestImpScore = sc;
+                    bestImp = ic;
+                }
+                return true;
+            });
+            int maxTrainImps = (totalImps >= 8) ? 2 : 1;
+            if (bestImp && totalImps >= 5 && lv4Imps < wantTeleportImps && trainingImps < maxTrainImps) {
+                dk2::CRoom *trainRoom = nullptr;
+                for (int ti = 0; ti < trainingCount; ++ti) {
+                    if (roomHasFreeSpot(trainingRooms[ti])) {
+                        trainRoom = trainingRooms[ti];
+                        break;
+                    }
+                }
+                uint16_t dx = 0, dy = 0;
+                if (trainRoom && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestImp, trainRoom, dx, dy)
+                    && safeMoveCreatureToTile(cp, bestImp, dx, dy, "imp-lv4-train")) {
+                    tactics->lastImpTrainTick = tick;
+                    ++tactics->impLv4TrainDispatches;
+                    --tendancySpeedLeft;
+                    aiLog("[smart_ai] imp-lv4-train: player=%d tick=%u tag=%d lvl=%d -> TrainingRoom(%u,%u) (lv4Imps=%d/%d total=%d)",
+                          (int) cp->cplayer->f0_tagId, tick, (int) bestImp->f0_tagId, (int) bestImp->level,
+                          (unsigned) dx, (unsigned) dy, lv4Imps, wantTeleportImps, totalImps);
+                }
+            }
+        };
+
+        if (candidates.empty()) {
+            tryTrainTeleportImp();
+            return tendancySpeedLeft;
+        }
 
     // v13.5 smart-arena-rotation: prevent CombatPit monopolization by a solo high-level
     // veteran when novices (lvl 1..3) are waiting to level up and lift avgLv.
@@ -3847,68 +3920,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
     }
 
-    // v18.0 "Living Keeper": Pro PvP Lv4 Imp Teleport Training!
-    // In peaceful windows with healthy gold & >= 6 imps, train up to 2 spare imps (< Lv4) in Training Room
-    // until they unlock Lv4 Teleport (3x faster mining, claiming & prisoner hauling — Biervampir signature!).
-    if (tendancySpeedLeft > 0 && trainingCount > 0 && !tactics->situation.heartInDanger
-        && !tactics->paydayTight
-        && (tactics->lastImpTrainTick == 0u || tick < tactics->lastImpTrainTick
-            || (tick - tactics->lastImpTrainTick) >= 240u)) {
-        bool fastImpArch = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
-                            || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor);
-        int minImpTrainGold = fastImpArch ? 4200 : 5800;
-        int wantTeleportImps = fastImpArch ? 4 : 3;
-        if (cp->cplayer->money >= minImpTrainGold) {
-            int totalImps = 0, lv4Imps = 0, trainingImps = 0;
-            dk2::CCreature *bestImp = nullptr;
-            int bestImpScore = INT32_MIN;
-            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
-                if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
-                ++totalImps;
-                if (ic->level >= 4) {
-                    ++lv4Imps;
-                    return true;
-                }
-                if (isValidRoomTag(ic->roomId)) {
-                    const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[ic->roomId];
-                    if (rm && rm->typeId == kRoomTraining) {
-                        ++trainingImps;
-                        return true;
-                    }
-                }
-                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
-                if ((ic->stateFlags & 0x00200001u) != 0) return true;
-                if (ic->cstate.currentStateId == 0xD8 || ic->cstate.currentStateId == 0x4C) return true;
-                if (creatureHealthPercent(ic) < 75) return true;
-                // Pick the highest-level sub-Lv4 imp so it reaches Lv4 Teleport fastest!
-                int sc = (int) ic->level * 100 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
-                if (sc > bestImpScore) {
-                    bestImpScore = sc;
-                    bestImp = ic;
-                }
-                return true;
-            });
-            if (bestImp && totalImps >= 6 && lv4Imps < wantTeleportImps && trainingImps < 2) {
-                dk2::CRoom *trainRoom = nullptr;
-                for (int ti = 0; ti < trainingCount; ++ti) {
-                    if (roomHasFreeSpot(trainingRooms[ti])) {
-                        trainRoom = trainingRooms[ti];
-                        break;
-                    }
-                }
-                uint16_t dx = 0, dy = 0;
-                if (trainRoom && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestImp, trainRoom, dx, dy)
-                    && safeMoveCreatureToTile(cp, bestImp, dx, dy, "imp-lv4-train")) {
-                    tactics->lastImpTrainTick = tick;
-                    ++tactics->impLv4TrainDispatches;
-                    --tendancySpeedLeft;
-                    aiLog("[smart_ai] imp-lv4-train: player=%d tick=%u tag=%d lvl=%d -> TrainingRoom(%u,%u) (lv4Imps=%d/%d total=%d)",
-                          (int) cp->cplayer->f0_tagId, tick, (int) bestImp->f0_tagId, (int) bestImp->level,
-                          (unsigned) dx, (unsigned) dy, lv4Imps, wantTeleportImps, totalImps);
-                }
-            }
-        }
-    }
+    tryTrainTeleportImp();
 
     return tendancySpeedLeft;
 }
@@ -4565,10 +4577,12 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int emManaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / emMaxMana), 0, 100);
         bool recentImpLossNow = (tactics->lastImpLossTick != 0u && tick >= tactics->lastImpLossTick
                                  && (tick - tactics->lastImpLossTick) <= 240u);
-        bool highManaSafeImpScale = (emManaPct >= 55 && !recentImpLossNow && !heartInDanger);
+        // v18.5: Relax safe imp scale from 55% (110k) to 30% (60k) and keep 6-imp floor when
+        // mana >= 15% without recent imp losses so prolonged skirmishes never starve economy at 4/22 imps.
+        bool highManaSafeImpScale = (emManaPct >= 30 && !recentImpLossNow && !heartInDanger);
         if (smartDoctrinePlanner() && cp->cplayer->mana >= 40000 && minFloor > 0
             && (!impManaDiscipline() || !underCombatStress || highManaSafeImpScale)) {
-            minFloor = std::max(minFloor, 5);
+            minFloor = std::max(minFloor, 6);
         }
         if (smartEndgameEconomy() && cp->cplayer->mana >= 60000
             && playerActiveImpTaskCount(cp) >= 6
@@ -4582,7 +4596,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             minFloor = std::max(minFloor, 8);
         }
         if (impManaDiscipline() && underCombatStress && !highManaSafeImpScale) {
-            minFloor = std::min(minFloor, 4);
+            int combatFloorCap = (emManaPct >= 15 && !recentImpLossNow && !heartInDanger) ? 6 : 4;
+            minFloor = std::min(minFloor, combatFloorCap);
         }
         int emImpTarget = std::min(minFloor, (int) cp->maximumImps);
         int currentImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
@@ -5738,6 +5753,11 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     if (smartEndgameEconomy() && activeTasks >= 8 && cp->cplayer->mana >= 45000) {
         int workFloor = std::min(10, floorImps + activeTasks / std::max(1, tasksPerImp));
         desiredImps = std::min(maxImps, std::max(desiredImps, workFloor));
+    }
+    if (dynFighting) {
+        // v18.5: During ongoing distant skirmishes, maintain 6-10 working imps smoothly
+        // without over-spawning to 22 and draining Heal mana.
+        desiredImps = std::min(desiredImps, std::min(maxImps, 10));
     }
     if (manaExpansionFocus() && cp->cplayer->maxManaGainPerSecond > 0u
         && netMana < (int) cp->cplayer->maxManaGainPerSecond - 40

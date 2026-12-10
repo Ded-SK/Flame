@@ -1475,7 +1475,7 @@ namespace patch::smart_ai::detail {
         uint32_t lastCombatMicroTick = 0;
         uint32_t lastDefensiveMicroTick = 0;
         uint32_t taskAuditLastGoldTick = 0;
-        RecentEvacAttempt combatMicroCooldowns[16];
+        RecentEvacAttempt combatMicroCooldowns[32];
         uint32_t combatMicroCooldownNext = 0;
         int combatMicroPullOuts = 0;
         int combatMicroKites = 0;
