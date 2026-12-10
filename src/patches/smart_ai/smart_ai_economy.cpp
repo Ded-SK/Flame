@@ -1352,9 +1352,31 @@ namespace patch::smart_ai::detail {
         // progress (dungeonArea and statictics.goldMined) rather than raw money so
         // Create Gold casts cannot mask a 3000-tick frozen dig queue.
         bool digCleanup = patch::smart_ai::smartDigQueueCleanup();
+        bool goldProgressed = (curGoldMined > tactics.taskAuditLastGoldMined);
+        if (tactics.taskAuditLastGoldTick == 0u || tick < tactics.taskAuditLastGoldTick || goldProgressed) {
+            tactics.taskAuditLastGoldTick = tick;
+        }
+        // v17.4 Self-Play Audit Fix: Do NOT let single floor-claim ticks mask a 540-tick zero-mining stall!
+        // Proactively clear stale dig clutter & prospect the 2nd/3rd gold vein BEFORE gold hits 0.
+        uint32_t zeroMineElapsed = (tick >= tactics.taskAuditLastGoldTick) ? (tick - tactics.taskAuditLastGoldTick) : 0u;
+        bool proactiveGoldStall = (tick >= 900u && curMoney < 10000 && zeroMineElapsed >= 540u
+                                   && !tactics.situation.heartInDanger
+                                   && (tactics.lastStalledTaskClearTick == 0u || tick < tactics.lastStalledTaskClearTick
+                                       || (tick - tactics.lastStalledTaskClearTick) >= 360u));
+
         bool progressed = digCleanup
-                          ? (curArea > tactics.taskAuditLastArea || curGoldMined > tactics.taskAuditLastGoldMined)
+                          ? (curArea > tactics.taskAuditLastArea || goldProgressed)
                           : (curArea > tactics.taskAuditLastArea || curMoney > tactics.taskAuditLastMoney);
+
+        if (proactiveGoldStall) {
+            tactics.lastStalledTaskClearTick = tick;
+            tactics.taskAuditLastGoldTick = tick;
+            if (digCleanup && ts->numberInTaskList[1] >= 12u) {
+                pruneStaleDigTasksList1(cp, tactics, tick, true);
+            }
+            tactics.goldProspectAttempted = false;
+            tryDispatchProspectDig(cp, tactics, tick);
+        }
 
         if (tactics.taskAuditLastProgressTick == 0u || tick < tactics.taskAuditLastProgressTick
             || progressed || activeDigGold == 0) {
@@ -1370,15 +1392,15 @@ namespace patch::smart_ai::detail {
         tactics.taskAuditLastMoney = curMoney;
         tactics.taskAuditLastGoldMined = curGoldMined;
         uint32_t stallElapsed = tick - tactics.taskAuditLastProgressTick;
-        if (stallElapsed >= 450u) {
+        if (stallElapsed >= 300u) {
             tactics.impTasksStalled = true;
-            uint32_t clearThreshold = (digCleanup && ts->numberInTaskList[1] >= 10u) ? 450u : 600u;
+            uint32_t clearThreshold = (digCleanup && ts->numberInTaskList[1] >= 10u) ? 300u : 450u;
             if ((digCleanup || patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartDigLogistics())
                 && stallElapsed >= clearThreshold
                 && activeDigGold > 0
                 && !tactics.situation.heartInDanger
                 && (tactics.lastStalledTaskClearTick == 0u || tick < tactics.lastStalledTaskClearTick
-                    || (tick - tactics.lastStalledTaskClearTick) >= 480u)) {
+                    || (tick - tactics.lastStalledTaskClearTick) >= 300u)) {
                 tactics.lastStalledTaskClearTick = tick;
                 tactics.taskAuditLastProgressTick = tick;
                 int clearedList1 = 0;
@@ -4908,11 +4930,12 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     // for idle/safe Warlocks even while border skirmishes are active.
     bool emergencyHealResearchOnly = false;
     if (inCombatOrCta) {
+        bool zeroRes = (cp->cplayer->numberOfResearchingCreatures == 0);
         bool needHealRes = !tactics->situation.heartInDanger
-                           && (cp->flags & MCPF_CallToArmsInUse) == 0
+                           && (zeroRes || (cp->flags & MCPF_CallToArmsInUse) == 0)
                            && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
                            && playerHasPendingResearch(cp)
-                           && cp->cplayer->numberOfResearchingCreatures < 2;
+                           && cp->cplayer->numberOfResearchingCreatures < (zeroRes ? 1 : 2);
         if (!needHealRes) {
             return tendancySpeedLeft;
         }

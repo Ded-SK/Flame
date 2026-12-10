@@ -1474,6 +1474,7 @@ namespace patch::smart_ai::detail {
         // v17.0 state: Pro PvP combat unit micro (pull-out, ranged kiting, tank sniper-drop, proxy-drop, re-engage)
         uint32_t lastCombatMicroTick = 0;
         uint32_t lastDefensiveMicroTick = 0;
+        uint32_t taskAuditLastGoldTick = 0;
         RecentEvacAttempt combatMicroCooldowns[16];
         uint32_t combatMicroCooldownNext = 0;
         int combatMicroPullOuts = 0;
