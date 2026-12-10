@@ -1471,6 +1471,14 @@ namespace patch::smart_ai::detail {
         uint32_t lastNewBridgeStartTick = 0;
         int bridgesBuiltSlabs = 0;
 
+        // v17.0 state: Pro PvP combat unit micro (pull-out, ranged kiting, tank sniper-drop, proxy-drop, re-engage)
+        uint32_t lastCombatMicroTick = 0;
+        RecentEvacAttempt combatMicroCooldowns[16];
+        uint32_t combatMicroCooldownNext = 0;
+        int combatMicroPullOuts = 0;
+        int combatMicroKites = 0;
+        int combatMicroDrops = 0;
+
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;
         uint32_t cachedRoomInvTick = 0;

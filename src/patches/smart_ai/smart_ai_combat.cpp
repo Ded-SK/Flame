@@ -5864,3 +5864,497 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
 
     return tendancySpeedLeft;
 }
+
+// ============================================================================
+// v17.0 Pro PvP Combat Unit Micro (100% Strict-Fog & Fair Hand Rules)
+// Inspired by competitive PvP Keeper play (Biervampir / Coolkid):
+//   1. Anti-skeleton / anti-prisoner pull-out (independent of spell casting!)
+//   2. Live backline ranged/magic kiting behind friendly tanks
+//   3. Tank sniper-drop onto exposed enemy casters / breach shield intercept
+//   4. Frontline proxy hand-drop for straggling healthy attackers during push
+//   5. Healed veteran re-engage (>= 86% HP in Lair/Hatchery -> straight back to fight)
+// ============================================================================
+char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->lastCombatMicroTick != 0u && tick >= tactics->lastCombatMicroTick
+        && (tick - tactics->lastCombatMicroTick) < 15u) {
+        return tendancySpeedLeft;
+    }
+
+    const bool ctaActive = (cp->flags & MCPF_CallToArmsInUse) != 0;
+    const bool inCombat = hasRealCombat(cp) || isSiegeCombatAlarmActive(cp);
+    if (!inCombat && !ctaActive) return tendancySpeedLeft;
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    if (mapW < 6 || mapH < 6) return tendancySpeedLeft;
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    int heartX = heart ? (int) heart->x : (mapW / 2);
+    int heartY = heart ? (int) heart->y : (mapH / 2);
+
+    // 1. Gather strictly fair-visible living combat enemies via visGrid
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    struct EnemyInfo {
+        int x = 0, y = 0;
+        int level = 1;
+        int hpPct = 100;
+        DropRole role = DropRole::Melee;
+        bool nearOwnLand = false;
+    };
+    EnemyInfo enemies[32];
+    int enemyCount = 0;
+
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (other == cp->cplayer || other->status != 0) continue;
+        if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+        uint16_t cTag = other->ownedCreature_first;
+        for (int guard = 0; guard < 256 && cTag > 0 && enemyCount < 32; ++guard) {
+            dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(cTag);
+            if (!ec) break;
+            uint16_t nextTag = ec->fC_playerNodeY;
+            if (ec->f3C_health > 0 && ec->creatureData && !isWorker(ec)
+                && ec->cstate.currentStateId != 0xD8
+                && ec->cstate.currentStateId != 51
+                && ec->cstate.currentStateId != 52
+                && (ec->stateFlags & 0x00200001u) == 0) {
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
+                    EnemyInfo &ei = enemies[enemyCount++];
+                    ei.x = ex;
+                    ei.y = ey;
+                    ei.level = std::clamp((int) ec->level, 1, 10);
+                    ei.hpPct = creatureHealthPercent(ec);
+                    ei.role = creatureDropRole(ec);
+                    ei.nearOwnLand = isNearOwnTerritory(cp->world, myTag, ex, ey, 3);
+                }
+            }
+            if (nextTag == cTag) break;
+            cTag = nextTag;
+        }
+    }
+
+    if (enemyCount == 0 && !ctaActive) return tendancySpeedLeft;
+
+    // Determine primary fight focal point (nearest enemy cluster to our heart/territory, or CTA flag)
+    int fightX = heartX;
+    int fightY = heartY;
+    if (enemyCount > 0) {
+        int bestIdx = 0;
+        int bestScore = INT32_MAX;
+        for (int i = 0; i < enemyCount; ++i) {
+            int dH = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
+            int sc = dH - (enemies[i].nearOwnLand ? 25 : 0);
+            if (sc < bestScore) {
+                bestScore = sc;
+                bestIdx = i;
+            }
+        }
+        int sumX = 0, sumY = 0, clusterCnt = 0;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (std::max(std::abs(enemies[i].x - enemies[bestIdx].x),
+                         std::abs(enemies[i].y - enemies[bestIdx].y)) <= 6) {
+                sumX += enemies[i].x;
+                sumY += enemies[i].y;
+                ++clusterCnt;
+            }
+        }
+        fightX = (clusterCnt > 0) ? (sumX / clusterCnt) : enemies[bestIdx].x;
+        fightY = (clusterCnt > 0) ? (sumY / clusterCnt) : enemies[bestIdx].y;
+    } else if (ctaActive) {
+        fightX = (int) (cp->callToArmsPos.x >> 12);
+        fightY = (int) (cp->callToArmsPos.y >> 12);
+    }
+
+    // Helper lambdas (100% fair DK2 pickup & drop legality!)
+    auto isValidOwnDropTile = [&](dk2::CCreature *c, int tx, int ty) -> bool {
+        if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) return false;
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) return false;
+        if (me->sub_454110()) return false;
+        if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) c, tx, ty)) return false;
+        if (cp->world->cmap.pNavigationSystem
+            && (cp->world->cmap.pNavigationSystem->map.mapBuf[
+                    ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
+            return false;
+        }
+        return true;
+    };
+
+    auto isCreaturePickableFairly = [&](dk2::CCreature *c) -> bool {
+        if (!c || !isLivingCombatCreature(c) || !c->_belongsTo(myTag)) return false;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) return false;
+        if ((c->stateFlags & 0x00200001u) != 0) return false;
+        if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C
+            || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) return false;
+        if (isCreatureInCombatPit(c)) return false;
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+        // Strict fair hand rule: only pick up creatures standing on our own territory!
+        return me && (me->_playerIdFFF & 0x0FFFu) == myTag;
+    };
+
+    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false) -> int {
+        int cnt = 0;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (meleeOnly && enemies[i].role != DropRole::Melee) continue;
+            if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) ++cnt;
+        }
+        return cnt;
+    };
+
+    auto minDistToEnemy = [&](int tx, int ty) -> int {
+        int best = 999;
+        for (int i = 0; i < enemyCount; ++i) {
+            int d = std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty));
+            if (d < best) best = d;
+        }
+        return best;
+    };
+
+    // Collect our own combat creatures snapshot once
+    struct AllyInfo {
+        dk2::CCreature *c = nullptr;
+        int x = 0, y = 0;
+        int level = 1;
+        int hpPct = 100;
+        DropRole role = DropRole::Melee;
+        bool pickable = false;
+        bool inRecovery = false;
+        bool isElite = false;
+    };
+    std::vector<AllyInfo> allies;
+    allies.reserve(32);
+
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+        if (!isLivingCombatCreature(c)) return true;
+        AllyInfo ai;
+        ai.c = c;
+        ai.x = (int) (c->f16_pos.x >> 12);
+        ai.y = (int) (c->f16_pos.y >> 12);
+        ai.level = std::clamp((int) c->level, 1, 10);
+        ai.hpPct = creatureHealthPercent(c);
+        ai.role = creatureDropRole(c);
+        ai.pickable = isCreaturePickableFairly(c);
+        ai.inRecovery = creatureAlreadyInRecoveryRoom(c);
+        int tid = c->typeId;
+        ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
+                      || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/);
+        allies.push_back(ai);
+        return true;
+    });
+
+    if (allies.empty()) return tendancySpeedLeft;
+
+    auto countFriendlyTanksNear = [&](int tx, int ty, int chebR, dk2::CCreature *exclude) -> int {
+        int cnt = 0;
+        for (const AllyInfo &a : allies) {
+            if (a.c == exclude || a.role != DropRole::Melee || a.hpPct < 30) continue;
+            if (std::max(std::abs(a.x - tx), std::abs(a.y - ty)) <= chebR) ++cnt;
+        }
+        return cnt;
+    };
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER PULL-OUT (highest priority!)
+    // Independent of spell casting! Saves critical fighters to Hatchery or Lair.
+    // ------------------------------------------------------------------------
+    if (enemyCount > 0 && !tactics->situation.heartInDanger) {
+        const AllyInfo *worstAlly = nullptr;
+        int worstScore = INT32_MIN;
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable || a.inRecovery) continue;
+            int cutoff = a.isElite ? 32 : 24;
+            if (a.hpPct > cutoff) continue;
+            if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 240u)) continue;
+            if (minDistToEnemy(a.x, a.y) > 4) continue;
+            if (isThreatNearHeart(cp, (uint16_t) a.x, (uint16_t) a.y)) continue;
+
+            int sc = (a.isElite ? 400 : 120) + a.level * 55 + (40 - a.hpPct) * 8;
+            if (sc > worstScore) {
+                worstScore = sc;
+                worstAlly = &a;
+            }
+        }
+        if (worstAlly) {
+            uint16_t destX = 0, destY = 0;
+            const char *destLabel = nullptr;
+            bool preferHatch = (worstAlly->hpPct >= 16 && cp->cplayer->mana < 35000);
+            auto tryRoom = [&](uint8_t roomType, const char *label) -> bool {
+                dk2::CRoom *rm = nullptr;
+                if (cp->cplayer->findRoomOfType(roomType, &rm) == 0 || !rm || rm->destroyed) return false;
+                uint16_t rx = 0, ry = 0;
+                if (!findValidRoomDropTile(cp->world, myTag, worstAlly->c, rm, rx, ry)) return false;
+                if (countEnemiesWithin((int) rx, (int) ry, 3) > 0) return false;
+                destX = rx;
+                destY = ry;
+                destLabel = label;
+                return true;
+            };
+            bool foundDest = preferHatch
+                ? (tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomLair, "Lair") || tryRoom(kRoomTemple, "Temple"))
+                : (tryRoom(kRoomLair, "Lair") || tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomTemple, "Temple"));
+
+            if (foundDest && safeMoveCreatureToTile(cp, worstAlly->c, destX, destY, "pro-micro-pullout")) {
+                tactics->lastCombatMicroTick = tick;
+                ++tactics->combatMicroPullOuts;
+                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                                  tactics->combatMicroCooldownNext, worstAlly->c->f0_tagId, tick, true);
+                int grace = std::max(180, woundedRecoveryGraceTicks());
+                rememberWoundedRecovery(*tactics, worstAlly->c->f0_tagId, tick, grace);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=pull-out tag=%d type=%d lvl=%d hp=%d%% -> %s(%u,%u)",
+                      (int) myTag, tick, (int) worstAlly->c->f0_tagId, (int) worstAlly->c->typeId,
+                      worstAlly->level, worstAlly->hpPct, destLabel, (unsigned) destX, (unsigned) destY);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 2: LIVE BACKLINE RANGED/MAGIC KITING BEHIND FRIENDLY TANKS
+    // Pulls pinned Warlocks/DarkElves/Vampires/wounded Mistresses out of enemy melee!
+    // ------------------------------------------------------------------------
+    if (enemyCount > 0) {
+        const AllyInfo *pinnedRanged = nullptr;
+        int bestKiteScore = INT32_MIN;
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable || a.inRecovery || a.role != DropRole::RangedOrMagic) continue;
+            if (a.hpPct <= 30) continue;
+            int adjMelee = countEnemiesWithin(a.x, a.y, 1, true);
+            if (adjMelee <= 0) continue;
+            if (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 62 && adjMelee < 2) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 160u)) continue;
+
+            int sc = a.level * 50 + adjMelee * 120 + (100 - a.hpPct);
+            if (sc > bestKiteScore) {
+                bestKiteScore = sc;
+                pinnedRanged = &a;
+            }
+        }
+        if (pinnedRanged) {
+            int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
+            int toHeartX = heartX - fightX;
+            int toHeartY = heartY - fightY;
+            for (int dy = -5; dy <= 5; ++dy) {
+                for (int dx = -5; dx <= 5; ++dx) {
+                    int step = std::max(std::abs(dx), std::abs(dy));
+                    if (step < 2 || step > 5) continue;
+                    int tx = pinnedRanged->x + dx;
+                    int ty = pinnedRanged->y + dy;
+                    if (!isValidOwnDropTile(pinnedRanged->c, tx, ty)) continue;
+                    int dEn = minDistToEnemy(tx, ty);
+                    if (dEn < 2 || dEn > 5) continue;
+                    if (countEnemiesWithin(tx, ty, 1) > 0) continue;
+
+                    int sc = 0;
+                    if (dEn == 3) sc += 220;
+                    else if (dEn == 2 || dEn == 4) sc += 160;
+                    else sc += 80;
+                    int nearTanks = countFriendlyTanksNear(tx, ty, 3, pinnedRanged->c);
+                    sc += std::min(nearTanks, 3) * 75;
+                    int relX = tx - fightX;
+                    int relY = ty - fightY;
+                    if (relX * toHeartX + relY * toHeartY > 0) sc += 85;
+                    if (sc > bestTileScore) {
+                        bestTileScore = sc;
+                        bestX = tx;
+                        bestY = ty;
+                    }
+                }
+            }
+            if (bestX >= 0 && safeMoveCreatureToTile(cp, pinnedRanged->c,
+                                                     (uint16_t) bestX, (uint16_t) bestY, "pro-micro-kite")) {
+                tactics->lastCombatMicroTick = tick;
+                ++tactics->combatMicroKites;
+                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                                  tactics->combatMicroCooldownNext, pinnedRanged->c->f0_tagId, tick, true);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d",
+                      (int) myTag, tick, (int) pinnedRanged->c->f0_tagId, (int) pinnedRanged->c->typeId,
+                      pinnedRanged->level, pinnedRanged->hpPct, pinnedRanged->x, pinnedRanged->y,
+                      bestX, bestY, minDistToEnemy(bestX, bestY));
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 3: TANK SNIPER-DROP ONTO EXPOSED ENEMY BACKLINE / BREACH INTERCEPT
+    // Drops a healthy idle/distant melee tank right beside an exposed enemy caster (anti-stun!).
+    // ------------------------------------------------------------------------
+    if (enemyCount > 0) {
+        int targetEnemyIdx = -1;
+        int bestTargetScore = INT32_MIN;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (!enemies[i].nearOwnLand) continue;
+            int ourTanksOn = countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr);
+            if (enemies[i].role == DropRole::RangedOrMagic && ourTanksOn < 2) {
+                int sc = 350 + enemies[i].level * 45 - ourTanksOn * 120;
+                if (sc > bestTargetScore) {
+                    bestTargetScore = sc;
+                    targetEnemyIdx = i;
+                }
+            } else if (ourTanksOn == 0 && enemyCount >= 2) {
+                int sc = 160 + enemies[i].level * 30;
+                if (sc > bestTargetScore) {
+                    bestTargetScore = sc;
+                    targetEnemyIdx = i;
+                }
+            }
+        }
+
+        if (targetEnemyIdx >= 0) {
+            const EnemyInfo &tgt = enemies[targetEnemyIdx];
+            const AllyInfo *bestTank = nullptr;
+            int bestTankScore = INT32_MIN;
+            for (const AllyInfo &a : allies) {
+                if (!a.pickable || a.role != DropRole::Melee || a.hpPct < 68) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+                int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
+                if (dToTgt < 5) continue;
+                if (countEnemiesWithin(a.x, a.y, 1) > 0) continue;
+
+                int sc = a.level * 55 + a.hpPct + (a.isElite ? 120 : 0) + std::min(dToTgt, 18) * 6;
+                if (sc > bestTankScore) {
+                    bestTankScore = sc;
+                    bestTank = &a;
+                }
+            }
+            if (bestTank) {
+                int dropX = -1, dropY = -1, bestDropScore = INT32_MIN;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        int d = std::max(std::abs(dx), std::abs(dy));
+                        if (d < 1 || d > 2) continue;
+                        int tx = tgt.x + dx;
+                        int ty = tgt.y + dy;
+                        if (!isValidOwnDropTile(bestTank->c, tx, ty)) continue;
+                        if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                        int adjEn = countEnemiesWithin(tx, ty, 1);
+                        int sc = (d == 1 ? 180 : 140) - std::max(0, adjEn - 1) * 70;
+                        if (sc > bestDropScore) {
+                            bestDropScore = sc;
+                            dropX = tx;
+                            dropY = ty;
+                        }
+                    }
+                }
+                if (dropX >= 0 && safeMoveCreatureToTile(cp, bestTank->c,
+                                                         (uint16_t) dropX, (uint16_t) dropY, "pro-micro-sniper")) {
+                    tactics->lastCombatMicroTick = tick;
+                    ++tactics->combatMicroDrops;
+                    recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                                      tactics->combatMicroCooldownNext, bestTank->c->f0_tagId, tick, true);
+                    invalidateTickCaches(cp);
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=sniper-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) vs enemy(%s lv%d at %d,%d)",
+                          (int) myTag, tick, (int) bestTank->c->f0_tagId, (int) bestTank->c->typeId,
+                          bestTank->level, bestTank->hpPct, dropX, dropY,
+                          dropRoleName(tgt.role), tgt.level, tgt.x, tgt.y);
+                    return (char) (tendancySpeedLeft - 1);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 4 & 5: FRONTLINE PROXY HAND-DROP & HEALED VETERAN RE-ENGAGE
+    // Concentrates straggling healthy fighters (or healed veterans >= 86% HP in Lair/Hatchery)
+    // onto our closest safe forward claimed tile (Proxy Staging) so the army hits as ONE fist!
+    // ------------------------------------------------------------------------
+    {
+        const AllyInfo *straggler = nullptr;
+        bool isReEngage = false;
+        int bestStragScore = INT32_MIN;
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+            if (countEnemiesWithin(a.x, a.y, 2) > 0) continue;
+
+            int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));
+            if (a.inRecovery) {
+                if (a.level < 3 || a.hpPct < 86 || dFight < 9) continue;
+                int sc = 260 + a.level * 50 + dFight * 4;
+                if (sc > bestStragScore) {
+                    bestStragScore = sc;
+                    straggler = &a;
+                    isReEngage = true;
+                }
+            } else {
+                if (a.hpPct < 72 || dFight < 11) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                int sc = (a.role == DropRole::Melee ? 180 : 140) + a.level * 45 + dFight * 5;
+                if (sc > bestStragScore) {
+                    bestStragScore = sc;
+                    straggler = &a;
+                    isReEngage = false;
+                }
+            }
+        }
+
+        if (straggler) {
+            int curDist = std::max(std::abs(straggler->x - fightX), std::abs(straggler->y - fightY));
+            int wantMinD = (straggler->role == DropRole::RangedOrMagic) ? 3 : 2;
+            int wantMaxD = (straggler->role == DropRole::RangedOrMagic) ? 10 : 9;
+            int bestPX = -1, bestPY = -1, bestPScore = INT32_MIN;
+
+            for (int dy = -wantMaxD; dy <= wantMaxD; ++dy) {
+                for (int dx = -wantMaxD; dx <= wantMaxD; ++dx) {
+                    int d = std::max(std::abs(dx), std::abs(dy));
+                    if (d < wantMinD || d > wantMaxD) continue;
+                    if (curDist - d < 6) continue;
+                    int tx = fightX + dx;
+                    int ty = fightY + dy;
+                    if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
+                    if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                    if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1) > 0) continue;
+
+                    int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1) * 60;
+                    if (sc > bestPScore) {
+                        bestPScore = sc;
+                        bestPX = tx;
+                        bestPY = ty;
+                    }
+                }
+            }
+
+            if (bestPX >= 0 && safeMoveCreatureToTile(cp, straggler->c,
+                                                      (uint16_t) bestPX, (uint16_t) bestPY,
+                                                      isReEngage ? "pro-micro-reengage" : "pro-micro-proxy")) {
+                tactics->lastCombatMicroTick = tick;
+                ++tactics->combatMicroDrops;
+                recordTagCooldown(tactics->combatMicroCooldowns, 16,
+                                  tactics->combatMicroCooldownNext, straggler->c->f0_tagId, tick, true);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) savedDist=%d",
+                      (int) myTag, tick, isReEngage ? "re-engage" : "proxy-drop",
+                      (int) straggler->c->f0_tagId, (int) straggler->c->typeId,
+                      straggler->level, straggler->hpPct, straggler->x, straggler->y,
+                      bestPX, bestPY, curDist - std::max(std::abs(bestPX - fightX), std::abs(bestPY - fightY)));
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    return tendancySpeedLeft;
+}

@@ -437,6 +437,16 @@ namespace patch::smart_ai {
     char castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     /**
+     * v17.0 Pro PvP Combat Unit Micro (100% strict-fog & fair hand rules):
+     * 1) Immediate low-HP pull-out to Hatchery/Lair (anti-skeleton / anti-prisoner)
+     * 2) Backline ranged/magic kiting away from enemy melee behind friendly tanks
+     * 3) Tank sniper-drop onto exposed enemy backline / breach intercept
+     * 4) Frontline proxy hand-drop for straggling healthy attackers
+     * 5) Fast re-engage for healed veterans (>= 86% HP) sitting in Lair/Hatchery
+     */
+    char tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+
+    /**
      * Attempts to summon the Horned Reaper (keeper spell ID 5) using
      * CPlayer::sub_4BB8A0 + CPlayer::fun_4BBD30 during active threats/combat
      * when summon-horny is enabled. Returns updated tendancySpeedLeft.

@@ -711,6 +711,10 @@ int dk2::MyComputerPlayer::tick() {
                     spellBudget = (char) patch::smart_ai::trySummonHorny(this, spellBudget);
                 }
                 char careBudget = 1;
+                if (careBudget > 0 && (patch::smart_ai::hasRealCombat(this)
+                                       || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
+                    careBudget = (char) patch::smart_ai::tickProCombatUnitMicro(this, careBudget);
+                }
                 if (careBudget > 0 && patch::smart_ai::smartArenaTactics()) {
                     careBudget = (char) patch::smart_ai::tickArenaCare(this, careBudget);
                 }
@@ -881,6 +885,13 @@ int dk2::MyComputerPlayer::tick() {
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartBridgeTrap(
+                        this, (char) tendancySpeedLeft);
+            }
+            if (tendancySpeedLeft && patch::smart_ai::enabled()
+                && (patch::smart_ai::hasRealCombat(this)
+                    || patch::smart_ai::isSiegeCombatAlarmActive(this)
+                    || (this->flags & MCPF_CallToArmsInUse) != 0)) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickProCombatUnitMicro(
                         this, (char) tendancySpeedLeft);
             }
         }
