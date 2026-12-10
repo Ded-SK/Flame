@@ -1042,7 +1042,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             synMod -= 110;
                         }
                     }
-                    return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0)
+                    // v19.5 VIP Execute-Confirm: snipe fleeing Lv4+ elites at <= 30% HP before enemy Keeper rescues!
+                    int vipExec = (c.level >= 4 && c.hpPercent <= 30 && !isWorker(c.creature)) ? 145 : 0;
+                    return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0) + vipExec
                            + (c.attackersOnTarget == 0 ? 40 : 0) + offenseMod + synMod - manaPen - overkillPen;
                 },
                 wantPrisonCapture ? "finish-or-capture" : "focus-nuke");
@@ -6051,6 +6053,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             fightX = (clusterCnt > 0) ? (sumX / clusterCnt) : enemies[bestIdx].x;
             fightY = (clusterCnt > 0) ? (sumY / clusterCnt) : enemies[bestIdx].y;
+            tactics->lastFightAnchorX = (int16_t) fightX;
+            tactics->lastFightAnchorY = (int16_t) fightY;
+            tactics->lastFightAnchorTick = tick;
         }
     }
     if (!haveReachableFight && ctaActive) {
@@ -6255,6 +6260,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (syn.casterPreserveWeight >= 55 && a.isBackliner && (a.isElite || a.level >= 3)) {
                 cutoff = std::max(cutoff, 38);
             }
+            // v19.5 BloodWarlord Veteran Preservation: protect Lv4+ veterans at <= 36% HP to snowball elites!
+            if (syn.veteranSnowballWeight >= 55 && a.level >= 4) {
+                cutoff = std::max(cutoff, 36);
+            }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 240u)) continue;
@@ -6388,7 +6397,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // Must be openly reachable from our dungeon (never behind a closed wall!)
             if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) continue;
             int ourTanksOn = countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr);
-            // v19.0 Synergy modifiers: Anti-Caster focus, Inquisitor own-tile capture, Control-Spell punish burst!
+            // v19.0/v19.5 Synergy modifiers: Anti-Caster focus, Inquisitor own-tile capture,
+            // Control-Spell punish burst, VIP Low-HP Execute Finisher, and Split-Front Home Breach Plug!
             int synTgtBonus = 0;
             if (syn.antiCasterFocus >= 50 && enemies[i].role == DropRole::RangedOrMagic) {
                 synTgtBonus += 140;
@@ -6401,6 +6411,18 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             std::abs(enemies[i].y - (int) tactics->controlSpellY)) <= 5) {
                 synTgtBonus += 160;
             }
+            // VIP Low-HP Execute Finisher: jump fleeing Lv3+ enemy before rival Keeper pulls/heals it!
+            bool vipExecute = (enemies[i].level >= 3 && enemies[i].hpPct <= 38 && enemies[i].isKeeperEnemy);
+            if (vipExecute) {
+                synTgtBonus += 180 + (syn.guerillaRaidWeight >= 55 || syn.veteranSnowballWeight >= 55 ? 60 : 0);
+            }
+            // Split-Front Home Breach Plug: if enemy is inside home perimeter while main fight is far away!
+            int dEnHeart = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
+            int dFightHeart = std::max(std::abs(fightX - heartX), std::abs(fightY - heartY));
+            bool homeBreach = (dEnHeart <= 12 && dFightHeart >= 14 && ourTanksOn < 2);
+            if (homeBreach) {
+                synTgtBonus += 240;
+            }
             if (enemies[i].role == DropRole::RangedOrMagic && ourTanksOn < 2) {
                 int sc = 360 + enemies[i].level * 45 - ourTanksOn * 120
                          + (enemies[i].isKeeperEnemy ? 80 : 0) + synTgtBonus;
@@ -6408,7 +6430,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     bestTargetScore = sc;
                     targetEnemyIdx = i;
                 }
-            } else if (ourTanksOn == 0 && enemyCount >= 2 && enemies[i].isKeeperEnemy) {
+            } else if ((vipExecute || homeBreach || (ourTanksOn == 0 && enemyCount >= 2)) && enemies[i].isKeeperEnemy) {
                 int sc = 160 + enemies[i].level * 30 + synTgtBonus;
                 if (sc > bestTargetScore) {
                     bestTargetScore = sc;
@@ -6684,9 +6706,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     // While armies clash, drop 1 spare healthy Imp (preferring Lv4 Teleport Imp!) right beside an
     // undefended fair-visible enemy Portal / Lair / Treasury / Hatchery touching our territory!
     // ------------------------------------------------------------------------
+    uint32_t impRaidCd = (syn.guerillaRaidWeight >= 55) ? 110u : 180u;
     if (tendancySpeedLeft > 0 && enemyCount >= 1 && !tactics->situation.heartInDanger
         && (tactics->lastImpRaidTick == 0u || tick < tactics->lastImpRaidTick
-            || (tick - tactics->lastImpRaidTick) >= 180u)) {
+            || (tick - tactics->lastImpRaidTick) >= impRaidCd)) {
         int raidDropX = -1, raidDropY = -1;
         uint8_t raidRoomType = 0;
         int bestRaidScore = INT32_MIN;
@@ -6790,5 +6813,117 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
+    return tendancySpeedLeft;
+}
+
+// ============================================================================
+// v19.5 "Grandmaster Mind": POST-SKIRMISH FRONTLINE IMP CLAIM PUSH
+// After winning a skirmish (recent fight anchor cleared with 0 visible enemies within R=6),
+// drop 1 spare healthy/Lv4 Imp onto our forward claimed border tile facing the cleared front
+// so territory & drop-zones creep forward toward the enemy base just like a human pro!
+// ============================================================================
+char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->situation.heartInDanger || tactics->lastFightAnchorTick == 0u) return tendancySpeedLeft;
+    if (tick < tactics->lastFightAnchorTick || (tick - tactics->lastFightAnchorTick) > 450u) {
+        return tendancySpeedLeft;
+    }
+    uint32_t claimCd = (tactics->synergy.guerillaRaidWeight >= 55 || tactics->synergy.tempoBlitzWeight >= 55) ? 180u : 260u;
+    if (tactics->lastFrontlineClaimTick != 0u && tick >= tactics->lastFrontlineClaimTick
+        && (tick - tactics->lastFrontlineClaimTick) < claimCd) {
+        return tendancySpeedLeft;
+    }
+    if (hasRealCombatImpl(cp)) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    int anchorX = (int) tactics->lastFightAnchorX;
+    int anchorY = (int) tactics->lastFightAnchorY;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    if (anchorX < 2 || anchorY < 2 || anchorX >= mapW - 2 || anchorY >= mapH - 2) return tendancySpeedLeft;
+
+    // Verify zero visible hostile combat creatures near the cleared front (R=6)
+    if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, anchorX, anchorY, 6) > 0) {
+        return tendancySpeedLeft;
+    }
+
+    // Find an own walkable border tile near anchor that touches unclaimed/enemy walkable floor!
+    int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
+    static const int kDir4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+    for (int dy = -6; dy <= 6; ++dy) {
+        for (int dx = -6; dx <= 6; ++dx) {
+            int tx = anchorX + dx, ty = anchorY + dy;
+            if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+            if (!isTerrainWalkableFloor(td)) continue;
+            int adjClaimable = 0;
+            for (int k = 0; k < 4; ++k) {
+                dk2::MyMapElement *nme = cp->world->v_getMapElem(tx + kDir4[k][0], ty + kDir4[k][1]);
+                if (!nme) continue;
+                uint16_t nOwner = nme->_playerIdFFF & 0x0FFFu;
+                if (nOwner == myTag) continue;
+                dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                if (isTerrainWalkableFloor(ntd) && !nme->sub_454110()) {
+                    adjClaimable += isHostileKeeperId(cp, nOwner) ? 2 : 1;
+                }
+            }
+            if (adjClaimable <= 0) continue;
+            int sc = adjClaimable * 80 - (std::abs(dx) + std::abs(dy)) * 20;
+            if (sc > bestTileScore) {
+                bestTileScore = sc;
+                bestX = tx;
+                bestY = ty;
+            }
+        }
+    }
+    if (bestX < 0) return tendancySpeedLeft;
+
+    // Skip if one of our Imps is already claiming right there
+    int totalImps = 0;
+    bool impNear = false;
+    dk2::CCreature *bestImp = nullptr;
+    int bestImpScore = INT32_MIN;
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+        if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+        ++totalImps;
+        int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+        int d = std::max(std::abs(ix - bestX), std::abs(iy - bestY));
+        if (d <= 4) { impNear = true; return true; }
+        if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+        if ((ic->stateFlags & 0x00200001u) != 0) return true;
+        if (creatureHealthPercent(ic) < 75) return true;
+        if (wasRecentlyEvacuated(*tactics, ic->f0_tagId, tick)) return true;
+        if (d < 8) return true;
+        int sc = (ic->level >= 4 ? 260 : 0) + (int) ic->level * 30 + (ic->cstate.sub_478A20() == 5 ? 90 : 0);
+        if (sc > bestImpScore) {
+            bestImpScore = sc;
+            bestImp = ic;
+        }
+        return true;
+    });
+    if (impNear || totalImps < 4 || !bestImp) return tendancySpeedLeft;
+
+    if (safeMoveCreatureToTile(cp, bestImp, (uint16_t) bestX, (uint16_t) bestY, "frontline-imp-claim")) {
+        tactics->lastFrontlineClaimTick = tick;
+        ++tactics->frontlineClaimCount;
+        invalidateTickCaches(cp);
+        aiLog("[smart_ai] frontline-imp-claim: player=%d tick=%u dropped imp tag=%d(lv%d) -> (%d,%d) near cleared front (%d,%d) total=%d",
+              (int) myTag, tick, (int) bestImp->f0_tagId, (int) bestImp->level,
+              bestX, bestY, anchorX, anchorY, tactics->frontlineClaimCount);
+        return (char) (tendancySpeedLeft - 1);
+    }
     return tendancySpeedLeft;
 }

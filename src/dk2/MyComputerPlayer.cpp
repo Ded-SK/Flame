@@ -936,6 +936,10 @@ int dk2::MyComputerPlayer::tick() {
         tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartPrisonerHaul(
                 this, (char) tendancySpeedLeft);
     }
+    if (tendancySpeedLeft && patch::smart_ai::enabled()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFrontlineImpClaim(
+                this, (char) tendancySpeedLeft);
+    }
     if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartChokepointDefense()) {
         tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFortificationAlerts(
                 this, (char) tendancySpeedLeft);
@@ -992,6 +996,10 @@ int dk2::MyComputerPlayer::tick() {
     if ((this->flagsFFFF & 0x20) != 0) {
         if (patch::smart_ai::enabled() && patch::smart_ai::preventFriendlySlap()) {
             patch::smart_ai::logFriendlySlapBlocked(this);
+            if (tendancySpeedLeft) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickProWorkSlap(
+                        this, (char) tendancySpeedLeft);
+            }
         } else {
             tendancySpeedLeft = this->fun_502F00(tendancySpeedLeft);
         }

@@ -1481,12 +1481,14 @@ namespace patch::smart_ai::detail {
         int combatMicroKites = 0;
         int combatMicroDrops = 0;
 
-        // v18.0 "Living Keeper": 4 deterministic strategic archetypes + imp Lv4 training & tactical mindgames
+        // v18.0/v19.5 "Grandmaster Mind": 6 deterministic pro-viable strategic archetypes
         enum class KeeperArchetype : uint8_t {
-            TempoAggressor = 0,  // Early 2nd Portal, fast CombatPit + TortureRoom, wave proxy-drops, surface-area breach
-            DarkInquisitor = 1,  // Fast Prison -> TortureRoom, heals starving prisoners in Prison, aggressive conversions
-            Trapmaster = 2,      // Early Workshop, Freeze + Lightning + Sentry killbox combos, tactical bait-retreat
-            ArcaneOverlord = 3,  // Heavy Library + Lv4 teleport imps, aggressive Chicken / Turncoat / Inferno control
+            TempoAggressor = 0,  // Early 2nd Portal, fast CombatPit, wave proxy-drops, surface-area breach
+            DarkInquisitor = 1,  // Fast Prison -> TortureRoom, heals starving prisoners, own-tile capture fights
+            Trapmaster = 2,      // Early Workshop, Freeze+Lightning+Sentry killboxes, Killbox Bait Lure CTA
+            ArcaneOverlord = 3,  // Heavy Library + Lv4 teleport imps, Chicken/Turncoat/Inferno + caster preserve
+            BloodWarlord = 4,    // CombatPit + Graveyard veteran snowball, Lv4+ elite preservation, PowerWindow push
+            ShadowRaider = 5,    // Multi-prong guerilla: Lv4 imps, flank digs, imp room raids, VIP execute picks
         };
         KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
         bool archetypeInitialized = false;
@@ -1504,15 +1506,17 @@ namespace patch::smart_ai::detail {
         int impRoomRaids = 0;
         int shadowFlankDigs = 0;
 
-        // v19.0 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
+        // v19.0/v19.5 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
         // profile recomputed from already-cached state (0 extra map scans, 100% fair visGrid).
         struct SynergyProfile {
             int trapKillboxWeight = 0;      // 0..100: Trapmaster / FortifiedEngineer / vs EarlyRaider+HeavySiege
             int captureWeight = 0;          // 0..100: DarkInquisitor / active Prison+Torture conversion engine
             int casterPreserveWeight = 0;   // 0..100: ArcaneOverlord / ArcaneResearch / caster-heavy roster
             int tempoBlitzWeight = 0;       // 0..100: TempoAggressor / EarlyPressure / PowerWindow / vs EcoBoomer
+            int veteranSnowballWeight = 0;  // 0..100: BloodWarlord / high-level elite snowball & preservation
+            int guerillaRaidWeight = 0;     // 0..100: ShadowRaider / multi-prong raids, flanks & VIP executes
             int antiCasterFocus = 0;        // 0..100: Counter vs ArcaneController backline
-            int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / TempoAggressor
+            int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / TempoAggressor / ShadowRaider
             bool captureModeActive = false; // True when Prison has free capacity & capture synergy is active
         };
         SynergyProfile synergy;
@@ -1524,6 +1528,14 @@ namespace patch::smart_ai::detail {
         uint32_t lastSynergyLogTick = 0;
         bool synergyLogged = false;
         int lastDominantSynergy = -1;
+        // v19.5 Pro Work-Slap Haste & Post-Skirmish Frontline Imp Claim state
+        uint32_t lastWorkSlapTick = 0;
+        int workSlapCount = 0;
+        uint32_t lastFrontlineClaimTick = 0;
+        int frontlineClaimCount = 0;
+        uint32_t lastFightAnchorTick = 0;
+        int16_t lastFightAnchorX = 0;
+        int16_t lastFightAnchorY = 0;
 
         // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;
@@ -1719,6 +1731,7 @@ namespace patch::smart_ai::detail {
     bool isRealCombatFighter(const dk2::CPlayer *owner, dk2::CCreature *creature);
     PlayerEconomyStats computePlayerEconomyStats(dk2::CWorld *world, dk2::CPlayer *player);
     const char *tempoStateName(PlayerTactics::TempoState s);
+    const char *keeperArchetypeName(PlayerTactics::KeeperArchetype a);
     void checkAndLogRoomMilestones(bool isHuman, uint16_t playerTag, uint32_t tick,
                                    const RoomInventory &inv, uint16_t &mask);
     bool creatureAlreadyInRecoveryRoom(const dk2::CCreature *creature);

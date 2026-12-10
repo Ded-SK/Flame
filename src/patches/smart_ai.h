@@ -784,6 +784,8 @@ namespace patch::smart_ai {
 
     bool preventFriendlySlap();
     void logFriendlySlapBlocked(dk2::MyComputerPlayer *cp);
+    char tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     /**
      * v11.2 Stage 2: stale-task audit & unified mana arbitrage, unsafe-room

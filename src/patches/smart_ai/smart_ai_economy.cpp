@@ -1048,8 +1048,9 @@ namespace patch::smart_ai::detail {
                                                                  : (tactics.macroPhase >= PlayerTactics::MacroPhase::Midgame ? 610 : 410))
                     : 140;
             if (rooms.combatPit.rooms == 0 && hasLib
-                && tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor) {
-                score += 40;
+                && (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord)) {
+                score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95 : 40;
             }
             break;
         case CRoom_typeId_Temple:
@@ -1072,9 +1073,13 @@ namespace patch::smart_ai::detail {
         case CRoom_typeId_Graveyard:
             score = (rooms.graveyard.rooms == 0) ? 430 : 110;
             if (patch::smart_ai::smartGraveyardVampires() && rooms.graveyard.rooms == 0
-                && hasLib && rooms.workshop.rooms > 0
+                && hasLib && (rooms.workshop.rooms > 0 || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord)
                 && (contacts > 0 || tactics.situation.killsTotal >= 2 || tactics.totalArmyLosses >= 2)) {
                 score = (money >= 22000 && (tactics.situation.killsTotal + tactics.totalArmyLosses >= 4)) ? 820 : 760;
+                if (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
+                    score += 85;
+                }
             }
             break;
         default:
@@ -1881,6 +1886,14 @@ namespace patch::smart_ai::detail {
             scores[0] += 14;
             scores[3] += 10;
             break;
+        case PlayerTactics::KeeperArchetype::BloodWarlord:
+            scores[0] += 16;
+            scores[3] += 16;
+            break;
+        case PlayerTactics::KeeperArchetype::ShadowRaider:
+            scores[3] += 14;
+            scores[4] += 10;
+            break;
         }
         if (patch::smart_ai::fairOpponentProfiling() && tactics.opponentConfidence >= 55) {
             switch (tactics.opponentProfile) {
@@ -1972,18 +1985,35 @@ namespace patch::smart_ai::detail {
 
             syn.tempoBlitzWeight = 20
                 + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::BloodWarlord && tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
                 + (tactics.activeDoctrine == PlayerTactics::Doctrine::EarlyPressure ? 20 : 0)
                 + (tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
                 + (tactics.activeOpPlan == PlayerTactics::OpPlan::PressAdvantage ? 15 : 0)
                 + (opp == PlayerTactics::OpponentProfile::EcoBoomer ? 15 : 0)
                 - (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege ? 25 : 0);
 
+            // v19.5: BloodWarlord veteran snowball & ShadowRaider guerilla raid weights
+            syn.veteranSnowballWeight = 15
+                + (arch == PlayerTactics::KeeperArchetype::BloodWarlord ? 55 : 0)
+                + (inv.combatPit.rooms > 0 ? 15 : 0)
+                + (stats.maxLevel >= 5 ? 15 : 0)
+                + (inv.graveyard.rooms > 0 ? 10 : 0);
+
+            syn.guerillaRaidWeight = 15
+                + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 55 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0)
+                + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 20 : 0)
+                + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 15 : 0)
+                + (tactics.activeOpPlan == PlayerTactics::OpPlan::FlankProbe ? 15 : 0);
+
             syn.antiCasterFocus = 15
                 + (opp == PlayerTactics::OpponentProfile::ArcaneController ? 55 : 0)
-                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0);
+                + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 15 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 25 : 0);
 
             syn.flankBreachBias = 20
                 + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 35 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::ShadowRaider ? 40 : 0)
                 + (opp == PlayerTactics::OpponentProfile::TurtleFortifier ? 40 : 0)
                 + (tactics.activeOpPlan == PlayerTactics::OpPlan::FlankProbe ? 20 : 0);
 
@@ -1991,6 +2021,8 @@ namespace patch::smart_ai::detail {
             syn.captureWeight = std::clamp(syn.captureWeight, 0, 100);
             syn.casterPreserveWeight = std::clamp(syn.casterPreserveWeight, 0, 100);
             syn.tempoBlitzWeight = std::clamp(syn.tempoBlitzWeight, 0, 100);
+            syn.veteranSnowballWeight = std::clamp(syn.veteranSnowballWeight, 0, 100);
+            syn.guerillaRaidWeight = std::clamp(syn.guerillaRaidWeight, 0, 100);
             syn.antiCasterFocus = std::clamp(syn.antiCasterFocus, 0, 100);
             syn.flankBreachBias = std::clamp(syn.flankBreachBias, 0, 100);
             syn.captureModeActive = (syn.captureWeight >= 45 && prisonHasRoom);
@@ -2001,6 +2033,8 @@ namespace patch::smart_ai::detail {
             if (syn.captureWeight > domVal) { dom = 1; domVal = syn.captureWeight; }
             if (syn.casterPreserveWeight > domVal) { dom = 2; domVal = syn.casterPreserveWeight; }
             if (syn.tempoBlitzWeight > domVal) { dom = 3; domVal = syn.tempoBlitzWeight; }
+            if (syn.veteranSnowballWeight > domVal) { dom = 4; domVal = syn.veteranSnowballWeight; }
+            if (syn.guerillaRaidWeight > domVal) { dom = 5; domVal = syn.guerillaRaidWeight; }
             bool logDue = !tactics.synergyLogged
                           || (dom != tactics.lastDominantSynergy
                               && (tick < tactics.lastSynergyLogTick || (tick - tactics.lastSynergyLogTick) >= 300u))
@@ -2009,12 +2043,16 @@ namespace patch::smart_ai::detail {
                 tactics.synergyLogged = true;
                 tactics.lastSynergyLogTick = tick;
                 tactics.lastDominantSynergy = dom;
-                static const char *kDomNames[] = {"TrapKillbox", "InquisitorCapture", "ArcanePreserve", "TempoBlitz"};
+                static const char *kDomNames[] = {
+                    "TrapKillbox", "InquisitorCapture", "ArcanePreserve",
+                    "TempoBlitz", "BloodWarlord", "ShadowRaider"
+                };
                 aiLog("[smart_ai] tactical-synergy: player=%d tick=%u focus=%s(w=%d) "
-                      "weights=(trap=%d cap=%d(%d) cast=%d blitz=%d antiCast=%d flank=%d)",
+                      "weights=(trap=%d cap=%d(%d) cast=%d blitz=%d vet=%d raid=%d antiCast=%d flank=%d)",
                       (int) cp->cplayer->f0_tagId, tick, kDomNames[dom], domVal,
                       syn.trapKillboxWeight, syn.captureWeight, (int) syn.captureModeActive,
                       syn.casterPreserveWeight, syn.tempoBlitzWeight,
+                      syn.veteranSnowballWeight, syn.guerillaRaidWeight,
                       syn.antiCasterFocus, syn.flankBreachBias);
             }
         }
@@ -2662,7 +2700,7 @@ namespace patch::smart_ai::detail {
         int totObsCombat = totObsMelee + totObsRanged + totObsMagic;
         tactics.observedEnemyFortCount = totObsDoors + totObsTraps;
 
-        // v18.1 "Shadow Tactician": Living Midgame Archetype Pivot based on scouted opponent behavior!
+        // v18.1/v19.5 "Grandmaster Mind": 6-archetype Living Midgame Pivot based on scouted opponent behavior!
         if (tactics.archetypeInitialized && !tactics.archetypePivoted
             && tick >= 2400u && tick <= 14000u && (anySeen || recentAtk > 0)) {
             PlayerTactics::KeeperArchetype oldArch = tactics.archetype;
@@ -2671,32 +2709,34 @@ namespace patch::smart_ai::detail {
             int ownArmy = countLivingCombatCreatures(cp);
             if ((totObsDoors + totObsTraps >= 3)
                 && (oldArch == PlayerTactics::KeeperArchetype::TempoAggressor
-                    || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
-                newArch = PlayerTactics::KeeperArchetype::ArcaneOverlord;
+                    || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor
+                    || oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)) {
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::BloodWarlord)
+                          ? PlayerTactics::KeeperArchetype::ShadowRaider
+                          : PlayerTactics::KeeperArchetype::ArcaneOverlord;
                 pivotReason = "enemy-bunker";
             } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4200u
-                       && recentAtk >= 2 && oldArch == PlayerTactics::KeeperArchetype::ArcaneOverlord) {
+                       && recentAtk >= 2
+                       && (oldArch == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                           || oldArch == PlayerTactics::KeeperArchetype::ShadowRaider)) {
                 newArch = PlayerTactics::KeeperArchetype::Trapmaster;
                 pivotReason = "counter-rush";
+            } else if (totObsMagic >= 4 && oldArch == PlayerTactics::KeeperArchetype::BloodWarlord) {
+                newArch = PlayerTactics::KeeperArchetype::ShadowRaider;
+                pivotReason = "counter-arcane";
             } else if (ownArmy >= 10 && recentAtk == 0 && (totObsCombat == 0 || ownArmy >= totObsCombat + 4)
                        && (oldArch == PlayerTactics::KeeperArchetype::Trapmaster
                            || oldArch == PlayerTactics::KeeperArchetype::DarkInquisitor)) {
-                newArch = PlayerTactics::KeeperArchetype::TempoAggressor;
+                newArch = (oldArch == PlayerTactics::KeeperArchetype::Trapmaster)
+                          ? PlayerTactics::KeeperArchetype::BloodWarlord
+                          : PlayerTactics::KeeperArchetype::TempoAggressor;
                 pivotReason = "punish-greed";
             }
             if (newArch != oldArch && pivotReason) {
                 tactics.archetype = newArch;
                 tactics.archetypePivoted = true;
-                auto archLabel = [](PlayerTactics::KeeperArchetype a) -> const char * {
-                    switch (a) {
-                    case PlayerTactics::KeeperArchetype::TempoAggressor: return "TempoAggressor";
-                    case PlayerTactics::KeeperArchetype::DarkInquisitor: return "DarkInquisitor";
-                    case PlayerTactics::KeeperArchetype::Trapmaster:     return "Trapmaster";
-                    default:                                             return "ArcaneOverlord";
-                    }
-                };
                 aiLog("[smart_ai] midgame-pivot: player=%d tick=%u %s -> %s (reason=%s fort=%d obsPwr=%d ownArmy=%d)",
-                      (int) cp->cplayer->f0_tagId, tick, archLabel(oldArch), archLabel(newArch),
+                      (int) cp->cplayer->f0_tagId, tick, keeperArchetypeName(oldArch), keeperArchetypeName(newArch),
                       pivotReason, totObsDoors + totObsTraps, maxObsPwr, ownArmy);
             }
         }
@@ -3742,9 +3782,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 return;
             }
             bool fastImpArch = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
-                                || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor);
-            int minImpTrainGold = fastImpArch ? 4200 : 5800;
-            int wantTeleportImps = fastImpArch ? 4 : 3;
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor
+                                || tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider);
+            int minImpTrainGold = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider) ? 3600
+                                  : (fastImpArch ? 4200 : 5800);
+            int wantTeleportImps = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider) ? 5
+                                   : (fastImpArch ? 4 : 3);
             if (cp->cplayer->money < minImpTrainGold) return;
 
             int totalImps = 0, lv4Imps = 0, trainingImps = 0;
@@ -6024,6 +6067,111 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
               spellCost, manaBefore, cp->cplayer->mana);
     }
 
+    return tendancySpeedLeft;
+}
+
+// ============================================================================
+// v19.5 "Grandmaster Mind": PRO HUMAN WORK-SLAP HASTE
+// Strictly safe replacement for vanilla's reckless fun_502F00:
+// ONLY slaps healthy, calm (anger == 0), non-fighting, non-hasted (speedChangeTimer == 0)
+// Imps (dig/mine/claim), Library Researchers (doubling Heal/spell research!), and
+// Workshop Crafters (doubling trap/door output!) — zero deaths, zero anger spirals!
+// ============================================================================
+char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->situation.heartInDanger) return tendancySpeedLeft;
+    // Human-like rhythmic slap cadence (1 slap every 55t max; faster 40t in Opening / ShadowRaider)
+    uint32_t slapCadence = (tick < 3600u || tactics->synergy.guerillaRaidWeight >= 55) ? 40u : 55u;
+    if (tactics->lastWorkSlapTick != 0u && tick >= tactics->lastWorkSlapTick
+        && (tick - tactics->lastWorkSlapTick) < slapCadence) {
+        return tendancySpeedLeft;
+    }
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    bool needHealResearch = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3);
+    int activeImpTasks = playerActiveImpTaskCount(cp);
+    int mfgQueue = (int) cp->cplayer->manufactures.numberOfUsedItems;
+
+    dk2::CCreature *bestTarget = nullptr;
+    int bestScore = INT32_MIN;
+    const char *bestRole = "imp";
+
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+        if (!c || !c->creatureData || c->f3C_health <= 0) return true;
+        if (!c->_belongsTo((int16_t) myTag)) return true;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+        if ((c->stateFlags & 0x00200001u) != 0) return true;
+        if (c->isInBattleFlag != 0) return true;
+        if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C) return true;
+        if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) return true;
+        // Already hasted or slapped recently -> skip!
+        if (c->speedChangeTimer > 0) return true;
+        if (c->lastSlapTick > 0 && (int) tick >= c->lastSlapTick && ((int) tick - c->lastSlapTick) < 240) {
+            return true;
+        }
+        int hpPct = creatureHealthPercent(c);
+        bool worker = isWorker(c);
+        if (worker) {
+            if (hpPct < 80) return true;
+            if (activeImpTasks <= 0 && tick >= 3600u) return true;
+            // Skip idle Imps (state 5); slap Imps actively working/digging/claiming/hauling
+            if (c->cstate.sub_478A20() == 5) return true;
+            if (!c->sub_4918B0(myTag)) return true;
+            int sc = 160 + (c->level >= 4 ? 50 : 0) + (tick < 3000u ? 60 : 0) + std::min(activeImpTasks, 12) * 5;
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestTarget = c;
+                bestRole = "imp";
+            }
+        } else if (hpPct >= 88 && isValidRoomTag(c->roomId)) {
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (!rm || rm->destroyed || rm->playerId != myTag) return true;
+            if (rm->typeId == kRoomLibrary && (needHealResearch || tactics->synergy.casterPreserveWeight >= 55)) {
+                if (!c->sub_4918B0(myTag)) return true;
+                int sc = 220 + (needHealResearch ? 120 : 0) + (int) c->level * 15;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestTarget = c;
+                    bestRole = "research";
+                }
+            } else if (rm->typeId == kRoomWorkshop && mfgQueue > 0) {
+                if (!c->sub_4918B0(myTag)) return true;
+                int sc = 180 + (tactics->synergy.trapKillboxWeight >= 55 ? 70 : 0) + std::min(mfgQueue, 6) * 15;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestTarget = c;
+                    bestRole = "workshop";
+                }
+            }
+        }
+        return true;
+    });
+
+    if (bestTarget) {
+        dk2::GameAction act{};
+        act.data1 = bestTarget->f0_tagId;
+        act.data2 = 0;
+        act.data3 = 0;
+        act.actionKind = 62;  // SlapCreature (0x3E)
+        act.playerTagId = myTag;
+        if (cp->world->callActionHandler(&act) != 0) {
+            tactics->lastWorkSlapTick = tick;
+            ++tactics->workSlapCount;
+            if (tactics->workSlapCount <= 5 || (tactics->workSlapCount % 20) == 0) {
+                aiLog("[smart_ai] pro-work-slap: player=%d tick=%u role=%s tag=%d(lv%d hp=%d%%) total=%d",
+                      (int) myTag, tick, bestRole, (int) bestTarget->f0_tagId,
+                      (int) bestTarget->level, creatureHealthPercent(bestTarget), tactics->workSlapCount);
+            }
+            return (char) (tendancySpeedLeft - 1);
+        }
+    }
     return tendancySpeedLeft;
 }
 

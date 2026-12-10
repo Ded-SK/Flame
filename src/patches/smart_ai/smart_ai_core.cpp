@@ -69,6 +69,18 @@ namespace patch::smart_ai::detail {
         return nullptr;
     }
 
+    const char *keeperArchetypeName(PlayerTactics::KeeperArchetype a) {
+        switch (a) {
+        case PlayerTactics::KeeperArchetype::TempoAggressor: return "TempoAggressor";
+        case PlayerTactics::KeeperArchetype::DarkInquisitor: return "DarkInquisitor";
+        case PlayerTactics::KeeperArchetype::Trapmaster:     return "Trapmaster";
+        case PlayerTactics::KeeperArchetype::ArcaneOverlord: return "ArcaneOverlord";
+        case PlayerTactics::KeeperArchetype::BloodWarlord:   return "BloodWarlord";
+        case PlayerTactics::KeeperArchetype::ShadowRaider:   return "ShadowRaider";
+        }
+        return "TempoAggressor";
+    }
+
     PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp) {
         if (!cp) return nullptr;
         PlayerTactics *existing = findTactics(cp);
@@ -77,14 +89,10 @@ namespace patch::smart_ai::detail {
                 uint32_t seed = cp->world->gameSeed;
                 uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
                 h ^= (h >> 16);
-                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 4u);
+                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
                 existing->archetypeInitialized = true;
-                const char *aName = (existing->archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? "TempoAggressor"
-                                    : (existing->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) ? "DarkInquisitor"
-                                    : (existing->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? "Trapmaster"
-                                    : "ArcaneOverlord";
                 aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
-                      (int) cp->cplayer->f0_tagId, aName, seed);
+                      (int) cp->cplayer->f0_tagId, keeperArchetypeName(existing->archetype), seed);
             }
             return existing;
         }
@@ -94,14 +102,10 @@ namespace patch::smart_ai::detail {
             uint32_t seed = cp->world->gameSeed;
             uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
             h ^= (h >> 16);
-            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 4u);
+            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
             entry.archetypeInitialized = true;
-            const char *aName = (entry.archetype == PlayerTactics::KeeperArchetype::TempoAggressor) ? "TempoAggressor"
-                                : (entry.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) ? "DarkInquisitor"
-                                : (entry.archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? "Trapmaster"
-                                : "ArcaneOverlord";
             aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
-                  (int) cp->cplayer->f0_tagId, aName, seed);
+                  (int) cp->cplayer->f0_tagId, keeperArchetypeName(entry.archetype), seed);
         }
         g_aiState.tactics.push_back(entry);
         return &g_aiState.tactics.back();
