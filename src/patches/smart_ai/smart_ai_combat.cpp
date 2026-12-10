@@ -6132,11 +6132,14 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     // DEFENSIVE MICRO (6-tick pro reaction! Never blocked by offensive drops!)
     // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER PULL-OUT
     // ------------------------------------------------------------------------
-    if (defReady && enemyCount > 0 && !tactics->situation.heartInDanger) {
+    if (defReady && enemyCount > 0) {
         const AllyInfo *worstAlly = nullptr;
         int worstScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
             if (!a.pickable || a.inRecovery || a.isScout) continue;
+            // When Heart itself is under direct assault, keep close defenders (< 7 tiles) on duty
+            int dHeart = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
+            if (tactics->situation.heartInDanger && dHeart <= 7) continue;
             int cutoff = a.isElite ? 38 : (a.level >= 2 ? 28 : 22);
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -6192,11 +6195,18 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         const AllyInfo *pinnedRanged = nullptr;
         int bestKiteScore = INT32_MIN;
         for (const AllyInfo &a : allies) {
-            if (!a.pickable || a.inRecovery || a.role != DropRole::RangedOrMagic || a.isScout) continue;
+            if (!a.pickable || a.inRecovery || a.isScout) continue;
+            // v17.0d: Kite ONLY true ranged/caster units (never melee tanks like BlackKnight/Troll/Goblin
+            // whose self-buff spells set timeLastFiredSpell > 0!)
+            int tid = a.c->typeId;
+            bool isTrueBackliner = (tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/ || tid == 8 /*Vampire*/
+                                    || tid == 23 /*DarkAngel*/ || tid == 4 /*Mistress*/
+                                    || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/);
+            if (!isTrueBackliner) continue;
             if (a.hpPct <= 32) continue;
             int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
             if (adjMelee <= 0) continue;
-            if (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 70 && adjMelee < 2) continue;
+            if (tid == 4 /*Mistress*/ && a.hpPct >= 68 && adjMelee < 2) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 16, a.c->f0_tagId, tick, 160u)) continue;
 
             int sc = a.level * 55 + adjMelee * 130 + (100 - a.hpPct);
@@ -6336,10 +6346,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
     // ------------------------------------------------------------------------
     // MANEUVER 4 & 5: DISCIPLINED FRONTLINE PROXY HAND-DROP & HEALED VETERAN RE-ENGAGE
-    // Only fires when the frontline tile has an open walkable route to the active fight
-    // and genuinely saves >= 10 tiles of walking without pulling Warlocks/Trolls off Library/Workshop!
+    // v17.0c: Fire ONLY when visible enemies are actually engaged (enemyCount > 0) OR during the
+    // initial 150-tick surge of a fresh CTA push (kills empty-CTA drop churn on closed/water maps!).
     // ------------------------------------------------------------------------
-    if (ctaActive || (enemyCount >= 2 && inCombat)) {
+    bool freshCtaSurge = ctaActive && tactics->fairCtaStartTick >= 0
+                         && (int) tick >= tactics->fairCtaStartTick
+                         && ((int) tick - tactics->fairCtaStartTick) <= 150;
+    if ((enemyCount > 0 && (inCombat || ctaActive)) || freshCtaSurge) {
         const AllyInfo *straggler = nullptr;
         bool isReEngage = false;
         int bestStragScore = INT32_MIN;
