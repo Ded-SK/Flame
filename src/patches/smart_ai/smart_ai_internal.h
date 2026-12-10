@@ -1721,6 +1721,9 @@ namespace patch::smart_ai::detail {
         bool impDisciplineInitLogged = false;
         dk2::CWorld *lastWorldPtr = nullptr;
         uint32_t lastObservedWorldTick = 0;
+        // v20.3: Fresh single-player Skirmish entropy on every new match (even via Main Menu without restart!)
+        // Remains 0 in Multiplayer (useFe_playMode == 3) and Sandbox benchmarks for 100% determinism.
+        uint32_t matchEntropy = 0;
         HumanTelemetryState humanTelemetry;
         std::vector<RoomOwnerRecord> roomOwners;
         bool roomOwnersScanned = false;
@@ -1739,6 +1742,7 @@ namespace patch::smart_ai::detail {
     void clearRetreatNoneKey();
     void clearAllAiState(const std::wstring &newMapName);
     void syncMapState();
+    uint32_t effectiveMatchSeed(const dk2::MyComputerPlayer *cp);
     PlayerTactics *findTactics(dk2::MyComputerPlayer *cp);
     PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp);
     bool wasRecentlyEvacuated(PlayerTactics &tactics, uint16_t tag, uint32_t tick);

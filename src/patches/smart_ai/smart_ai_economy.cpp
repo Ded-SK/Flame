@@ -795,7 +795,7 @@ namespace patch::smart_ai::detail {
         int libCost3x3 = libSlabCost * 9;
         int trainCost3x3 = trainSlabCost * 9;
 
-        uint32_t seedHash = ((cp->world->gameSeed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)) >> 4) & 31u;
+        uint32_t seedHash = ((effectiveMatchSeed(cp) ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)) >> 4) & 31u;
         int varTech = (int) (seedHash % 15u) - 7;
         int varMil = (int) (((seedHash >> 1) ^ 5u) % 15u) - 7;
         int varBal = (int) (((seedHash >> 2) ^ 11u) % 15u) - 7;
@@ -1101,7 +1101,7 @@ namespace patch::smart_ai::detail {
         }
 
         if (cp && cp->world && cp->cplayer) {
-            uint32_t h = (cp->world->gameSeed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)
+            uint32_t h = (effectiveMatchSeed(cp) ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)
                           ^ ((uint32_t) roomType * 40503u)) >> 5;
             score += (int) (h % 21u) - 10;
         }
@@ -2209,7 +2209,7 @@ namespace patch::smart_ai::detail {
 
         if (!tactics.styleBiasInit) {
             tactics.styleBiasInit = true;
-            uint32_t h = (cp->world->gameSeed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)) >> 8;
+            uint32_t h = (effectiveMatchSeed(cp) ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)) >> 8;
             if ((cp->flags2 & MCPF2_NeverAttack) != 0) {
                 tactics.styleBias = ((h & 1u) != 0) ? PlayerTactics::StyleBias::Fortress
                                                      : PlayerTactics::StyleBias::Arcane;

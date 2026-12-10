@@ -16,7 +16,33 @@ namespace patch::smart_ai::detail {
         flushAiLogs();
         g_aiState = AiState();
         g_aiState.mapName = newMapName;
+        // v20.3: In single-player Skirmish/Campaign, stock DK2 resets CWorld::gameSeed to a fixed
+        // constant per map on every match start. Mix high-resolution clock + match counter so every
+        // match (including restarting from Main Menu!) rolls a genuinely fresh archetype & style,
+        // while keeping Multiplayer (playMode == 3) and Sandbox 100% deterministic.
+        bool isMp = (dk2::MyResources_instance.gameCfg.useFe_playMode == 3);
+        if (!isMp && !patch::ai_sandbox::enabled()) {
+            static uint32_t s_matchCounter = 0;
+            ++s_matchCounter;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            uint32_t ent = (uint32_t) GetTickCount() ^ (uint32_t) qpc.LowPart
+                           ^ (uint32_t) qpc.HighPart ^ (s_matchCounter * 2654435761u);
+            ent ^= (ent >> 16);
+            ent *= 0x85EBCA6Bu;
+            ent ^= (ent >> 13);
+            ent *= 0xC2B2AE35u;
+            ent ^= (ent >> 16);
+            g_aiState.matchEntropy = ent;
+        } else {
+            g_aiState.matchEntropy = 0u;
+        }
         clearRetreatNoneKey();
+    }
+
+    uint32_t effectiveMatchSeed(const dk2::MyComputerPlayer *cp) {
+        uint32_t base = (cp && cp->world) ? cp->world->gameSeed : 0u;
+        return base ^ g_aiState.matchEntropy;
     }
 
     void syncMapState() {
@@ -86,7 +112,7 @@ namespace patch::smart_ai::detail {
         PlayerTactics *existing = findTactics(cp);
         if (existing) {
             if (!existing->archetypeInitialized && cp->cplayer && cp->world) {
-                uint32_t seed = cp->world->gameSeed;
+                uint32_t seed = effectiveMatchSeed(cp);
                 uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
                 h ^= (h >> 16);
                 existing->archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
@@ -99,7 +125,7 @@ namespace patch::smart_ai::detail {
         PlayerTactics entry;
         entry.cp = cp;
         if (cp->cplayer && cp->world) {
-            uint32_t seed = cp->world->gameSeed;
+            uint32_t seed = effectiveMatchSeed(cp);
             uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
             h ^= (h >> 16);
             entry.archetype = (PlayerTactics::KeeperArchetype) (h % 6u);
