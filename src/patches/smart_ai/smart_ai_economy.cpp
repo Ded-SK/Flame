@@ -401,6 +401,10 @@ namespace patch::smart_ai::detail {
         return c && (c->typeId == 4 || c->typeId == 38);
     }
 
+    bool isBileDemonCreature(const dk2::CCreature *c) {
+        return c && (c->typeId == 3 || c->typeId == 41);
+    }
+
     bool isWorkshopSpecialist(const dk2::CCreature *c) {
         return c && (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41);
     }
@@ -4084,6 +4088,20 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             continue;
         }
         bool isMistress = isMistressCreature(c);
+        bool isBile = isBileDemonCreature(c);
+        // v22.3: Never pull a Bile Demon out of an active Workshop queue, and let an unhappy Mistress
+        // finish calming down inside her TortureRoom (while pulling happy idle Mistresses into CombatPit!).
+        if (isValidRoomTag(c->roomId)) {
+            const dk2::CRoom *curRm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (curRm && isBile && curRm->typeId == CRoom_typeId_Workshop
+                && cp->cplayer->manufactures.numberOfUsedItems > 0) {
+                continue;
+            }
+            if (curRm && isMistress && curRm->typeId == CRoom_typeId_TortureRoom
+                && (c->cstate.anger.state > 0 || c->paymentAttempts > 0)) {
+                continue;
+            }
+        }
         // v17.1 Self-Play Audit Fix: Until Heal (spell 10) is researched, keep Warlocks researching in Library
         // instead of pulling them into CombatPit/Training (losing Heal = 100% loss in mirror PvP!).
         if (isWarlock && pendingRes && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
@@ -4129,6 +4147,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
         if (arenaFirstEco && forPit && !isSkel && (isMistress || role == DropRole::RangedOrMagic) && lvl < 5) {
             score += 120;
+        }
+        // v22.3 Bile Demon Ascension: when Workshop queue is empty, level Bile Demons to Lv4-6 in CombatPit
+        // so they unlock Gas Cloud AoE + huge HP pool for frontline/killbox drops!
+        if (forPit && isBile && lvl < 6 && cp->cplayer->manufactures.numberOfUsedItems == 0
+            && (tactics->synergy.trapKillboxWeight >= 55 || tactics->synergy.bastionWeight >= 55
+                || tactics->synergy.siegeWeight >= 55 || tactics->synergy.pyroWeight >= 55
+                || tactics->synergy.tycoonWeight >= 55 || tactics->synergy.veteranSnowballWeight >= 55)) {
+            score += (lvl < 4) ? 165 : 105;
         }
 
         TraineeCandidate cand;
@@ -5922,6 +5948,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 int prodSpeed = (int) c->creatureData->level1ProductionSpeed;
                 int score = (isIdle ? 1000 : 0) + prodSpeed * 20 + (int) c->level * 30 + hp;
                 if (isWorkshopSpecialist(c)) score += 250;
+                if (isBileDemonCreature(c)) score += 180;
                 if (!bestCrafter || score > bestScore) {
                     bestCrafter = c;
                     bestScore = score;
@@ -6035,6 +6062,99 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                     invalidateTickCaches(cp);
                     aiLog("[smart_ai] temple-dark-angel-expand: player=%d tick=%u grew Temple(roomTag=%u) +%d slabs -> %u/16 (gold=%d)",
                           (int) myTag, tick, (unsigned) tRoomTag, added, (unsigned) smallTemple->size, cp->cplayer->money);
+                }
+            }
+        }
+    }
+
+    // v22.3: Bile Demon Hatchery 5x5 (25-slab) Unlock!
+    // Verified directly from DK2 1.7 Creatures.kwd (+0x0DB0): Bile Demon requires BOTH Workshop(10) AND
+    // Hatchery(4) >= 25 slabs! Once Library + CombatPit + Workshop are online, expand Hatchery to 25 slabs
+    // (only 300g/slab!) for Bile-synergy archetypes so Bile Demons actually enter from the Portal!
+    if (workshopCount > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger && !tactics->paydayTight
+        && (tactics->synergy.trapKillboxWeight >= 55 || tactics->synergy.bastionWeight >= 55
+            || tactics->synergy.siegeWeight >= 55 || tactics->synergy.pyroWeight >= 55
+            || tactics->synergy.tycoonWeight >= 55)
+        && (tactics->lastHatcheryExpandTick == 0u || tick < tactics->lastHatcheryExpandTick
+            || (tick - tactics->lastHatcheryExpandTick) >= 180u)) {
+        dk2::CRoom *hatch = nullptr;
+        dk2::CRoom *pitChk = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_Hatchery, &hatch) != 0 && hatch && !hatch->destroyed
+            && hatch->size < 25u
+            && cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitChk) != 0 && pitChk) {
+            int hSlabCost = std::max(1, roomSlabCost(cp->world, CRoom_typeId_Hatchery));
+            if (cp->cplayer->money >= hSlabCost * 4 + 3500) {
+                tactics->lastHatcheryExpandTick = tick;
+                int mapW = cp->world->v_getCMapWidth_508FA0();
+                int mapH = cp->world->v_getCMapHeight_508FB0();
+                uint16_t myTag = cp->cplayer->f0_tagId;
+                uint16_t hRoomTag = hatch->f0_tagId;
+                int hCx = (int) hatch->centrePos.x;
+                int hCy = (int) hatch->centrePos.y;
+                int minX = std::max(2, hCx - 6), maxX = std::min(mapW - 3, hCx + 6);
+                int minY = std::max(2, hCy - 6), maxY = std::min(mapH - 3, hCy + 6);
+                static const int kD[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+                int added = 0;
+                int need = std::min(6, 25 - (int) hatch->size);
+                for (int pass = 0; pass < need && cp->cplayer->money >= hSlabCost + 2500; ++pass) {
+                    int bestX = -1, bestY = -1, bestAdj = 0;
+                    for (int y = minY; y <= maxY; ++y) {
+                        for (int x = minX; x <= maxX; ++x) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
+                                || (me->_roomIdFFF & 0x0FFFu) != 0 || me->sub_454110()) continue;
+                            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                            if (!isTerrainWalkableFloor(td)) continue;
+                            int adjH = 0;
+                            for (int d = 0; d < 4; ++d) {
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
+                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == hRoomTag) ++adjH;
+                            }
+                            if (adjH > bestAdj) {
+                                bestAdj = adjH;
+                                bestX = x;
+                                bestY = y;
+                            }
+                        }
+                    }
+                    if (bestX < 0) break;
+                    if (cp->cplayer->fun_4C5B40((uint32_t) bestX, (uint32_t) bestY, CRoom_typeId_Hatchery, 0, 0)) {
+                        ++added;
+                    } else {
+                        break;
+                    }
+                }
+                // If enclosed by earth/own walls and still < 25 slabs, dig out 1 ring adjacent to Hatchery!
+                int dug = 0;
+                if (hatch->size < 25u && added == 0 && cp->cplayer->taskStack
+                    && cp->cplayer->taskStack->numberOfFreeTasks > 24
+                    && cp->cplayer->taskStack->numberInTaskList[1] < 16) {
+                    for (int y = minY; y <= maxY && dug < 4; ++y) {
+                        for (int x = minX; x <= maxX && dug < 4; ++x) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                            if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) continue;
+                            if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
+                            if (hasTileDigTask(cp->cplayer, x, y)) continue;
+                            bool adjH = false;
+                            for (int d = 0; d < 4; ++d) {
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
+                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == hRoomTag) { adjH = true; break; }
+                            }
+                            if (!adjH) continue;
+                            dk2::GameAction act{};
+                            act.data1 = ((uint32_t) (uint16_t) y << 16) | (uint16_t) x;
+                            act.data2 = act.data1;
+                            act.actionKind = 40;
+                            act.playerTagId = myTag;
+                            if (cp->world->callActionHandler(&act) != 0) ++dug;
+                        }
+                    }
+                }
+                if (added > 0 || dug > 0) {
+                    tactics->hatcheryExpandSlabs += added;
+                    if (added > 0) invalidateTickCaches(cp);
+                    aiLog("[smart_ai] hatchery-bile-expand: player=%d tick=%u grew Hatchery(roomTag=%u) +%d slabs (dug=%d) -> %u/25 (gold=%d)",
+                          (int) myTag, tick, (unsigned) hRoomTag, added, dug, (unsigned) hatch->size, cp->cplayer->money);
                 }
             }
         }

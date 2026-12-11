@@ -6321,9 +6321,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (!me) return false;
         dk2::CRoom *rm = me->getRoom();
         if (!rm || rm->destroyed) return false;
-        // Never yank Warlocks out of Library or Trolls/Biles out of Workshop during offensive skirmishes!
+        // Never yank Warlocks out of Library or active crafters out of a queued Workshop during skirmishes!
+        // v22.3: When Workshop queue is EMPTY (0 items), Bile Demons are free to hand-drop into combat!
         if (rm->typeId == kRoomLibrary && c->typeId == 5 /*Warlock*/) return true;
-        if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || c->typeId == 3 /*BileDemon*/)) return true;
+        if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || isBileDemonCreature(c))
+            && cp->cplayer->manufactures.numberOfUsedItems > 0) {
+            return true;
+        }
         return false;
     };
 
@@ -6483,6 +6487,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (syn.assassinWeight >= 55 && (a.c->typeId == 4 /*Mistress*/ || a.level >= 4)) {
                 cutoff = std::max(cutoff, 35);
+            }
+            // v22.3 Slow Bile Demon Early Hand-Save: Bile Demons waddle too slowly to escape on foot!
+            if (isBileDemonCreature(a.c)) {
+                cutoff = std::max(cutoff, (a.level >= 4) ? 38 : 32);
             }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -6685,6 +6693,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
                 int sc = a.level * 60 + a.hpPct + (a.isElite ? 140 : 0)
                          + (syn.assassinWeight >= 55 && healthyMistress ? 140 : 0)
+                         + (isBileDemonCreature(a.c) && a.level >= 4 && enemyCount >= 3
+                            && (syn.trapKillboxWeight >= 55 || syn.bastionWeight >= 55
+                                || syn.siegeWeight >= 55 || syn.pyroWeight >= 55) ? 150 : 0)
                          + std::min(dToTgt, 18) * 5;
                 if (sc > bestTankScore) {
                     bestTankScore = sc;
@@ -6772,8 +6783,21 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 }
             } else {
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
-                if (a.hpPct < 75 || dFight < 14 || (a.level < 2 && !a.isElite)) continue;
+                // v22.3: Slow Bile Demons qualify for hand-drop even from dFight >= 9 so they never lag behind!
+                bool isBile = isBileDemonCreature(a.c);
+                int minProxyDist = isBile ? 9 : 14;
+                if (a.hpPct < 75 || dFight < minProxyDist || (a.level < 2 && !a.isElite && !isBile)) continue;
                 int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
+                // v22.3 Bile Demon Gas-Cloud Vanguard Drop: erase slow speed by dropping Lv4+ Bile Demons FIRST
+                // straight into frontline chokes / killboxes / enemy melee blobs!
+                if (isBile && (syn.trapKillboxWeight >= 55 || syn.bastionWeight >= 55
+                               || syn.siegeWeight >= 55 || syn.pyroWeight >= 55
+                               || syn.tycoonWeight >= 55 || syn.veteranSnowballWeight >= 55)) {
+                    int frontTanks = countFriendlyTanksNear(fightX, fightY, 5, nullptr);
+                    if (frontTanks < 3 || enemyCount >= 3) {
+                        sc += (a.level >= 4) ? 220 : 130;
+                    }
+                }
                 // v19.0/v21.0 Wave-Sync Blitz & NecroLord Undead Vanguard:
                 // drop frontline tanks (or disposable Skeletons for NecroLord) FIRST, then ranged/Vampires behind!
                 if (syn.necroWeight >= 55 && a.c->typeId == 9 /*Skeleton*/) {

@@ -1766,12 +1766,18 @@ namespace patch::smart_ai::detail {
         int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
 
         dk2::CRoom *temple = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &temple) == 0 || !temple || !roomHasFreeSpot(temple)
-            || !isRoomSafeForNonCombat(cp, temple, hotPoints, hotCount, tick)) {
-            return;
-        }
+        bool hasSafeTemple = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &temple) != 0 && temple
+                              && roomHasFreeSpot(temple)
+                              && isRoomSafeForNonCombat(cp, temple, hotPoints, hotCount, tick));
+        dk2::CRoom *torture = nullptr;
+        bool hasSafeTorture = (cp->cplayer->findRoomOfType(CRoom_typeId_TortureRoom, &torture) != 0 && torture
+                               && roomHasFreeSpot(torture)
+                               && isRoomSafeForNonCombat(cp, torture, hotPoints, hotCount, tick));
+        if (!hasSafeTemple && !hasSafeTorture) return;
 
         dk2::CCreature *unhappy = nullptr;
+        dk2::CRoom *destRoom = nullptr;
+        bool isMistressTorture = false;
         for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
             if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
@@ -1779,20 +1785,34 @@ namespace patch::smart_ai::detail {
             if ((c->stateFlags & 0x00208001u) != 0) continue;
             if (patch::smart_ai::isCreatureInCombatPit(c)) continue;
             if (c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
-            if (c->roomId == temple->f0_tagId) continue;
             if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) {
-                unhappy = c;
-                break;
+                // v22.3 Dark Mistress Masochism Mood Care: unhappy Mistresses LOVE the TortureRoom
+                // (instant Happy without Temple or Casino gold)!
+                if (isMistressCreature(c) && hasSafeTorture && c->roomId != torture->f0_tagId) {
+                    unhappy = c;
+                    destRoom = torture;
+                    isMistressTorture = true;
+                    break;
+                }
+                if (hasSafeTemple && c->roomId != temple->f0_tagId) {
+                    unhappy = c;
+                    destRoom = temple;
+                    isMistressTorture = false;
+                    break;
+                }
             }
         }
-        if (!unhappy) return;
+        if (!unhappy || !destRoom) return;
 
         uint16_t dx = 0;
         uint16_t dy = 0;
-        if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, unhappy, temple, dx, dy)
-            && safeMoveCreatureToTile(cp, unhappy, dx, dy, "macro-mood-temple")) {
-            aiLog("[smart_ai] smart-macro-strategy: mood care player=%d tick=%u tag=%d -> Temple(%u,%u)",
-                  (int) cp->cplayer->f0_tagId, tick, (int) unhappy->f0_tagId, (unsigned) dx, (unsigned) dy);
+        if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, unhappy, destRoom, dx, dy)
+            && safeMoveCreatureToTile(cp, unhappy, dx, dy,
+                                      isMistressTorture ? "macro-mood-mistress-torture" : "macro-mood-temple")) {
+            aiLog("[smart_ai] smart-macro-strategy: %s player=%d tick=%u tag=%d -> %s(%u,%u)",
+                  isMistressTorture ? "mistress-torture-mood" : "mood care",
+                  (int) cp->cplayer->f0_tagId, tick, (int) unhappy->f0_tagId,
+                  isMistressTorture ? "TortureRoom" : "Temple", (unsigned) dx, (unsigned) dy);
         }
     }
 
@@ -2899,6 +2919,14 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     // v22.2 NecroLord: Fear Trap (8) specialist paired with Freeze/Sentry/Lightning/Doors!
                     if (tt == 8 && tactics->synergy.necroWeight >= 55) {
                         score += 240 + ((hasSentryNear4 || hasLightningNear4 || hasFreezeNear4 || nearOwnedDoor) ? 95 : 0);
+                    }
+                    // v22.3 Bile Demon + Gas Trap (1) Killbox Synergy: Bile Demons are immune to Gas Traps
+                    // and hold living enemies inside toxic chokes for Trapmaster & IronBastion!
+                    if (tt == 1 && (role == 1 || role == 2 || role == 3)
+                        && (tactics->synergy.trapKillboxWeight >= 55 || tactics->synergy.bastionWeight >= 55)
+                        && (cp->cplayer->GetNumberOfCreaturesOfType(3u) > 0
+                            || cp->cplayer->GetNumberOfCreaturesOfType(41u) > 0)) {
+                        score += 95;
                     }
                     // v16.0 Phase 3: Exempt Lightning (6) from mfgQueue>=3 penalty when Sentries outnumber
                     // Lightnings >= 2:1 (with healthy mana >= 25), creating true 1:1-2:1 mixed batteries!
