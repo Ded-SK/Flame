@@ -2956,7 +2956,7 @@ char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendan
                         && !obj->v_f74()
                         && !cp->cplayer->hasThingInHand(obj->f0_tagId)
                         && obj->gameTicksToDestination == 0
-                        && !wasTagOnCooldown(tactics->looseGoldCooldowns, 16, obj->f0_tagId, tick, 1800u)
+                        && !wasTagOnCooldown(tactics->looseGoldCooldowns, 16, obj->f0_tagId, tick, 3600u)
                         && !isGoldObjectAlreadyStored(cp->world, myTag, obj)) {
                         int gx = (int) (obj->f16_pos.x >> 12);
                         int gy = (int) (obj->f16_pos.y >> 12);

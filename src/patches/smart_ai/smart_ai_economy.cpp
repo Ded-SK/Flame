@@ -3634,6 +3634,136 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         chosen = cheapest;
     }
 
+    auto tryBuildRoomOnOpenFloor = [&](uint8_t roomTy) -> bool {
+        if (!cp || !cp->cplayer || !cp->world || !tactics) return false;
+        if (roomTy == 0 || roomTy > 16u || roomTy == CRoom_typeId_Entrance
+            || roomTy == CRoom_typeId_DungeonHeart || roomTy == CRoom_typeId_WoodenBridge
+            || roomTy == CRoom_typeId_GuardPost) {
+            return false;
+        }
+        if (cp->cplayer->fun_4BAB20(roomTy) != 3) return false;
+        int slabCost = roomSlabCost(cp->world, (int) roomTy);
+        int side = (roomTy == CRoom_typeId_Temple && money >= slabCost * 16) ? 4 : 3;
+        int neededSlabs = side * side;
+        if (slabCost > 0 && money < slabCost * neededSlabs) {
+            if (side == 4 && money >= slabCost * 9) {
+                side = 3;
+                neededSlabs = 9;
+            } else {
+                return false;
+            }
+        }
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return false;
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (mapW <= 8 || mapH <= 8) return false;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int hx = (int) heart->x;
+        int hy = (int) heart->y;
+        int minX = std::max(2, hx - 28);
+        int maxX = std::min(mapW - 2 - side, hx + 28);
+        int minY = std::max(2, hy - 28);
+        int maxY = std::min(mapH - 2 - side, hy + 28);
+
+        int bestX = -1, bestY = -1;
+        int bestScore = INT32_MIN;
+        for (int y = minY; y <= maxY; ++y) {
+            for (int x = minX; x <= maxX; ++x) {
+                bool ok = true;
+                for (int dy = 0; dy < side && ok; ++dy) {
+                    for (int dx = 0; dx < side; ++dx) {
+                        int tx = x + dx, ty = y + dy;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
+                            || (me->_roomIdFFF & 0x0FFFu) != 0
+                            || me->sub_454110()
+                            || me->arr6DA4A8_idx == kTerrainWater
+                            || me->arr6DA4A8_idx == kTerrainLava
+                            || me->arr6DA4A8_idx == kTerrainNeutralManaVault) {
+                            ok = false;
+                            break;
+                        }
+                        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                        if (!isTerrainWalkableFloor(td)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) continue;
+
+                // Ensure at least 2 walkable perimeter exits & reward neat wall/room adjacency
+                int exits = 0;
+                int neatAdj = 0;
+                for (int i = 0; i < side; ++i) {
+                    const int px[4] = {x + i, x + i, x - 1, x + side};
+                    const int py[4] = {y - 1, y + side, y + i, y + i};
+                    for (int s = 0; s < 4; ++s) {
+                        dk2::MyMapElement *pme = cp->world->v_getMapElem(px[s], py[s]);
+                        if (!pme) continue;
+                        dk2::MyTerrainDataObj *ptd = cp->world->v_f70_508DD0_getTerrainDataObj(pme->arr6DA4A8_idx);
+                        if ((pme->_playerIdFFF & 0x0FFFu) == myTag && isTerrainWalkableFloor(ptd)) {
+                            ++exits;
+                            if ((pme->_roomIdFFF & 0x0FFFu) != 0) ++neatAdj;
+                        } else if (!isTerrainWalkableFloor(ptd)) {
+                            ++neatAdj;
+                        }
+                    }
+                }
+                if (exits < 2) continue;
+
+                int cx = x + side / 2;
+                int cy = y + side / 2;
+                int dHeart = std::max(std::abs(cx - hx), std::abs(cy - hy));
+                int sc = 400 - dHeart * 12 + neatAdj * 8 + ((dHeart >= 4 && dHeart <= 14) ? 50 : 0);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+        if (bestX < 0) return false;
+
+        int built = 0;
+        for (int dy = 0; dy < side; ++dy) {
+            for (int dx = 0; dx < side; ++dx) {
+                if (cp->cplayer->fun_4C5B40((uint32_t) (bestX + dx), (uint32_t) (bestY + dy),
+                                            roomTy, 0, 0)) {
+                    ++built;
+                }
+            }
+        }
+        if (built <= 0) return false;
+
+        uint8_t prevFails = tactics->roomBuildFailCount[roomTy];
+        tactics->roomBuildFailCount[roomTy] = 0u;
+        tactics->roomBuildCooldownUntil[roomTy] = 0u;
+        tactics->consecutiveTask1Failures = 0;
+        tactics->lastSelectedRoomType = 0u;
+        cp->flags &= ~MCPF_NextRoomToBuildSet;
+        invalidateTickCaches(cp);
+        aiLog("[smart_ai] open-floor-room: player=%d tick=%u built %dx%d %s (%d/%d slabs) at (%d,%d) after %u dig-build fails (gold=%d)",
+              (int) myTag, tick, side, side, friendlyRoomName((int) roomTy),
+              built, neededSlabs, bestX, bestY, (unsigned) prevFails, cp->cplayer->money);
+        return true;
+    };
+
+    // v22.0 Fair Open-Floor Room Builder: on open-floor / mined-out-gold / island maps (GoldRush, FireAndWater,
+    // The_Abyss, LavaIsles, Deep_Caverns) where stock DK2's earth-carving fun_4FC690 fails repeatedly,
+    // place the 3x3 room directly on existing claimed empty floor paying 100% full gold price (just like a human!).
+    if (tactics && chosen->typeId < 32u) {
+        bool critRoom = (chosen->typeId == CRoom_typeId_unk_2 || chosen->typeId == CRoom_typeId_Hatchery
+                         || chosen->typeId == CRoom_typeId_Library || chosen->typeId == CRoom_typeId_Treasury
+                         || chosen->typeId == CRoom_typeId_CombatPit);
+        bool digCarveStalled = (tactics->roomBuildFailCount[chosen->typeId] >= 2u)
+                               || (critRoom && tactics->consecutiveTask1Failures >= 2);
+        if (digCarveStalled && tryBuildRoomOnOpenFloor(chosen->typeId)) {
+            return true;
+        }
+    }
+
     if (firstDisabledIdx >= 0 && firstDisabledIdx < chosen->candidateIdx) {
         logRoomBuildBlocked(cp, (int) firstDisabledRoom, "selection");
     }
@@ -3729,9 +3859,12 @@ void patch::smart_ai::noteRoomTaskTransition(dk2::MyComputerPlayer *cp, int prev
         }
     } else if (newTask == 2 || newTask == 3) {
         tactics->consecutiveTask1Failures = 0;
-        if (rt > 0 && rt < 32) {
-            tactics->roomBuildFailCount[rt] = 0;
-            tactics->roomBuildCooldownUntil[rt] = 0;
+        if (rt > 0 && rt < 32 && cp->cplayer) {
+            dk2::CRoom *chkR = nullptr;
+            if (cp->cplayer->findRoomOfType((char) rt, &chkR) != 0) {
+                tactics->roomBuildFailCount[rt] = 0;
+                tactics->roomBuildCooldownUntil[rt] = 0;
+            }
         }
     }
 }
