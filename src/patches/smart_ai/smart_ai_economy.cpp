@@ -1064,9 +1064,11 @@ namespace patch::smart_ai::detail {
                 && (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor
                     || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
                     || tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
-                    || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord)) {
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin)) {
                 score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95
-                         : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 85);
+                         : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 90);
             }
             break;
         case CRoom_typeId_Temple:
@@ -1694,20 +1696,26 @@ namespace patch::smart_ai::detail {
             s += 140;
         }
 
-        // v19.0 Unified Tactical Synergy: align room priorities with active synergy chains
-        // so DarkInquisitor reliably completes Prison->TortureRoom and Trapmaster completes Workshop.
-        if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0
-            && (tactics.synergy.captureWeight >= 55 || tactics.synergy.assassinWeight >= 55)) {
-            s += 190 + (inv.prison.used > 0 ? 110 : 0);
+        // v19.0/v21.3 Unified Tactical Synergy: align room priorities with active synergy chains
+        // so DarkInquisitor & CrimsonAssassin reliably complete Library->CombatPit->Prison->TortureRoom!
+        bool tortureArch = (tactics.synergy.captureWeight >= 55 || tactics.synergy.assassinWeight >= 55);
+        if (roomType == CRoom_typeId_Library && inv.library.rooms == 0
+            && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55 || tortureArch)) {
+            s += tortureArch ? 135 : 110;
+        }
+        if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && inv.library.rooms > 0 && tortureArch) {
+            s += 115;
+        }
+        if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && inv.combatPit.rooms > 0 && tortureArch) {
+            s += 165;
+        }
+        if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0 && tortureArch) {
+            s += 240 + (inv.prison.used > 0 ? 110 : 0);
         }
         if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0
             && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
             && (tactics.synergy.trapKillboxWeight >= 60 || tactics.synergy.bastionWeight >= 55 || tactics.synergy.pyroWeight >= 55)) {
             s += 140;
-        }
-        if (roomType == CRoom_typeId_Library && inv.library.rooms == 0
-            && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55)) {
-            s += 110;
         }
         if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && hasCoreRoomsBeforeTemple(cp, inv)
             && (tactics.synergy.bastionWeight >= 55 || tactics.synergy.tycoonWeight >= 55) && gold >= 26000) {
@@ -3297,6 +3305,26 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                 || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
             continue;
         }
+        // v21.3: Never burn 4500-5400g on Training/Workshop when Library is built & we are within ~2500g of CombatPit(6750)!
+        if (smartArenaFirstEconomy() && preInv.combatPit.rooms == 0 && preInv.library.rooms > 0
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
+            && money >= 4200 && money < 6800
+            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop)) {
+            continue;
+        }
+        // v21.3 DarkInquisitor & CrimsonAssassin: save up 13,500g for signature TortureRoom (Mistresses & conversion)
+        // once Library + CombatPit + Prison are online instead of draining gold into Workshop/Training!
+        if (tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55)
+            && preInv.torture.rooms == 0 && preInv.combatPit.rooms > 0
+            && preInv.library.rooms > 0 && preInv.prison.rooms > 0
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
+            && money >= 6500 && money < 14000
+            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
+                || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
+            continue;
+        }
         // v13.7 smart-prison-torture-priority: never let TortureRoom (13500g) stall
         // room selection before Prison (6750g) is built when Prison is buildable.
         if (smartPrisonTorturePriority() && roomTy == CRoom_typeId_TortureRoom
@@ -3419,22 +3447,27 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                   || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0);
         bool livePrisonerTorture = (eligible[i].typeId == CRoom_typeId_TortureRoom
                                     && preInv.prison.rooms > 0 && arbRooms.prison.used > 0);
+        // v21.3 DarkInquisitor & CrimsonAssassin: allow signature TortureRoom through midTechExit once Pit+Prison exist!
+        bool sigTortureExit = (eligible[i].typeId == CRoom_typeId_TortureRoom
+                               && preInv.torture.rooms == 0 && preInv.prison.rooms > 0 && preInv.combatPit.rooms > 0
+                               && tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55));
         // v21.1 NecroLord: allow early Graveyard through midTechExit once CombatPit is online so NecroLord actually builds Graveyards!
         bool necroGraveyardExit = (eligible[i].typeId == CRoom_typeId_Graveyard
                                    && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
                                    && tactics && tactics->synergy.necroWeight >= 55);
         int midTechBuffer = livePrisonerTorture
                             ? 1000
-                            : (necroGraveyardExit ? 1500
+                            : ((necroGraveyardExit || sigTortureExit) ? 1500
                                : std::max((preStats.totalWage * wagePct) / 100,
                                           (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500));
         bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && hasLibraryOrUnavailable(cp, preInv)
-                           && (allowMidPaydayExit || necroGraveyardExit)
+                           && (allowMidPaydayExit || necroGraveyardExit || sigTortureExit)
                            && preStats.ticksToPayday > (livePrisonerTorture ? 300 : 500)
-                           && (livePrisonerTorture || necroGraveyardExit || tactics->goldNetPer300Ticks >= 0
+                           && (livePrisonerTorture || necroGraveyardExit || sigTortureExit || tactics->goldNetPer300Ticks >= 0
                                || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
                            && (isCoreTechRoom
                                || necroGraveyardExit
+                               || sigTortureExit
                                || (eligible[i].typeId == CRoom_typeId_Temple
                                    && !deferTempleNow
                                    && (tactics->unhappyCount >= 3 || (smartEndgameEconomy() && money >= eligible[i].minCost + (preStats.totalWage * 50) / 100)))
@@ -3535,6 +3568,13 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         for (int i = 0; i < eligibleCount; ++i) {
             int oneSlabCost = roomSlabCost(cp->world, (int) eligible[i].typeId);
             int pass2Avail = (paydayBudget && !eligible[i].tier1) ? spendableMoney : money;
+            // v21.3: Pass 2 MUST also respect holdForLibrary (never dump 4500g into Training when 73g short of Library!)
+            if (holdForLibrary && eligible[i].typeId != CRoom_typeId_Treasury
+                && eligible[i].typeId != CRoom_typeId_unk_2
+                && eligible[i].typeId != CRoom_typeId_Hatchery
+                && eligible[i].typeId != CRoom_typeId_Library) {
+                pass2Avail = std::max(0, pass2Avail - libReserve);
+            }
             if (oneSlabCost > 0 && pass2Avail < oneSlabCost) continue;
             if (geoFix && isRoomRequiring3x3Core((int) eligible[i].typeId)
                 && eligible[i].minCost > 0 && pass2Avail < eligible[i].minCost) {

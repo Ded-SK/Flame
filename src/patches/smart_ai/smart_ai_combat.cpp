@@ -6446,8 +6446,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (syn.antiCasterFocus >= 50 && enemies[i].role == DropRole::RangedOrMagic) {
                 synTgtBonus += 140;
             }
-            if (syn.captureModeActive && enemies[i].onOwnTile && enemies[i].hpPct <= 60) {
-                synTgtBonus += 110;
+            if (syn.captureModeActive && enemies[i].onOwnTile && enemies[i].hpPct <= 65) {
+                synTgtBonus += 135;
             }
             if (controlPunishWindow
                 && std::max(std::abs(enemies[i].x - (int) tactics->controlSpellX),
@@ -6489,21 +6489,26 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int bestTankScore = INT32_MIN;
             for (const AllyInfo &a : allies) {
                 if (!a.pickable || a.isScout || a.busyEco || a.hpPct < 70) continue;
-                // v18.2: Only true frontline fighters (or healthy Mistress >= 75%) qualify for sniper-drop;
-                // NEVER drop fragile Warlocks/DarkElves/Vampires into melee!
-                bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= 75);
+                // v18.2/v21.3: Only true frontline fighters (or healthy Mistress >= 70% for CrimsonAssassin / >= 75% otherwise)
+                // qualify for sniper-drop; NEVER drop fragile Warlocks/DarkElves/Vampires into melee!
+                int mistressHpFloor = (syn.assassinWeight >= 55) ? 70 : 75;
+                bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= mistressHpFloor);
                 if (a.isBackliner && !healthyMistress) continue;
                 if (a.role != DropRole::Melee && !healthyMistress) continue;
                 // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
                 if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
                 if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
-                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, 360u)) continue;
+                uint32_t sniperCd = (syn.assassinWeight >= 55) ? 240u : 360u;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, a.c->f0_tagId, tick, sniperCd)) continue;
                 int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
-                if (dToTgt < 6) continue;
+                int minSnipeDist = (syn.assassinWeight >= 55) ? 4 : 6;
+                if (dToTgt < minSnipeDist) continue;
                 if (countEnemiesWithin(a.x, a.y, 1, false, true) > 0) continue;
 
-                int sc = a.level * 60 + a.hpPct + (a.isElite ? 140 : 0) + std::min(dToTgt, 18) * 5;
+                int sc = a.level * 60 + a.hpPct + (a.isElite ? 140 : 0)
+                         + (syn.assassinWeight >= 55 && healthyMistress ? 140 : 0)
+                         + std::min(dToTgt, 18) * 5;
                 if (sc > bestTankScore) {
                     bestTankScore = sc;
                     bestTank = &a;
