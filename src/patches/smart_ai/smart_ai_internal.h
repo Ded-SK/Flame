@@ -1559,6 +1559,9 @@ namespace patch::smart_ai::detail {
         uint32_t lastBreachTremorTick = 0;
         int16_t lastBreachWallX = -1;
         int16_t lastBreachWallY = -1;
+        int16_t pendingBreachDigX = -1;
+        int16_t pendingBreachDigY = -1;
+        uint32_t pendingBreachDigTick = 0;
         uint32_t lastProactiveCtaTick = 0;
         uint32_t lastTempleExpandTick = 0;
         uint32_t lastHatcheryExpandTick = 0;

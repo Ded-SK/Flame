@@ -4083,6 +4083,22 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
+    // v23.1: Execute delayed wall-breach dig 3 ticks AFTER Tremor so the engine has actually
+    // converted the enemy ReinforcedWall into soft diggable earth (fixes same-tick dug=0!).
+    if (tactics->pendingBreachDigX >= 0 && tactics->pendingBreachDigTick > 0u
+        && tick >= tactics->pendingBreachDigTick) {
+        int px = (int) tactics->pendingBreachDigX;
+        int py = (int) tactics->pendingBreachDigY;
+        tactics->pendingBreachDigX = -1;
+        tactics->pendingBreachDigY = -1;
+        tactics->pendingBreachDigTick = 0u;
+        int sx = -1, sy = -1, fdSq = INT32_MAX;
+        int dug = dispatchDigCorridorToward(cp, px, py, 6, sx, sy, fdSq);
+        if (dug > 0) {
+            aiLog("[smart_ai] tremor-wall-breach-dig: player=%d tick=%u tagged %d softened tile(s) at (%d,%d) -> (%d,%d)",
+                  (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, px, py);
+        }
+    }
     if (tick < 2400u || tactics->situation.heartInDanger) return tendancySpeedLeft;
 
     dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
@@ -4225,6 +4241,9 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
                 tactics->lastBreachTremorTick = tick;
                 tactics->lastBreachWallX = (int16_t) wallX;
                 tactics->lastBreachWallY = (int16_t) wallY;
+                tactics->pendingBreachDigX = (int16_t) wallX;
+                tactics->pendingBreachDigY = (int16_t) wallY;
+                tactics->pendingBreachDigTick = tick + 3u;
                 ++tactics->breachTremorCount;
                 int sx = -1, sy = -1, fdSq = INT32_MAX;
                 int dug = dispatchDigCorridorToward(cp, wallX, wallY, 5, sx, sy, fdSq);
