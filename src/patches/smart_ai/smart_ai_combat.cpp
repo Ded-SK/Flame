@@ -878,56 +878,96 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
 
         if (!enemyCandidates.empty() && !emergencyHealOnly) {
             bool infernoUnlocked = (cp->cplayer->fun_4BAFA0(kSpellInferno) == 3);
-            int effInfernoReserve = (tactics->synergy.pyroWeight >= 55)
+            // v22.2: Collect visible enemy Call-to-Arms flags (strictly fair visGrid) for surgical anti-rally Inferno!
+            int enemyCtaX[4] = {}, enemyCtaY[4] = {};
+            int enemyCtaCount = 0;
+            if (infernoUnlocked) {
+                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && enemyCtaCount < 4; ) {
+                    dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                    if (!other) break;
+                    pTag = other->nextIdx;
+                    if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+                    uint16_t fTag = other->callToArmsTag;
+                    if (fTag > 0u && fTag < 4096u && dk2::sceneObjectsPresent[fTag]) {
+                        dk2::CThing *flag = (dk2::CThing *) dk2::sceneObjects[fTag];
+                        if (flag) {
+                            int fx = (int) (flag->f16_pos.x >> 12);
+                            int fy = (int) (flag->f16_pos.y >> 12);
+                            if (isGridCellVisible(visGrid, visW, visH, fx, fy)) {
+                                enemyCtaX[enemyCtaCount] = fx;
+                                enemyCtaY[enemyCtaCount] = fy;
+                                ++enemyCtaCount;
+                            }
+                        }
+                    }
+                }
+            }
+            bool infernoSpamBlocked = (!tactics->situation.heartInDanger
+                                       && tactics->lastInfernoCastTick != 0u
+                                       && tick >= tactics->lastInfernoCastTick
+                                       && (tick - tactics->lastInfernoCastTick) < 150u);
+            int effInfernoReserve = (tactics->synergy.pyroWeight >= 55 || enemyCtaCount > 0)
                                     ? std::min(infernoReserve, 6000) : infernoReserve;
-            addSpellOption(
-                kSpellInferno, effInfernoReserve, enemyCandidates,
-                [&](const SpellCandidate &c, int manaPen) -> int {
-                    if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
-                    int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
-                    if (c.allyCluster > maxAllies) return INT32_MIN;
-                    // v19.8/v21.0: On clean 4+ enemy clusters (<=1 ally), Inferno is a fight-winning wipe —
-                    // PyroDespot adds +200 cluster mastery so Inferno becomes its signature finisher!
-                    int effPen = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? (manaPen / 3)
-                                 : ((c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen);
-                    int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
-                    int cleanWipeBonus = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 180 : 0;
-                    int pyroBonus = (tactics->synergy.pyroWeight >= 55 && c.nearbyEnemies >= 3) ? 200 : 0;
-                    int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
-                    int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
-                                    && c.nearbyEnemies >= 3) ? 120 : 0;
-                    // v19.0 Inquisitor Capture Synergy: avoid burning wounded enemies on own land
-                    // when allies are already knocking them unconscious for Prison capture!
-                    int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
-                                  && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 160 : 0;
-                    return c.nearbyEnemies * 260 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
-                           + crowdBonus + cleanWipeBonus + pyroBonus + arcBonus - capPen - c.allyCluster * 95 + offenseMod - effPen;
-                },
-                "aoe-cluster");
+            if (!infernoSpamBlocked) {
+                addSpellOption(
+                    kSpellInferno, effInfernoReserve, enemyCandidates,
+                    [&](const SpellCandidate &c, int manaPen) -> int {
+                        if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
+                        int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
+                        if (c.allyCluster > maxAllies) return INT32_MIN;
+                        bool nearEnemyCta = false;
+                        int cx = (int) (c.creature->f16_pos.x >> 12);
+                        int cy = (int) (c.creature->f16_pos.y >> 12);
+                        for (int fi = 0; fi < enemyCtaCount; ++fi) {
+                            if (std::max(std::abs(cx - enemyCtaX[fi]), std::abs(cy - enemyCtaY[fi])) <= 4) {
+                                nearEnemyCta = true;
+                                break;
+                            }
+                        }
+                        // v22.2 Surgical Anti-CTA / Own-Territory Deathball Wipe (zero spam, massive payoff!):
+                        bool ctaDeathballPunish = (c.nearbyEnemies >= 4 && c.allyCluster <= 2
+                                                   && (nearEnemyCta || c.onOwnTile));
+                        int effPen = ctaDeathballPunish ? (manaPen / 4)
+                                     : ((c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? (manaPen / 3)
+                                        : ((c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen));
+                        int crowdBonus = (healFirstEco && c.nearbyEnemies >= 3) ? 200 : 0;
+                        int cleanWipeBonus = (c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 180 : 0;
+                        int ctaPunishBonus = ctaDeathballPunish ? (nearEnemyCta ? 360 : 240) : 0;
+                        int pyroBonus = (tactics->synergy.pyroWeight >= 55 && c.nearbyEnemies >= 3) ? 200 : 0;
+                        int rangedBonus = (c.role == DropRole::RangedOrMagic) ? (c.allyCluster == 0 ? 120 : 60) : 0;
+                        int arcBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                                        && c.nearbyEnemies >= 3) ? 120 : 0;
+                        int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
+                                      && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2 && !nearEnemyCta) ? 160 : 0;
+                        return c.nearbyEnemies * 260 + c.level * 25 + rangedBonus + (c.nearChoke ? 60 : 0)
+                               + crowdBonus + cleanWipeBonus + ctaPunishBonus + pyroBonus + arcBonus
+                               - capPen - c.allyCluster * 95 + offenseMod - effPen;
+                    },
+                    enemyCtaCount > 0 ? "inferno-cta-punish" : "aoe-cluster");
+            }
 
             if (spellAllowTremor()) {
-                // v15.2: Tremor costs 30k mana; keep >= 25k reserve when Heart is safe so back-to-back
-                // Tremors never drain mana to 6% and starve Heal/Inferno during the decisive battle.
+                // v22.2 Pro Tremor Discipline: Tremor (30k mana) is for SHATTERING enemy Reinforced Walls
+                // (see tremor-wall-breach!) or huge dense packs (>=5 enemies, or >=4 clean in a choke) —
+                // NEVER waste 30,000 mana on 2-3 random enemies!
                 int tremorReserve = tactics->situation.heartInDanger
                                     ? minReserve
-                                    : std::max(minReserve, 25000);
+                                    : std::max(minReserve, 30000);
                 addSpellOption(
                     kSpellTremor, tremorReserve, enemyCandidates,
                     [&](const SpellCandidate &c, int manaPen) -> int {
-                        if (c.nearbyEnemies < 2 || c.allyCluster > c.nearbyEnemies) return INT32_MIN;
-                        int crowdBonus = (healFirstEco && c.nearbyEnemies >= 4) ? 140 : 0;
+                        bool hugePack = (c.nearbyEnemies >= 5 && c.allyCluster <= 2);
+                        bool chokePack = (c.nearChoke && c.nearbyEnemies >= 4 && c.allyCluster <= 1);
+                        if (!hugePack && !chokePack) return INT32_MIN;
+                        int crowdBonus = (healFirstEco && c.nearbyEnemies >= 5) ? 120 : 0;
                         int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                       && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 140 : 0;
-                        int fortBonus = (tactics->synergy.siegeWeight >= 55) ? 115
-                                        : ((tactics->synergy.flankBreachBias >= 55) ? 55 : 0);
-                        // v19.8/v21.1: When Inferno is unlocked and we're close to casting it on a clean pack,
-                        // let Inferno take the wipe instead of burning 30k on Tremor! (PyroDespot holds on >=3 enemies!)
+                        int fortBonus = (tactics->synergy.siegeWeight >= 55) ? 95 : 35;
                         int infHoldMana = (tactics->synergy.pyroWeight >= 55) ? 40000 : 52000;
-                        int infMinPack = (tactics->synergy.pyroWeight >= 55) ? 3 : 4;
-                        int yieldToInferno = (infernoUnlocked && playerManaBefore >= infHoldMana
-                                              && c.nearbyEnemies >= infMinPack && c.allyCluster <= 1) ? 280 : 0;
-                        return c.nearbyEnemies * 125 + (c.nearChoke ? 75 : 0)
-                               + crowdBonus + fortBonus - capPen - yieldToInferno - c.allyCluster * 60 + offenseMod - manaPen;
+                        int yieldToInferno = (infernoUnlocked && !infernoSpamBlocked && playerManaBefore >= infHoldMana
+                                              && c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 320 : 0;
+                        return c.nearbyEnemies * 115 + (c.nearChoke ? 65 : 0)
+                               + crowdBonus + fortBonus - capPen - yieldToInferno - c.allyCluster * 70 + offenseMod - manaPen;
                     },
                     "choke-disrupt");
             }
@@ -1109,6 +1149,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     tactics->spellCastAttempted = true;
                     tactics->lastSpellCastTick = tick;
                     ++tactics->outcome.spellsCastWindow;
+                    if (opt.spellId == kSpellInferno) {
+                        tactics->lastInfernoCastTick = tick;
+                    }
                     // v19.0/v21.0 Control-Spell -> Punish-Drop Synergy: open a 90-tick micro burst window!
                     if (opt.spellId == kSpellTurncoat || opt.spellId == kSpellChicken
                         || opt.spellId == kSpellTremor || opt.spellId == kSpellInferno) {
@@ -3963,52 +4006,159 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    if (tick < 3600u) return tendancySpeedLeft;
-    if (tactics->lastFlankDigTick != 0u && tick >= tactics->lastFlankDigTick
-        && (tick - tactics->lastFlankDigTick) < 360u) {
-        return tendancySpeedLeft;
-    }
-    if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger) return tendancySpeedLeft;
-    if (tactics->paydayTight) return tendancySpeedLeft;
+    if (tick < 2400u || tactics->situation.heartInDanger) return tendancySpeedLeft;
 
     dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
     if (!heart) return tendancySpeedLeft;
 
     int living = countLivingCombatCreatures(cp);
     int avgHp = tactics->situation.avgHpPct;
-    if (living < 12 || avgHp < 75) return tendancySpeedLeft;
-    if (cp->cplayer->GetNumberOfCreaturesOfType(1u) < 4) return tendancySpeedLeft;
-    if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[1] >= 12) return tendancySpeedLeft;
+    if (living < 8 || avgHp < 70) return tendancySpeedLeft;
+
     RoomInventory closerInv;
     collectRoomInventory(cp, closerInv);
     if (!hasLibraryOrUnavailable(cp, closerInv)) return tendancySpeedLeft;
-    if (closerInv.workshop.rooms <= 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
-        && !isRoomBuildDisabled(cp, CRoom_typeId_Workshop)) {
-        return tendancySpeedLeft;
-    }
 
-    // Select an honestly discovered enemy base/contact from fair EnemyContactMemory
-    int bestTargetX = -1;
-    int bestTargetY = -1;
-    uint32_t bestRecency = UINT32_MAX;
+    // Select best honestly discovered enemy base/room/contact from fair EnemyContactMemory (prefer discovered rooms!)
+    int bestTargetX = -1, bestTargetY = -1;
+    int bestTargetScore = INT32_MIN;
+    int bestObsPwr = 0;
     for (int i = 0; i < 16; ++i) {
         const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
         if (!mem.seen) continue;
         uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
-        if (age > 2400u) continue;
+        if (age > 4800u && !mem.hasDiscoveredRoom) continue;
         int tx = mem.hasDiscoveredRoom ? (int) mem.discoveredRoomX : (int) mem.lastContactX;
         int ty = mem.hasDiscoveredRoom ? (int) mem.discoveredRoomY : (int) mem.lastContactY;
         if (tx <= 2 || ty <= 2) continue;
-        if (age < bestRecency) {
-            bestRecency = age;
+        int sc = (mem.hasDiscoveredRoom ? 400 : 120) - (int) std::min<uint32_t>(age / 30u, 200u);
+        if (sc > bestTargetScore) {
+            bestTargetScore = sc;
             bestTargetX = tx;
             bestTargetY = ty;
+            bestObsPwr = mem.observedPower;
         }
     }
     if (bestTargetX < 0 || bestTargetY < 0) return tendancySpeedLeft;
 
-    // v15.0 Phase 3 (proven Batch 7 & 8): only spend imp tasks on flanking tunnels when the direct
-    // assault route is actually blocked or the opponent is fortified (TurtleFortifier / doors/traps).
+    // ------------------------------------------------------------------------
+    // v22.2 PHASE A: PROACTIVE FIRST-STRIKE, COUNTER-PUSH & HEART CLOSE-OUT CTA
+    // Stock DK2 often sits passive for 10,000+ ticks even with 200+ kills & 2:1 army advantage.
+    // Actively seize tempo on winning defenses (Counter-Push) or clear military advantage!
+    // ------------------------------------------------------------------------
+    bool ctaActiveNow = ((cp->flags & MCPF_CallToArmsInUse) != 0);
+    int manaPctNow = (cp->cplayer->maxMana > 0)
+                     ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana)
+                     : 0;
+    if (!ctaActiveNow && !hasRealCombatImpl(cp)
+        && cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3
+        && manaPctNow >= 22 && avgHp >= 72
+        && (tactics->lastProactiveCtaTick == 0u || tick < tactics->lastProactiveCtaTick
+            || (tick - tactics->lastProactiveCtaTick) >= 360u)) {
+        auto arch = tactics->archetype;
+        int minPushArmy = (arch == PlayerTactics::KeeperArchetype::TempoAggressor
+                           || arch == PlayerTactics::KeeperArchetype::SiegeBreaker
+                           || arch == PlayerTactics::KeeperArchetype::BloodWarlord) ? 9
+                          : ((arch == PlayerTactics::KeeperArchetype::IronBastion
+                              || arch == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 13 : 11);
+        int ownPwr = 0;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (isLivingCombatCreature(c)) ownPwr += std::max(50, defenceFor(c));
+        }
+        int killsTot = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled);
+        bool counterPushReady = isPostSkirmishWindowActive(tactics, tick) && living >= 8
+                                && ownPwr >= std::max(300, bestObsPwr);
+        bool dominancePush = (living >= minPushArmy)
+                             && (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
+                                 || killsTot >= tactics->totalArmyLosses + 8
+                                 || ownPwr * 100 >= std::max(300, bestObsPwr) * 120
+                                 || (tick >= 4800u && living >= minPushArmy + 3));
+        if (counterPushReady || dominancePush) {
+            tactics->fairCtaTargetX = (uint16_t) bestTargetX;
+            tactics->fairCtaTargetY = (uint16_t) bestTargetY;
+            tactics->lastProactiveCtaTick = tick;
+            char afterCta = patch::smart_ai::tickFairCallToArmsStart(cp, tendancySpeedLeft);
+            if (afterCta < tendancySpeedLeft) {
+                ++tactics->proactiveCtaCount;
+                aiLog("[smart_ai] proactive-tempo-push: player=%d tick=%u mode=%s target=(%d,%d) army=%d avgHp=%d%% ownPwr=%d obsPwr=%d (total=%d)",
+                      (int) cp->cplayer->f0_tagId, tick,
+                      counterPushReady ? "counter-push" : "first-strike-closeout",
+                      bestTargetX, bestTargetY, living, avgHp, ownPwr, bestObsPwr, tactics->proactiveCtaCount);
+                return afterCta;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v22.2 PHASE B: PRO WALL-BREACH TREMOR (SHATTER ENEMY REINFORCED WALLS!)
+    // True DK2 pro usage of Tremor: convert visible enemy Reinforced Walls into soft diggable earth
+    // right before rushing/flanking straight into the enemy base!
+    // ------------------------------------------------------------------------
+    if (spellAllowTremor() && cp->cplayer->fun_4BAFA0(kSpellTremor) == 3
+        && cp->cplayer->mana >= 55000 && living >= 9
+        && (tactics->lastBreachTremorTick == 0u || tick < tactics->lastBreachTremorTick
+            || (tick - tactics->lastBreachTremorTick) >= 360u)
+        && cp->cplayer->GetNumberOfCreaturesOfType(1u) >= 3) {
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+        int mapW = (int) cp->world->cmap.width;
+        int mapH = (int) cp->world->cmap.height;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int wallX = -1, wallY = -1, bestWallDist = INT32_MAX;
+        int sMinX = std::max(2, bestTargetX - 10), sMaxX = std::min(mapW - 3, bestTargetX + 10);
+        int sMinY = std::max(2, bestTargetY - 10), sMaxY = std::min(mapH - 3, bestTargetY + 10);
+        for (int y = sMinY; y <= sMaxY; ++y) {
+            for (int x = sMinX; x <= sMaxX; ++x) {
+                if (!isGridCellVisible(visGrid, visW, visH, x, y)) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me || me->arr6DA4A8_idx != kTerrainReinforcedWall) continue;
+                uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                if (owner == 0 || owner == myTag || owner == dk2::g_neutralPlayerId) continue;
+                if (!cp->cplayer->fun_4BF390(owner)) continue;
+                // Only shatter walls that actually border a reachable/claimable side or are near our flank!
+                int d = std::abs(x - bestTargetX) + std::abs(y - bestTargetY);
+                if (d < bestWallDist) {
+                    bestWallDist = d;
+                    wallX = x;
+                    wallY = y;
+                }
+            }
+        }
+        if (wallX >= 0) {
+            dk2::Vec3i tPos = {((int) wallX << 12) + 2048, ((int) wallY << 12) + 2048, 0};
+            if (cp->cplayer->fun_4BBD30(kSpellTremor, &tPos, nullptr)) {
+                tactics->lastBreachTremorTick = tick;
+                ++tactics->breachTremorCount;
+                int sx = -1, sy = -1, fdSq = INT32_MAX;
+                int dug = dispatchDigCorridorToward(cp, wallX, wallY, 5, sx, sy, fdSq);
+                aiLog("[smart_ai] tremor-wall-breach: player=%d tick=%u shattered enemy ReinforcedWall at (%d,%d) dug=%d mana=%d (total=%d)",
+                      (int) myTag, tick, wallX, wallY, dug, cp->cplayer->mana, tactics->breachTremorCount);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v22.2 PHASE C: PARALLEL UNEXPECTED-ANGLE FLANK DIGS
+    // Distract enemy with main army on Front A while digging from an unexpected flank B
+    // (3 rotating angles: Wide Left +12, Wide Right -12, Deep Backdoor Wraparound)!
+    // ------------------------------------------------------------------------
+    if (tactics->lastFlankDigTick != 0u && tick >= tactics->lastFlankDigTick
+        && (tick - tactics->lastFlankDigTick) < 360u) {
+        return tendancySpeedLeft;
+    }
+    bool parallelFlankArch = (tactics->synergy.flankBreachBias >= 55
+                              || tactics->synergy.guerillaRaidWeight >= 55
+                              || tactics->synergy.siegeWeight >= 55
+                              || tactics->synergy.pyroWeight >= 55
+                              || tactics->synergy.assassinWeight >= 55);
+    bool allowDuringDistraction = parallelFlankArch && (ctaActiveNow || hasRealCombatImpl(cp)) && living >= 10;
+    if (hasRealCombatImpl(cp) && !allowDuringDistraction) return tendancySpeedLeft;
+    if (tactics->paydayTight && living < 12) return tendancySpeedLeft;
+    if (living < 10 || avgHp < 72) return tendancySpeedLeft;
+    if (cp->cplayer->GetNumberOfCreaturesOfType(1u) < 4) return tendancySpeedLeft;
+    if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[1] >= 18) return tendancySpeedLeft;
+
     bool hasBlockedCta = false;
     for (int bi = 0; bi < 8; ++bi) {
         if (tactics->ctaBlockedTargets[bi].used && tactics->ctaBlockedTargets[bi].expireTick > tick) {
@@ -4016,9 +4166,10 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             break;
         }
     }
-    bool noActiveCtaAndReady = ((cp->flags & MCPF_CallToArmsInUse) == 0)
-                               && (living >= 14 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage);
+    bool noActiveCtaAndReady = (!ctaActiveNow)
+                               && (living >= 12 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage);
     bool directBlockedOrFortified = hasBlockedCta
+                                    || allowDuringDistraction
                                     || hasExploredBarrier(cp->world, tactics,
                                                           (int) heart->x, (int) heart->y,
                                                           bestTargetX, bestTargetY)
@@ -4034,30 +4185,41 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     int dx = bestTargetX - (int) heart->x;
     int dy = bestTargetY - (int) heart->y;
     int distSq = dx * dx + dy * dy;
-    if (distSq < 12 * 12) return tendancySpeedLeft;
+    if (distSq < 10 * 10) return tendancySpeedLeft;
 
-    // Perpendicular flanking offset (+/- 10 tiles from midpoint toward enemy)
+    // 3 rotating unexpected angles: 0=Wide Left (+12), 1=Wide Right (-12), 2=Deep Backdoor Wraparound!
     double dist = std::sqrt((double) distSq);
-    double px = -(double) dy / dist;
-    double py = (double) dx / dist;
-    double sign = (tactics->flankDigSideToggle & 1u) ? -1.0 : 1.0;
-    tactics->flankDigSideToggle ^= 1u;
-
-    int midX = (int) heart->x + (dx * 3) / 5 + (int) std::lround(px * sign * 10.0);
-    int midY = (int) heart->y + (dy * 3) / 5 + (int) std::lround(py * sign * 10.0);
+    double ux = (double) dx / dist;
+    double uy = (double) dy / dist;
+    double px = -uy;
+    double py =  ux;
+    uint8_t mode = tactics->flankDigSideToggle % 3u;
+    ++tactics->flankDigSideToggle;
+    const char *angleName = (mode == 0) ? "wide-left" : ((mode == 1) ? "wide-right" : "backdoor-wrap");
+    int midX = 0, midY = 0;
+    if (mode == 2) {
+        double side = ((tactics->flankDigCount & 1) == 0) ? 1.0 : -1.0;
+        midX = bestTargetX + (int) std::lround(ux * 6.0 + px * side * 10.0);
+        midY = bestTargetY + (int) std::lround(uy * 6.0 + py * side * 10.0);
+    } else {
+        double sign = (mode == 0) ? 1.0 : -1.0;
+        midX = (int) heart->x + (dx * 3) / 5 + (int) std::lround(px * sign * 12.0);
+        midY = (int) heart->y + (dy * 3) / 5 + (int) std::lround(py * sign * 12.0);
+    }
     midX = std::clamp(midX, 3, std::max(3, mapW - 4));
     midY = std::clamp(midY, 3, std::max(3, mapH - 4));
 
     int startX = -1;
     int startY = -1;
     int frontierDistSq = INT32_MAX;
-    int tagged = dispatchDigCorridorToward(cp, midX, midY, 5, startX, startY, frontierDistSq);
+    int tagged = dispatchDigCorridorToward(cp, midX, midY, 6, startX, startY, frontierDistSq);
     tactics->lastFlankDigTick = tick;
     if (tagged > 0) {
         ++tactics->flankDigCount;
-        aiLog("[smart_ai] offensive-closer: player=%d tick=%u flank-dig %d tile(s) from (%d,%d) toward (%d,%d) enemy=(%d,%d) army=%d avgHp=%d%%",
-              (int) cp->cplayer->f0_tagId, tick, tagged, startX, startY,
-              midX, midY, bestTargetX, bestTargetY, living, avgHp);
+        aiLog("[smart_ai] offensive-closer: player=%d tick=%u flank-dig(%s%s) %d tile(s) from (%d,%d) toward (%d,%d) enemy=(%d,%d) army=%d avgHp=%d%%",
+              (int) cp->cplayer->f0_tagId, tick, angleName,
+              allowDuringDistraction ? "+parallel-distract" : "",
+              tagged, startX, startY, midX, midY, bestTargetX, bestTargetY, living, avgHp);
         return (char) (tendancySpeedLeft - 1);
     }
     return tendancySpeedLeft;

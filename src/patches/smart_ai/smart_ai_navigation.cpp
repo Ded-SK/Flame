@@ -3180,19 +3180,48 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         int visW = 0;
         int visH = 0;
         const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
-        if (isCtaTargetBlocked(*tactics, targetX, targetY, tickNow)
-            || !isTileReachableByOpenGrid(cp, visGrid, visW, visH, targetX, targetY)) {
-            recordCtaTargetBlocked(*tactics, targetX, targetY, tickNow);
-            clearBlockedAttackTarget(cp, *tactics);
-            if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
-                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u skipped unreachable/blocked target (%u,%u) source=%s",
-                      (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, source);
+        bool blockedTarget = isCtaTargetBlocked(*tactics, targetX, targetY, tickNow);
+        bool directlyReachable = !blockedTarget && isTileReachableByOpenGrid(cp, visGrid, visW, visH, targetX, targetY);
+        if (!directlyReachable) {
+            // v22.2 Frontier Breach CTA: if the discovered enemy room/Heart is behind a locked door or wall,
+            // do NOT skip attacking for 10,000 ticks — drop CTA on the closest openly reachable frontier tile
+            // right in front of the door/wall (<= 12 tiles away) so our army smashes through and breaches!
+            int mapW = cp->world->v_getCMapWidth_508FA0();
+            int mapH = cp->world->v_getCMapHeight_508FB0();
+            int bestFX = -1, bestFY = -1, bestFD = INT32_MAX;
+            int minX = std::max(2, (int) targetX - 12), maxX = std::min(mapW - 3, (int) targetX + 12);
+            int minY = std::max(2, (int) targetY - 12), maxY = std::min(mapH - 3, (int) targetY + 12);
+            for (int y = minY; y <= maxY; ++y) {
+                for (int x = minX; x <= maxX; ++x) {
+                    int d = std::abs(x - (int) targetX) + std::abs(y - (int) targetY);
+                    if (d < 2 || d >= bestFD) continue;
+                    if (!isGridCellVisible(visGrid, visW, visH, x, y)) continue;
+                    if (isCtaTargetBlocked(*tactics, (uint16_t) x, (uint16_t) y, tickNow)) continue;
+                    if (isSolidOrBlockedTile(cp->world, x, y)) continue;
+                    if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) x, (uint16_t) y)) continue;
+                    bestFD = d;
+                    bestFX = x;
+                    bestFY = y;
+                }
             }
-            return tendancySpeedLeft;
+            if (bestFX >= 0) {
+                targetX = (uint16_t) bestFX;
+                targetY = (uint16_t) bestFY;
+                source = "frontier-breach";
+            } else {
+                recordCtaTargetBlocked(*tactics, targetX, targetY, tickNow);
+                clearBlockedAttackTarget(cp, *tactics);
+                if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
+                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u skipped unreachable/blocked target (%u,%u) source=%s",
+                          (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, source);
+                }
+                return tendancySpeedLeft;
+            }
         }
     }
     if (smartProactiveStrategy() && !isDefense) {
-        if (tactics->tempoState == PlayerTactics::TempoState::Recovering
+        bool healthyPush = (tactics->situation.avgHpPct >= 72 && tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage);
+        if ((tactics->tempoState == PlayerTactics::TempoState::Recovering && !healthyPush)
             || cp->cplayer->mana < proactiveSkirmishManaReserve() / 2) {
             return tendancySpeedLeft;
         }

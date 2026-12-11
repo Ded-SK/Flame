@@ -2823,12 +2823,19 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         // Boulder only in genuine straight 1-tile corridor centers with run >= 4, capped at 2
                         if (!isCenterTile || corridorRun < 4 || role == 4 || ownedBoulders >= 2) continue;
                     }
-                    // v15.6 Fear Trap discipline: NEVER place 2 Fear Traps near each other (radius 5),
-                    // cap total Fear Traps at 2, and never place Fear on open fire zones or isolated interior tiles!
+                    // v15.6/v22.2 Fear Trap discipline & NecroLord Undead Immunity Synergy!
+                    // Undead (Skeletons & Vampires) are 100% immune to Fear Trap (tt == 8), while living
+                    // attackers flee in panic right through Sentry/Freeze fire and die on NecroLord's tiles!
+                    bool isNecro = (tactics->synergy.necroWeight >= 55);
                     if (tt == 8) {
-                        if (hasFearNearby || ownedFearTraps >= 2 || role == 4) continue;
-                        if (role == 2 && !nearOwnedDoor) continue;
-                        if (!nearOwnedDoor && adjTraps == 0) continue;
+                        int maxFear = isNecro ? 3 : 2;
+                        if (hasFearNearby || ownedFearTraps >= maxFear || role == 4) continue;
+                        if (!isNecro) {
+                            if (role == 2 && !nearOwnedDoor) continue;
+                            if (!nearOwnedDoor && adjTraps == 0) continue;
+                        } else {
+                            if (!nearOwnedDoor && adjTraps == 0 && role != 1 && role != 3) continue;
+                        }
                     }
                     // v15.6 Open Fire-Zone (role == 4): only ranged turrets / active damage traps!
                     if (role == 4 && tt != 3 && tt != 6 && tt != 5 && tt != 7 && tt != 1 && tt != 4) {
@@ -2888,6 +2895,10 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     // v21.0 PyroDespot: Fireburst (5) trap specialist in chokes & killboxes!
                     if (tt == 5 && tactics->synergy.pyroWeight >= 55) {
                         score += 180;
+                    }
+                    // v22.2 NecroLord: Fear Trap (8) specialist paired with Freeze/Sentry/Lightning/Doors!
+                    if (tt == 8 && tactics->synergy.necroWeight >= 55) {
+                        score += 240 + ((hasSentryNear4 || hasLightningNear4 || hasFreezeNear4 || nearOwnedDoor) ? 95 : 0);
                     }
                     // v16.0 Phase 3: Exempt Lightning (6) from mfgQueue>=3 penalty when Sentries outnumber
                     // Lightnings >= 2:1 (with healthy mana >= 25), creating true 1:1-2:1 mixed batteries!

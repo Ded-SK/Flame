@@ -1552,6 +1552,14 @@ namespace patch::smart_ai::detail {
         int proxyHatcheriesBuilt = 0;
         int impRoomRaids = 0;
         int shadowFlankDigs = 0;
+        // v22.2: Grandmaster Tempo, Anti-Spam Inferno, Wall-Breach Tremor & Two-Stage Dark Angel Temple
+        uint32_t lastInfernoCastTick = 0;
+        uint32_t lastBreachTremorTick = 0;
+        uint32_t lastProactiveCtaTick = 0;
+        uint32_t lastTempleExpandTick = 0;
+        int breachTremorCount = 0;
+        int proactiveCtaCount = 0;
+        int templeExpandSlabs = 0;
 
         // v19.0/v21.0 Unified Tactical Synergy Engine: single cohesive strategic->tactical->micro
         // profile recomputed from already-cached state (0 extra map scans, 100% fair visGrid).

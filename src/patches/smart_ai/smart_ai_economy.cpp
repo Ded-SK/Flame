@@ -1076,8 +1076,10 @@ namespace patch::smart_ai::detail {
                 if (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy()) {
                     if (!hasCoreRoomsBeforeTemple(cp, rooms) && stats.unhappyCount < 3) {
                         score = 100;
-                    } else if (money >= 48000 || stats.unhappyCount >= 3) {
-                        score = (stats.unhappyCount > 0) ? 780 : 640;
+                    } else if (money >= 27000 || stats.unhappyCount >= 3) {
+                        // v22.2: Build 3x3 starter Temple (27k) in Midgame for immediate Warlock mana prayer
+                        // & mood stability, then expand organically to 4x4 (16 slabs) for Dark Angels!
+                        score = (stats.unhappyCount > 0) ? 810 : ((money >= 40000) ? 740 : 650);
                     } else {
                         score = 260;
                     }
@@ -1718,8 +1720,10 @@ namespace patch::smart_ai::detail {
             s += 140;
         }
         if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && hasCoreRoomsBeforeTemple(cp, inv)
-            && (tactics.synergy.bastionWeight >= 55 || tactics.synergy.tycoonWeight >= 55) && gold >= 26000) {
-            s += 135;
+            && (tactics.synergy.bastionWeight >= 55 || tactics.synergy.tycoonWeight >= 55
+                || tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55)
+            && gold >= 27000) {
+            s += 155;
         }
         if (roomType == CRoom_typeId_Graveyard && inv.graveyard.rooms == 0 && inv.combatPit.rooms > 0
             && tactics.synergy.necroWeight >= 55) {
@@ -2243,13 +2247,20 @@ namespace patch::smart_ai::detail {
             && ownPower * 100 >= std::max(300, maxObsPower) * 105) {
             scores[1] = std::max(scores[1], 96);
         }
-        // v15.0 Phase 3 (Kill-Switch Dominance): when army clearly dominates, force PressAdvantage
-        // regardless of cash/payday tightness so winning games finish in an early KO.
+        // v15.0/v22.2 Kill-Switch Dominance & Post-Skirmish Counter-Push:
+        // when our army clearly dominates OR just won a skirmish healthy, seize tempo & press!
         int killsTotalDom = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled);
-        if (anyKnownTarget && !heartThreat && stats.combatCount >= 14 && stats.avgHpPercent >= 72
-            && (killsTotalDom >= tactics.totalArmyLosses + 10
-                || ownPower * 100 >= std::max(300, maxObsPower) * 150)) {
-            scores[1] = std::max(scores[1], 110);
+        bool winningCounterPush = anyKnownTarget && !heartThreat && stats.combatCount >= 8
+                                  && stats.avgHpPercent >= 72
+                                  && isPostSkirmishWindowActive(&tactics, tick)
+                                  && ownPower * 100 >= std::max(300, maxObsPower) * 100;
+        if (winningCounterPush) {
+            scores[1] = std::max(scores[1], 116);
+        }
+        if (anyKnownTarget && !heartThreat && stats.combatCount >= 11 && stats.avgHpPercent >= 72
+            && (killsTotalDom >= tactics.totalArmyLosses + 8
+                || ownPower * 100 >= std::max(300, maxObsPower) * 135)) {
+            scores[1] = std::max(scores[1], 114);
         }
         // 2: FlankProbe
         scores[2] = 20;
@@ -2257,11 +2268,12 @@ namespace patch::smart_ai::detail {
             if (!anyKnownTarget && !tactics.briefingPois.empty()) scores[2] = 78;
             else if (anyKnownTarget && ownPower * 100 >= std::max(300, maxObsPower) * 85) scores[2] = 74;
         }
-        // 3: RegroupRecover
+        // 3: RegroupRecover (v22.2: never hijack a healthy winning army just over 2 grumpy minions or a won skirmish!)
         scores[3] = 25;
-        if (stats.avgHpPercent < 62 || stats.unhappyCount >= 2 || stats.unconsciousCount >= 2
-            || tactics.tempoState == PlayerTactics::TempoState::Recovering
-            || isPostSkirmishWindowActive(&tactics, tick)) {
+        bool trulyHurt = (stats.avgHpPercent < 62 || stats.unconsciousCount >= 2 || stats.unhappyCount >= 5);
+        bool recoveringLow = (tactics.tempoState == PlayerTactics::TempoState::Recovering && stats.avgHpPercent < 72);
+        bool postSkirmishNeedHeal = (isPostSkirmishWindowActive(&tactics, tick) && !winningCounterPush);
+        if (trulyHurt || recoveringLow || postSkirmishNeedHeal) {
             scores[3] = 96;
         }
         // 4: EmergencyDefense
@@ -3374,7 +3386,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         er.targetSlabs = computeAdaptiveRoomSize(cp, tactics, (int) roomTy, baseDefaultSize);
         int slabCost = roomSlabCost(cp->world, (int) roomTy);
         int minSlabs = std::min(9, er.targetSlabs);
-        if (roomTy == CRoom_typeId_Temple
+        // v22.2: Allow affordable 3x3 starter Temple (27k) upfront for Warlock mana prayer;
+        // tryExpandTempleForDarkAngels() organically grows it to 16 slabs (4x4) for Dark Angels!
+        if (roomTy == CRoom_typeId_Temple && money >= slabCost * 16 + 4000
             && (smartEndgameEconomy() || smartArenaFirstEconomy())
             && (!tactics || tactics->roomBuildFailCount[CRoom_typeId_Temple] < 2)) {
             minSlabs = std::max(16, er.targetSlabs);
@@ -5958,6 +5972,72 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     } else {
         runLibraryPhase();
         runWorkshopPhase();
+    }
+
+    // v22.2: Two-Stage Organic Dark Angel Temple Expansion!
+    // Once a 3x3 (9-slab) starter Temple is built for Warlock mana prayer & mood, organically grow it
+    // tile-by-tile on adjacent own claimed empty floor up to 16 slabs (4x4) to attract Dark Angels!
+    if (templeCount > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger && !tactics->paydayTight
+        && (tactics->lastTempleExpandTick == 0u || tick < tactics->lastTempleExpandTick
+            || (tick - tactics->lastTempleExpandTick) >= 180u)) {
+        int slabCost = std::max(1, roomSlabCost(cp->world, CRoom_typeId_Temple));
+        if (cp->cplayer->money >= slabCost * 2 + 8000) {
+            tactics->lastTempleExpandTick = tick;
+            dk2::CRoom *smallTemple = nullptr;
+            for (int ti = 0; ti < templeCount; ++ti) {
+                if (temples[ti] && !temples[ti]->destroyed && temples[ti]->size < 16u) {
+                    smallTemple = temples[ti];
+                    break;
+                }
+            }
+            if (smallTemple) {
+                int mapW = cp->world->v_getCMapWidth_508FA0();
+                int mapH = cp->world->v_getCMapHeight_508FB0();
+                uint16_t myTag = cp->cplayer->f0_tagId;
+                uint16_t tRoomTag = smallTemple->f0_tagId;
+                int tCx = (int) smallTemple->centrePos.x;
+                int tCy = (int) smallTemple->centrePos.y;
+                int minX = std::max(2, tCx - 5), maxX = std::min(mapW - 3, tCx + 5);
+                int minY = std::max(2, tCy - 5), maxY = std::min(mapH - 3, tCy + 5);
+                int added = 0;
+                int need = std::min(3, 16 - (int) smallTemple->size);
+                for (int pass = 0; pass < need && cp->cplayer->money >= slabCost + 6000; ++pass) {
+                    int bestX = -1, bestY = -1, bestAdj = 0;
+                    for (int y = minY; y <= maxY; ++y) {
+                        for (int x = minX; x <= maxX; ++x) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
+                                || (me->_roomIdFFF & 0x0FFFu) != 0 || me->sub_454110()) continue;
+                            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                            if (!isTerrainWalkableFloor(td)) continue;
+                            int adjT = 0;
+                            static const int kD[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+                            for (int d = 0; d < 4; ++d) {
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
+                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == tRoomTag) ++adjT;
+                            }
+                            if (adjT > bestAdj) {
+                                bestAdj = adjT;
+                                bestX = x;
+                                bestY = y;
+                            }
+                        }
+                    }
+                    if (bestX < 0) break;
+                    if (cp->cplayer->fun_4C5B40((uint32_t) bestX, (uint32_t) bestY, CRoom_typeId_Temple, 0, 0)) {
+                        ++added;
+                    } else {
+                        break;
+                    }
+                }
+                if (added > 0) {
+                    tactics->templeExpandSlabs += added;
+                    invalidateTickCaches(cp);
+                    aiLog("[smart_ai] temple-dark-angel-expand: player=%d tick=%u grew Temple(roomTag=%u) +%d slabs -> %u/16 (gold=%d)",
+                          (int) myTag, tick, (unsigned) tRoomTag, added, (unsigned) smallTemple->size, cp->cplayer->money);
+                }
+            }
+        }
     }
 
     // Phase 2: Send mana-generating creatures (f6A2 > 0) when mana is low, OR angry minions (anger.state > 0)
