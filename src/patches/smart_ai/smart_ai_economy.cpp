@@ -5548,19 +5548,31 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                             && manaPct >= 55 && gold < 6000;
     bool endgameSurplusGold = smartEndgameEconomy() && manaPct >= 70 && !heartInDanger
                               && gold < std::max(goldBelow, 12000);
+    // v22.5 Zero-Waste Mana Overflow Engine: never sit capped at 90-100% mana wasting regen while
+    // needing gold (< 38k) for CombatPit, Temple, Graveyard, TortureRoom or Workshop traps!
+    bool manaOverflowDump = (manaPct >= 90 && gold < 38000 && !tactics->situation.heartInDanger);
     bool needGold = (highMana && goldBelow > 0 && (gold < goldBelow || (manaPct >= 90 && gold < goldBelow * 2)))
                     || (proactiveCashTopUp && gold < tactics->proactiveGoldBuffer + 1000)
                     || (urgentGoldTopUp && gold < goldBelow)
                     || resourcePushGold
-                    || endgameSurplusGold;
-    if (smartSpellValue() && needGold) {
+                    || endgameSurplusGold
+                    || manaOverflowDump;
+    if (smartSpellValue() && needGold && !manaOverflowDump) {
         dk2::CRoom *treasuryCheck = nullptr;
         bool hasTreasury = (cp->cplayer->findRoomOfType(CRoom_typeId_Treasury, &treasuryCheck) != 0);
         if (!hasTreasury || (!endgameSurplusGold && gold >= 4000 && tactics->goldNetPer300Ticks >= 2000 && manaPct < 90)) {
             needGold = false;
         }
     }
-    bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000) || (manaPct >= 95 && gold < 15000);
+    if (manaOverflowDump) {
+        dk2::CRoom *treasuryCheck = nullptr;
+        bool hasTreasury = (cp->cplayer->findRoomOfType(CRoom_typeId_Treasury, &treasuryCheck) != 0);
+        if (!hasTreasury && gold >= 14500) {
+            needGold = false;  // don't overflow the 16k Heart cap without a Treasury
+        }
+    }
+    bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000) || (manaPct >= 95 && gold < 15000) || manaOverflowDump;
+    int effCreateGoldCd = manaOverflowDump ? std::min(createGoldCd, 90) : createGoldCd;
     if (needGold && createGoldMinManaPercent() > 0 && !peaceRichManaBankruptcy) {
         int minPct = createGoldMinManaPercent();
         int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
@@ -5587,7 +5599,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
     }
     if (needGold
         && (!tactics->createGoldAttempted || tick < tactics->lastCreateGoldTick
-            || (int32_t) (tick - tactics->lastCreateGoldTick) >= createGoldCd)) {
+            || (int32_t) (tick - tactics->lastCreateGoldTick) >= effCreateGoldCd)) {
         int spellCost = 0;
         const char *availReason = nullptr;
         if (!canPlayerCastSpellNow(cp, kSpellCreateGold, goldSpellReserve, spellCost, availReason)) {
@@ -6325,17 +6337,18 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0) return tendancySpeedLeft;
     if (tactics->situation.heartInDanger) return tendancySpeedLeft;
     bool earlySculpt = smartEarlyRosterSculpt();
-    int maxCullTotal = earlySculpt ? 18 : 12;
-    uint32_t cullCdTicks = earlySculpt ? 240u : 480u;
+    int maxCullTotal = earlySculpt ? 28 : 16;
+    int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
+    RoomInventory inv;
+    collectPlayerRoomInventory(cp->world, cp->cplayer, inv);
+    bool eliteTechOnline = (inv.combatPit.rooms > 0
+                            && (inv.torture.rooms > 0 || inv.workshop.rooms > 0 || inv.temple.rooms > 0));
+    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 150u : (earlySculpt ? 240u : 480u);
     if (tactics->rosterCullCount >= maxCullTotal) return tendancySpeedLeft;
     if (tactics->lastRosterCullTick != 0u && tick >= tactics->lastRosterCullTick
         && (tick - tactics->lastRosterCullTick) < cullCdTicks) {
         return tendancySpeedLeft;
     }
-
-    int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
-    RoomInventory inv;
-    collectPlayerRoomInventory(cp->world, cp->cplayer, inv);
     // Only cull once tech rooms exist that actually attract stronger replacements (Warlock/Mistress/etc.).
     if (!hasLibraryOrUnavailable(cp, inv) || (inv.combatPit.rooms <= 0 && inv.training.rooms <= 0)) {
         return tendancySpeedLeft;
@@ -6350,26 +6363,35 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     int livingCombat = 0;
     int meleeCount = 0;
     int fireflyCount = 0;
+    int goblinCount = 0;
     int crafterCount = 0;
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c)) continue;
         ++livingCombat;
         if (creatureDropRole(c) == DropRole::Melee) ++meleeCount;
         if (c->typeId == 12 || c->typeId == 32) ++fireflyCount;
+        if (c->typeId == 7 || c->typeId == 33) ++goblinCount;
         if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41) ++crafterCount;
     }
 
-    // v15.0/v22.4: Free a weak filler Portal slot when at cap OR when a >=15-slab Temple / >=25-slab Hatchery
-    // is ready to attract a Dark Angel or Bile Demon!
+    // v15.0/v22.5 Pro Roster Sculpting: actively replace surplus early Goblins/Fireflies once
+    // CombatPit + Workshop/TortureRoom/Temple are online so Black Knights, Mistresses, Bile Demons,
+    // Trolls (fixing idle Workshop backlog!), and Dark Angels actually enter from the Portal!
     bool readyForDarkAngel = (cp->cplayer->GetNumberOfCreaturesOfType(23u) == 0);
     if (readyForDarkAngel) {
         dk2::CRoom *tChk = nullptr;
         readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
                              && tChk && !tChk->destroyed && tChk->size >= 15u);
     }
-    int minArmyToCull = readyForDarkAngel
-                        ? std::max(12, maxCap - 2)
-                        : (earlySculpt ? std::max(14, maxCap - 4) : std::max(14, maxCap - 1));
+    bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 2);
+    bool goblinSwarmCull = (earlySculpt && inv.combatPit.rooms > 0 && goblinCount >= 3 && livingCombat >= 10);
+    int minArmyToCull = needWorkshopCrafter
+                        ? 9
+                        : (goblinSwarmCull
+                           ? 10
+                           : (readyForDarkAngel
+                              ? std::max(11, maxCap - 3)
+                              : (earlySculpt ? std::max(13, maxCap - 4) : std::max(14, maxCap - 1))));
     if (livingCombat < minArmyToCull) {
         return tendancySpeedLeft;
     }
@@ -6391,7 +6413,9 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         }
         uint8_t tid = c->typeId;
         bool isWeakFiller = (tid == 12 || tid == 32 || tid == 7 || tid == 33);
-        int maxCullLevel = (earlySculpt && isWeakFiller) ? 3 : 2;
+        int maxCullLevel = (earlySculpt && isWeakFiller)
+                           ? ((eliteTechOnline && tick >= 4200u && (goblinCount >= 4 || readyForDarkAngel)) ? 4 : 3)
+                           : 2;
         if (c->level > maxCullLevel) continue;  // preserve trained veterans
         if (isValidRoomTag(c->roomId)) {
             const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];

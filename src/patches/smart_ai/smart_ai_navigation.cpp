@@ -3260,6 +3260,101 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u placed at (%u,%u) source=%s",
               (int) cp->cplayer->f0_tagId, tick, (unsigned) targetX, (unsigned) targetY, source);
     }
+
+    // v22.5 Fist-Rally Assault (rally-before-push): eliminate single-file `force-depleted` trickle!
+    // The instant an offensive CTA is planted, gather up to 4 healthy frontline/elite fighters from far
+    // behind and drop them TOGETHER onto the closest safe own-territory staging tile toward the target
+    // (100% fair own-tile hand drops, prioritizing slow Bile Demons & heavy tanks FIRST!).
+    if (!isDefense && !tactics->situation.heartInDanger && cp->cplayer && cp->world) {
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
+        // Locate closest safe own claimed walkable tile within <= 26 tiles of (targetX, targetY)
+        int stageX = -1, stageY = -1, bestStageDist = INT32_MAX;
+        int sMinX = std::max(2, (int) targetX - 26), sMaxX = std::min(mapW - 3, (int) targetX + 26);
+        int sMinY = std::max(2, (int) targetY - 26), sMaxY = std::min(mapH - 3, (int) targetY + 26);
+        for (int y = sMinY; y <= sMaxY; ++y) {
+            for (int x = sMinX; x <= sMaxX; ++x) {
+                int d = std::abs(x - (int) targetX) + std::abs(y - (int) targetY);
+                if (d < 2 || d >= bestStageDist) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
+                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                if (!isTerrainWalkableFloor(td)) continue;
+                if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) x, (uint16_t) y)) continue;
+                bestStageDist = d;
+                stageX = x;
+                stageY = y;
+            }
+        }
+
+        if (stageX >= 0) {
+            struct RallyPick {
+                dk2::CCreature *c = nullptr;
+                int score = 0;
+            };
+            std::vector<RallyPick> picks;
+            bool warlockHoldHeal = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3);
+            bool wkspQueued = (cp->cplayer->manufactures.numberOfUsedItems > 0);
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+                if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                if ((c->stateFlags & 0x00200001u) != 0) continue;
+                if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C
+                    || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
+                if (isCreatureInCombatPit(c)) continue;
+                if (warlockHoldHeal && c->typeId == 5) continue;
+                if (isValidRoomTag(c->roomId)) {
+                    const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                    if (rm && rm->typeId == kRoomLibrary && c->typeId == 5 && warlockHoldHeal) continue;
+                    if (rm && rm->typeId == CRoom_typeId_Workshop && wkspQueued
+                        && (c->typeId == 10 || isBileDemonCreature(c))) continue;
+                }
+                int hp = creatureHealthPercent(c);
+                if (hp < 75) continue;
+                int cx = (int) (c->f16_pos.x >> 12);
+                int cy = (int) (c->f16_pos.y >> 12);
+                dk2::MyMapElement *cme = cp->world->v_getMapElem(cx, cy);
+                if (!cme || (cme->_playerIdFFF & 0x0FFFu) != myTag) continue;  // strictly fair own-tile pickup!
+                int dToStage = std::max(std::abs(cx - stageX), std::abs(cy - stageY));
+                if (dToStage < 10) continue;  // already close to staging frontier!
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 240u)) continue;
+                if (wasRecentlyEvacuated(*tactics, c->f0_tagId, tick)) continue;
+                int sc = (int) c->level * 60 + hp + std::min(dToStage, 25) * 3;
+                if (isBileDemonCreature(c)) sc += 220;
+                else if (isDarkAngelCreature(c)) sc += 200;
+                else if (c->typeId == 22 /*BlackKnight*/ || isMistressCreature(c)) sc += 140;
+                else if (creatureDropRole(c) == DropRole::Melee) sc += 60;
+                picks.push_back({c, sc});
+            }
+            std::sort(picks.begin(), picks.end(),
+                      [](const RallyPick &a, const RallyPick &b) { return a.score > b.score; });
+
+            int staged = 0;
+            int maxRally = 4;
+            for (const RallyPick &pk : picks) {
+                if (staged >= maxRally) break;
+                uint16_t dropX = 0, dropY = 0;
+                if (findValidDropTileAroundPoint(cp->world, myTag, pk.c, (uint16_t) stageX, (uint16_t) stageY, 2,
+                                                 dropX, dropY)
+                    && safeMoveCreatureToTile(cp, pk.c, dropX, dropY, "fist-rally-assault")) {
+                    recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                      tactics->combatMicroCooldownNext, pk.c->f0_tagId, tick, true);
+                    ++staged;
+                }
+            }
+            if (staged > 0) {
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] fist-rally-assault: player=%d tick=%u staged %d fighters at (%d,%d) for CTA (%u,%u) source=%s",
+                      (int) myTag, tick, staged, stageX, stageY,
+                      (unsigned) targetX, (unsigned) targetY, source);
+            }
+        }
+    }
+
     return (char) (tendancySpeedLeft - 1);
 }
 
