@@ -413,6 +413,44 @@ namespace patch::smart_ai::detail {
         return c && (c->typeId == 23 || c->typeId == 44);
     }
 
+    // v22.6: Verified DK2 1.7 Good/Hero creature classifications from Data/editor/Creatures.kwd
+    bool isHeroBossCreature(const dk2::CCreature *c) {
+        if (!c) return false;
+        uint8_t t = c->typeId;
+        return t == 2 /*PrinceTristran*/ || t == 21 /*KingReginald*/ || t == 26 /*PrinceFelix*/
+               || t == 28 /*StoneKnight*/ || t == 29 /*LordOfTheLand*/ || t == 30 /*RoyalGuard*/
+               || t == 31 /*PrinceBalder*/;
+    }
+
+    bool isHeroEliteTank(const dk2::CCreature *c) {
+        if (!c) return false;
+        uint8_t t = c->typeId;
+        return t == 13 /*Knight*/ || t == 15 /*Giant*/ || t == 25 /*Guard*/ || isHeroBossCreature(c);
+    }
+
+    bool isHeroWizard(const dk2::CCreature *c) {
+        return c && c->typeId == 16;
+    }
+
+    bool isHeroMonk(const dk2::CCreature *c) {
+        return c && c->typeId == 19;
+    }
+
+    bool isConvertedHeroFighter(const dk2::CCreature *c) {
+        if (!c) return false;
+        uint8_t t = c->typeId;
+        return t == 2 || t == 13 || t == 15 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20
+               || t == 21 || t == 25 || t == 26 || t == 28 || t == 29 || t == 30 || t == 31;
+    }
+
+    int heroConversionTier(uint8_t t) {
+        if (t == 2 || t == 21 || t == 26 || t == 28 || t == 29 || t == 30 || t == 31) return 8;
+        if (t == 13 || t == 15 || t == 16 || t == 19) return 5;
+        if (t == 17 || t == 20 || t == 25) return 3;
+        if (t == 18) return 1;
+        return 0;
+    }
+
     bool isWorkshopSpecialist(const dk2::CCreature *c) {
         return c && (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41);
     }
@@ -4112,9 +4150,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 continue;
             }
         }
-        // v17.1 Self-Play Audit Fix: Until Heal (spell 10) is researched, keep Warlocks researching in Library
-        // instead of pulling them into CombatPit/Training (losing Heal = 100% loss in mirror PvP!).
-        if (isWarlock && pendingRes && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
+        // v17.1/v22.6: Until Heal (spell 10) is researched, keep Warlocks & converted Wizards researching in Library!
+        if ((isWarlock || isHeroWizard(c)) && pendingRes && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
             continue;
         }
         DropRole role = creatureDropRole(c);
@@ -4164,6 +4201,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
         if (forPit && isDarkAngel && lvl < 8) {
             score += 220;
+        }
+        // v22.6: Level converted Hero Bosses & Elite Heroes cleanly in CombatPit up to Lv8!
+        if (forPit && lvl < 8) {
+            if (isHeroBossCreature(c)) score += 240;
+            else if (isHeroEliteTank(c) || isHeroWizard(c) || isHeroMonk(c)) score += 175;
+            else if (c->typeId == 17 /*Elf*/ || c->typeId == 20 /*Fairy*/) score += 130;
         }
         if (arenaFirstEco && forPit && !isSkel && (isMistress || role == DropRole::RangedOrMagic) && lvl < 5) {
             score += 120;
@@ -4702,7 +4745,9 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         int hp = creatureHealthPercent(c);
         bool isPitUnit = (strcmp(roomLabel, "TrainingRoom") != 0);
         int cutoff = isPitUnit ? proactiveHealCutoff : lowHpThreshold;
-        bool vipPitSave = isPitUnit && (isVampireCreature(c) || isDarkAngelCreature(c));
+        bool vipPitSave = isPitUnit && (isVampireCreature(c) || isDarkAngelCreature(c)
+                                        || isHeroBossCreature(c) || isHeroMonk(c)
+                                        || isHeroWizard(c) || c->typeId == 20 /*Fairy*/);
         if (vipPitSave) {
             cutoff = std::max(cutoff, 55);
         }
@@ -5906,6 +5951,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
 
                 int score = (isIdle ? 1000 : 0) + (int) c->level * 50 + hp;
+                if (isHeroWizard(c)) {
+                    score += 350;  // v22.6: Converted Wizards research faster than Warlocks!
+                }
                 if (warlockSyn && isWarlockCreature(c) && (int) c->level >= 4) {
                     score += 300;
                 }
@@ -6271,6 +6319,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
 
                 int score = (isIdle ? 500 : 0) + (isAngry ? 600 : 0) + prayMana * 10 + (int) c->level * 20;
+                if (isHeroMonk(c)) {
+                    score += 320;  // v22.6: Converted Monks generate huge mana & stay Happy in Temple!
+                }
                 if (!bestPrayer || score > bestScore) {
                     bestPrayer = c;
                     bestScore = score;
@@ -6406,6 +6457,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if ((c->creatureData->flags & 0x4000) != 0) continue;  // never Reaper/special
         if ((c->stateFlags & 0x00208001u) != 0) continue;
         if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
+        if (isConvertedHeroFighter(c)) continue;  // v22.6: never dismiss converted Hero forces!
         if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193) {

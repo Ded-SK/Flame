@@ -1682,12 +1682,9 @@ bool patch::smart_ai::computeFairImprisonWant(dk2::MyComputerPlayer *cp) {
         if (!hasAnySlot) return false;
     }
 
-    // v15.3: Only turn Imprison OFF under a real Heart-in-danger siege (not minor skirmishes
-    // near the Heart), so Heroes & invaders get knocked out and captured whenever Prison has space!
-    PlayerTactics *tactics = findTactics(cp);
-    if (tactics && tactics->situation.valid && tactics->situation.heartInDanger) {
-        return false;
-    }
+    // v22.6: In DK2 1.7, knocking an enemy unconscious (Imprison ON) stops them fighting at 0 HP
+    // identically to killing them — NEVER turn Imprison OFF during Heart defense (that was throwing away
+    // free converted Heroes/invaders right on our doorstep on FaceOff/HeroCove!). Only disable when Prison is full.
     return true;
 }
 
@@ -3306,10 +3303,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C
                     || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
                 if (isCreatureInCombatPit(c)) continue;
-                if (warlockHoldHeal && c->typeId == 5) continue;
+                if (warlockHoldHeal && (c->typeId == 5 || isHeroWizard(c))) continue;
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-                    if (rm && rm->typeId == kRoomLibrary && c->typeId == 5 && warlockHoldHeal) continue;
+                    if (rm && rm->typeId == kRoomLibrary && (c->typeId == 5 || isHeroWizard(c)) && warlockHoldHeal) continue;
                     if (rm && rm->typeId == CRoom_typeId_Workshop && wkspQueued
                         && (c->typeId == 10 || isBileDemonCreature(c))) continue;
                 }
@@ -3324,9 +3321,13 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 240u)) continue;
                 if (wasRecentlyEvacuated(*tactics, c->f0_tagId, tick)) continue;
                 int sc = (int) c->level * 60 + hp + std::min(dToStage, 25) * 3;
-                if (isBileDemonCreature(c)) sc += 220;
+                if (isHeroBossCreature(c)) sc += 250;
+                else if (isBileDemonCreature(c)) sc += 220;
+                else if (c->typeId == 15 /*Giant*/) sc += 210;
                 else if (isDarkAngelCreature(c)) sc += 200;
-                else if (c->typeId == 22 /*BlackKnight*/ || isMistressCreature(c)) sc += 140;
+                else if (isHeroMonk(c)) sc += 175;
+                else if (c->typeId == 13 /*Knight*/ || c->typeId == 22 /*BlackKnight*/ || isMistressCreature(c)) sc += 150;
+                else if (isHeroWizard(c) || c->typeId == 17 /*Elf*/ || c->typeId == 20 /*Fairy*/) sc += 120;
                 else if (creatureDropRole(c) == DropRole::Melee) sc += 60;
                 picks.push_back({c, sc});
             }

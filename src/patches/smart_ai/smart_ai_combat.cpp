@@ -219,26 +219,40 @@ namespace patch::smart_ai::detail {
                && dk2::sceneObjects[tag] != nullptr;
     }
 
-    bool hasTortureHealedTag(const PlayerTactics &tactics, uint16_t tag) {
-        if (!tag) return false;
+    int getTortureHealCount(const PlayerTactics &tactics, uint16_t tag) {
+        if (!tag) return 0;
         int count = std::clamp(tactics.tortureHealedCount, 0, 64);
         for (int i = 0; i < count; ++i) {
-            if (tactics.tortureHealedTags[i] == tag) return true;
+            if (tactics.tortureHealedTags[i] == tag) return (int) tactics.tortureHealCounts[i];
         }
-        return false;
+        return 0;
+    }
+
+    bool hasTortureHealedTag(const PlayerTactics &tactics, uint16_t tag) {
+        return getTortureHealCount(tactics, tag) > 0;
     }
 
     void markTortureHealedTag(PlayerTactics &tactics, uint16_t tag) {
-        if (!tag || hasTortureHealedTag(tactics, tag)) return;
+        if (!tag) return;
+        int count = std::clamp(tactics.tortureHealedCount, 0, 64);
+        for (int i = 0; i < count; ++i) {
+            if (tactics.tortureHealedTags[i] == tag) {
+                if (tactics.tortureHealCounts[i] < 250u) ++tactics.tortureHealCounts[i];
+                return;
+            }
+        }
         if (tactics.tortureHealedCount < 64) {
-            tactics.tortureHealedTags[tactics.tortureHealedCount++] = tag;
+            int idx = tactics.tortureHealedCount++;
+            tactics.tortureHealedTags[idx] = tag;
+            tactics.tortureHealCounts[idx] = 1u;
             return;
         }
-        // Shift old entries if more than 64 unique prisoners are healed in one match.
         for (int i = 1; i < 64; ++i) {
             tactics.tortureHealedTags[i - 1] = tactics.tortureHealedTags[i];
+            tactics.tortureHealCounts[i - 1] = tactics.tortureHealCounts[i];
         }
         tactics.tortureHealedTags[63] = tag;
+        tactics.tortureHealCounts[63] = 1u;
     }
 
     bool findFreeTortureSlab(dk2::CWorld *world, dk2::CRoom *tortureRoom,
@@ -1567,8 +1581,12 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                 } else {
                     std::sort(candidates.begin(), candidates.end(),
                               [](const PrisonerChoice &a, const PrisonerChoice &b) {
-                                  int aEff = a.level + (a.isGoodHero ? 2 : 0);
-                                  int bEff = b.level + (b.isGoodHero ? 2 : 0);
+                                  // v22.6: Prioritize high-value Heroes (Bosses > Wizard/Monk/Knight/Giant > Elf/Fairy)
+                                  // so elite Good forces ALWAYS get the first TortureRoom racks!
+                                  int aTier = heroConversionTier(a.creature->typeId);
+                                  int bTier = heroConversionTier(b.creature->typeId);
+                                  int aEff = a.level + (aTier > 0 ? aTier : (a.isGoodHero ? 2 : 0));
+                                  int bEff = b.level + (bTier > 0 ? bTier : (b.isGoodHero ? 2 : 0));
                                   if (aEff != bEff) return aEff > bEff;
                                   if (a.combatScore != b.combatScore) return a.combatScore > b.combatScore;
                                   return a.hpPercent > b.hpPercent;
@@ -1670,17 +1688,24 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                         && cp->cplayer->fun_4BF390(creature->f24_playerId) != 0
                         && creature->roomId == room->f0_tagId
                         && (creature->stateFlags & 0x200000) == 0
-                        && (creature->fun_485210() != 0 || creature->torturedDuration > 0)
-                        && !hasTortureHealedTag(*tactics, creature->f0_tagId)) {
-                        int hp = creatureHealthPercent(creature);
-                        if (hp <= hpThreshold) {
-                            TortureHealCandidate cand;
-                            cand.creature = creature;
-                            cand.room = room;
-                            cand.hpPercent = hp;
-                            cand.level = (int) creature->level;
-                            cand.combatScore = creatureCombatScore(creature);
-                            healCandidates.push_back(cand);
+                        && (creature->fun_485210() != 0 || creature->torturedDuration > 0)) {
+                        // v22.6 Multi-Heal Torture Conversion: high-tier Heroes & dark elites take longer to break
+                        // on the rack — allow up to 3 heals for Hero Bosses & 2 heals for Elite Heroes/Elites!
+                        int hTier = heroConversionTier(creature->typeId);
+                        int maxRackHeals = (hTier >= 8) ? 3
+                                           : ((hTier >= 3 || creature->typeId == 4 || creature->typeId == 8
+                                               || creature->typeId == 22 || creature->typeId == 23) ? 2 : 1);
+                        if (getTortureHealCount(*tactics, creature->f0_tagId) < maxRackHeals) {
+                            int hp = creatureHealthPercent(creature);
+                            if (hp <= hpThreshold) {
+                                TortureHealCandidate cand;
+                                cand.creature = creature;
+                                cand.room = room;
+                                cand.hpPercent = hp;
+                                cand.level = (int) creature->level;
+                                cand.combatScore = creatureCombatScore(creature);
+                                healCandidates.push_back(cand);
+                            }
                         }
                     }
                     if (nextCTag == cTag) break;
@@ -1711,7 +1736,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                 continue;
                             }
                             bool valuable = (creature->level >= 3 || tid == 4 || tid == 5 || tid == 8
-                                             || tid == 13 || tid == 16 || tid == 19 || tid == 22 || tid == 23);
+                                             || tid == 22 || tid == 23 || heroConversionTier((uint8_t) tid) >= 3);
                             int hp = creatureHealthPercent(creature);
                             if (valuable && hp <= 34) {
                                 TortureHealCandidate cand;
@@ -6321,9 +6346,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (!me) return false;
         dk2::CRoom *rm = me->getRoom();
         if (!rm || rm->destroyed) return false;
-        // Never yank Warlocks out of Library or active crafters out of a queued Workshop during skirmishes!
-        // v22.3: When Workshop queue is EMPTY (0 items), Bile Demons are free to hand-drop into combat!
-        if (rm->typeId == kRoomLibrary && c->typeId == 5 /*Warlock*/) return true;
+        // Never yank Warlocks/converted Wizards out of Library or active crafters out of a queued Workshop!
+        // v22.3/v22.6: When Workshop queue is EMPTY (0 items), Bile Demons are free to hand-drop into combat!
+        if (rm->typeId == kRoomLibrary && (c->typeId == 5 /*Warlock*/ || isHeroWizard(c))) return true;
         if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || isBileDemonCreature(c))
             && cp->cplayer->manufactures.numberOfUsedItems > 0) {
             return true;
@@ -6394,7 +6419,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         ai.busyEco = isBusyInEcoRoom(c);
         ai.isScout = (tid == 12 /*Firefly*/);
         ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
-                      || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/);
+                      || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/
+                      || isHeroBossCreature(c) || isHeroEliteTank(c)
+                      || isHeroWizard(c) || isHeroMonk(c)
+                      || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/);
         allies.push_back(ai);
         return true;
     });
@@ -6488,12 +6516,21 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (syn.assassinWeight >= 55 && (a.c->typeId == 4 /*Mistress*/ || a.level >= 4)) {
                 cutoff = std::max(cutoff, 35);
             }
-            // v22.3/v22.4 Slow Bile Demon & Elite Dark Angel Early Hand-Save!
+            // v22.3/v22.4/v22.6 Slow Bile Demon, Dark Angel & Converted Hero Virtuoso Hand-Saves!
             if (isBileDemonCreature(a.c)) {
                 cutoff = std::max(cutoff, (a.level >= 4) ? 38 : 32);
             }
             if (isDarkAngelCreature(a.c)) {
                 cutoff = std::max(cutoff, 38);
+            }
+            if (isHeroMonk(a.c)) {
+                cutoff = std::max(cutoff, 42);  // Army healer + anti-Undead specialist!
+            } else if (isHeroBossCreature(a.c) || isHeroWizard(a.c) || a.c->typeId == 20 /*Fairy*/) {
+                cutoff = std::max(cutoff, 40);
+            } else if (a.c->typeId == 15 /*Giant*/) {
+                cutoff = std::max(cutoff, 36);  // Slow Giant tank — never let him die waddling home!
+            } else if (a.c->typeId == 13 /*Knight*/ || a.c->typeId == 17 /*Elf*/) {
+                cutoff = std::max(cutoff, 34);
             }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -6786,11 +6823,24 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 }
             } else {
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
-                // v22.3: Slow Bile Demons qualify for hand-drop even from dFight >= 9 so they never lag behind!
+                // v22.3/v22.6: Slow Bile Demons & Giants qualify for hand-drop even from dFight >= 9!
                 bool isBile = isBileDemonCreature(a.c);
-                int minProxyDist = isBile ? 9 : 14;
-                if (a.hpPct < 75 || dFight < minProxyDist || (a.level < 2 && !a.isElite && !isBile)) continue;
+                bool isGiant = (a.c->typeId == 15);
+                int minProxyDist = (isBile || isGiant) ? 9 : 14;
+                if (a.hpPct < 75 || dFight < minProxyDist || (a.level < 2 && !a.isElite && !isBile && !isGiant)) continue;
                 int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
+                // v22.6 Converted Hero Virtuoso Drops: Bosses/Knights/Giants spearhead frontline, Monks heal behind!
+                if (isHeroBossCreature(a.c)) {
+                    sc += 240;
+                } else if (isGiant) {
+                    sc += 200;
+                } else if (a.c->typeId == 13 /*Knight*/) {
+                    sc += 160;
+                } else if (isHeroMonk(a.c)) {
+                    sc += 170;
+                } else if (isHeroWizard(a.c) || a.c->typeId == 17 /*Elf*/ || a.c->typeId == 20 /*Fairy*/) {
+                    sc += 120;
+                }
                 // v22.3 Bile Demon Gas-Cloud Vanguard Drop: erase slow speed by dropping Lv4+ Bile Demons FIRST
                 // straight into frontline chokes / killboxes / enemy melee blobs!
                 if (isBile && (syn.trapKillboxWeight >= 55 || syn.bastionWeight >= 55

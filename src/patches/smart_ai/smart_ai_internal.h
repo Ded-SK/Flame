@@ -785,6 +785,7 @@ namespace patch::smart_ai::detail {
         bool tortureHealSkipLogged = false;
         uint32_t lastTortureHealSkipLogTick = 0;
         uint16_t tortureHealedTags[64] = {};
+        uint8_t tortureHealCounts[64] = {};
         int tortureHealedCount = 0;
 
         bool sellRoomAttempted = false;
@@ -1848,6 +1849,7 @@ namespace patch::smart_ai::detail {
                                    const char *&outMode, const char *&outFailReason);
     bool isValidRoomTag(uint16_t tag);
     bool hasTortureHealedTag(const PlayerTactics &tactics, uint16_t tag);
+    int getTortureHealCount(const PlayerTactics &tactics, uint16_t tag);
     void markTortureHealedTag(PlayerTactics &tactics, uint16_t tag);
     bool findFreeTortureSlab(dk2::CWorld *world, dk2::CRoom *tortureRoom,
                              dk2::Vec3i &outPos, uint8_t &outTileX, uint8_t &outTileY);
@@ -1915,6 +1917,12 @@ namespace patch::smart_ai::detail {
     bool isBileDemonCreature(const dk2::CCreature *c);
     bool isVampireCreature(const dk2::CCreature *c);
     bool isDarkAngelCreature(const dk2::CCreature *c);
+    bool isHeroBossCreature(const dk2::CCreature *c);
+    bool isHeroEliteTank(const dk2::CCreature *c);
+    bool isHeroWizard(const dk2::CCreature *c);
+    bool isHeroMonk(const dk2::CCreature *c);
+    bool isConvertedHeroFighter(const dk2::CCreature *c);
+    int heroConversionTier(uint8_t typeId);
     bool isWorkshopSpecialist(const dk2::CCreature *c);
     bool creatureHasJob(const dk2::CCreature *creature, uint8_t jobId);
     int creaturePrayerMana(const dk2::CCreature *creature);
