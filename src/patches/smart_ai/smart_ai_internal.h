@@ -1262,6 +1262,8 @@ namespace patch::smart_ai::detail {
 
         uint8_t roomBuildFailCount[32] = {};
         uint32_t roomBuildCooldownUntil[32] = {};
+        uint8_t lastSelectedRoomType = 0;
+        uint32_t lastSelectedRoomTick = 0;
 
         uint32_t threatLogTick = 0;
         uint16_t threatLogX = 0;
@@ -1512,7 +1514,7 @@ namespace patch::smart_ai::detail {
         uint32_t lastCombatMicroTick = 0;
         uint32_t lastDefensiveMicroTick = 0;
         uint32_t taskAuditLastGoldTick = 0;
-        RecentEvacAttempt combatMicroCooldowns[32];
+        RecentEvacAttempt combatMicroCooldowns[64];
         uint32_t combatMicroCooldownNext = 0;
         int combatMicroPullOuts = 0;
         int combatMicroKites = 0;

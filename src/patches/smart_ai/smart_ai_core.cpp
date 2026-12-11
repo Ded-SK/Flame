@@ -1719,7 +1719,7 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, creature->f0_tagId, tick, 120u)) {
         return true;
     }
-    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 32, creature->f0_tagId, tick, 90u)) {
+    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, 90u)) {
         return true;
     }
     // v19.6 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock OUT of Library

@@ -3265,6 +3265,32 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
     bool deferTempleNow = (smartEndgameEconomy() || smartArenaFirstEconomy())
                           && !hasCoreRoomsBeforeTemple(cp, preInv)
                           && preStats.unhappyCount < 3;
+    // v21.4: Heart holds 16,000g — never burn 1,800g on a premature Treasury when gold < 10,500
+    // and Library is missing & buildable (eliminates 0-Heal / tick-5600 Library stalls!).
+    bool deferFirstTreasuryNow = smartForwardTreasury()
+                                 && preInv.treasury.rooms == 0 && preInv.library.rooms == 0
+                                 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
+                                 && !isRoomBuildDisabled(cp, CRoom_typeId_Library)
+                                 && money < 10500;
+    // v21.4: Detect immediate stock-DK2 room placement abort (no 3x3 diggable cavity on tight islands/full bases)
+    // when selectNextRoomToBuild is called again within <= 180t and the selected room still doesn't exist!
+    if (tactics && tactics->lastSelectedRoomType > 0u && tactics->lastSelectedRoomType < 32u
+        && tactics->lastSelectedRoomTick > 0u && tick > tactics->lastSelectedRoomTick
+        && (tick - tactics->lastSelectedRoomTick) <= 180u
+        && (cp->currentRoomToBuild & 0x7F) != tactics->lastSelectedRoomType) {
+        dk2::CRoom *chkRoom = nullptr;
+        if (cp->cplayer->findRoomOfType((char) tactics->lastSelectedRoomType, &chkRoom) == 0) {
+            uint8_t rt = tactics->lastSelectedRoomType;
+            if (tactics->roomBuildFailCount[rt] < 6u) {
+                ++tactics->roomBuildFailCount[rt];
+            }
+            uint32_t cd = (tactics->roomBuildFailCount[rt] == 1u) ? 300u
+                          : ((tactics->roomBuildFailCount[rt] == 2u) ? 600u
+                             : ((tactics->roomBuildFailCount[rt] == 3u) ? 1200u : 2400u));
+            tactics->roomBuildCooldownUntil[rt] = tick + cd;
+            tactics->lastSelectedRoomType = 0u;
+        }
+    }
 
     for (int i = 0; i < candidateCount; ++i) {
         uint8_t roomTy = orderedCandidates[i];
@@ -3294,6 +3320,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         if (hasExisting && !allowSecondLair && !allowSecondPit) continue;
         if (roomTy == (cp->currentRoomToBuild & 0x7F)) continue;
         if (roomTy == CRoom_typeId_Temple && deferTempleNow) continue;
+        if (roomTy == CRoom_typeId_Treasury && deferFirstTreasuryNow) continue;
         // v21.2 NecroLord: save up 18,000g for signature Graveyard once Library + CombatPit + Prison are online!
         if (tactics && tactics->synergy.necroWeight >= 55
             && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
@@ -3613,6 +3640,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
 
     cp->flags |= MCPF_NextRoomToBuildSet;
     cp->nextRoomToBuild = chosen->typeId;
+    if (tactics) {
+        tactics->lastSelectedRoomType = chosen->typeId;
+        tactics->lastSelectedRoomTick = tick;
+    }
 
     if (!tactics || shouldLogThrottled(tactics->roomPlanLogSet, tactics->lastRoomPlanLogTick, tick, 300u)) {
         aiLog("[smart_ai] smart-room-planning: player=%d tick=%u selected=%u(%s) pass=%d "
