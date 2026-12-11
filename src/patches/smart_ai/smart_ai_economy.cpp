@@ -669,11 +669,11 @@ namespace patch::smart_ai::detail {
         int hotCount = patch::smart_ai::impManaDiscipline()
                        ? collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])))
                        : 0;
-        // v18.3 cleanup: Search up to r=6 around Heart strictly away from hotPoints (6 tiles),
-        // then if imps <= 3 fallback to r=1..5 with tight hotRadius=2 so we never fail no-valid-tile!
+        // v18.3/v22.9: Search up to r=10 around Heart strictly away from hotPoints (6 tiles),
+        // then if imps <= 6 fallback to r=1..6 with tight hotRadius=2 so dynamic-imp NEVER fails no-valid-tile!
         for (int pass = 0; pass < 2; ++pass) {
-            if (pass == 1 && cp->cplayer->GetNumberOfCreaturesOfType(1u) > 3u) break;
-            int maxR = (pass == 0) ? 6 : 5;
+            if (pass == 1 && cp->cplayer->GetNumberOfCreaturesOfType(1u) > 6u) break;
+            int maxR = (pass == 0) ? 10 : 6;
             int hotR = (pass == 0) ? 6 : 2;
             for (int r = 1; r <= maxR; ++r) {
                 for (int dy = -r; dy <= r; ++dy) {
@@ -5619,7 +5619,12 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             needGold = false;  // don't overflow the 16k Heart cap without a Treasury
         }
     }
-    bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000) || (manaPct >= 95 && gold < 15000) || manaOverflowDump;
+    bool hornyReadyNow = summonHorny() && (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 3)
+                         && (anyEnemySeen || tactics->situation.recentAttackCount > 0);
+    // v22.9: Never let manaOverflowDump bypass Horny reserve when Horny is unlocked & enemies are active!
+    bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000)
+                                   || (manaPct >= 95 && gold < 15000)
+                                   || (manaOverflowDump && !hornyReadyNow);
     int effCreateGoldCd = manaOverflowDump ? std::min(createGoldCd, 90) : createGoldCd;
     if (needGold && createGoldMinManaPercent() > 0 && !peaceRichManaBankruptcy) {
         int minPct = createGoldMinManaPercent();

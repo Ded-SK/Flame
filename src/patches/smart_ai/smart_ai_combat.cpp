@@ -1386,7 +1386,12 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     int spellCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellSummonHorny);
     const char *arbReason = nullptr;
     int arbReserve = computeArbitratedManaReserve(cp, tactics, ManaConsumer::SummonHorny, &arbReason);
-    int requiredMana = std::max({spellCost, summonHornyMinMana(), smartManaArbitrage() ? arbReserve : 0});
+    // v22.9: During a real Heart siege / heart-in-danger, summon Horny as soon as we can afford
+    // spellCost + 5k (don't die with 112k mana waiting for the 120k peacetime luxury floor!).
+    bool emergencyHorny = (siegeAlarm || tactics->situation.heartInDanger);
+    int requiredMana = emergencyHorny
+                       ? (spellCost + 5000)
+                       : std::max({spellCost, summonHornyMinMana(), smartManaArbitrage() ? arbReserve : 0});
     if (cp->cplayer->mana < requiredMana || !cp->cplayer->fun_4C1740(spellCost)) {
         if (smartManaArbitrage() && cp->cplayer->mana >= std::max(spellCost, summonHornyMinMana())
             && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
@@ -1635,6 +1640,26 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                       (unsigned) best.creature->typeId, best.level, best.hpPercent,
                                       best.prison->f0_tagId, targetTorture->f0_tagId,
                                       (unsigned) dropTileX, (unsigned) dropTileY);
+                                // v22.9: If prisoner arrived on the Torture rack critically low (<= 35% HP, e.g. 7% HP!),
+                                // immediately heal it so it doesn't die on the rack before the next periodic check!
+                                if (tortureHealOnce() && best.hpPercent <= 35 && tendancySpeedLeft > 0
+                                    && !tactics->situation.heartInDanger
+                                    && cp->cplayer->mana >= tortureHealMinMana()
+                                    && cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                    && cp->cplayer->sub_4BBA40(kSpellHeal, best.creature->f0_tagId, 0)) {
+                                    int mBefore = cp->cplayer->mana;
+                                    if (invokeThingTargetSpell(cp, kSpellHeal, best.creature->f0_tagId)) {
+                                        markTortureHealedTag(*tactics, best.creature->f0_tagId);
+                                        tactics->tortureHealAttempted = true;
+                                        tactics->lastTortureHealTick = tick;
+                                        --tendancySpeedLeft;
+                                        aiLog("[smart_ai] torture-heal: player=%d tick=%u healed prisonerTag=%d "
+                                              "level=%d hp=%d%% tortureTag=%d mana=%d->%d (immediate-on-rack)",
+                                              cp->cplayer->f0_tagId, tick, best.creature->f0_tagId,
+                                              best.level, best.hpPercent, targetTorture->f0_tagId,
+                                              mBefore, cp->cplayer->mana);
+                                    }
+                                }
                             } else {
                                 // Safely return to the Prison center so the creature cannot stay stuck in hand.
                                 dk2::Vec3i fallbackPos = {
@@ -1697,7 +1722,9 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                                || creature->typeId == 22 || creature->typeId == 23) ? 2 : 1);
                         if (getTortureHealCount(*tactics, creature->f0_tagId) < maxRackHeals) {
                             int hp = creatureHealthPercent(creature);
-                            if (hp <= hpThreshold) {
+                            int effHpThresh = (maxRackHeals >= 2 || creature->level >= 3)
+                                              ? std::max(hpThreshold, 45) : hpThreshold;
+                            if (hp <= effHpThresh) {
                                 TortureHealCandidate cand;
                                 cand.creature = creature;
                                 cand.room = room;
@@ -1763,10 +1790,15 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                           });
                 const TortureHealCandidate &target = healCandidates.front();
                 bool activeCombat = hasRealCombatImpl(cp);
-                bool allowMinorCombatHeal = smartEndgameEconomy()
-                                            && !isSiegeCombatAlarmActive(cp)
-                                            && target.level >= 3
-                                            && cp->cplayer->mana >= tortureHealMinMana() + spellMinMana() * 2;
+                bool valuableTarget = (target.level >= 2 || heroConversionTier(target.creature->typeId) >= 3
+                                       || target.creature->typeId == 4 || target.creature->typeId == 5
+                                       || target.creature->typeId == 8 || target.creature->typeId == 22
+                                       || target.creature->typeId == 23);
+                // v22.9: Heal costs only ~2,500 mana! Previously requiring `tortureHealMinMana() + 2*spellMinMana()` (55k!)
+                // + !siegeAlarm starved torture-heal to 0 across 36 matches because prisoners arrive during/after fights!
+                bool allowMinorCombatHeal = !tactics->situation.heartInDanger
+                                            && (valuableTarget || target.hpPercent <= 25)
+                                            && cp->cplayer->mana >= tortureHealMinMana();
                 if (activeCombat && !allowMinorCombatHeal) {
                     if (shouldLogThrottled(tactics->tortureHealSkipLogged,
                                            tactics->lastTortureHealSkipLogTick, tick, 300u)) {
@@ -1777,9 +1809,7 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                 } else {
                     int cost = 0;
                     const char *availReason = nullptr;
-                    int minReserve = activeCombat
-                                     ? (tortureHealMinMana() + spellMinMana() * 2)
-                                     : tortureHealMinMana();
+                    int minReserve = tortureHealMinMana();
                     if (!canPlayerCastSpellNow(cp, kSpellHeal, minReserve, cost, availReason)) {
                         if (shouldLogThrottled(tactics->tortureHealSkipLogged,
                                                tactics->lastTortureHealSkipLogTick, tick, 300u)) {
@@ -1941,25 +1971,38 @@ char patch::smart_ai::tickSellContestedRooms(dk2::MyComputerPlayer *cp, char ten
                         ++capturedSkipped;
                         capturedSkipReason = "no-active-threat";
                     }
-                } else if (!cp->world->v_testCoordsInBounds_509090((uint32_t) room->firstSlab.x,
-                                                                   (uint32_t) room->firstSlab.y)
-                           || !cp->world->fun_5092B0(room->firstSlab.x, room->firstSlab.y,
-                                                     (int16_t) cp->cplayer->f0_tagId)) {
-                    if (captured) {
-                        ++capturedSkipped;
-                        capturedSkipReason = "engine-unsellable";
-                    }
                 } else {
-                    int score = (captured ? 10000 : 0)
-                                + (nearThreat ? 5000 : 0)
-                                + std::min(distSq, 4000)
-                                - (int) room->usedCreatureCapacity * 150;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bestRoom = room;
-                        bestCaptured = captured;
-                        bestThreat = nearThreat;
-                        bestDistSq = distSq;
+                    // v22.9: Check ALL slabs of the captured room (not just firstSlab!) so a single occupied/contested
+                    // corner slab never falsely marks an entire captured room as engine-unsellable!
+                    bool hasAnySellableSlab = false;
+                    int rCx = (int) room->centrePos.x, rCy = (int) room->centrePos.y;
+                    for (int sy = std::max(1, rCy - 3); sy <= rCy + 3 && !hasAnySellableSlab; ++sy) {
+                        for (int sx = std::max(1, rCx - 3); sx <= rCx + 3 && !hasAnySellableSlab; ++sx) {
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) continue;
+                            dk2::MyMapElement *sme = cp->world->v_getMapElem(sx, sy);
+                            if (!sme || (sme->_roomIdFFF & 0x0FFFu) != room->f0_tagId) continue;
+                            if (cp->world->fun_5092B0((uint32_t) sx, (uint32_t) sy, (int16_t) cp->cplayer->f0_tagId)) {
+                                hasAnySellableSlab = true;
+                            }
+                        }
+                    }
+                    if (!hasAnySellableSlab) {
+                        if (captured) {
+                            ++capturedSkipped;
+                            capturedSkipReason = "engine-unsellable";
+                        }
+                    } else {
+                        int score = (captured ? 10000 : 0)
+                                    + (nearThreat ? 5000 : 0)
+                                    + std::min(distSq, 4000)
+                                    - (int) room->usedCreatureCapacity * 150;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestRoom = room;
+                            bestCaptured = captured;
+                            bestThreat = nearThreat;
+                            bestDistSq = distSq;
+                        }
                     }
                 }
             }
