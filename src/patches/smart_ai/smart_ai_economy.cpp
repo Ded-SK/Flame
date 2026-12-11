@@ -3708,16 +3708,18 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         }
         if (cp->cplayer->fun_4BAB20(roomTy) != 3) return false;
         int slabCost = roomSlabCost(cp->world, (int) roomTy);
-        int side = (roomTy == CRoom_typeId_Temple && money >= slabCost * 16) ? 4 : 3;
+        int side = (roomTy == CRoom_typeId_Temple && money >= slabCost * 16 + 300) ? 4 : 3;
         int neededSlabs = side * side;
-        if (slabCost > 0 && money < slabCost * neededSlabs) {
-            if (side == 4 && money >= slabCost * 9) {
+        // v22.8: Require +300g buffer so open-floor-room NEVER stops halfway at 7/9 broken slabs!
+        if (slabCost > 0 && money < slabCost * neededSlabs + 300) {
+            if (side == 4 && money >= slabCost * 9 + 300) {
                 side = 3;
                 neededSlabs = 9;
             } else {
                 return false;
             }
         }
+        if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger) return false;
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
         if (!heart) return false;
         int mapW = cp->world->v_getCMapWidth_508FA0();

@@ -1536,28 +1536,33 @@ namespace patch::smart_ai::detail {
         }
 
         int curMoney = cp->cplayer->money;
-        // v22.7: Close the 1,500g..6,800g gold-stall dead-zone! Previously a Keeper left at 2,500g
-        // after Lair+Hatchery never triggered gold-stall-watchdog (belowGold=1500) and sat without
-        // Library (5,400g) for 3,000-13,000 ticks!
+        int curMined = std::max(0, cp->cplayer->statictics.goldMined);
+        // v22.7/v22.8: Close the 1,500g..6,800g opening gold-stall dead-zone (tick <= 4800)
+        // AND track TRUE goldMined so active mining that's immediately spent on rooms/payday
+        // NEVER falsely wipes the mining queue (fixes 55-99x false watchdog triggers in v22.7!).
         dk2::CRoom *libWatchChk = nullptr;
         dk2::CRoom *pitWatchChk = nullptr;
-        bool needCoreTechGold = (curMoney < 6800 && cp->cplayer->findRoomOfType(CRoom_typeId_Library, &libWatchChk) == 0
-                                 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3)
-                                || (curMoney < 6800 && cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitWatchChk) == 0
-                                    && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3);
+        bool needCoreTechGold = (tick <= 4800u && curMoney < 6800
+                                 && ((cp->cplayer->findRoomOfType(CRoom_typeId_Library, &libWatchChk) == 0
+                                      && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3)
+                                     || (cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitWatchChk) == 0
+                                         && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3)));
         bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold()) || tactics.paydayTight || needCoreTechGold;
         if (!tactics.goldWatchInitialized || tick < tactics.goldWatchLastIncreaseTick) {
             tactics.goldWatchInitialized = true;
             tactics.goldWatchLastMoney = curMoney;
+            tactics.goldWatchLastMined = curMined;
             tactics.goldWatchLastIncreaseTick = tick;
             return;
         }
-        if (curMoney > tactics.goldWatchLastMoney || !goldLow) {
+        if (curMined > tactics.goldWatchLastMined || curMoney > tactics.goldWatchLastMoney || !goldLow) {
             tactics.goldWatchLastMoney = curMoney;
+            tactics.goldWatchLastMined = curMined;
             tactics.goldWatchLastIncreaseTick = tick;
             return;
         }
         tactics.goldWatchLastMoney = curMoney;
+        tactics.goldWatchLastMined = curMined;
 
         int stallWindow = patch::smart_ai::goldStallTicks();
         if ((int32_t) (tick - tactics.goldWatchLastIncreaseTick) < stallWindow) return;

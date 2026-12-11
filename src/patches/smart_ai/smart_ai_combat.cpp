@@ -3541,13 +3541,16 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     bool treasuryFullEmergency = undersizedTreasury && curTreasuryCap > 0
                                                  && cp->cplayer->money * 100 >= curTreasuryCap * 85
                                                  && cp->cplayer->money >= slabCost * 2;
-                    bool blockOnPayday = (undersizedLair && lairBedEmergency) || treasuryFullEmergency
+                    bool brokenNoCore = (rFunc == 0);
+                    bool blockOnPayday = (brokenNoCore || (undersizedLair && lairBedEmergency) || treasuryFullEmergency)
                                          ? false : paydayTight;
-                    int minGoldToExpand = undersizedTemple
-                                          ? (slabCost * 2 + 6000)
-                                          : ((undersizedPit || undersizedLibrary)
-                                             ? (slabCost * 2 + 4000)
-                                             : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost));
+                    int minGoldToExpand = brokenNoCore
+                                          ? slabCost
+                                          : (undersizedTemple
+                                             ? (slabCost * 2 + 6000)
+                                             : ((undersizedPit || undersizedLibrary)
+                                                ? (slabCost * 2 + 4000)
+                                                : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost)));
                     const char *upgradeTag = undersizedTemple ? " temple-upgrade"
                                                               : (undersizedPit ? " pit-upgrade"
                                                                  : (undersizedLibrary ? " library-upgrade"
@@ -3618,11 +3621,17 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                         }
                     }
 
-                    // 3. Completely boxed-in non-functional strip: sell cleanly to recover gold/space.
-                    // Never sell a functional undersized Temple, CombatPit, Library, Lair or Treasury.
-                    if (!undersizedTemple && !undersizedPit && !undersizedLibrary && !undersizedLair && !undersizedTreasury && buildCands.empty() && digCands.empty()
-                        && rFunc == 0 && rCap == 0 && room->usedCreatureCapacity == 0
-                        && !isProtectedRoomType(rType)
+                    // 3. Completely boxed-in non-functional strip (rFunc == 0, rCap == 0): sell cleanly to recover gold/space
+                    // (v22.8: ALSO allow selling a dead bookshelf-less Library / anvil-less Workshop / pit-less CombatPit strip
+                    // when boxed in with zero expansion tiles, so AI rebuilds a working 3x3 instead of 18,000t res=0!).
+                    bool deadCrookedStrip = (rFunc == 0 && rCap == 0 && room->usedCreatureCapacity == 0
+                                             && buildCands.empty() && digCands.empty());
+                    bool allowStripSell = deadCrookedStrip
+                                          && ((!undersizedTemple && !undersizedLair && !undersizedTreasury && !isProtectedRoomType(rType))
+                                              || rType == CRoom_typeId_Library
+                                              || rType == CRoom_typeId_Workshop
+                                              || rType == CRoom_typeId_CombatPit);
+                    if (allowStripSell
                         && cp->world->v_testCoordsInBounds_509090((uint32_t) room->firstSlab.x,
                                                                   (uint32_t) room->firstSlab.y)
                         && cp->world->fun_5092B0(room->firstSlab.x, room->firstSlab.y, (int16_t) myTag)) {
@@ -4140,7 +4149,25 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
                 uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
                 if (owner == 0 || owner == myTag || owner == dk2::g_neutralPlayerId) continue;
                 if (!cp->cplayer->fun_4BF390(owner)) continue;
-                // Only shatter walls that actually border a reachable/claimable side or are near our flank!
+                // v22.8 Zero-Waste Breach Tremor: skip recently blasted wall & REQUIRE an openly reachable
+                // imp approach tile within <= 2 tiles (or own claimed floor within <= 4 tiles) BEFORE spending 30k mana!
+                if (tactics->lastBreachWallX >= 0 && tactics->lastBreachTremorTick > 0u
+                    && tick >= tactics->lastBreachTremorTick && (tick - tactics->lastBreachTremorTick) < 900u
+                    && std::max(std::abs(x - (int) tactics->lastBreachWallX),
+                                std::abs(y - (int) tactics->lastBreachWallY)) <= 2) {
+                    continue;
+                }
+                bool impCanReachWall = false;
+                for (int wy = std::max(2, y - 2); wy <= std::min(mapH - 3, y + 2) && !impCanReachWall; ++wy) {
+                    for (int wx = std::max(2, x - 2); wx <= std::min(mapW - 3, x + 2); ++wx) {
+                        if (wx == x && wy == y) continue;
+                        if (isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) wx, (uint16_t) wy)) {
+                            impCanReachWall = true;
+                            break;
+                        }
+                    }
+                }
+                if (!impCanReachWall) continue;
                 int d = std::abs(x - bestTargetX) + std::abs(y - bestTargetY);
                 if (d < bestWallDist) {
                     bestWallDist = d;
@@ -4153,6 +4180,8 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             dk2::Vec3i tPos = {((int) wallX << 12) + 2048, ((int) wallY << 12) + 2048, 0};
             if (cp->cplayer->fun_4BBD30(kSpellTremor, &tPos, nullptr)) {
                 tactics->lastBreachTremorTick = tick;
+                tactics->lastBreachWallX = (int16_t) wallX;
+                tactics->lastBreachWallY = (int16_t) wallY;
                 ++tactics->breachTremorCount;
                 int sx = -1, sy = -1, fdSq = INT32_MAX;
                 int dug = dispatchDigCorridorToward(cp, wallX, wallY, 5, sx, sy, fdSq);

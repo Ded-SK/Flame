@@ -3269,10 +3269,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         int visW = 0, visH = 0;
         const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
-        // Locate closest safe own claimed walkable tile within <= 26 tiles of (targetX, targetY)
-        int stageX = -1, stageY = -1, bestStageDist = INT32_MAX;
-        int sMinX = std::max(2, (int) targetX - 26), sMaxX = std::min(mapW - 3, (int) targetX + 26);
-        int sMinY = std::max(2, (int) targetY - 26), sMaxY = std::min(mapH - 3, (int) targetY + 26);
+        // v22.8: Tight <= 16-tile staging radius so the rallied shock-fist ALWAYS lands right at the front!
+        int stageX = -1, stageY = -1, bestStageDist = 17;
+        int sMinX = std::max(2, (int) targetX - 16), sMaxX = std::min(mapW - 3, (int) targetX + 16);
+        int sMinY = std::max(2, (int) targetY - 16), sMaxY = std::min(mapH - 3, (int) targetY + 16);
         for (int y = sMinY; y <= sMaxY; ++y) {
             for (int x = sMinX; x <= sMaxX; ++x) {
                 int d = std::abs(x - (int) targetX) + std::abs(y - (int) targetY);

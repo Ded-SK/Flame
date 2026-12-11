@@ -1097,6 +1097,7 @@ namespace patch::smart_ai::detail {
         // v8.2 gold-stall-watchdog tracking
         bool goldWatchInitialized = false;
         int goldWatchLastMoney = 0;
+        int goldWatchLastMined = 0;
         uint32_t goldWatchLastIncreaseTick = 0;
         uint32_t lastGoldStallRecoveryTick = 0;
         int goldStallRecoveries = 0;
@@ -1556,6 +1557,8 @@ namespace patch::smart_ai::detail {
         // v22.2: Grandmaster Tempo, Anti-Spam Inferno, Wall-Breach Tremor & Two-Stage Dark Angel Temple
         uint32_t lastInfernoCastTick = 0;
         uint32_t lastBreachTremorTick = 0;
+        int16_t lastBreachWallX = -1;
+        int16_t lastBreachWallY = -1;
         uint32_t lastProactiveCtaTick = 0;
         uint32_t lastTempleExpandTick = 0;
         uint32_t lastHatcheryExpandTick = 0;
