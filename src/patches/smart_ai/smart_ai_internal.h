@@ -1913,6 +1913,8 @@ namespace patch::smart_ai::detail {
     bool isWarlockCreature(const dk2::CCreature *c);
     bool isMistressCreature(const dk2::CCreature *c);
     bool isBileDemonCreature(const dk2::CCreature *c);
+    bool isVampireCreature(const dk2::CCreature *c);
+    bool isDarkAngelCreature(const dk2::CCreature *c);
     bool isWorkshopSpecialist(const dk2::CCreature *c);
     bool creatureHasJob(const dk2::CCreature *creature, uint8_t jobId);
     int creaturePrayerMana(const dk2::CCreature *creature);

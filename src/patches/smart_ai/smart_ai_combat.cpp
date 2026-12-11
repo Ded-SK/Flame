@@ -6488,9 +6488,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (syn.assassinWeight >= 55 && (a.c->typeId == 4 /*Mistress*/ || a.level >= 4)) {
                 cutoff = std::max(cutoff, 35);
             }
-            // v22.3 Slow Bile Demon Early Hand-Save: Bile Demons waddle too slowly to escape on foot!
+            // v22.3/v22.4 Slow Bile Demon & Elite Dark Angel Early Hand-Save!
             if (isBileDemonCreature(a.c)) {
                 cutoff = std::max(cutoff, (a.level >= 4) ? 38 : 32);
+            }
+            if (isDarkAngelCreature(a.c)) {
+                cutoff = std::max(cutoff, 38);
             }
             if (a.hpPct > cutoff) continue;
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -6800,6 +6803,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 }
                 // v19.0/v21.0 Wave-Sync Blitz & NecroLord Undead Vanguard:
                 // drop frontline tanks (or disposable Skeletons for NecroLord) FIRST, then ranged/Vampires behind!
+                if (isDarkAngelCreature(a.c)) {
+                    sc += 180;
+                }
                 if (syn.necroWeight >= 55 && a.c->typeId == 9 /*Skeleton*/) {
                     sc += 110;
                 }

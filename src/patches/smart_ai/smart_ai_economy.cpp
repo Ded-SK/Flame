@@ -405,6 +405,14 @@ namespace patch::smart_ai::detail {
         return c && (c->typeId == 3 || c->typeId == 41);
     }
 
+    bool isVampireCreature(const dk2::CCreature *c) {
+        return c && (c->typeId == 8 || c->typeId == 42);
+    }
+
+    bool isDarkAngelCreature(const dk2::CCreature *c) {
+        return c && (c->typeId == 23 || c->typeId == 44);
+    }
+
     bool isWorkshopSpecialist(const dk2::CCreature *c) {
         return c && (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41);
     }
@@ -4089,6 +4097,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
         bool isMistress = isMistressCreature(c);
         bool isBile = isBileDemonCreature(c);
+        bool isVamp = isVampireCreature(c);
+        bool isDarkAngel = isDarkAngelCreature(c);
         // v22.3: Never pull a Bile Demon out of an active Workshop queue, and let an unhappy Mistress
         // finish calming down inside her TortureRoom (while pulling happy idle Mistresses into CombatPit!).
         if (isValidRoomTag(c->roomId)) {
@@ -4114,7 +4124,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
 
         bool forPit = false;
-        if (isSkel) {
+        // v22.4 Undead Pit Safety: Skeletons shatter permanently at 0 HP in CombatPit, and Lv1-3 Vampires
+        // either die permanently (Lv1) or resurrect losing a level (Lv2-3)! Train them safely in TrainingRoom!
+        if (isSkel || (isVamp && lvl < 4)) {
             if (lvl >= trainCap || trainingCount == 0 || hp <= 50) continue;
             forPit = false;
         } else {
@@ -4122,11 +4134,16 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             bool hasPitHealMana = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3)
                                   && cp->cplayer->maxMana > 0
                                   && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 30;
+            // Lv4+ Vampires only enter CombatPit when healthy (>=88%) AND Heal spell + mana are ready!
+            if (isVamp && (!hasPitHealMana || hp < 88)) {
+                continue;
+            }
             int minPitHp = hasPitHealMana ? 72 : (arenaRot ? 80 : 75);
             if (!forPit && (arenaFirstEco || arenaRot) && pitCount > 0 && hp > minPitHp) {
                 if (trainingCount == 0
                     || isWarlock
                     || isMistress
+                    || isDarkAngel
                     || role == DropRole::RangedOrMagic
                     || arenaRot
                     || (lvl >= 2 && cp->cplayer->money < roomRichGold())) {
@@ -4144,6 +4161,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         if (warlockSyn && isWarlock) {
             if (forPit && lvl < 4) score += 350;
             else if (pendingRes && lvl >= 4) score -= 250;
+        }
+        if (forPit && isDarkAngel && lvl < 8) {
+            score += 220;
         }
         if (arenaFirstEco && forPit && !isSkel && (isMistress || role == DropRole::RangedOrMagic) && lvl < 5) {
             score += 120;
@@ -4682,9 +4702,13 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         int hp = creatureHealthPercent(c);
         bool isPitUnit = (strcmp(roomLabel, "TrainingRoom") != 0);
         int cutoff = isPitUnit ? proactiveHealCutoff : lowHpThreshold;
+        bool vipPitSave = isPitUnit && (isVampireCreature(c) || isDarkAngelCreature(c));
+        if (vipPitSave) {
+            cutoff = std::max(cutoff, 55);
+        }
         if (hp > cutoff) continue;
 
-        int priority = (isPitUnit ? 1000 : 0) + (100 - hp) * 10 + (int) c->level;
+        int priority = (isPitUnit ? 1000 : 0) + (vipPitSave ? 500 : 0) + (100 - hp) * 10 + (int) c->level;
         if (!bestVictim || priority > bestVictimPriority || (priority == bestVictimPriority && hp < bestVictimHp)) {
             bestVictim = c;
             bestVictimHp = hp;
@@ -6011,8 +6035,13 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         if (cp->cplayer->money >= slabCost * 2 + 8000) {
             tactics->lastTempleExpandTick = tick;
             dk2::CRoom *smallTemple = nullptr;
+            bool wantSecondAngel = (cp->cplayer->money >= slabCost * 4 + 24000)
+                                   && (tactics->synergy.casterPreserveWeight >= 60
+                                       || tactics->synergy.bastionWeight >= 55
+                                       || tactics->synergy.tycoonWeight >= 55);
+            uint16_t targetTempleSlabs = wantSecondAngel ? 25u : 16u;
             for (int ti = 0; ti < templeCount; ++ti) {
-                if (temples[ti] && !temples[ti]->destroyed && temples[ti]->size < 16u) {
+                if (temples[ti] && !temples[ti]->destroyed && temples[ti]->size < targetTempleSlabs) {
                     smallTemple = temples[ti];
                     break;
                 }
@@ -6024,10 +6053,11 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 uint16_t tRoomTag = smallTemple->f0_tagId;
                 int tCx = (int) smallTemple->centrePos.x;
                 int tCy = (int) smallTemple->centrePos.y;
-                int minX = std::max(2, tCx - 5), maxX = std::min(mapW - 3, tCx + 5);
-                int minY = std::max(2, tCy - 5), maxY = std::min(mapH - 3, tCy + 5);
+                int minX = std::max(2, tCx - 6), maxX = std::min(mapW - 3, tCx + 6);
+                int minY = std::max(2, tCy - 6), maxY = std::min(mapH - 3, tCy + 6);
+                static const int kDT[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
                 int added = 0;
-                int need = std::min(3, 16 - (int) smallTemple->size);
+                int need = std::min(3, (int) targetTempleSlabs - (int) smallTemple->size);
                 for (int pass = 0; pass < need && cp->cplayer->money >= slabCost + 6000; ++pass) {
                     int bestX = -1, bestY = -1, bestAdj = 0;
                     for (int y = minY; y <= maxY; ++y) {
@@ -6038,9 +6068,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                             dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
                             if (!isTerrainWalkableFloor(td)) continue;
                             int adjT = 0;
-                            static const int kD[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
                             for (int d = 0; d < 4; ++d) {
-                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kDT[d][0], y + kDT[d][1]);
                                 if (nme && (nme->_roomIdFFF & 0x0FFFu) == tRoomTag) ++adjT;
                             }
                             if (adjT > bestAdj) {
@@ -6057,11 +6086,38 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                         break;
                     }
                 }
-                if (added > 0) {
+                // v22.4: If Temple is enclosed by earth/walls and still < targetTempleSlabs, dig out 1 ring!
+                int dug = 0;
+                if (smallTemple->size < targetTempleSlabs && added == 0 && cp->cplayer->taskStack
+                    && cp->cplayer->taskStack->numberOfFreeTasks > 24
+                    && cp->cplayer->taskStack->numberInTaskList[1] < 16) {
+                    for (int y = minY; y <= maxY && dug < 4; ++y) {
+                        for (int x = minX; x <= maxX && dug < 4; ++x) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+                            if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) continue;
+                            if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
+                            if (hasTileDigTask(cp->cplayer, x, y)) continue;
+                            bool adjT = false;
+                            for (int d = 0; d < 4; ++d) {
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kDT[d][0], y + kDT[d][1]);
+                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == tRoomTag) { adjT = true; break; }
+                            }
+                            if (!adjT) continue;
+                            dk2::GameAction act{};
+                            act.data1 = ((uint32_t) (uint16_t) y << 16) | (uint16_t) x;
+                            act.data2 = act.data1;
+                            act.actionKind = 40;
+                            act.playerTagId = myTag;
+                            if (cp->world->callActionHandler(&act) != 0) ++dug;
+                        }
+                    }
+                }
+                if (added > 0 || dug > 0) {
                     tactics->templeExpandSlabs += added;
-                    invalidateTickCaches(cp);
-                    aiLog("[smart_ai] temple-dark-angel-expand: player=%d tick=%u grew Temple(roomTag=%u) +%d slabs -> %u/16 (gold=%d)",
-                          (int) myTag, tick, (unsigned) tRoomTag, added, (unsigned) smallTemple->size, cp->cplayer->money);
+                    if (added > 0) invalidateTickCaches(cp);
+                    aiLog("[smart_ai] temple-dark-angel-expand: player=%d tick=%u grew Temple(roomTag=%u) +%d slabs (dug=%d) -> %u/%u (gold=%d)",
+                          (int) myTag, tick, (unsigned) tRoomTag, added, dug, (unsigned) smallTemple->size,
+                          (unsigned) targetTempleSlabs, cp->cplayer->money);
                 }
             }
         }
@@ -6303,8 +6359,17 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41) ++crafterCount;
     }
 
-    // v15.0 Phase 3 (proven Batch 7 & 8): keep CombatPit filler filter, but only cull once army is large.
-    int minArmyToCull = earlySculpt ? std::max(14, maxCap - 4) : std::max(14, maxCap - 1);
+    // v15.0/v22.4: Free a weak filler Portal slot when at cap OR when a >=15-slab Temple / >=25-slab Hatchery
+    // is ready to attract a Dark Angel or Bile Demon!
+    bool readyForDarkAngel = (cp->cplayer->GetNumberOfCreaturesOfType(23u) == 0);
+    if (readyForDarkAngel) {
+        dk2::CRoom *tChk = nullptr;
+        readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
+                             && tChk && !tChk->destroyed && tChk->size >= 15u);
+    }
+    int minArmyToCull = readyForDarkAngel
+                        ? std::max(12, maxCap - 2)
+                        : (earlySculpt ? std::max(14, maxCap - 4) : std::max(14, maxCap - 1));
     if (livingCombat < minArmyToCull) {
         return tendancySpeedLeft;
     }
