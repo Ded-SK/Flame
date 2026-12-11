@@ -1536,7 +1536,16 @@ namespace patch::smart_ai::detail {
         }
 
         int curMoney = cp->cplayer->money;
-        bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold()) || tactics.paydayTight;
+        // v22.7: Close the 1,500g..6,800g gold-stall dead-zone! Previously a Keeper left at 2,500g
+        // after Lair+Hatchery never triggered gold-stall-watchdog (belowGold=1500) and sat without
+        // Library (5,400g) for 3,000-13,000 ticks!
+        dk2::CRoom *libWatchChk = nullptr;
+        dk2::CRoom *pitWatchChk = nullptr;
+        bool needCoreTechGold = (curMoney < 6800 && cp->cplayer->findRoomOfType(CRoom_typeId_Library, &libWatchChk) == 0
+                                 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3)
+                                || (curMoney < 6800 && cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitWatchChk) == 0
+                                    && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3);
+        bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold()) || tactics.paydayTight || needCoreTechGold;
         if (!tactics.goldWatchInitialized || tick < tactics.goldWatchLastIncreaseTick) {
             tactics.goldWatchInitialized = true;
             tactics.goldWatchLastMoney = curMoney;

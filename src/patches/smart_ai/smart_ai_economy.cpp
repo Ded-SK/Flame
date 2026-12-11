@@ -76,11 +76,12 @@ namespace patch::smart_ai::detail {
         int safeBuildGold = std::max(0, money - cushion);
 
         int desired = szMed;
-        // v19.6 Loser-Autopsy Fix: Keep opening Lair & Hatchery to a fast, affordable 3x3 (9 slabs = 2,700g)
-        // until core Library + CombatPit/Training are built (saves 4,200g in the first 700t so keepers never
-        // bankrupt themselves on 4x4 Lair+Hatchery before Library/CombatPit; room-geometry-fix expands them later!).
+        // v19.6/v22.7 Loser-Autopsy Fix: Keep opening Lair & Hatchery (and roomType==0 before first room set!)
+        // to a fast, symmetric 3x3 (9 slabs = 2,700g) until core Library + CombatPit/Training are built
+        // (fixes P4 building a 4,800g 4x4 Lair on tick 1 while P3 built a 2,700g 3x3 Lair!).
         bool openingCompactCore = false;
-        if ((roomType == CRoom_typeId_unk_2 || roomType == CRoom_typeId_Hatchery) && cp && cp->cplayer && money < 18000) {
+        if ((roomType == 0 || roomType == CRoom_typeId_unk_2 || roomType == CRoom_typeId_Hatchery)
+            && cp && cp->cplayer && money < 18000) {
             RoomInventory curInv;
             collectPlayerRoomInventory(cp->world, cp->cplayer, curInv);
             bool needLib = (curInv.library.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
