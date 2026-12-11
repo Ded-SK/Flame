@@ -48,6 +48,7 @@ namespace patch::smart_ai::detail {
 
     bool isCompactSpecialtyRoom(int roomType) {
         return roomType == CRoom_typeId_Treasury
+               || roomType == CRoom_typeId_Workshop
                || roomType == CRoom_typeId_Prison
                || roomType == CRoom_typeId_TortureRoom
                || roomType == CRoom_typeId_Graveyard
@@ -182,6 +183,12 @@ namespace patch::smart_ai::detail {
             if (!keepTempleFull && desired > szSmall && desired * slabCost > budgetGold) {
                 desired = szSmall;
             }
+        }
+
+        // v23.3: Keep opening builds <= 4x4 (szMed) during the first 2 minutes so rich-start
+        // asymmetric maps never blow 7,500g..15,000g on a premature 5x5 Hatchery/Workshop!
+        if (cp && cp->world && cp->world->getGameTick() < 2400u && desired > szMed) {
+            desired = szMed;
         }
 
         // If Task 1 failed repeatedly on the current dungeon geometry, shrink
@@ -5759,6 +5766,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     // If Heal is still unresearched and Heart is safe (< 2 researchers), allow library-only role-micro
     // for idle/safe Warlocks even while border skirmishes are active.
     bool emergencyHealResearchOnly = false;
+    bool emergencyWorkshopOnly = false;
     if (inCombatOrCta) {
         bool zeroRes = (cp->cplayer->numberOfResearchingCreatures == 0);
         bool needHealRes = !tactics->situation.heartInDanger
@@ -5773,10 +5781,18 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                                && (cp->flags & MCPF_CallToArmsInUse) == 0
                                && playerHasPendingResearch(cp)
                                && countLivingCombatCreatures(cp) >= 8;
-        if (!needHealRes && !needMidgameTech) {
+        // v23.3: Allow 1 safe rear specialist crafter (Troll/BileDemon) into an empty queued Workshop
+        // during distant border skirmishes so traps/doors never freeze at craft=0 for 10,000 ticks!
+        bool needRearWorkshop = !tactics->situation.heartInDanger
+                                && (cp->flags & MCPF_CallToArmsInUse) == 0
+                                && cp->cplayer->manufactures.numberOfUsedItems > 0
+                                && cp->cplayer->numberOfManufacturingCreatures == 0
+                                && countLivingCombatCreatures(cp) >= 8;
+        if (!needHealRes && !needMidgameTech && !needRearWorkshop) {
             return tendancySpeedLeft;
         }
         emergencyHealResearchOnly = true;
+        emergencyWorkshopOnly = needRearWorkshop;
     }
     bool endgameEco = smartEndgameEconomy();
     if (endgameEco && !g_aiState.endgameEconomyInitLogged) {
@@ -5943,7 +5959,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 if (!isCommonEligible(c, creatureCd, needLibraryBoost || needUrgentHealRes, allowDroppedRes)) continue;
                 if (!creatureHasJob(c, kJobResearch)) continue;
                 int hp = creatureHealthPercent(c);
-                if (hp <= 50) continue;
+                // v23.3: Break pre-Heal low-HP Warlock deadlock (e.g. 43% HP Warlock with 100% mana & fight=0!).
+                int minLibHp = (needUrgentHealRes && !hasRealCombatImpl(cp)) ? 30 : 50;
+                if (hp <= minLibHp) continue;
 
                 bool isIdle = (c->cstate.sub_478A20() == 5);
                 bool pullTrained = needLibraryBoost
@@ -6015,13 +6033,15 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     };
 
     auto runWorkshopPhase = [&]() {
-        if (emergencyHealResearchOnly) return;
-        while (movesDone < maxMoves && wkspMovesDone < workshopBudget
+        if (emergencyHealResearchOnly && !emergencyWorkshopOnly) return;
+        int wkspCap = emergencyWorkshopOnly ? 1 : workshopBudget;
+        while (movesDone < maxMoves && wkspMovesDone < wkspCap
                && tendancySpeedLeft > 0 && wantWorkshopStaff) {
             dk2::CCreature *bestCrafter = nullptr;
             int bestScore = INT32_MIN;
 
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                if (emergencyWorkshopOnly && !isWorkshopSpecialist(c) && !isBileDemonCreature(c)) continue;
                 bool allowPulledCrafter = needWorkshopBoost
                                           && (isWorkshopSpecialist(c) || creatureHasJob(c, kJobManufacture));
                 if (!isCommonEligible(c, creatureCd, needWorkshopBoost, allowPulledCrafter)) continue;

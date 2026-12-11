@@ -1537,9 +1537,9 @@ namespace patch::smart_ai::detail {
 
         int curMoney = cp->cplayer->money;
         int curMined = std::max(0, cp->cplayer->statictics.goldMined);
-        // v22.7/v22.8: Close the 1,500g..6,800g opening gold-stall dead-zone (tick <= 4800)
-        // AND track TRUE goldMined so active mining that's immediately spent on rooms/payday
-        // NEVER falsely wipes the mining queue (fixes 55-99x false watchdog triggers in v22.7!).
+        // v22.7/v22.8/v23.3: Close the 1,500g..6,800g opening gold-stall dead-zone (tick <= 4800),
+        // track TRUE goldMined, NEVER trigger during first 30s (tick < 600) or at >=6,000g treasury,
+        // and NEVER wipe live taskList[2] mining jobs unless imps are truly stalled!
         dk2::CRoom *libWatchChk = nullptr;
         dk2::CRoom *pitWatchChk = nullptr;
         bool needCoreTechGold = (tick <= 4800u && curMoney < 6800
@@ -1547,7 +1547,9 @@ namespace patch::smart_ai::detail {
                                       && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3)
                                      || (cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitWatchChk) == 0
                                          && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3)));
-        bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold()) || tactics.paydayTight || needCoreTechGold;
+        bool goldLow = (curMoney < patch::smart_ai::goldStallBelowGold())
+                       || (tactics.paydayTight && curMoney < 6000)
+                       || needCoreTechGold;
         if (!tactics.goldWatchInitialized || tick < tactics.goldWatchLastIncreaseTick) {
             tactics.goldWatchInitialized = true;
             tactics.goldWatchLastMoney = curMoney;
@@ -1556,6 +1558,9 @@ namespace patch::smart_ai::detail {
             return;
         }
         if (curMined > tactics.goldWatchLastMined || curMoney > tactics.goldWatchLastMoney || !goldLow) {
+            if (curMined > tactics.goldWatchLastMined) {
+                tactics.consecutiveGoldStalls = 0u;
+            }
             tactics.goldWatchLastMoney = curMoney;
             tactics.goldWatchLastMined = curMined;
             tactics.goldWatchLastIncreaseTick = tick;
@@ -1563,18 +1568,27 @@ namespace patch::smart_ai::detail {
         }
         tactics.goldWatchLastMoney = curMoney;
         tactics.goldWatchLastMined = curMined;
+        if (tick < 600u) return;
 
         int stallWindow = patch::smart_ai::goldStallTicks();
         bool softCoreTechOnly = needCoreTechGold && !tactics.paydayTight
                                 && curMoney >= patch::smart_ai::goldStallBelowGold();
         if (softCoreTechOnly) stallWindow *= 2;
-        if ((int32_t) (tick - tactics.goldWatchLastIncreaseTick) < stallWindow) return;
+        int32_t stallAge = (int32_t) (tick - tactics.goldWatchLastIncreaseTick);
+        if (stallAge < stallWindow) return;
+        int backoffMult = (tactics.consecutiveGoldStalls >= 6u) ? 3
+                          : ((tactics.consecutiveGoldStalls >= 3u) ? 2 : 1);
+        int recoveryCd = stallWindow * backoffMult;
         if (tactics.lastGoldStallRecoveryTick != 0 && tick >= tactics.lastGoldStallRecoveryTick
-            && (int32_t) (tick - tactics.lastGoldStallRecoveryTick) < stallWindow) {
+            && (int32_t) (tick - tactics.lastGoldStallRecoveryTick) < recoveryCd) {
             return;
         }
 
         uint16_t beforeTasks = cp->cplayer->taskStack->numberInTaskList[2];
+        // v23.3: Never sabotage live gold-mining tasks while imps are still actively walking/digging!
+        if (beforeTasks > 0 && !tactics.impTasksStalled && stallAge < stallWindow * 2) {
+            return;
+        }
         int cleared = 0;
         if (beforeTasks > 0) {
             std::vector<uint32_t> packedCoords;
@@ -1620,6 +1634,7 @@ namespace patch::smart_ai::detail {
                 tactics.lastGoldStallRecoveryTick = tick;
                 tactics.goldWatchLastIncreaseTick = tick;
                 ++tactics.goldStallRecoveries;
+                if (tactics.consecutiveGoldStalls < 250u) ++tactics.consecutiveGoldStalls;
                 return;
             }
             struct GoldSeamTarget {
@@ -1748,6 +1763,7 @@ namespace patch::smart_ai::detail {
         tactics.lastGoldStallRecoveryTick = tick;
         tactics.goldWatchLastIncreaseTick = tick;
         ++tactics.goldStallRecoveries;
+        if (tactics.consecutiveGoldStalls < 250u) ++tactics.consecutiveGoldStalls;
 
         if (guidedTagged > 0) {
             aiLog("[smart_ai] gold-stall-watchdog: player=%d tick=%u guided-dig %d tile(s) at (%d,%d) "

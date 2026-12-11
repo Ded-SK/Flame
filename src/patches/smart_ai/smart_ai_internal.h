@@ -1101,6 +1101,7 @@ namespace patch::smart_ai::detail {
         uint32_t goldWatchLastIncreaseTick = 0;
         uint32_t lastGoldStallRecoveryTick = 0;
         int goldStallRecoveries = 0;
+        uint8_t consecutiveGoldStalls = 0;
 
         // v9 proactive strategy state (preemptive cash/mana, tempo, recon, milestones)
         enum class TempoState {
