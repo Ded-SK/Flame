@@ -191,13 +191,10 @@ namespace dk2 {
                         }
                         continue;
                     }
-                    // v18.5: Respect fresh straggler-self-preserve / pro combat-micro moves so
-                    // vanilla threat response does not immediately ping-pong the same creature back.
+                    // v18.5/v23.2: Respect fresh straggler-self-preserve / pro combat-micro moves AND
+                    // pre-Heal Library researchers — NEVER stick them into lastResortCreature while
+                    // !heartUnderAttack, or distant skirmishes yank our sole Warlock out of Library!
                     if (!heartUnderAttack && patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
-                        if (distanceSq < lastResortDistanceSq) {
-                            lastResortDistanceSq = distanceSq;
-                            lastResortCreature = i_creature;
-                        }
                         continue;
                     }
                     bool garrisonSkip = !heartUnderAttack

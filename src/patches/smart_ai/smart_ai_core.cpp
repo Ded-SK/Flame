@@ -1768,9 +1768,9 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, 90u)) {
         return true;
     }
-    // v19.6 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock OUT of Library
-    // before Heal (spell 10) is researched (eliminated 99%-mana no-Heal deaths on MireDelta/BlitzRing/Hourglass!).
-    if (cp->cplayer && creature->typeId == 5 /*Warlock*/
+    // v19.6/v23.2 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock or converted
+    // Wizard OUT of Library before Heal (spell 10) is researched!
+    if (cp->cplayer && (creature->typeId == 5 /*Warlock*/ || creature->typeId == 16 /*Wizard*/)
         && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
         && isValidRoomTag(creature->roomId)) {
         const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
@@ -2170,6 +2170,13 @@ int patch::smart_ai::creatureCombatScore(const dk2::CCreature *creature) {
 
 patch::smart_ai::DropRole patch::smart_ai::creatureDropRole(const dk2::CCreature *creature) {
     if (!creature) return DropRole::Melee;
+    // v23.2: Classify innate ranged/magic types BEFORE their first fight/cast (attackRangeSquared is 0 when idle!).
+    int tid = (int) creature->typeId;
+    if (tid == 4 /*DarkMistress*/ || tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/
+        || tid == 8 /*Vampire*/ || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/
+        || tid == 20 /*Fairy*/ || tid == 23 /*DarkAngel*/) {
+        return DropRole::RangedOrMagic;
+    }
     if (creature->fight.attackRangeSquared > 0) return DropRole::RangedOrMagic;
     for (int i = 0; i < 3; ++i) {
         if (creature->timeLastFiredSpell[i] > 0) return DropRole::RangedOrMagic;

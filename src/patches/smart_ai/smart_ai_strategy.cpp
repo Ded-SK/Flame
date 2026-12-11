@@ -1565,6 +1565,9 @@ namespace patch::smart_ai::detail {
         tactics.goldWatchLastMined = curMined;
 
         int stallWindow = patch::smart_ai::goldStallTicks();
+        bool softCoreTechOnly = needCoreTechGold && !tactics.paydayTight
+                                && curMoney >= patch::smart_ai::goldStallBelowGold();
+        if (softCoreTechOnly) stallWindow *= 2;
         if ((int32_t) (tick - tactics.goldWatchLastIncreaseTick) < stallWindow) return;
         if (tactics.lastGoldStallRecoveryTick != 0 && tick >= tactics.lastGoldStallRecoveryTick
             && (int32_t) (tick - tactics.lastGoldStallRecoveryTick) < stallWindow) {
@@ -1734,7 +1737,10 @@ namespace patch::smart_ai::detail {
                         tactics.goldProspectDir = (uint8_t) ((tactics.goldProspectDir + 1u) & 3u);
                     }
                 }
-                prospectDispatched = tryDispatchProspectDig(cp, tactics, tick);
+                uint16_t curDigTasks = cp->cplayer->taskStack ? cp->cplayer->taskStack->numberInTaskList[1] : 0u;
+                if (curDigTasks < 12u || tactics.impTasksStalled) {
+                    prospectDispatched = tryDispatchProspectDig(cp, tactics, tick);
+                }
             }
             afterTasks = cp->cplayer->taskStack->numberInTaskList[2];
         }

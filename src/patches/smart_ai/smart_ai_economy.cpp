@@ -5937,8 +5937,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
 
             bool needUrgentHealRes = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
                                       && cp->cplayer->numberOfResearchingCreatures < 2);
+            bool libraryFullyIdle = (needLibraryBoost && cp->cplayer->numberOfResearchingCreatures == 0);
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-                bool allowDroppedRes = needUrgentHealRes && creatureHasJob(c, kJobResearch);
+                bool allowDroppedRes = (needUrgentHealRes || libraryFullyIdle) && creatureHasJob(c, kJobResearch);
                 if (!isCommonEligible(c, creatureCd, needLibraryBoost || needUrgentHealRes, allowDroppedRes)) continue;
                 if (!creatureHasJob(c, kJobResearch)) continue;
                 int hp = creatureHealthPercent(c);

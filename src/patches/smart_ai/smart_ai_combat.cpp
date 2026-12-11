@@ -4152,8 +4152,7 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
         int minPushArmy = (arch == PlayerTactics::KeeperArchetype::TempoAggressor
                            || arch == PlayerTactics::KeeperArchetype::SiegeBreaker
                            || arch == PlayerTactics::KeeperArchetype::BloodWarlord) ? 9
-                          : ((arch == PlayerTactics::KeeperArchetype::IronBastion
-                              || arch == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 13 : 11);
+                          : ((arch == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 13 : 11);
         int ownPwr = 0;
         for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (isLivingCombatCreature(c)) ownPwr += std::max(50, defenceFor(c));
