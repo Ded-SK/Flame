@@ -1339,6 +1339,8 @@ void patch::smart_ai::noteFairRoomPaymentShortfall(dk2::MyComputerPlayer *cp, in
     uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
     if (tactics) {
         ++tactics->fairRoomShortfallCount;
+        tactics->fairRoomShortfallRoomType = (uint8_t) (roomType & 0x7Fu);
+        tactics->fairRoomShortfallCost = cost;
         if (tactics->fairRoomWaitStartTick < 0) {
             tactics->fairRoomWaitStartTick = (int) tick;
         }
@@ -1368,10 +1370,20 @@ bool patch::smart_ai::handleFairRoomPaymentWait(dk2::MyComputerPlayer *cp) {
     uint8_t roomType = (uint8_t) (cp->currentRoomToBuild & 0x7Fu);
     dk2::MyRoomDataObj *rdata = cp->world->v_f98_50D0B0_getMyRoomDataObj(roomType);
     uint32_t tileCost = rdata ? (uint32_t) rdata->moneyCost : 0u;
+    // v22.1: During Task 7 (tunnel/bridge building), currentRoomToBuild is often 0 or another room
+    // while fun_4C5B40 tries to place StoneBridge(17, 500g) — use the actual shortfall cost/room!
+    if ((task == 7 || tileCost == 0) && tactics && tactics->fairRoomShortfallCost > 0) {
+        roomType = tactics->fairRoomShortfallRoomType;
+        tileCost = tactics->fairRoomShortfallCost;
+    }
     uint32_t money = (uint32_t) std::max(0, cp->cplayer->money);
 
     if (tileCost == 0 || money >= tileCost) {
-        if (tactics) tactics->fairRoomWaitStartTick = -1;
+        if (tactics) {
+            tactics->fairRoomWaitStartTick = -1;
+            tactics->fairRoomShortfallCost = 0;
+            tactics->fairRoomShortfallRoomType = 0;
+        }
         return false;
     }
 
@@ -1389,7 +1401,11 @@ bool patch::smart_ai::handleFairRoomPaymentWait(dk2::MyComputerPlayer *cp) {
         cp->taskTimeCounter = 0;
         cp->flags = (cp->flags & ~MCPF_Task) | task_toFlags(0);
         cp->flags = (cp->flags & ~MCPF_NextTask) | nextTask_toFlags(0);
-        if (tactics) tactics->fairRoomWaitStartTick = -1;
+        if (tactics) {
+            tactics->fairRoomWaitStartTick = -1;
+            tactics->fairRoomShortfallCost = 0;
+            tactics->fairRoomShortfallRoomType = 0;
+        }
         if (!tactics || shouldLogThrottled(tactics->fairRoomShortfallLogged, tactics->lastFairRoomLogTick, tick, 240u)) {
             aiLog("[smart_ai] fair-room-payment: player=%d tick=%u aborted Task %d -> Task 0 to gather gold "
                   "(room=%u(%s) cost=%u money=%u waited=%d)",

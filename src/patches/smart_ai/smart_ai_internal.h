@@ -894,6 +894,8 @@ namespace patch::smart_ai::detail {
         uint32_t lastFairRoomLogTick = 0;
         int fairRoomShortfallCount = 0;
         int fairRoomWaitStartTick = -1;
+        uint8_t fairRoomShortfallRoomType = 0;
+        uint32_t fairRoomShortfallCost = 0;
 
         bool fairDropLogged = false;
         uint32_t lastFairDropLogTick = 0;

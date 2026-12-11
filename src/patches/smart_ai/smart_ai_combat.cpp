@@ -963,13 +963,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             }
                             int stackPen = (activeTurncoats >= 2) ? 240 : (activeTurncoats == 1 ? 90 : 0);
                             int hpBonus = (c.hpPercent >= 80) ? 80 : 25;
-                            int eliteBonus = (c.level >= 5) ? 90 : 0;
+                            int eliteBonus = (c.level >= 5) ? ((c.nearbyEnemies >= 4) ? 230 : 120) : 0;
                             int roleBonus = (c.role == DropRole::Melee) ? 55 : 40;
                             int chokeBonus = c.nearChoke ? 75 : 0;
                             int clutchBonus = heartClutch ? 140 : 0;
-                            return c.level * 75 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 90
+                            int effPen = (c.nearbyEnemies >= 4) ? (manaPen / 2) : manaPen;
+                            return 260 + c.level * 75 + c.combatScore / 2 + (c.nearbyEnemies - 1) * 90
                                    + hpBonus + eliteBonus + roleBonus + chokeBonus + clutchBonus
-                                   + tcArchBonus + offenseMod + oppBias - manaPen - stackPen;
+                                   + tcArchBonus + offenseMod + oppBias - effPen - stackPen;
                         },
                         "chaos-elite-turncoat");
                 }
@@ -4736,7 +4737,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     if (tactics->bridgesBuiltSlabs >= 24) {
         return tendancySpeedLeft;
     }
-    if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger || tactics->paydayTight) {
+    if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger) {
         return tendancySpeedLeft;
     }
 
@@ -4749,12 +4750,24 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int woodCost = canWood ? std::max(1, roomSlabCost(cp->world, CRoom_typeId_WoodenBridge)) : 999999;
     int stoneCost = canStone ? std::max(1, roomSlabCost(cp->world, CRoom_typeId__StoneBridge)) : 999999;
     int minCost = std::min(woodCost, stoneCost);
-    if (cp->cplayer->money < minCost * 3 + 1200) return tendancySpeedLeft;
-    if (shouldHoldGoldForLibrary(cp) && cp->cplayer->money < 8000) return tendancySpeedLeft;
+    int bridgeArmy = countLivingCombatCreatures(cp);
+    // v22.1 Island-Famine Breakout: On mined-out water/lava islands (Islands, Styx, FireAndWater),
+    // paydayTight + 1800g reserve created a Catch-22 deadlock (can't mine gold without a 200g bridge,
+    // can't build bridge because no gold!). Allow breakout bridging with >= 2x slab cost!
+    bool islandGoldFamine = (tick >= 2400u && bridgeArmy >= 6
+                             && cp->cplayer->money >= minCost * 2
+                             && (tactics->outcome.consecutiveDigStalls >= 1
+                                 || tactics->goldStallRecoveries >= 2
+                                 || (tactics->paydayTight && tactics->goldNetPer300Ticks <= 0)));
+    if (tactics->paydayTight && !islandGoldFamine) {
+        return tendancySpeedLeft;
+    }
+    if (!islandGoldFamine && cp->cplayer->money < minCost * 3 + 1200) return tendancySpeedLeft;
+    if (cp->cplayer->money < minCost * 2) return tendancySpeedLeft;
+    if (!islandGoldFamine && shouldHoldGoldForLibrary(cp) && cp->cplayer->money < 8000) return tendancySpeedLeft;
 
     RoomInventory bridgeInv;
     collectRoomInventory(cp, bridgeInv);
-    int bridgeArmy = countLivingCombatCreatures(cp);
     // Do not open water/lava bridges into unexplored/Hero/enemy shores before AI has a real defense force
     // (v15.1b: require Library/unavailable + >=6 fighters for gold bridges, or true famine <2000g after t=1800,
     // so AI never bridges its undefended base wide open on minute 1 as on Frosty S1).
@@ -4764,10 +4777,10 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     bool trappedOnSmallIsland = (tick >= 900u && (int) cp->cplayer->dungeonArea <= 115
                                  && bridgeInv.lair.rooms == 0
                                  && cp->cplayer->money >= minCost * 3 + 1200);
-    bool allowExpansionBridges = (libReady && bridgeArmy >= 10) || trappedOnSmallIsland;
+    bool allowExpansionBridges = (libReady && bridgeArmy >= 10) || trappedOnSmallIsland || islandGoldFamine;
     bool allowGoldBridges = (libReady && bridgeArmy >= 6)
                             || (bridgeArmy >= 4 && cp->cplayer->money < 2000 && tick >= 1800u)
-                            || trappedOnSmallIsland;
+                            || trappedOnSmallIsland || islandGoldFamine;
     if (!allowExpansionBridges && !allowGoldBridges) return tendancySpeedLeft;
     // v15.1: throttle starting brand-new bridges (600t, or 1200t once >=14 slabs built) while still
     // completing any partially-built bridge (fromExistingBridge) every 90 ticks.
@@ -4923,9 +4936,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 int bType = hasLava ? CRoom_typeId__StoneBridge
                                     : (canWood ? CRoom_typeId_WoodenBridge : CRoom_typeId__StoneBridge);
                 int bCost = (bType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
-                int minMoneyNeeded = (span > 9) ? (bCost * 4 + 2000) : (bCost * std::min(span, 3) + 800);
+                int minMoneyNeeded = islandGoldFamine
+                                     ? (bCost * 2)
+                                     : ((span > 9) ? (bCost * 4 + 2000) : (bCost * std::min(span, 3) + 800));
                 if (cp->cplayer->money < minMoneyNeeded) continue;
-                if (span > 9 && (!allowExpansionBridges || bridgeArmy < 12)) continue;
+                if (span > 9 && (!allowExpansionBridges || (!islandGoldFamine && bridgeArmy < 12))) continue;
 
                 int shoreValue = 0;
                 const char *reason = "shore";
@@ -4933,7 +4948,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                   || isTileExplored(*tactics, landX, landY);
                 if (!shoreKnown) {
                     if (!allowExpansionBridges) continue;
-                    shoreValue = 220;
+                    shoreValue = islandGoldFamine ? 420 : 340;
                     reason = "unexplored-shore";
                 } else {
                     dk2::MyMapElement *lme = cp->world->v_getMapElem(landX, landY);

@@ -5723,7 +5723,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         }
     }
 
-    auto isCommonEligible = [&](dk2::CCreature *c, uint32_t cdTicks, bool relaxDropCd = false) -> bool {
+    auto isCommonEligible = [&](dk2::CCreature *c, uint32_t cdTicks, bool relaxDropCd = false,
+                                bool allowDroppedJob = false) -> bool {
         if (!c || !c->creatureData) return false;
         if (!isLivingCombatCreature(c)) return false;
         if ((c->creatureData->flags & 0x4000) != 0) return false;
@@ -5732,7 +5733,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         if (c->isInBattleFlag != 0) return false;
         uint32_t dropLimit = relaxDropCd ? 150u : 300u;
         if (tick > 300u && c->lastDroppedCounter <= dropLimit) return false;
-        if (c->cstate.droppedToDoJobId != 0) return false;
+        if (c->cstate.droppedToDoJobId != 0 && !(allowDroppedJob && c->lastDroppedCounter > 240u)) return false;
         if ((c->stateFlags & 0x00208001u) != 0) return false;
         if (c->cstate.currentStateId == 0x4C
             || c->cstate.currentStateId == 51
@@ -5883,7 +5884,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             int bestScore = INT32_MIN;
 
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-                if (!isCommonEligible(c, creatureCd, needWorkshopBoost)) continue;
+                bool allowPulledCrafter = needWorkshopBoost
+                                          && (isWorkshopSpecialist(c) || creatureHasJob(c, kJobManufacture));
+                if (!isCommonEligible(c, creatureCd, needWorkshopBoost, allowPulledCrafter)) continue;
                 bool canCraft = creatureHasJob(c, kJobManufacture)
                                 || (needWorkshopBoost && c->creatureData->level1ProductionSpeed > 0);
                 if (!canCraft) continue;
