@@ -1,9 +1,39 @@
 #include "smart_ai_internal.h"
+#include <random>
 
 using namespace patch::smart_ai::detail;
 
 namespace patch::smart_ai::detail {
     AiState g_aiState;
+
+    // v21.5: Track last rolled single-player archetype per player slot so consecutive Skirmish matches
+    // (including Main Menu restarts / Restart Level) NEVER repeat the exact same archetype twice in a row.
+    static int8_t g_lastSpArchetype[16] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+    };
+
+    uint32_t generateFreshMatchEntropy() {
+        static uint32_t s_matchCounter = 0;
+        ++s_matchCounter;
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        uint32_t osRand = 0u;
+        try {
+            std::random_device rd;
+            osRand = rd() ^ (rd() << 16);
+        } catch (...) {
+            osRand = (uint32_t) GetTickCount() * 2246822519u;
+        }
+        uint32_t ent = osRand ^ (uint32_t) GetTickCount() ^ (uint32_t) qpc.LowPart
+                       ^ (uint32_t) qpc.HighPart ^ ((uint32_t) GetCurrentProcessId() * 3266489917u)
+                       ^ (s_matchCounter * 2654435761u);
+        ent ^= (ent >> 16);
+        ent *= 0x85EBCA6Bu;
+        ent ^= (ent >> 13);
+        ent *= 0xC2B2AE35u;
+        ent ^= (ent >> 16);
+        return ent ? ent : (0x9E3779B9u ^ s_matchCounter);
+    }
 
     void clearRetreatNoneKey() {
         g_aiState.lastRetreatNone = RetreatNoneKey();
@@ -16,24 +46,13 @@ namespace patch::smart_ai::detail {
         flushAiLogs();
         g_aiState = AiState();
         g_aiState.mapName = newMapName;
-        // v20.3: In single-player Skirmish/Campaign, stock DK2 resets CWorld::gameSeed to a fixed
-        // constant per map on every match start. Mix high-resolution clock + match counter so every
-        // match (including restarting from Main Menu!) rolls a genuinely fresh archetype & style,
+        // v20.3/v21.5: In single-player Skirmish/Campaign, stock DK2 resets CWorld::gameSeed to a fixed
+        // constant per map on every match start. Mix OS CSPRNG + high-res clock + match counter so EVERY
+        // match start (Main Menu, Restart Level, new launch) rolls a fresh seed & archetype,
         // while keeping Multiplayer (playMode == 3) and Sandbox 100% deterministic.
         bool isMp = (dk2::MyResources_instance.gameCfg.useFe_playMode == 3);
         if (!isMp && !patch::ai_sandbox::enabled()) {
-            static uint32_t s_matchCounter = 0;
-            ++s_matchCounter;
-            LARGE_INTEGER qpc{};
-            QueryPerformanceCounter(&qpc);
-            uint32_t ent = (uint32_t) GetTickCount() ^ (uint32_t) qpc.LowPart
-                           ^ (uint32_t) qpc.HighPart ^ (s_matchCounter * 2654435761u);
-            ent ^= (ent >> 16);
-            ent *= 0x85EBCA6Bu;
-            ent ^= (ent >> 13);
-            ent *= 0xC2B2AE35u;
-            ent ^= (ent >> 16);
-            g_aiState.matchEntropy = ent;
+            g_aiState.matchEntropy = generateFreshMatchEntropy();
         } else {
             g_aiState.matchEntropy = 0u;
         }
@@ -63,8 +82,8 @@ namespace patch::smart_ai::detail {
         } else if (curWorld != nullptr && g_aiState.lastWorldPtr != nullptr
                    && curWorld != g_aiState.lastWorldPtr) {
             resetReason = "world-recreated";
-        } else if (curWorld != nullptr && g_aiState.lastObservedWorldTick > 30u
-                   && (curTick + 30u) < g_aiState.lastObservedWorldTick) {
+        } else if (curWorld != nullptr && g_aiState.lastObservedWorldTick > 5u
+                   && curTick < g_aiState.lastObservedWorldTick) {
             resetReason = "tick-rewound";
         }
 
@@ -117,17 +136,33 @@ namespace patch::smart_ai::detail {
         return "TempoAggressor";
     }
 
+    PlayerTactics::KeeperArchetype rollArchetypeForPlayer(dk2::MyComputerPlayer *cp, uint32_t &outSeed) {
+        uint32_t seed = effectiveMatchSeed(cp);
+        outSeed = seed;
+        uint32_t tag = (uint32_t) cp->cplayer->f0_tagId;
+        uint32_t h = seed ^ (tag * 2654435761u);
+        h ^= (h >> 16);
+        h *= 0x85EBCA6Bu;
+        h ^= (h >> 13);
+        uint32_t idx = h % 12u;
+        bool isMp = (dk2::MyResources_instance.gameCfg.useFe_playMode == 3);
+        if (!isMp && !patch::ai_sandbox::enabled()) {
+            uint32_t slot = tag & 15u;
+            if ((int8_t) idx == g_lastSpArchetype[slot]) {
+                idx = (idx + 1u + ((h >> 8) % 11u)) % 12u;
+            }
+            g_lastSpArchetype[slot] = (int8_t) idx;
+        }
+        return (PlayerTactics::KeeperArchetype) idx;
+    }
+
     PlayerTactics *findOrCreateTactics(dk2::MyComputerPlayer *cp) {
         if (!cp) return nullptr;
         PlayerTactics *existing = findTactics(cp);
         if (existing) {
             if (!existing->archetypeInitialized && cp->cplayer && cp->world) {
-                uint32_t seed = effectiveMatchSeed(cp);
-                uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
-                h ^= (h >> 16);
-                h *= 0x85EBCA6Bu;
-                h ^= (h >> 13);
-                existing->archetype = (PlayerTactics::KeeperArchetype) (h % 12u);
+                uint32_t seed = 0u;
+                existing->archetype = rollArchetypeForPlayer(cp, seed);
                 existing->archetypeInitialized = true;
                 aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
                       (int) cp->cplayer->f0_tagId, keeperArchetypeName(existing->archetype), seed);
@@ -137,12 +172,8 @@ namespace patch::smart_ai::detail {
         PlayerTactics entry;
         entry.cp = cp;
         if (cp->cplayer && cp->world) {
-            uint32_t seed = effectiveMatchSeed(cp);
-            uint32_t h = seed ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u);
-            h ^= (h >> 16);
-            h *= 0x85EBCA6Bu;
-            h ^= (h >> 13);
-            entry.archetype = (PlayerTactics::KeeperArchetype) (h % 12u);
+            uint32_t seed = 0u;
+            entry.archetype = rollArchetypeForPlayer(cp, seed);
             entry.archetypeInitialized = true;
             aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
                   (int) cp->cplayer->f0_tagId, keeperArchetypeName(entry.archetype), seed);
@@ -1264,6 +1295,21 @@ void patch::smart_ai::reset() {
               (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
     }
     clearAllAiState(std::wstring());
+}
+
+void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave) {
+    std::wstring currentMap;
+    if (dk2::MyResources_instance.gameCfg.levelName) {
+        currentMap = dk2::MyResources_instance.gameCfg.levelName;
+    }
+    clearAllAiState(currentMap);
+    g_aiState.lastWorldPtr = world;
+    g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
+    int playMode = (int) dk2::MyResources_instance.gameCfg.useFe_playMode;
+    aiLog("[smart_ai] match-start: map=%ls playMode=%d loadedSave=%d entropy=%u (worldSeed=%u)",
+          currentMap.c_str(), playMode, (int) isLoadedSave,
+          g_aiState.matchEntropy, world ? world->gameSeed : 0u);
+    flushAiLogs();
 }
 
 void patch::smart_ai::apply(dk2::MyComputerPlayer *cp) {

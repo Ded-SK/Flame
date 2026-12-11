@@ -42,6 +42,7 @@ namespace patch::smart_ai {
      * that bonuses cannot be applied twice to a restarted dungeon keeper.
      */
     void reset();
+    void onMatchStart(dk2::CWorld *world, bool isLoadedSave);
 
     /**
      * Applies one-time tuning to a freshly initialized computer player.

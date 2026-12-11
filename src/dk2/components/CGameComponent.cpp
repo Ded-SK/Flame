@@ -145,6 +145,9 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
         }
         CWorld_instance.fun_5111E0();
     }
+    if (!gameCfg.useFe2d_unk1 && !gameCfg.useFe3d) {
+        patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0);
+    }
     if (!gameCfg.useFe2d_unk1) {
         CWorld* cworld = this->gameSession.pWorld;
         int playerTagId = cworld->v_getMEPlayerTagId();
