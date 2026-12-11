@@ -135,7 +135,8 @@ namespace patch::smart_ai::detail {
                 } else {
                     desired = szSmall;
                 }
-            } else {
+            } else if (!openingCompactCore && roomType != CRoom_typeId_Library
+                       && roomType != CRoom_typeId_TortureRoom && roomType != CRoom_typeId_Graveyard) {
                 switch (tactics->activeDoctrine) {
                 case PlayerTactics::Doctrine::EconomyBoom:
                     if (isTier1EconomyRoom(roomType) && money >= tightGold * 2) {
@@ -143,15 +144,14 @@ namespace patch::smart_ai::detail {
                     }
                     break;
                 case PlayerTactics::Doctrine::ArcaneResearch:
-                    if ((roomType == CRoom_typeId_Library || roomType == CRoom_typeId_Temple)
-                        && money >= tightGold * 3) {
+                    if (roomType == CRoom_typeId_Temple && money >= tightGold * 4) {
                         desired = std::max(desired, szLarge);
                     }
                     break;
                 case PlayerTactics::Doctrine::FortifiedEngineer:
                     if ((roomType == CRoom_typeId_Workshop || roomType == CRoom_typeId_unk_7)
                         && money >= tightGold * 3) {
-                        desired = std::max(desired, szLarge);
+                        desired = std::max(desired, szMed);
                     }
                     break;
                 case PlayerTactics::Doctrine::EarlyPressure:
@@ -1117,7 +1117,9 @@ namespace patch::smart_ai::detail {
                     || tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
                     || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord
                     || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
-                    || tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin)) {
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion)) {
                 score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95
                          : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 90);
             }
@@ -1805,13 +1807,13 @@ namespace patch::smart_ai::detail {
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 75;
             break;
         case PlayerTactics::Doctrine::FortifiedEngineer:
-            if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) {
-                s += (inv.combatPit.rooms > 0 || inv.training.rooms > 0) ? 220 : 120;
+            // v23.0: Always finish Library -> CombatPit -> Workshop (never delay Heal/CombatPit behind Training/Workshop!)
+            if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 190;
+            else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && libReady) s += 195;
+            else if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) {
+                s += (inv.combatPit.rooms > 0 || inv.training.rooms > 0) ? 235 : 95;
             }
-            else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 135;
-            else if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 105;
-            else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
-                     && (inv.workshop.rooms > 0 || (arenaFirst && libReady))) s += (arenaFirst ? 175 : 115);
+            else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 75;
             break;
         case PlayerTactics::Doctrine::EarlyPressure:
             if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0
