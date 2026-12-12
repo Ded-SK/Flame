@@ -600,7 +600,7 @@ struct WelcomeWindow {
             dl->AddRectFilled({0.0f, 0.0f}, vp, IM_COL32(6, 4, 3, 200));
 
             float boxW = std::min(372.0f, vp.x - 36.0f);
-            float boxH = 224.0f;
+            float boxH = 238.0f;
             ImVec2 p0 = {std::floor((vp.x - boxW) * 0.5f), std::floor((vp.y - boxH) * 0.5f)};
             ImVec2 p1 = {p0.x + boxW, p0.y + boxH};
 
@@ -618,7 +618,8 @@ struct WelcomeWindow {
                                            "RESTORE DEFAULT SETUP?", dk2_ui::kColGoldBright, 1.6f);
             dk2_ui::drawOrnateDivider(dl, p0.x + 26.0f, p1.x - 26.0f, p0.y + 46.0f);
 
-            ImGui::SetCursorPos({p0.x + 22.0f, p0.y + 60.0f});
+            ImGui::SetCursorPos({p0.x + 22.0f, p0.y + 58.0f});
+            ImGui::BeginGroup();
             ImGui::PushTextWrapPos(p1.x - 22.0f);
             ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
                                "Reset graphics, Flame and Smart AI settings back to our curated v23.4 setup (1024x768, 32-Bit, Bump, AF, Sine-Wave Water)?");
@@ -626,6 +627,7 @@ struct WelcomeWindow {
             ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
                                "Your hotkeys, audio volume and player name will remain intact.");
             ImGui::PopTextWrapPos();
+            ImGui::EndGroup();
 
             float btnW = (boxW - 56.0f) * 0.5f;
             float btnH = 38.0f;
