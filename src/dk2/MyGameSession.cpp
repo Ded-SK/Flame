@@ -10,6 +10,7 @@
 #include "dk2/MyFoundThingResult.h"
 #include "math/q12_utils.h"
 #include "patches/ai_sandbox.h"
+#include "patches/flame_main.h"
 #include "patches/smart_ai.h"
 
 
@@ -226,6 +227,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                 }
                 DWORD v25 = getTimeMs();
                 unsigned int v26 = this->pWorld->v_tick(&actions);
+                patch::tickEngineGameplayFixes(this->pWorld);
                 patch::smart_ai::tickHumanPlayerTelemetry(this->pWorld);
                 patch::ai_sandbox::onWorldTick(this->pWorld);
                 unsigned int v27 = getTimeMs() - v25;
