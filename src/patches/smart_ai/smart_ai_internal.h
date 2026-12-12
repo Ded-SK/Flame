@@ -531,6 +531,23 @@ namespace patch::smart_ai::detail {
     };
 
     // v15.0 Phase 2: universal Library check for maps where Library is disabled/unavailable
+    inline bool isHeldCaptiveByEnemy(const dk2::CPlayer *owner, dk2::CCreature *c) {
+        if (!owner || !c) return false;
+        uint16_t myTag = owner->f0_tagId;
+        if (c->prisonOwner != 0 && c->prisonOwner != myTag) return true;
+        if (c->cstate.currentStateId == 0x4C) return true;
+        if (c->fun_485210()) return true;  // currently being tortured
+        if (c->roomId != 0 && c->roomId < 4096u
+            && dk2::sceneObjectsPresent[c->roomId] && dk2::sceneObjects[c->roomId]) {
+            const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (r && r->playerId != myTag
+                && (r->typeId == CRoom_typeId_Prison || r->typeId == CRoom_typeId_TortureRoom)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     inline bool hasLibraryOrUnavailable(dk2::MyComputerPlayer *cp, const RoomInventory &inv) {
         if (inv.library.rooms > 0) return true;
         if (!cp || !cp->cplayer) return false;

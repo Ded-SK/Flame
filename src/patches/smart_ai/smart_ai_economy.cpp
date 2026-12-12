@@ -4767,7 +4767,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
         if ((c->stateFlags & 0x00200001u) != 0) continue;  // InHand or CreatureDying
-        if (c->cstate.currentStateId == 0xD8) continue;
+        if (c->cstate.currentStateId == 0xD8 || isHeldCaptiveByEnemy(cp->cplayer, c)) continue;
 
         bool inArena = false;
         const char *roomLabel = "arena";
@@ -5567,6 +5567,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if ((c->stateFlags & 0x00200001u) != 0) continue;
                 if (c->cstate.currentStateId == 0xD8) continue;
+                // v24.1: NEVER peace-heal our own captured creatures inside enemy Prison / TortureRoom!
+                if (isHeldCaptiveByEnemy(cp->cplayer, c)) continue;
 
                 int hp = creatureHealthPercent(c);
                 if (hp > healThreshold) continue;

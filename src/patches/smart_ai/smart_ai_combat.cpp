@@ -573,6 +573,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             if (ally->f3C_health <= 0 || !ally->creatureData) continue;
             if (isWorker(ally)) continue;  // Strictly never waste Heal mana on Imps
             if ((ally->stateFlags & 0x200000) != 0) continue;  // matches 0050342B
+            // v24.1: NEVER heal our own captured creatures sitting inside an enemy Prison or TortureRoom!
+            if (isHeldCaptiveByEnemy(cp->cplayer, ally)) continue;
             if (isCreatureInCombatPit(ally) && !isRealCombatFighter(cp->cplayer, ally)) continue;
             int hp = creatureHealthPercent(ally);
             if (hp > healThreshold) continue;
@@ -3379,8 +3381,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             && (isRoomRequiring3x3Core((int) room->typeId) || wantLairExpand || wantTreasuryExpand)
             && (int) room->typeId != activeBuildRoom
             && !(room->gameTickLastOnChangeSize > 0 && tick >= (uint32_t) room->gameTickLastOnChangeSize
-                 && (tick - (uint32_t) room->gameTickLastOnChangeSize) < 240u)
-            && !wasTagOnCooldown(tactics->roomGeoCooldowns, 16, room->f0_tagId, tick, 480u)) {
+                 && (tick - (uint32_t) room->gameTickLastOnChangeSize) < 120u)
+            && !wasTagOnCooldown(tactics->roomGeoCooldowns, 16, room->f0_tagId, tick, 240u)) {
 
             std::vector<dk2::Pos2ub> slabs;
             dk2::Pos2ub loc = room->firstSlab;
@@ -3533,6 +3535,43 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                       || (undersizedPit && desiredPitSlabs >= 25)) ? 5
                                      : (wantCanonical4x4 ? 4
                                         : (undersizedLair ? (desiredLairSlabs >= 25 ? 5 : 4) : 3));
+                    // v24.1 Clean Rectangular Room Expansion: pick ONE best side (0=Left,1=Right,2=Top,3=Bottom)
+                    // when expanding a rectangular room instead of sticking 1-slab stubs out on all 4 sides!
+                    int bestSide = -1;
+                    bool isPartialRect = (slabCount < bbW * bbH);
+                    if (!flexCapacityRoom && !isPartialRect) {
+                        int bestSideScore = -1;
+                        auto evalSide = [&](int sideIdx, int fx0, int fy0, int dxStep, int dyStep, int len) {
+                            int buildable = 0, diggable = 0;
+                            for (int k = 0; k < len; ++k) {
+                                int tx = fx0 + dxStep * k;
+                                int ty = fy0 + dyStep * k;
+                                if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) return;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) return;
+                                if (cp->world->v_sub_509280(tx, ty, playerAndRoom, (int) room->typeId)) {
+                                    ++buildable;
+                                } else if (isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, false)) {
+                                    ++diggable;
+                                }
+                            }
+                            if (buildable + diggable == 0) return;
+                            int sc = buildable * 40 + diggable * 12 + ((buildable == len) ? 200 : 0);
+                            if (sc > bestSideScore) {
+                                bestSideScore = sc;
+                                bestSide = sideIdx;
+                            }
+                        };
+                        if (bbW < targetSide) {
+                            evalSide(0, minX - 1, minY, 0, 1, bbH);  // Left
+                            evalSide(1, maxX + 1, minY, 0, 1, bbH);  // Right
+                        }
+                        if (bbH < targetSide) {
+                            evalSide(2, minX, minY - 1, 1, 0, bbW);  // Top
+                            evalSide(3, minX, maxY + 1, 1, 0, bbW);  // Bottom
+                        }
+                    }
+
                     for (const dk2::Pos2ub &s : slabs) {
                         for (int d = 0; d < 4; ++d) {
                             int ax = (int) s.x + kDirs[d][0];
@@ -3543,8 +3582,6 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
 
                             int widenPrio = 0;
                             if (flexCapacityRoom) {
-                                // For Lair/Treasury, any contiguous non-blocking expansion works well;
-                                // lightly prefer tiles touching multiple room slabs to stay tidy.
                                 int adjOwnRoom = 0;
                                 for (int nd = 0; nd < 4; ++nd) {
                                     dk2::MyMapElement *nme = cp->world->v_getMapElem(ax + kDirs[nd][0], ay + kDirs[nd][1]);
@@ -3552,9 +3589,20 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                 }
                                 widenPrio = adjOwnRoom * 60;
                             } else {
-                                if (bbW < targetSide && (ax < minX || ax > maxX)) widenPrio += 100;
-                                if (bbH < targetSide && (ay < minY || ay > maxY)) widenPrio += 100;
-                                if (ax >= minX && ax <= maxX && ay >= minY && ay <= maxY) widenPrio += 150;
+                                bool insideRect = (ax >= minX && ax <= maxX && ay >= minY && ay <= maxY);
+                                if (insideRect) {
+                                    widenPrio += 500;  // Always square off partial rectangles first!
+                                } else if (bestSide >= 0) {
+                                    bool onChosenSide = (bestSide == 0 && ax == minX - 1 && ay >= minY && ay <= maxY)
+                                                        || (bestSide == 1 && ax == maxX + 1 && ay >= minY && ay <= maxY)
+                                                        || (bestSide == 2 && ay == minY - 1 && ax >= minX && ax <= maxX)
+                                                        || (bestSide == 3 && ay == maxY + 1 && ax >= minX && ax <= maxX);
+                                    if (onChosenSide) widenPrio += 300;
+                                    else continue;  // Never scatter 1-slab stubs on multiple sides!
+                                } else {
+                                    if (bbW < targetSide && (ax < minX || ax > maxX)) widenPrio += 100;
+                                    if (bbH < targetSide && (ay < minY || ay > maxY)) widenPrio += 100;
+                                }
                             }
 
                             if (cp->world->v_sub_509280(ax, ay, playerAndRoom, (int) room->typeId)) {
@@ -3635,7 +3683,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     // 1. Expand directly onto adjacent claimed buildable slabs.
                     if (!buildCands.empty() && !blockOnPayday && (slabCost <= 0 || cp->cplayer->money >= minGoldToExpand)) {
                         int built = 0;
-                        int stepCap = ((undersizedLibrary || undersizedPit) && slabCount < 16) ? 4 : 3;
+                        int stepCap = wantCanonical4x4 ? 5 : 3;
                         for (size_t bi = 0; bi < buildCands.size() && built < stepCap; ++bi) {
                             if (slabCost > 0 && cp->cplayer->money < slabCost) break;
                             if (cp->cplayer->fun_4C5B40((uint32_t) buildCands[bi].x,
@@ -4283,21 +4331,22 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     // Distract enemy with main army on Front A while digging from an unexpected flank B
     // (3 rotating angles: Wide Left +12, Wide Right -12, Deep Backdoor Wraparound)!
     // ------------------------------------------------------------------------
-    if (tactics->lastFlankDigTick != 0u && tick >= tactics->lastFlankDigTick
-        && (tick - tactics->lastFlankDigTick) < 360u) {
-        return tendancySpeedLeft;
-    }
     bool parallelFlankArch = (tactics->synergy.flankBreachBias >= 55
                               || tactics->synergy.guerillaRaidWeight >= 55
                               || tactics->synergy.siegeWeight >= 55
-                              || tactics->synergy.pyroWeight >= 55
                               || tactics->synergy.assassinWeight >= 55);
+    // v24.1: Stop non-flanker archetypes from spamming tunnels in every direction every 18s on 3P/4P maps!
+    uint32_t flankDigCd = parallelFlankArch ? 540u : 900u;
+    if (tactics->lastFlankDigTick != 0u && tick >= tactics->lastFlankDigTick
+        && (tick - tactics->lastFlankDigTick) < flankDigCd) {
+        return tendancySpeedLeft;
+    }
     bool allowDuringDistraction = parallelFlankArch && (ctaActiveNow || hasRealCombatImpl(cp)) && living >= 10;
     if (hasRealCombatImpl(cp) && !allowDuringDistraction) return tendancySpeedLeft;
     if (tactics->paydayTight && living < 12) return tendancySpeedLeft;
     if (living < 10 || avgHp < 72) return tendancySpeedLeft;
     if (cp->cplayer->GetNumberOfCreaturesOfType(1u) < 4) return tendancySpeedLeft;
-    if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[1] >= 18) return tendancySpeedLeft;
+    if (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[1] >= 10) return tendancySpeedLeft;
 
     bool hasBlockedCta = false;
     for (int bi = 0; bi < 8; ++bi) {
@@ -4306,16 +4355,13 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             break;
         }
     }
-    bool noActiveCtaAndReady = (!ctaActiveNow)
-                               && (living >= 12 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage);
     bool directBlockedOrFortified = hasBlockedCta
                                     || allowDuringDistraction
                                     || hasExploredBarrier(cp->world, tactics,
                                                           (int) heart->x, (int) heart->y,
                                                           bestTargetX, bestTargetY)
                                     || (tactics->opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier)
-                                    || (tactics->observedEnemyFortCount > 0)
-                                    || noActiveCtaAndReady;
+                                    || (tactics->observedEnemyFortCount > 0);
     if (!directBlockedOrFortified) {
         return tendancySpeedLeft;
     }

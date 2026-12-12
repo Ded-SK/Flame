@@ -544,7 +544,7 @@ struct WelcomeWindow {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5.0f);
-        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v24.0");
+        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v24.1");
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("Settings", ImGuiTabBarFlags_None)) {
@@ -584,7 +584,7 @@ struct WelcomeWindow {
         if (dk2_ui::forgedButton("##btn_def", "DEFAULTS", {102.0f, btnH}, titleFont(), 13.0f, false, false, anim_time)) {
             confirm_defaults = true;
         }
-        Tooltip("Restore our recommended Flame & Smart AI v24.0 default setup (asks Yes / No).");
+        Tooltip("Restore our recommended Flame & Smart AI v24.1 default setup (asks Yes / No).");
     }
 
     void drawConfirmDefaultsModal() {
@@ -622,7 +622,7 @@ struct WelcomeWindow {
             ImGui::BeginGroup();
             ImGui::PushTextWrapPos(p1.x - 22.0f);
             ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
-                               "Reset graphics, Flame and Smart AI settings back to our curated v24.0 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
+                               "Reset graphics, Flame and Smart AI settings back to our curated v24.1 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
                                "Your hotkeys, audio volume and player name will remain intact.");
@@ -696,7 +696,7 @@ struct WelcomeWindow {
                                        "DUNGEON KEEPER 2", dk2_ui::kColGoldBright, 2.2f);
         dk2_ui::drawOrnateDivider(dl, vp.x * 0.14f, vp.x * 0.86f, 54.0f);
         dk2_ui::drawCenteredShadowText(dl, titleFont(), 12.5f, vp.x * 0.5f, 62.0f,
-                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v24.0", dk2_ui::kColBronzeMuted, 1.4f);
+                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v24.1", dk2_ui::kColBronzeMuted, 1.4f);
 
         // Bottom forged control cluster
         float panelW = vp.x - 48.0f;
