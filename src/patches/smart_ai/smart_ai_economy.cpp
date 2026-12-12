@@ -18,7 +18,6 @@ namespace patch::smart_ai::detail {
                && roomType != CRoom_typeId__StoneBridge
                && roomType != CRoom_typeId_unk_22
                && roomType != CRoom_typeId_DungeonHeart
-               && roomType != CRoom_typeId_GuardPost
                && roomType != CRoom_typeId_Entrance;
     }
 
@@ -3455,9 +3454,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         // verified at DKII-DX.exe 0x004e1bee) are physically full and research is still pending (tick>=3600)!
         bool allowSecondLibrary = false;
         if (hasExisting && roomTy == CRoom_typeId_Library
-            && preInv.library.rooms == 1 && tick >= 3600u
+            && preInv.library.rooms == 1 && tick >= 2400u
             && countPendingResearch(cp->world, cp->cplayer) > 0
-            && !paydayTight) {
+            && (!paydayTight || money >= 6000)) {
             int bookCap = countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2;
             int resNow = std::max(2, cp->cplayer->statictics.numberOfThingsResearched);
             if (bookCap <= resNow) {
@@ -3466,14 +3465,16 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         }
         if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary) continue;
         // v25.0b (#11): Defensive archetypes (Trapmaster / IronBastion / SiegeBreaker) optionally build
-        // a compact GuardPost once core tech (Library + CombatPit + Workshop) is online and gold is healthy!
+        // a compact GuardPost once core tech (Library + CombatPit + Workshop + Prison + TortureRoom) is online
+        // and gold is abundant (>=12k, never stealing TortureRoom's gold!).
         if (roomTy == CRoom_typeId_GuardPost) {
             bool defArch = tactics && (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
                                        || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
                                        || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
                                        || tactics->midgameGambit == 3u);
             if (!defArch || preInv.library.rooms == 0 || preInv.combatPit.rooms == 0
-                || preInv.workshop.rooms == 0 || paydayTight || money < 10000) {
+                || preInv.workshop.rooms == 0 || preInv.prison.rooms == 0
+                || needTortureAfterPrison || paydayTight || money < 12000) {
                 continue;
             }
         }
@@ -4208,7 +4209,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
         dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
         uint16_t nextTag = room->playerRoomListNodeY;
-        if (!room->destroyed && !room->beingDeleted && room->playerId == cp->cplayer->f0_tagId
+        if (!room->destroyed && !room->beingDeleted && room->functional != 0
+            && room->playerId == cp->cplayer->f0_tagId
             && isRoomSafeForNonCombat(cp, room, hotPoints, hotCount, tick)) {
             if (room->typeId == kRoomTraining && trainingCount < 16) {
                 trainingRooms[trainingCount++] = room;
@@ -6016,7 +6018,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
         dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
         uint16_t nextTag = room->playerRoomListNodeY;
-        if (!room->destroyed && !room->beingDeleted && room->playerId == cp->cplayer->f0_tagId
+        if (!room->destroyed && !room->beingDeleted && room->functional != 0
+            && room->playerId == cp->cplayer->f0_tagId
             && isRoomSafeForNonCombat(cp, room, hotPoints, hotCount, tick)) {
             if (room->typeId == CRoom_typeId_Library && libraryCount < 16) {
                 libraries[libraryCount++] = room;

@@ -362,12 +362,16 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
         int32_t lastX = 0;
         int32_t lastY = 0;
         uint16_t stillTicks = 0;
+        uint16_t lastPlayerId = 0;
+        uint8_t lastTypeId = 0;
         uint32_t lastSeenTick = 0;
     };
     static StuckTrack s_track[4096];
     static uint32_t s_lastRunTick = 0;
-    if (tick <= 2u || tick < s_lastRunTick) {
+    static dk2::CWorld *s_lastWorld = nullptr;
+    if (world != s_lastWorld || tick <= 2u || tick < s_lastRunTick) {
         std::memset(s_track, 0, sizeof(s_track));
+        s_lastWorld = world;
         s_lastRunTick = tick;
         return;
     }
@@ -414,10 +418,13 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
                 && c->cstate.currentStateId != 0x4C) {
                 StuckTrack &tr = s_track[c->f0_tagId];
                 if (tr.lastSeenTick == 0u || (tick - tr.lastSeenTick) > 60u
+                    || tr.lastTypeId != c->typeId || tr.lastPlayerId != pId
                     || std::abs(c->f16_pos.x - tr.lastX) > 256
                     || std::abs(c->f16_pos.y - tr.lastY) > 256) {
                     tr.lastX = c->f16_pos.x;
                     tr.lastY = c->f16_pos.y;
+                    tr.lastTypeId = c->typeId;
+                    tr.lastPlayerId = pId;
                     tr.stillTicks = 0u;
                 } else {
                     tr.stillTicks = (uint16_t) std::min<uint32_t>(10000u, (uint32_t) tr.stillTicks + dt);

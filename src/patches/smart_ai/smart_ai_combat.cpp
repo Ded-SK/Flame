@@ -2886,13 +2886,14 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
          c && ownGuard < 512;
          ++ownGuard) {
         uint16_t nextTag = c->fC_playerNodeY;
+        uint32_t effPreserveCd = isWorker(c) ? std::max<uint32_t>((uint32_t) cooldown, 480u) : (uint32_t) cooldown;
         if (c->creatureData && c->f3C_health > 0 && c->_belongsTo((int16_t) myTag)
             && !cp->cplayer->hasThingInHand(c->f0_tagId)
             && (c->stateFlags & 0x00200001u) == 0
             && c->cstate.currentStateId != 0xD8
             && !creatureIsRecovering(c)
             && !isWoundedRecoveryActive(cp, c)
-            && !wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, (uint32_t) cooldown)) {
+            && !wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, effPreserveCd)) {
             int tx = (int) (c->f16_pos.x >> 12);
             int ty = (int) (c->f16_pos.y >> 12);
             if (tx >= 0 && ty >= 0 && cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
@@ -3408,7 +3409,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         }
         bool flagSpawnGraceDone = (engineAttrFlag != 0u && tactics->eliteFlagDetectedTick != 0u
                                    && tick >= tactics->eliteFlagDetectedTick
-                                   && (tick - tactics->eliteFlagDetectedTick) >= 200u);
+                                   && (tick - tactics->eliteFlagDetectedTick) >= 360u);
         bool arrived = (liveEliteCount > 0 || flagSpawnGraceDone);
         bool timedOut = (tick >= tactics->elitePatternStartTick
                          && (tick - tactics->elitePatternStartTick) >= 2400u);
@@ -3702,13 +3703,20 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 int desiredLibSlabs = wantLib5x5 ? 25 : 16;
                 int libBookTiles = (room->typeId == CRoom_typeId_Library)
                                    ? countLibraryBookcaseTiles(cp->world, cp->cplayer) : 0;
+                int libResNow = std::max(2, cp->cplayer->statictics.numberOfThingsResearched);
+                bool libBookcaseFull = (room->typeId == CRoom_typeId_Library
+                                        && playerHasPendingResearch(cp)
+                                        && libBookTiles * 2 <= libResNow
+                                        && slabCount < 16
+                                        && cp->cplayer->money >= 2000);
                 bool undersizedLibrary = !crooked
                                          && smartLibraryGrowth()
                                          && room->typeId == CRoom_typeId_Library
-                                         && (slabCount < desiredLibSlabs
-                                             || (playerHasPendingResearch(cp) && libBookTiles < 4 && slabCount < 16))
-                                         && (slabCount < 16 ? playerHasPendingResearch(cp) : wantLib5x5)
-                                         && !paydayTight;
+                                         && (libBookcaseFull
+                                             || ((slabCount < desiredLibSlabs
+                                                  || (playerHasPendingResearch(cp) && libBookTiles < 4 && slabCount < 16))
+                                                 && (slabCount < 16 ? playerHasPendingResearch(cp) : wantLib5x5)
+                                                 && !paydayTight));
                 bool undersizedLair = !crooked
                                       && paydayBudget
                                       && !paydayTight
