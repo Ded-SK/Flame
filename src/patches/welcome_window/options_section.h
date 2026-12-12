@@ -50,6 +50,7 @@ struct OptionsSection {
 
     std::vector<root_t> _roots;
     std::map<std::string, option_t*> _options;
+    char _filter[128] = {};
 
     void load();
     void save();

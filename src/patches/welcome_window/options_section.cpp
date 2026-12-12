@@ -4,6 +4,7 @@
 
 #include "options_section.h"
 #include "imgui.h"
+#include <cstring>
 
 
 void Tooltip(const char* desc) {
@@ -110,94 +111,133 @@ static char *formatStrId(const std::string &name, bool isChanged) {
     return str_id;
 }
 
+static bool icontains(const std::string &haystack, const char *needle) {
+    if (!needle || !*needle) return true;
+    size_t nlen = std::strlen(needle);
+    if (nlen > haystack.size()) return false;
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        size_t j = 0;
+        for (; j < nlen; ++j) {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
 void OptionsSection::render() {
-    if (ImGui::BeginTabBar("AllOptions", ImGuiTabBarFlags_None)) {
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##opt_search", "Search options (e.g. bump, 32bit, autosave, ai)...", _filter, sizeof(_filter));
+    ImGui::Spacing();
+    bool hasFilter = (_filter[0] != '\0');
+    if (ImGui::BeginTabBar("AllOptions", ImGuiTabBarFlags_FittingPolicyScroll)) {
         for(auto &root : _roots) {
             if (ImGui::BeginTabItem(formatStrId(root.name, root.isChanged))) {
                 root.isChanged = false;
                 for(auto &cat : root.categories) {
+                    if (hasFilter) {
+                        bool anyMatch = false;
+                        for (auto &o : cat.options) {
+                            if (icontains(o.name, _filter) || icontains(cat.name, _filter)
+                                || (o.opt->help && icontains(o.opt->help, _filter))) {
+                                anyMatch = true;
+                                break;
+                            }
+                        }
+                        if (!anyMatch) continue;
+                    }
                     bool open = true;
                     if(!cat.name.empty()) {
-                        ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+                        ImGui::SetNextItemOpen(true, hasFilter ? ImGuiCond_Always : ImGuiCond_Once);
                         open = ImGui::TreeNode(cat.name.c_str());
                     }
                     if (open) {
                         int i = 0;
                         for(auto &o : cat.options) {
+                            if (hasFilter && !icontains(o.name, _filter) && !icontains(cat.name, _filter)
+                                && !(o.opt->help && icontains(o.opt->help, _filter))) {
+                                ++i;
+                                continue;
+                            }
                             ImGui::PushID(i++);
                             auto& opt = *o.opt;
                             bool isDefault = o.value == opt.defaultValue;
-                            if(isDefault) ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(64./255, 64./255, 72./255, 138./255));
-                            bool isChanged = o.value == opt.value;
-                            if(isChanged) ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(33./255, 79./255, 102./255, 138./255));
+                            bool isUnchanged = o.value == opt.value;
+                            int pushedColors = 0;
+                            if(!isUnchanged) {
+                                // Unsaved edit: warm amber-gold highlight
+                                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.38f, 0.23f, 0.08f, 0.85f));
+                                ++pushedColors;
+                            } else if(!isDefault) {
+                                // Custom saved (non-default): subtle dark crimson-bronze tint
+                                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.24f, 0.14f, 0.10f, 0.85f));
+                                ++pushedColors;
+                            }
                             switch (o.value.ty) {
                             case flame_config::VT_None: break;
                             case flame_config::VT_String: {
-                                ImGui::SetNextItemWidth(200);
+                                ImGui::SetNextItemWidth(175);
                                 if(ImGui::InputText(o.name.c_str(), o.value.str_value.data(), o.value.str_value.capacity() + 1, ImGuiInputTextFlags_CallbackResize, [](ImGuiInputTextCallbackData* data) -> int {
                                         auto& str = *(std::string *)data->UserData;
                                         if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
-                                            // Resize string callback
-                                            // If for some reason we refuse the new length (BufTextLen) and/or capacity (BufSize) we need to set them back to what we want.
                                             IM_ASSERT(data->Buf == str.c_str());
                                             str.resize(data->BufTextLen);
                                             data->Buf = (char*) str.c_str();
                                         }
                                         return 0;
                                     }, &o.value.str_value)) {
-                                    //                                        printf("changed str %s: \"%s\" %d/%d\n", opt.path, o.value.str_value.data(), o.value.str_value.size(), o.value.str_value.capacity());
                                     if(o.changed) o.changed();
                                 }
                                 if(opt.help && *opt.help) {ImGui::SameLine(); HelpMarker(opt.help);}
                                 break;
                             }
                             case flame_config::VT_Boolean: {
-                                ImGui::SetNextItemWidth(200);
+                                ImGui::SetNextItemWidth(175);
                                 if(ImGui::Checkbox(o.name.c_str(), &o.value.bool_value)) {
-                                    //                                        printf("changed bool %s\n", opt.path);
                                     if(o.changed) o.changed();
                                 }
                                 if(opt.help && *opt.help) {ImGui::SameLine(); HelpMarker(opt.help);}
                                 break;
                             }
                             case flame_config::VT_Int: {
-                                ImGui::SetNextItemWidth(200);
+                                ImGui::SetNextItemWidth(175);
                                 if(ImGui::DragInt(o.name.c_str(), &o.value.int_value, 1)) {
-                                    //                                        printf("changed int %s: %d\n", opt.path, o.value.int_value);
                                     if(o.changed) o.changed();
                                 }
                                 if(opt.help && *opt.help) {ImGui::SameLine(); HelpMarker(opt.help);}
                                 break;
                             }
                             case flame_config::VT_Float: {
-                                ImGui::SetNextItemWidth(200);
-                                if(ImGui::DragFloat(o.name.c_str(), &o.value.float_value, 0.1)) {
-                                    //                                        printf("changed float %s: %.2f\n", opt.path, o.value.float_value);
+                                ImGui::SetNextItemWidth(175);
+                                if(ImGui::DragFloat(o.name.c_str(), &o.value.float_value, 0.1f)) {
                                     if(o.changed) o.changed();
                                 }
                                 if(opt.help && *opt.help) {ImGui::SameLine(); HelpMarker(opt.help);}
                                 break;
                             }
                             }
-                            if(isChanged) ImGui::PopStyleColor(1);
-                            if(isDefault) ImGui::PopStyleColor(1);
+                            if(pushedColors > 0) ImGui::PopStyleColor(pushedColors);
 
-                            if(!isChanged) {
+                            if(!isUnchanged) {
                                 root.isChanged = true;
-                                ImGui::SameLine(0, 0);
-                                ImGui::PushStyleColor(ImGuiCol_Button, 0);
-                                if (ImGui::Button("*")) {
+                                ImGui::SameLine(0, 4);
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.32f, 0.18f, 0.06f, 0.75f));
+                                if (ImGui::SmallButton("*")) {
                                     o.value = opt.value;
                                 }
                                 ImGui::PopStyleColor(1);
-                                Tooltip("Changed. Click: reset changes");
+                                Tooltip("Unsaved change - click to revert");
                             }
                             if(!isDefault) {
-                                ImGui::SameLine();
-                                if (ImGui::Button("D")) {
+                                ImGui::SameLine(0, 4);
+                                if (ImGui::SmallButton("D")) {
                                     o.value = opt.defaultValue;
                                 }
-                                Tooltip("Click: reset to default");
+                                Tooltip("Click to reset this option to default");
                             }
                             ImGui::PopID();
                         }

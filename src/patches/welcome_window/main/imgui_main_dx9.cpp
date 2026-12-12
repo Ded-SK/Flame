@@ -10,6 +10,7 @@
 #include "imgui_impl_dx9.h"
 #include "imgui_impl_win32.h"
 #include <Windows.h>
+#include <shellapi.h>
 #include <cstdio>
 #include <set>
 #include <d3d9.h>
@@ -45,22 +46,52 @@ bool patch::welcome_window::imgui_main(welcome_data_t& data) {
     float main_scale = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
 
     SIZE size = data.win32_size;
+    int winW = (int) (size.cx * main_scale);
+    int winH = (int) (size.cy * main_scale);
     RECT rect;
     GetClientRect(GetDesktopWindow(), &rect);
-    rect.left = (rect.right / 2) - (size.cx / 2);
-    rect.top = (rect.bottom / 2) - (size.cy / 2);
+    rect.left = (rect.right - winW) / 2;
+    rect.top = (rect.bottom - winH) / 2;
+
+    // Load native Dungeon Keeper 2 icon from the running executable for title bar & taskbar
+    HICON hAppIcon = nullptr;
+    HICON hAppIconSm = nullptr;
+    {
+        wchar_t exePath[MAX_PATH] = {};
+        if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            ::ExtractIconExW(exePath, 0, &hAppIcon, &hAppIconSm, 1);
+        }
+    }
 
     // Create application window
     WNDCLASSEXW wc = {
         sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
-        GetModuleHandle(nullptr), nullptr, nullptr, nullptr,
-        nullptr, data.win32_class_name, nullptr};
+        GetModuleHandle(nullptr), hAppIcon, nullptr, nullptr,
+        nullptr, data.win32_class_name, hAppIconSm};
     ::RegisterClassExW(&wc);
     DWORD dwStyle = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU);  // WS_OVERLAPPEDWINDOW
     HWND hwnd = ::CreateWindowW(
         wc.lpszClassName, data.win32_title, dwStyle,
-        rect.left, rect.top, (int) (size.cx * main_scale), (int) (size.cy * main_scale),
+        rect.left, rect.top, winW, winH,
         nullptr, nullptr, wc.hInstance, nullptr);
+
+    // Enable Windows 10/11 immersive dark title bar dynamically (safe on all Windows versions)
+    if (HMODULE dwm = ::LoadLibraryA("dwmapi.dll")) {
+        using DwmSetWindowAttributeFn = HRESULT (WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+        if (auto fn = (DwmSetWindowAttributeFn) ::GetProcAddress(dwm, "DwmSetWindowAttribute")) {
+            BOOL darkMode = TRUE;
+            if (FAILED(fn(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode)))) {
+                fn(hwnd, 19 /*pre-20H1*/, &darkMode, sizeof(darkMode));
+            }
+            COLORREF capColor = RGB(18, 12, 10);
+            fn(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &capColor, sizeof(capColor));
+            COLORREF txtColor = RGB(232, 194, 118);
+            fn(hwnd, 36 /*DWMWA_TEXT_COLOR*/, &txtColor, sizeof(txtColor));
+            COLORREF brdColor = RGB(140, 102, 46);
+            fn(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &brdColor, sizeof(brdColor));
+        }
+        ::FreeLibrary(dwm);
+    }
 
     // Initialize Direct3D
     if (!CreateDeviceD3D(hwnd)) {
@@ -114,24 +145,32 @@ bool patch::welcome_window::imgui_main(welcome_data_t& data) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX9_Init(g_pd3dDevice);
 
-    // Load Fonts
-    // - If no fonts are loaded, dear imgui will use the default font. You can also load multiple fonts and use ImGui::PushFont()/PopFont() to select them.
-    // - AddFontFromFileTTF() will return the ImFont* so you can store it if you need to select the font among multiple.
-    // - If the file cannot be loaded, the function will return a nullptr. Please handle those errors in your application (e.g. use an assertion, or display an error and quit).
-    // - Use '#define IMGUI_ENABLE_FREETYPE' in your imconfig file to use Freetype for higher quality font rendering.
-    // - Read 'docs/FONTS.md' for more instructions and details. If you like the default font but want it to scale better, consider using the 'ProggyVector' from the same author!
-    // - Remember that in C/C++ if you want to include a backslash \ in a string literal you need to write a double backslash \\ !
-    // style.FontSizeBase = 20.0f;
-    // io.Fonts->AddFontDefault();
-    // io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\segoeui.ttf");
-    // io.Fonts->AddFontFromFileTTF("../../misc/fonts/DroidSans.ttf");
-    // io.Fonts->AddFontFromFileTTF("../../misc/fonts/Roboto-Medium.ttf");
-    // io.Fonts->AddFontFromFileTTF("../../misc/fonts/Cousine-Regular.ttf");
-    // ImFont* font = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\ArialUni.ttf");
-    // IM_ASSERT(font != nullptr);
+    // Load classic gothic-serif fonts matching Dungeon Keeper 2 typography (safe fallbacks!)
+    auto loadFirstFont = [&](std::initializer_list<const char *> paths, float px) -> ImFont * {
+        for (const char *p : paths) {
+            DWORD attrs = ::GetFileAttributesA(p);
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                if (ImFont *f = io.Fonts->AddFontFromFileTTF(p, px)) return f;
+            }
+        }
+        return nullptr;
+    };
+    ImFont *bodyFont = loadFirstFont({
+        "C:\\Windows\\Fonts\\georgia.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\times.ttf"
+    }, 15.5f);
+    if (!bodyFont) {
+        io.Fonts->AddFontDefault();
+    }
+    (void) loadFirstFont({
+        "C:\\Windows\\Fonts\\palab.ttf",
+        "C:\\Windows\\Fonts\\georgiab.ttf",
+        "C:\\Windows\\Fonts\\timesbd.ttf"
+    }, 22.0f);
 
-    // Our state
-    ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
+    // Deep obsidian clear color matching DK2 stone aesthetic
+    ImVec4 clear_color = ImVec4(0.055f, 0.038f, 0.032f, 1.00f);
 
     // Main loop
     bool done = false;
@@ -202,6 +241,8 @@ bool patch::welcome_window::imgui_main(welcome_data_t& data) {
     CleanupDeviceD3D();
     ::DestroyWindow(hwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (hAppIcon) ::DestroyIcon(hAppIcon);
+    if (hAppIconSm) ::DestroyIcon(hAppIconSm);
 
     return true;
 }
