@@ -92,10 +92,13 @@ namespace patch::smart_ai::detail {
                                   || (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_unk_7))));
             openingCompactCore = (needLib || needArena);
         }
-        // v16.1: Always build first Library, TortureRoom & Graveyard as a fast, reliable 3x3 (szSmall)
-        // so narrow/tight maps never stall 5,000t trying to carve a 4x4 (room-geometry-fix expands them cleanly later!).
-        if (openingCompactCore || roomType == CRoom_typeId_Library
-            || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
+        // v16.1/v24.5: Build first TortureRoom & Graveyard as compact 3x3 (szSmall), and Library as
+        // 4x4 (szMed = 8 spellbook slots!) whenever affordable (>=11k gold, 0 fails) so Keepers do NOT
+        // hit the hard DK2 3x3 bookcase cap (cap=2 -> permanent research freeze at res=2 after Heal+Bolt!).
+        if (roomType == CRoom_typeId_Library) {
+            bool libFailedOnce = (tactics && tactics->roomBuildFailCount[CRoom_typeId_Library] >= 1);
+            desired = (!libFailedOnce && (paydayBudget ? safeBuildGold : money) >= 11000) ? szMed : szSmall;
+        } else if (openingCompactCore || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
             desired = szSmall;
         } else if (roomType == CRoom_typeId_unk_2 && paydayBudget && tactics && tactics->needLairOrHatchery) {
             int lairCost = std::max(1, slabCost);
@@ -1042,6 +1045,12 @@ namespace patch::smart_ai::detail {
                 if (cp && cp->cplayer && cp->cplayer->fun_4BAFA0(kSpellCreateGold) != 3) score += 80;
                 if (cp && cp->cplayer && cp->cplayer->mana >= 15000) score += 50;
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) score += 45;
+            } else if (rooms.library.rooms == 1 && rooms.library.capacity > 0
+                       && rooms.library.used >= rooms.library.capacity
+                       && cp && cp->world && cp->cplayer
+                       && countPendingResearch(cp->world, cp->cplayer) > 0) {
+                // v24.5: Library bookcases 100% full (e.g. walled-in 3x3 cap=2) -> allow 2nd Library!
+                score = 560;
             } else {
                 score = 150;
             }
@@ -1775,6 +1784,13 @@ namespace patch::smart_ai::detail {
         if (roomType == CRoom_typeId_Library && inv.library.rooms == 0
             && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55 || tortureArch)) {
             s += tortureArch ? 135 : 110;
+        }
+        // v24.5: If our only Library is 100% full of spellbooks (used >= capacity, e.g. walled-in 3x3 cap=2)
+        // and research is still pending, allow building a 2nd Library so research never freezes forever at res=2!
+        if (roomType == CRoom_typeId_Library && inv.library.rooms == 1
+            && inv.library.capacity > 0 && inv.library.used >= inv.library.capacity
+            && countPendingResearch(cp->world, cp->cplayer) > 0) {
+            s += 210;
         }
         if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && inv.library.rooms > 0 && tortureArch) {
             s += 115;
@@ -5918,6 +5934,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         if (c->cstate.droppedToDoJobId != 0 && !(allowDroppedJob && c->lastDroppedCounter > 240u)) return false;
         if ((c->stateFlags & 0x00208001u) != 0) return false;
         if (c->cstate.currentStateId == 0x4C
+            || c->cstate.currentStateId == 0xC5
             || c->cstate.currentStateId == 51
             || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193
@@ -6493,9 +6510,10 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                 if (!c->_belongsTo((int16_t) myTagS) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if ((c->creatureData->flags & 0x4000) != 0 || (c->stateFlags & 0x00208001u) != 0) continue;
                 if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
-                if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+                if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5 || c->cstate.currentStateId == 0xD8
                     || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
                     || c->cstate.currentStateId == 193) continue;
+                if (shouldSkipRecentlyMicroMoved(cp, c)) continue;
                 if (tid == 11 && c->level <= 4 && nSal < 2) sals[nSal++] = c;
                 else if (tid == 24 && c->level <= 4 && nRog < 2) rogs[nRog++] = c;
                 else if (tid == 6 && c->level <= 4 && nDelf < 2) delfs[nDelf++] = c;
@@ -6519,15 +6537,16 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                 }
             }
             if (sacA && sacB && sacA != sacB) {
-                // v24.4: Locate the true inner Temple water-pool tile (elem->fC == 4) rather than
-                // generic centrePos (which can land on the stone rim and trigger prayer instead of sacrifice!).
+                // v24.5: Locate the true inner Temple water-pool tile via DK2's exact engine predicate
+                // te->sub_454110() (verified at DKII-DX.exe 0x0046EC34 -> 0x00454125: fC==0xFF & no statue!)
+                // instead of fC==4 (which is Entrance vortex, NOT Temple pool!).
                 uint16_t tx = 0, ty = 0;
                 dk2::Pos2ub tloc = temple->firstSlab;
                 for (int ts = 0; ts < 128 && (tloc.x || tloc.y); ++ts) {
                     if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tloc.x, (uint32_t) tloc.y)) break;
                     dk2::MyMapElement *te = cp->world->v_getMapElem((int) tloc.x, (int) tloc.y);
                     if (!te) break;
-                    if ((te->_roomIdFFF & 0x0FFFu) == temple->f0_tagId && te->fC == 4) {
+                    if ((te->_roomIdFFF & 0x0FFFu) == temple->f0_tagId && te->sub_454110() != 0) {
                         tx = tloc.x;
                         ty = tloc.y;
                         break;
@@ -6538,6 +6557,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                 if (tx > 1 && ty > 1
                     && safeMoveCreatureToTile(cp, sacA, tx, ty, "temple-sacrifice-1")) {
                     bool ok2 = safeMoveCreatureToTile(cp, sacB, tx, ty, "temple-sacrifice-2");
+                    recordTagCooldown(tactics->roleMicroCooldowns, 32, tactics->roleMicroCooldownNext, sacA->f0_tagId, tick, true);
+                    if (ok2) recordTagCooldown(tactics->roleMicroCooldowns, 32, tactics->roleMicroCooldownNext, sacB->f0_tagId, tick, true);
                     tactics->lastTempleSacrificeTick = tick;
                     ++tactics->templeSacrificeCount;
                     tactics->pendingPortalDismissals += ok2 ? 2 : 1;
@@ -6619,11 +6640,12 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
         if (isConvertedHeroFighter(c)) continue;  // v22.6: never dismiss converted Hero forces!
         if (c->typeId >= 32 && c->typeId <= 44) continue;  // v24.2: NEVER dismiss unique once-per-match Elite creatures!
-        if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+        if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5 || c->cstate.currentStateId == 0xD8
             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193) {
             continue;
         }
+        if (shouldSkipRecentlyMicroMoved(cp, c)) continue;  // v24.5: never yank freshly combat-micro'd units!
         uint8_t tid = c->typeId;
         bool isWeakFiller = (tid == 12 || tid == 32 || tid == 7 || tid == 33);
         int maxCullLevel = (earlySculpt && isWeakFiller)

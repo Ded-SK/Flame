@@ -4638,7 +4638,7 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
         && (tick < tactics->lastTacticalDoorTick || (tick - tactics->lastTacticalDoorTick) < 20u)) {
         return tendancySpeedLeft;
     }
-    tactics->lastTacticalDoorTick = tick;
+    if (tactics->lastTacticalDoorTick < tick) tactics->lastTacticalDoorTick = tick;
 
     uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
     if (dTag == 0 || dTag >= 4096u) return tendancySpeedLeft;
@@ -6705,7 +6705,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (!c || !isLivingCombatCreature(c) || !c->_belongsTo(myTag)) return false;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) return false;
         if ((c->stateFlags & 0x00200001u) != 0) return false;
-        if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C
+        if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5
             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) return false;
         if (isCreatureInCombatPit(c)) return false;
         int cx = (int) (c->f16_pos.x >> 12);
@@ -6717,6 +6717,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
     auto isBusyInEcoRoom = [&](const dk2::CCreature *c) -> bool {
         if (!c) return false;
+        // v24.5: Never sniper-drop / proxy-drop a creature freshly moved by role-micro or dismissed into Entrance!
+        if (wasTagOnCooldown(tactics->roleMicroCooldowns, 32, c->f0_tagId, tick, 120u)) return true;
         int cx = (int) (c->f16_pos.x >> 12);
         int cy = (int) (c->f16_pos.y >> 12);
         if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;

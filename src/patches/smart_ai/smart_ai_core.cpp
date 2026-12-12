@@ -1760,23 +1760,35 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return false;
     uint32_t tick = cp->world->getGameTick();
-    // v18.5: Unified cross-module anti-ping-pong guard so vanilla role-drop does not immediately
-    // overwrite a fresh straggler-self-preserve recall (120t) or pro combat-micro drop/kite/pull-out (90t).
+    if (creature->cstate.currentStateId == 0xC5 /*197: Portal dismissal in progress*/) {
+        return true;
+    }
+    // v18.5/v24.5: Unified cross-module anti-ping-pong guard so vanilla defender/role-drop does not
+    // immediately overwrite a fresh self-preserve (120t), combat-micro (90t), or role-micro (120t) drop!
     if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, creature->f0_tagId, tick, 120u)) {
         return true;
     }
     if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, 90u)) {
         return true;
     }
-    // v19.6/v23.2/v24.2 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock,
-    // Elite Warlock (Almeric=34), or converted Wizard OUT of Library before Heal is researched!
+    if (wasTagOnCooldown(tactics->roleMicroCooldowns, 32, creature->f0_tagId, tick, 120u)) {
+        return true;
+    }
+    // v19.6/v23.2/v24.2/v24.5: Never let vanilla threat-response yank a Warlock, Elite Warlock
+    // (Almeric=34), or converted Wizard OUT of Library before Heal is researched — OR even after Heal
+    // while pending research remains and we already have >= 6 living combat units to handle skirmishes!
     if (cp->cplayer && (creature->typeId == 5 /*Warlock*/ || creature->typeId == 34 /*Almeric*/
                         || creature->typeId == 16 /*Wizard*/)
-        && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
         && isValidRoomTag(creature->roomId)) {
         const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
         if (rm && !rm->destroyed && rm->typeId == kRoomLibrary && rm->playerId == cp->cplayer->f0_tagId) {
-            return true;
+            if (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
+                return true;
+            }
+            if (countPendingResearch(cp->world, cp->cplayer) > 0
+                && countLivingCombatCreatures(cp) >= 6) {
+                return true;
+            }
         }
     }
     return false;
