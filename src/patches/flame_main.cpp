@@ -443,7 +443,7 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
                                 int ddx = std::abs((int) (dragged->f16_pos.x >> 12) - tx);
                                 int ddy = std::abs((int) (dragged->f16_pos.y >> 12) - ty);
                                 if (dragged->f3C_health <= 0 || (dragged->stateFlags & 0x00200000u) == 0u
-                                    || ddx > 3 || ddy > 3) {
+                                    || ddx > 3 || ddy > 3 || tr.stillTicks >= 140u) {
                                     staleDrag = true;
                                 }
                             }
@@ -475,7 +475,9 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
 
                 // Fix Flame #59 & #12: Newborn Skeletons in own Prison get stuck in the Prison door when CTA is active.
                 if (c->typeId == 9u && ctaActive && c->prisonOwner == 0u && c->isInBattleFlag == 0
-                    && tr.stillTicks >= 40u && curMe) {
+                    && tr.stillTicks >= 40u && curMe
+                    && (std::abs((int) pl->callToArmsPositionX - tx)
+                        + std::abs((int) pl->callToArmsPositionY - ty)) > 4) {
                     bool nearOwnPrison = curMe->sub_453A20(11) != 0;
                     if (!nearOwnPrison) {
                         static const int kD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};

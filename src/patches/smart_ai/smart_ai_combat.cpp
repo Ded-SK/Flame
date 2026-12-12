@@ -682,6 +682,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             cand.hpPercent = creatureHealthPercent(enemy);
             cand.level = (int) enemy->level;
             cand.combatScore = creatureCombatScore(enemy);
+            cand.isPossessed = (enemyPlayer->creaturePossessed != 0u
+                                && enemyPlayer->creaturePossessed == enemy->f0_tagId);
             if (cp->world->v_testCoordsInBounds_509090((uint32_t) ex, (uint32_t) ey)) {
                 dk2::MyMapElement *eme = cp->world->v_getMapElem(ex, ey);
                 cand.onOwnTile = (eme && (eme->_playerIdFFF & 0x0FFFu) == cp->cplayer->f0_tagId);
@@ -1063,15 +1065,18 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                         kSpellChicken, chMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
                             if (isCreatureImmuneToChicken(c.creature)) return INT32_MIN;
-                            if (c.hpPercent < 40) return INT32_MIN;
-                            if (c.level < 3 || (c.level < 4 && c.combatScore < 220)) return INT32_MIN;
+                            bool possessedIntruder = (c.isPossessed && (c.onOwnTile || tactics->situation.heartInDanger));
+                            if (!possessedIntruder) {
+                                if (c.hpPercent < 40) return INT32_MIN;
+                                if (c.level < 3 || (c.level < 4 && c.combatScore < 220)) return INT32_MIN;
+                            }
                             bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
                             bool backlineShut = (c.role == DropRole::RangedOrMagic && c.level >= 4
                                                  && c.attackersOnTarget == 0);
-                            if (c.allyCluster == 0 && !heartClutch && !backlineShut) {
+                            if (c.allyCluster == 0 && !heartClutch && !backlineShut && !possessedIntruder) {
                                 return INT32_MIN;
                             }
-                            if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 50 && !heartClutch) {
+                            if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 50 && !heartClutch && !possessedIntruder) {
                                 return INT32_MIN;
                             }
                             int fullHpBonus = (c.hpPercent >= 70) ? 105 : 35;
@@ -1080,9 +1085,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                                  + (c.attackersOnTarget >= 1 ? 75 : 0);
                             int backlineBonus = backlineShut ? 70 : 0;
                             int clutchBonus = heartClutch ? 130 : 0;
+                            int possBonus = possessedIntruder ? 450 : 0;
                             int mobPen = (c.nearbyEnemies >= 6 && c.allyCluster <= 1) ? 130 : 0;
                             return c.level * 70 + c.combatScore / 2 + fullHpBonus + tankShutdown + killSetupBonus
-                                   + backlineBonus + clutchBonus + chArchBonus + offenseMod + chBias - manaPen - mobPen;
+                                   + backlineBonus + clutchBonus + possBonus + chArchBonus + offenseMod + chBias - manaPen - mobPen;
                         },
                         "surgical-chicken-kill");
                 }
@@ -1091,9 +1097,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             addSpellOption(
                 kSpellThunderbolt, minReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
+                    bool possessedIntruder = (c.isPossessed && (c.onOwnTile || tactics->situation.heartInDanger));
                     // v14.0 Stage 3 (Heal-First Mana Law): protect combat mana for Heal over
                     // low-value Thunderbolt pokes when mana < 55% or an elite ally needs Heal.
-                    if (healFirstEco && !tactics->situation.heartInDanger
+                    if (healFirstEco && !tactics->situation.heartInDanger && !possessedIntruder
                         && (combatManaPct < 55 || hasUrgentAllyHeal)) {
                         bool isExecute = (c.hpPercent <= 24 && c.level >= 3);
                         bool isOwnCapture = (wantPrisonCapture && c.onOwnTile
@@ -1117,7 +1124,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     // v19.5/v21.0 VIP Execute-Confirm: snipe fleeing elites before enemy Keeper rescues!
                     int vipExec = (c.level >= 4 && c.hpPercent <= 30 && !isWorker(c.creature)) ? 145
                                   : ((tactics->synergy.assassinWeight >= 55 && c.level >= 3 && c.hpPercent <= 40 && !isWorker(c.creature)) ? 120 : 0);
-                    return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0) + vipExec
+                    int possBonus = possessedIntruder ? 380 : 0;
+                    return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0) + vipExec + possBonus
                            + (c.attackersOnTarget == 0 ? 40 : 0) + offenseMod + synMod - manaPen - overkillPen;
                 },
                 wantPrisonCapture ? "finish-or-capture" : "focus-nuke");
@@ -1811,11 +1819,12 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                        || target.creature->typeId == 8 || target.creature->typeId == 22
                                        || target.creature->typeId == 23
                                        || (target.creature->typeId >= 34 && target.creature->typeId <= 44));
-                // v22.9: Heal costs only ~2,500 mana! Previously requiring `tortureHealMinMana() + 2*spellMinMana()` (55k!)
-                // + !siegeAlarm starved torture-heal to 0 across 36 matches because prisoners arrive during/after fights!
+                // v22.9 + v25.0b (#6): Heal costs only ~2,500 mana — NEVER let high-level / elite prisoners
+                // die on the rack just because a distant skirmish is happening elsewhere on the map!
                 bool allowMinorCombatHeal = !tactics->situation.heartInDanger
-                                            && (valuableTarget || target.hpPercent <= 25)
-                                            && cp->cplayer->mana >= tortureHealMinMana();
+                                            && (cp->cplayer->mana >= 12000
+                                                || ((valuableTarget || target.hpPercent <= 30)
+                                                    && cp->cplayer->mana >= tortureHealMinMana()));
                 if (activeCombat && !allowMinorCombatHeal) {
                     if (shouldLogThrottled(tactics->tortureHealSkipLogged,
                                            tactics->lastTortureHealSkipLogTick, tick, 300u)) {
@@ -3392,7 +3401,15 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         for (dk2::CCreature *ec : safeOwnedCreatures(cp->cplayer)) {
             if (ec && ec->f3C_health > 0 && ec->typeId == targetEliteId) ++liveEliteCount;
         }
-        bool arrived = (engineAttrFlag != 0u || liveEliteCount > 0);
+        // v25.0b (#7): When engineAttrFlag flips before the Elite physically steps out of the Portal
+        // (liveEliteCount == 0), wait +200t before restoring the 4 corners so the spawn queue isn't aborted!
+        if (engineAttrFlag != 0u && liveEliteCount == 0 && tactics->eliteFlagDetectedTick == 0u) {
+            tactics->eliteFlagDetectedTick = tick;
+        }
+        bool flagSpawnGraceDone = (engineAttrFlag != 0u && tactics->eliteFlagDetectedTick != 0u
+                                   && tick >= tactics->eliteFlagDetectedTick
+                                   && (tick - tactics->eliteFlagDetectedTick) >= 200u);
+        bool arrived = (liveEliteCount > 0 || flagSpawnGraceDone);
         bool timedOut = (tick >= tactics->elitePatternStartTick
                          && (tick - tactics->elitePatternStartTick) >= 2400u);
         if (arrived || timedOut) {
@@ -3417,6 +3434,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             tactics->eliteAttractedMask |= (uint8_t) (1u << (tactics->activeElitePattern - 1u));
             tactics->activeElitePattern = 0u;
             tactics->eliteBaseRoomTag = 0u;
+            tactics->eliteFlagDetectedTick = 0u;
             invalidateTickCaches(cp);
             --tendancySpeedLeft;
             aiLog("[smart_ai] elite-attract: player=%d tick=%u %s %s(id=%u,flag=%u,live=%d) -> restored %d/4 corner slabs to %s",
@@ -3712,8 +3730,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 bool undersizedTorture = !crooked && !paydayTight
                                          && room->typeId == CRoom_typeId_TortureRoom
                                          && slabCount < 16
-                                         && curPrisonUsed >= 1
-                                         && cp->cplayer->money >= 10000;
+                                         && (curPrisonUsed >= 1 || room->usedCapacity >= 1)
+                                         && cp->cplayer->money >= 6500;
                 int desiredWkspSlabs = wantWksp5x5 ? 25 : 16;
                 bool undersizedWorkshop = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Workshop
@@ -4370,7 +4388,29 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
     int visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
     int visEnemies = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) threatX, (int) threatY, 7);
-    if (!heartUnderAttack && visEnemies < 3) {
+    // v25.0b (#10): Detect a solo enemy creature under player Possession fairly visible near this threat / Heart!
+    bool possessedAssassin = false;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (other == cp->cplayer || other->status != 0) continue;
+        if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
+        if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
+            && dk2::sceneObjectsPresent[other->creaturePossessed]) {
+            dk2::CCreature *pc = (dk2::CCreature *) dk2::sceneObjects[other->creaturePossessed];
+            if (pc && pc->f3C_health > 0) {
+                int px = (int) (pc->f16_pos.x >> 12);
+                int py = (int) (pc->f16_pos.y >> 12);
+                if (isGridCellVisible(visGrid, visW, visH, px, py)
+                    && std::max(std::abs(px - (int) threatX), std::abs(py - (int) threatY)) <= 9) {
+                    possessedAssassin = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!heartUnderAttack && !possessedAssassin && visEnemies < 3) {
         return 0;
     }
 
@@ -4380,17 +4420,18 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
         if (!isLivingCombatCreature(c) || !c->_belongsTo(myTag)) continue;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
         if ((c->stateFlags & 0x00200001u) != 0) continue;
-        if (creatureHealthPercent(c) < (heartUnderAttack ? 30 : 55)) continue;
+        if (creatureHealthPercent(c) < ((heartUnderAttack || possessedAssassin) ? 30 : 55)) continue;
         ++healthyAvailable;
     }
-    if (healthyAvailable < 4) return 0;
+    if (healthyAvailable < (possessedAssassin ? 2 : 4)) return 0;
 
     tactics->lastBurstDropTick = tick;
     ++tactics->burstDropCount;
-    aiLog("[smart_ai] burst-wave-drop: player=%d tick=%u threat=(%u,%u) visEnemies=%d heart=%d avail=%d bonus=+2 (total=%d)",
+    int bonus = possessedAssassin ? 3 : 2;
+    aiLog("[smart_ai] burst-wave-drop: player=%d tick=%u threat=(%u,%u) visEnemies=%d heart=%d poss=%d avail=%d bonus=+%d (total=%d)",
           (int) myTag, tick, (unsigned) threatX, (unsigned) threatY,
-          visEnemies, (int) heartUnderAttack, healthyAvailable, tactics->burstDropCount);
-    return 2;
+          visEnemies, (int) heartUnderAttack, (int) possessedAssassin, healthyAvailable, bonus, tactics->burstDropCount);
+    return bonus;
 }
 
 char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {

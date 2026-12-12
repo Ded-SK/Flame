@@ -3110,6 +3110,27 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
         return;
     }
 
+    // v25.0b (#8): Block vanilla fallback from building a redundant 3rd/4th Lair or Hatchery when
+    // capacity already has a large surplus (prevents 4,800g 4th Lair draining gold right before Payday!).
+    if (baseType == CRoom_typeId_unk_2 || baseType == CRoom_typeId_Hatchery) {
+        RoomInventory capInv;
+        collectPlayerRoomInventory(cp->world, cp->cplayer, capInv);
+        if (baseType == CRoom_typeId_unk_2 && capInv.lair.rooms >= 2) {
+            PlayerEconomyStats capStats = computePlayerEconomyStats(cp->world, cp->cplayer);
+            int lairDemand = std::max(capInv.lair.used, capStats.combatCount);
+            if (capInv.lair.capacity >= lairDemand + 8) {
+                cp->flags &= ~MCPF_NextRoomToBuildSet;
+                cp->nextRoomToBuild = CRoom_typeId_Entrance;
+                return;
+            }
+        } else if (baseType == CRoom_typeId_Hatchery && capInv.hatchery.rooms >= 2
+                   && capInv.hatchery.slabs >= 18) {
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            cp->nextRoomToBuild = CRoom_typeId_Entrance;
+            return;
+        }
+    }
+
     // v13.5: Prevent vanilla msg 0x2A ("Library full") from forcing a duplicate
     // Library (Lib=2) before the AI has built its basic Workshop and Training Room.
     if ((smartRoomPlanning() || smartPaydayRoomBudget() || smartEndgameEconomy())
@@ -3260,6 +3281,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_Workshop,
         CRoom_typeId_Prison,
         CRoom_typeId_Library,
+        CRoom_typeId_GuardPost,
         CRoom_typeId_unk_7,        // Training Room
         CRoom_typeId_Casino,
     };
@@ -3443,6 +3465,18 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             }
         }
         if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary) continue;
+        // v25.0b (#11): Defensive archetypes (Trapmaster / IronBastion / SiegeBreaker) optionally build
+        // a compact GuardPost once core tech (Library + CombatPit + Workshop) is online and gold is healthy!
+        if (roomTy == CRoom_typeId_GuardPost) {
+            bool defArch = tactics && (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                                       || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
+                                       || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
+                                       || tactics->midgameGambit == 3u);
+            if (!defArch || preInv.library.rooms == 0 || preInv.combatPit.rooms == 0
+                || preInv.workshop.rooms == 0 || paydayTight || money < 10000) {
+                continue;
+            }
+        }
         if (roomTy == (cp->currentRoomToBuild & 0x7F)) continue;
         if (roomTy == CRoom_typeId_Temple && deferTempleNow) continue;
         if (roomTy == CRoom_typeId_Treasury && deferFirstTreasuryNow) continue;
@@ -3790,16 +3824,18 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         chosen = cheapest;
     }
 
-    auto tryBuildRoomOnOpenFloor = [&](uint8_t roomTy) -> bool {
+    auto tryBuildRoomOnOpenFloor = [&](uint8_t roomTy, bool preDugMap) -> bool {
         if (!cp || !cp->cplayer || !cp->world || !tactics) return false;
         if (roomTy == 0 || roomTy > 16u || roomTy == CRoom_typeId_Entrance
-            || roomTy == CRoom_typeId_DungeonHeart || roomTy == CRoom_typeId_WoodenBridge
-            || roomTy == CRoom_typeId_GuardPost) {
+            || roomTy == CRoom_typeId_DungeonHeart || roomTy == CRoom_typeId_WoodenBridge) {
             return false;
         }
         if (cp->cplayer->fun_4BAB20(roomTy) != 3) return false;
         int slabCost = roomSlabCost(cp->world, (int) roomTy);
-        int side = (roomTy == CRoom_typeId_Temple && money >= slabCost * 16 + 300) ? 4 : 3;
+        bool prefer4x4 = (roomTy == CRoom_typeId_Temple
+                          || (preDugMap && (roomTy == CRoom_typeId_Library || roomTy == CRoom_typeId_CombatPit
+                                            || roomTy == CRoom_typeId_Workshop)));
+        int side = (prefer4x4 && money >= slabCost * 16 + 300) ? 4 : 3;
         int neededSlabs = side * side;
         // v22.8: Require +300g buffer so open-floor-room NEVER stops halfway at 7/9 broken slabs!
         if (slabCost > 0 && money < slabCost * neededSlabs + 300) {
@@ -3902,22 +3938,47 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         tactics->lastSelectedRoomType = 0u;
         cp->flags &= ~MCPF_NextRoomToBuildSet;
         invalidateTickCaches(cp);
-        aiLog("[smart_ai] open-floor-room: player=%d tick=%u built %dx%d %s (%d/%d slabs) at (%d,%d) after %u dig-build fails (gold=%d)",
+        aiLog("[smart_ai] open-floor-room: player=%d tick=%u built %dx%d %s (%d/%d slabs) at (%d,%d) %s (fails=%u gold=%d)",
               (int) myTag, tick, side, side, friendlyRoomName((int) roomTy),
-              built, neededSlabs, bestX, bestY, (unsigned) prevFails, cp->cplayer->money);
+              built, neededSlabs, bestX, bestY, preDugMap ? "pre-dug-mp" : "dig-fallback",
+              (unsigned) prevFails, cp->cplayer->money);
         return true;
     };
 
-    // v22.0 Fair Open-Floor Room Builder: on open-floor / mined-out-gold / island maps (GoldRush, FireAndWater,
-    // The_Abyss, LavaIsles, Deep_Caverns) where stock DK2's earth-carving fun_4FC690 fails repeatedly,
-    // place the 3x3 room directly on existing claimed empty floor paying 100% full gold price (just like a human!).
+    // v22.0 + v25.0b (#9) Fair Open-Floor Room Builder: on truly pre-dug MP maps (Biervampir's MP Map Pack:
+    // >=110 empty claimed floor tiles around Heart AND <=40 diggable dirt tiles) AND mined-out / island maps
+    // where stock earth-carving fun_4FC690 fails, place rooms directly on claimed empty floor paying 100% gold!
     if (tactics && chosen->typeId < 32u) {
+        bool preDugBase = false;
+        if (dk2::Pos2us *hh = cp->cplayer->getDungeonHeartPosition()) {
+            int mw = cp->world->v_getCMapWidth_508FA0();
+            int mh = cp->world->v_getCMapHeight_508FB0();
+            int emptyFloor = 0;
+            int diggableEarth = 0;
+            uint16_t myT = cp->cplayer->f0_tagId;
+            for (int yy = std::max(2, (int) hh->y - 14); yy <= std::min(mh - 3, (int) hh->y + 14); ++yy) {
+                for (int xx = std::max(2, (int) hh->x - 14); xx <= std::min(mw - 3, (int) hh->x + 14); ++xx) {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(xx, yy);
+                    if (!me) continue;
+                    if (me->arr6DA4A8_idx == 2u) {
+                        ++diggableEarth;
+                        continue;
+                    }
+                    if ((me->_playerIdFFF & 0x0FFFu) != myT || (me->_roomIdFFF & 0x0FFFu) != 0) continue;
+                    dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                    if (isTerrainWalkableFloor(td)) ++emptyFloor;
+                }
+            }
+            preDugBase = (emptyFloor >= 110 && diggableEarth <= 40);
+        }
         bool critRoom = (chosen->typeId == CRoom_typeId_unk_2 || chosen->typeId == CRoom_typeId_Hatchery
                          || chosen->typeId == CRoom_typeId_Library || chosen->typeId == CRoom_typeId_Treasury
-                         || chosen->typeId == CRoom_typeId_CombatPit);
-        bool digCarveStalled = (tactics->roomBuildFailCount[chosen->typeId] >= 2u)
+                         || chosen->typeId == CRoom_typeId_CombatPit || chosen->typeId == CRoom_typeId_Workshop
+                         || chosen->typeId == CRoom_typeId_Prison || chosen->typeId == CRoom_typeId_TortureRoom);
+        bool digCarveStalled = preDugBase
+                               || (tactics->roomBuildFailCount[chosen->typeId] >= 2u)
                                || (critRoom && tactics->consecutiveTask1Failures >= 2);
-        if (digCarveStalled && tryBuildRoomOnOpenFloor(chosen->typeId)) {
+        if (digCarveStalled && tryBuildRoomOnOpenFloor(chosen->typeId, preDugBase)) {
             return true;
         }
     }

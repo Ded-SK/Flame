@@ -1494,6 +1494,9 @@ namespace patch::smart_ai::detail {
         bool hasHealSpell = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3);
         bool hasManaSupport = (cp->cplayer->mana >= patch::smart_ai::proactiveSkirmishManaReserve());
         int minArmy = patch::smart_ai::proactivePowerWindowMinArmy();
+        if (tactics.midgameGambit == 1u && minArmy > 4) {
+            --minArmy;  // EarlyTempoSpike gambit: slightly sharper midgame timing wave
+        }
         bool compBalanced = (stats.meleeCount >= 2 && stats.rangedCount >= 1)
                             || stats.combatCount >= (minArmy + 3)
                             || stats.avgLevelTenths >= 30;
@@ -2944,9 +2947,44 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         else if (tt == 8 && nearOwnedDoor) score += 95;
                     }
 
-                    // v18.0 "Living Keeper": Freeze (7) + Lightning (6) / Sentry (3) deadly killbox combo!
-                    // Especially favored by Trapmaster archetype once >= 2 damage traps are deployed.
+                    // v18.0 + v25.0b (#11) True Killbox Complexes (Fear/Freeze outside door -> Sentry/Lightning behind door!):
                     bool hasFreezeNear4 = hasTrapNear(tx, ty, 4, 7);
+                    bool defComplexArch = (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                                           || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
+                                           || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
+                                           || tactics->midgameGambit == 3u);
+                    if (defComplexArch && nearOwnedDoor) {
+                        dk2::Pos2us *kbHeart = cp->cplayer->getDungeonHeartPosition();
+                        if (kbHeart) {
+                            int tileHeartSq = (tx - (int) kbHeart->x) * (tx - (int) kbHeart->x)
+                                              + (ty - (int) kbHeart->y) * (ty - (int) kbHeart->y);
+                            int doorHeartSq = -1;
+                            uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+                            for (int dg = 0; dg < 128 && dTag > 0u && dTag < 4096u; ++dg) {
+                                dk2::CDoor *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+                                if (!dr) break;
+                                if (dr->f3C_health > 0) {
+                                    int drx = (int) (dr->f16_pos.x >> 12);
+                                    int dry = (int) (dr->f16_pos.y >> 12);
+                                    if (std::max(std::abs(drx - tx), std::abs(dry - ty)) <= 2) {
+                                        doorHeartSq = (drx - (int) kbHeart->x) * (drx - (int) kbHeart->x)
+                                                      + (dry - (int) kbHeart->y) * (dry - (int) kbHeart->y);
+                                        break;
+                                    }
+                                }
+                                if (dr->fC_playerNodeY == dTag) break;
+                                dTag = dr->fC_playerNodeY;
+                            }
+                            if (doorHeartSq >= 0) {
+                                bool outsideDoor = (tileHeartSq > doorHeartSq);
+                                if (outsideDoor && (tt == 7 || tt == 8)) {
+                                    score += 185;  // Outer threshold: Freeze / Fear stall right outside door!
+                                } else if (!outsideDoor && (tt == 3 || tt == 6)) {
+                                    score += 175;  // Inner firing line: Sentry / Lightning safely behind door!
+                                }
+                            }
+                        }
+                    }
                     bool wantFreezeCombo = (tt == 7 && !hasFreezeNear4 && (hasSentryNear4 || hasLightningNear4)
                                             && (ownedSentries + ownedLightnings >= 2));
                     if (wantFreezeCombo) {

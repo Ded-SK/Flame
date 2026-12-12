@@ -83,7 +83,7 @@ namespace patch::smart_ai::detail {
                    && curWorld != g_aiState.lastWorldPtr) {
             resetReason = "world-recreated";
         } else if (curWorld != nullptr && g_aiState.lastObservedWorldTick > 5u
-                   && curTick < g_aiState.lastObservedWorldTick) {
+                   && curTick + 5u < g_aiState.lastObservedWorldTick) {
             resetReason = "tick-rewound";
         }
 
@@ -163,9 +163,11 @@ namespace patch::smart_ai::detail {
             if (!existing->archetypeInitialized && cp->cplayer && cp->world) {
                 uint32_t seed = 0u;
                 existing->archetype = rollArchetypeForPlayer(cp, seed);
+                existing->midgameGambit = (uint8_t) (((seed >> 4) ^ ((uint32_t) cp->cplayer->f0_tagId * 131u)) & 3u);
                 existing->archetypeInitialized = true;
-                aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
-                      (int) cp->cplayer->f0_tagId, keeperArchetypeName(existing->archetype), seed);
+                aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s gambit=%u (seed=%u)",
+                      (int) cp->cplayer->f0_tagId, keeperArchetypeName(existing->archetype),
+                      (unsigned) existing->midgameGambit, seed);
             }
             return existing;
         }
@@ -174,9 +176,11 @@ namespace patch::smart_ai::detail {
         if (cp->cplayer && cp->world) {
             uint32_t seed = 0u;
             entry.archetype = rollArchetypeForPlayer(cp, seed);
+            entry.midgameGambit = (uint8_t) (((seed >> 4) ^ ((uint32_t) cp->cplayer->f0_tagId * 131u)) & 3u);
             entry.archetypeInitialized = true;
-            aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s (seed=%u)",
-                  (int) cp->cplayer->f0_tagId, keeperArchetypeName(entry.archetype), seed);
+            aiLog("[smart_ai] keeper-archetype: player=%d archetype=%s gambit=%u (seed=%u)",
+                  (int) cp->cplayer->f0_tagId, keeperArchetypeName(entry.archetype),
+                  (unsigned) entry.midgameGambit, seed);
         }
         g_aiState.tactics.push_back(entry);
         return &g_aiState.tactics.back();
@@ -1996,6 +2000,41 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
         tactics.prevRoomHealthCount = curRoomsHealthCount;
         for (int ci = 0; ci < curRoomsHealthCount; ++ci) {
             tactics.prevRoomHealth[ci] = curRoomsHealth[ci];
+        }
+
+        if (!triggeredReason) {
+            dk2::Pos2us *possHeart = cp->cplayer->getDungeonHeartPosition();
+            if (possHeart) {
+                int pVisW = 0, pVisH = 0;
+                const std::vector<uint8_t> &pVis = getFairVisibilityGrid(cp, tactics, 3, 5, pVisW, pVisH);
+                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+                    dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                    if (!other) break;
+                    pTag = other->nextIdx;
+                    if (other == cp->cplayer || other->status != 0) continue;
+                    if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+                    if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
+                        && dk2::sceneObjectsPresent[other->creaturePossessed]) {
+                        dk2::CCreature *pc = (dk2::CCreature *) dk2::sceneObjects[other->creaturePossessed];
+                        if (pc && pc->f3C_health > 0 && (pc->stateFlags & 0x00200001u) == 0u) {
+                            int px = (int) (pc->f16_pos.x >> 12);
+                            int py = (int) (pc->f16_pos.y >> 12);
+                            if (isGridCellVisible(pVis, pVisW, pVisH, px, py)) {
+                                dk2::MyMapElement *pme = cp->world->v_getMapElem(px, py);
+                                bool onOwn = (pme && (pme->_playerIdFFF & 0x0FFFu) == myTag);
+                                int dhx = px - (int) possHeart->x;
+                                int dhy = py - (int) possHeart->y;
+                                if (onOwn || (dhx * dhx + dhy * dhy <= 14 * 14)) {
+                                    triggeredReason = "possessed-assassin";
+                                    ax = (uint16_t) px;
+                                    ay = (uint16_t) py;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (triggeredReason) {

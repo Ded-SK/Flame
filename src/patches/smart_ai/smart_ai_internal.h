@@ -424,6 +424,7 @@ namespace patch::smart_ai::detail {
         int attackersOnTarget = 0;
         bool nearChoke = false;
         bool onOwnTile = false;
+        bool isPossessed = false;
         patch::smart_ai::DropRole role = patch::smart_ai::DropRole::Melee;
         int priority = 0;
     };
@@ -1491,6 +1492,7 @@ namespace patch::smart_ai::detail {
         uint8_t eliteCornerRoomType = 0;
         uint16_t eliteBaseRoomTag = 0;
         uint32_t elitePatternStartTick = 0;
+        uint32_t eliteFlagDetectedTick = 0;
         uint8_t eliteCornerX[4] = {};
         uint8_t eliteCornerY[4] = {};
         int wideBreachCount = 0;
@@ -1570,6 +1572,7 @@ namespace patch::smart_ai::detail {
             SiegeBreaker = 11,   // Anti-bunker multi-prong: Shadow Flank Dig + Surface Area Breach + Tremor + Imp raids
         };
         KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
+        uint8_t midgameGambit = 0;   // 0=Balanced, 1=EarlyTempoSpike, 2=FlankVectorShift, 3=MagicFortressShift
         bool archetypeInitialized = false;
         bool archetypePivoted = false;
         uint32_t lastImpTrainTick = 0;
@@ -2055,7 +2058,7 @@ namespace patch::smart_ai::detail {
     int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
     void cancelCallToArmsClean(dk2::MyComputerPlayer *cp);
     bool isCtaTargetBlocked(const PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
-    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
+    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick, uint32_t overrideDur = 0u);
     bool isTileReachableByOpenGrid(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
                                    int visW, int visH, uint16_t targetX, uint16_t targetY);
     int findPriorityAttackerTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,

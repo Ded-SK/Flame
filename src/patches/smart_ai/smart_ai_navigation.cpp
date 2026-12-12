@@ -1170,7 +1170,8 @@ namespace patch::smart_ai::detail {
         return false;
     }
 
-    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick) {
+    uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick,
+                                    uint32_t overrideDur) {
         int slot = -1;
         for (int i = 0; i < 8; ++i) {
             const PlayerTactics::CtaBlockedTarget &b = tactics.ctaBlockedTargets[i];
@@ -1193,7 +1194,7 @@ namespace patch::smart_ai::detail {
         b.x = x;
         b.y = y;
         b.used = true;
-        uint32_t dur = 600u * std::min<uint32_t>(3u, b.failCount);
+        uint32_t dur = (overrideDur > 0u) ? overrideDur : (600u * std::min<uint32_t>(3u, b.failCount));
         b.expireTick = tick + dur;
         return dur;
     }
@@ -1207,7 +1208,26 @@ namespace patch::smart_ai::detail {
         if ((int) targetX >= w || (int) targetY >= h) return false;
 
         uint16_t myTag = cp->cplayer->f0_tagId;
-        bool canBridge = playerCanBuildBridge(cp->cplayer);
+        auto isElemWalkable = [&](dk2::MyMapElement *me) -> bool {
+            if (!me) return false;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+            if (isTerrainWalkableFloor(td)) return true;
+            uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+            if (isValidRoomTag(rTag)) {
+                const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+                if (br && !br->destroyed && !br->beingDeleted
+                    && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        // v25.0b (#1): Never wall-jump CTA flags across solid rock!
+        // Require arriving on the exact tile OR immediately adjacent (tol=1): even a 1-tile solid wall
+        // separates open floor tiles by distance >= 2, so tol=1 strictly blocks wall-jumps while never
+        // falsely rejecting valid targets on doorways, bridge edges, or fog boundaries!
+        const int reachTol = 1;
+
         std::vector<uint8_t> visited((size_t) (w * h), 0u);
         std::deque<int> q;
 
@@ -1217,7 +1237,7 @@ namespace patch::smart_ai::detail {
                 if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
                 dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
                 if (!isTerrainWalkableFloor(td)) continue;
-                if (std::max(std::abs(x - (int) targetX), std::abs(y - (int) targetY)) <= 3) {
+                if (std::max(std::abs(x - (int) targetX), std::abs(y - (int) targetY)) <= reachTol) {
                     return true;
                 }
                 int idx = y * w + x;
@@ -1243,25 +1263,11 @@ namespace patch::smart_ai::detail {
                 if (visited[nIdx]) continue;
                 dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
                 if (!me) continue;
-                uint8_t terrIdx = me->arr6DA4A8_idx;
-                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(terrIdx);
                 // v16.2 fix: NEVER treat unbridged open Water/Lava as walkable floor!
-                // Only actual walkable floor OR an already-built WoodenBridge/StoneBridge slab is walkable!
-                bool walkable = isTerrainWalkableFloor(td);
-                if (!walkable) {
-                    uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
-                    if (isValidRoomTag(rTag)) {
-                        const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
-                        if (br && !br->destroyed && !br->beingDeleted
-                            && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
-                            walkable = true;
-                        }
-                    }
-                }
-                if (!walkable) continue;
+                if (!isElemWalkable(me)) continue;
                 uint16_t owner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
                 if (owner != myTag && !isGridCellVisible(visGrid, visW, visH, nx, ny)) continue;
-                if (std::max(std::abs(nx - (int) targetX), std::abs(ny - (int) targetY)) <= 3) {
+                if (std::max(std::abs(nx - (int) targetX), std::abs(ny - (int) targetY)) <= reachTol) {
                     return true;
                 }
                 visited[nIdx] = 1u;
@@ -3820,15 +3826,62 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         }
                     }
 
-                    // Tier 3: Project +8 deeper away from own Heart when army is strong and corridor is open
+                    // Tier 3 (v25.0b #3): Bounded open-grid BFS corridor-turn push (naturally bends around 90-deg
+                    // corners instead of projecting a blind ray into solid map rock!).
                     if (goalX < 0 && ownHeart && ownNear >= 5 && tactics->situation.avgHpPct >= 72
-                        && ctaHeartDistSq >= 10 * 10) {
-                        int hdx = ctaX - (int) ownHeart->x;
-                        int hdy = ctaY - (int) ownHeart->y;
-                        double hDist = std::sqrt((double) ctaHeartDistSq);
-                        goalX = std::clamp(ctaX + (int) std::lround((double) hdx * 9.0 / std::max(1.0, hDist)), 2, std::max(2, mapW - 3));
-                        goalY = std::clamp(ctaY + (int) std::lround((double) hdy * 9.0 / std::max(1.0, hDist)), 2, std::max(2, mapH - 3));
-                        goalSrc = "corridor-push";
+                        && ctaHeartDistSq >= 10 * 10 && mapW > 6 && mapH > 6) {
+                        uint16_t myTag = cp->cplayer->f0_tagId;
+                        const int kRad = 10;
+                        const int kSpan = kRad * 2 + 1;
+                        uint8_t localVis[21 * 21] = {};
+                        struct BfsNode { int x, y, dist; };
+                        std::deque<BfsNode> bq;
+                        localVis[kRad * kSpan + kRad] = 1u;
+                        bq.push_back({ctaX, ctaY, 0});
+                        int bestCorridorScore = INT32_MIN;
+                        static const int kBfsD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                        int bExp = 0;
+                        while (!bq.empty() && bExp < 320) {
+                            BfsNode cur = bq.front();
+                            bq.pop_front();
+                            ++bExp;
+                            if (cur.dist >= 5 && cur.dist <= kRad) {
+                                int dHeartSq = (cur.x - (int) ownHeart->x) * (cur.x - (int) ownHeart->x)
+                                               + (cur.y - (int) ownHeart->y) * (cur.y - (int) ownHeart->y);
+                                if (dHeartSq > ctaHeartDistSq + 9
+                                    && !isCtaTargetBlocked(*tactics, (uint16_t) cur.x, (uint16_t) cur.y, tick)) {
+                                    int lateralTie = (tactics->midgameGambit == 2u) ? ((cur.x - cur.y) & 3) * 4 : 0;
+                                    int sc = dHeartSq + cur.dist * 12 + lateralTie;
+                                    if (sc > bestCorridorScore) {
+                                        bestCorridorScore = sc;
+                                        goalX = cur.x;
+                                        goalY = cur.y;
+                                        goalSrc = "corridor-bfs-turn";
+                                    }
+                                }
+                            }
+                            if (cur.dist >= kRad) continue;
+                            for (int d = 0; d < 4; ++d) {
+                                int nx = cur.x + kBfsD4[d][0];
+                                int ny = cur.y + kBfsD4[d][1];
+                                if (nx < 2 || ny < 2 || nx >= mapW - 2 || ny >= mapH - 2) continue;
+                                int lx = nx - ctaX + kRad;
+                                int ly = ny - ctaY + kRad;
+                                if (lx < 0 || ly < 0 || lx >= kSpan || ly >= kSpan) continue;
+                                if (localVis[ly * kSpan + lx]) continue;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
+                                if (!me) continue;
+                                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                if (!isTerrainWalkableFloor(td)) continue;
+                                uint16_t own = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                                if (own != myTag && !isGridCellVisible(visGrid, visW, visH, nx, ny)
+                                    && !isTileExplored(*tactics, nx, ny)) {
+                                    continue;
+                                }
+                                localVis[ly * kSpan + lx] = 1u;
+                                bq.push_back({nx, ny, cur.dist + 1});
+                            }
+                        }
                     }
 
                     if (goalX > 2 && goalY > 2) {
@@ -3895,7 +3948,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     int stalledNoContactGrace = (tactics && tactics->fairCtaIsDefense)
                                 ? 240
                                 : std::max(340, forceDepletedGrace + 80);
-    if (!cancelReason && activeDuration >= forceDepletedGrace && ownNear < (int) cp->removeCallToArmsOwnCreatures) {
+    // v25.0b (#2): Never cancel a winning assault as force-depleted (e.g. own=9 vs visEnemies=4)!
+    bool winningForce = (ownNear >= 5 && ownNear >= visibleEnemiesNear);
+    if (!cancelReason && activeDuration >= forceDepletedGrace
+        && ownNear < (int) cp->removeCallToArmsOwnCreatures && !winningForce) {
         cancelReason = "force-depleted";
     }
     if (!cancelReason && smartOperationalPlanner()) {
@@ -3936,14 +3992,20 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
         if (tactics) {
             resetFairCtaState(*tactics);
-            // v16.2 fix: Blacklist & dig breach whenever force-depleted has ownNear==0 (EVEN if visEnemies>0!),
-            // preventing 15x loops on enemy islands/locked doors!
+            // v16.2 + v25.0b (#4): Blacklist & dig breach on empty/unreachable CTA, but on a WINNING
+            // area-cleared (ownNear >= 5) use a short 180t cooldown and preserve enemyMemory so PressAdvantage
+            // immediately continues pushing instead of stalling 1,000+ ticks!
+            bool winningAreaClear = (!wasDefense && smartRollingCta()
+                                     && std::strcmp(cancelReason, "area-cleared") == 0 && ownNear >= 5);
             if ((std::strcmp(cancelReason, "force-depleted") == 0 && ownNear == 0)
                 || std::strcmp(cancelReason, "stalled-no-contact") == 0
                 || (!wasDefense && smartRollingCta() && std::strcmp(cancelReason, "area-cleared") == 0)) {
-                uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick);
+                uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick,
+                                                           winningAreaClear ? 180u : 0u);
                 if (!wasDefense) {
-                    clearBlockedAttackTarget(cp, *tactics);
+                    if (!winningAreaClear) {
+                        clearBlockedAttackTarget(cp, *tactics);
+                    }
                     if (ownNear == 0) {
                         int digX = -1, digY = -1, fDistSq = INT32_MAX;
                         dispatchDigCorridorToward(cp, ctaX, ctaY, 6, digX, digY, fDistSq);
@@ -3953,8 +4015,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     tactics->fairCtaTargetY = 0;
                     tactics->fairCtaTargetEnemyIdx = -1;
                 }
-                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted unreachable/empty target (%d,%d) for %u ticks",
-                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, blkTicks);
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted %s target (%d,%d) for %u ticks",
+                      (int) cp->cplayer->f0_tagId, tick,
+                      winningAreaClear ? "cleared-beachhead" : "unreachable/empty",
+                      ctaX, ctaY, blkTicks);
             }
         }
         aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=%s own=%d visEnemies=%d)",
