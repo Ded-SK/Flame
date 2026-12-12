@@ -253,6 +253,7 @@ struct WelcomeWindow {
     patch::welcome_window::welcome_data_t& _data;
 
     bool is_settings = false;
+    bool confirm_defaults = false;
     bool options_loaded = false;
     float anim_time = 0.0f;
 
@@ -581,12 +582,73 @@ struct WelcomeWindow {
         }
         ImGui::SameLine(avail.x - 102.0f + ImGui::GetStyle().WindowPadding.x);
         if (dk2_ui::forgedButton("##btn_def", "DEFAULTS", {102.0f, btnH}, titleFont(), 13.0f, false, false, anim_time)) {
-            _opt.reset_defaults();
-            _opt.update_changes();
-            gameRes_updateDisplayMode();
-            menuRes_updateDisplayMode();
+            confirm_defaults = true;
         }
-        Tooltip("Warning: resets ALL options (including Smart AI & hotkeys) to factory defaults.");
+        Tooltip("Restore our recommended Flame & Smart AI v23.4 default setup (asks Yes / No).");
+    }
+
+    void drawConfirmDefaultsModal() {
+        ImVec2 vp = io.DisplaySize;
+        ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(vp, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        if (ImGui::Begin("confirm_defaults_overlay", NULL,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            // Darken entire background behind modal
+            dl->AddRectFilled({0.0f, 0.0f}, vp, IM_COL32(6, 4, 3, 200));
+
+            float boxW = std::min(372.0f, vp.x - 36.0f);
+            float boxH = 224.0f;
+            ImVec2 p0 = {std::floor((vp.x - boxW) * 0.5f), std::floor((vp.y - boxH) * 0.5f)};
+            ImVec2 p1 = {p0.x + boxW, p0.y + boxH};
+
+            // Forged obsidian modal card with warm drop shadow & golden double border
+            dl->AddRectFilled({p0.x + 4.0f, p0.y + 6.0f}, {p1.x + 4.0f, p1.y + 6.0f}, IM_COL32(0, 0, 0, 170), 5.0f);
+            dl->AddRectFilledMultiColor(p0, p1,
+                                        IM_COL32(28, 19, 15, 252), IM_COL32(28, 19, 15, 252),
+                                        IM_COL32(14, 9, 8, 254),   IM_COL32(14, 9, 8, 254));
+            dl->AddRect(p0, p1, dk2_ui::kColGoldMid, 4.0f, 0, 1.8f);
+            dl->AddRect({p0.x + 4.0f, p0.y + 4.0f}, {p1.x - 4.0f, p1.y - 4.0f},
+                        IM_COL32(180, 134, 62, 80), 3.0f, 0, 1.0f);
+            dk2_ui::drawCornerBrackets(dl, p0, p1, 16.0f, dk2_ui::kColGoldBright, 1.8f);
+
+            dk2_ui::drawCenteredShadowText(dl, titleFont(), 17.5f, vp.x * 0.5f, p0.y + 18.0f,
+                                           "RESTORE DEFAULT SETUP?", dk2_ui::kColGoldBright, 1.6f);
+            dk2_ui::drawOrnateDivider(dl, p0.x + 26.0f, p1.x - 26.0f, p0.y + 46.0f);
+
+            ImGui::SetCursorPos({p0.x + 22.0f, p0.y + 60.0f});
+            ImGui::PushTextWrapPos(p1.x - 22.0f);
+            ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
+                               "Reset graphics, Flame and Smart AI settings back to our curated v23.4 setup (1024x768, 32-Bit, Bump, AF, Sine-Wave Water)?");
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
+                               "Your hotkeys, audio volume and player name will remain intact.");
+            ImGui::PopTextWrapPos();
+
+            float btnW = (boxW - 56.0f) * 0.5f;
+            float btnH = 38.0f;
+            float btnY = p1.y - btnH - 18.0f;
+
+            ImGui::SetCursorPos({p0.x + 22.0f, btnY});
+            if (dk2_ui::forgedButton("##confirm_yes", "YES", {btnW, btnH}, titleFont(), 16.0f, true, false, anim_time)) {
+                _opt.reset_to_keeper_defaults();
+                _opt.update_changes();
+                gameRes_updateDisplayMode();
+                menuRes_updateDisplayMode();
+                _altRes.updateItems();
+                confirm_defaults = false;
+            }
+            ImGui::SetCursorPos({p0.x + 22.0f + btnW + 12.0f, btnY});
+            if (dk2_ui::forgedButton("##confirm_no", "NO", {btnW, btnH}, titleFont(), 16.0f, false, false, anim_time)
+                || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                confirm_defaults = false;
+            }
+            ImGui::End();
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
     }
 
     void main_tick() {
@@ -698,7 +760,9 @@ struct WelcomeWindow {
             ImGui::SetNextWindowSize({io.DisplaySize.x, io.DisplaySize.y - bt_h});
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
             if(ImGui::Begin("settings_win", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove)) {
+                ImGui::BeginDisabled(confirm_defaults);
                 settings_tick();
+                ImGui::EndDisabled();
                 ImGui::End();
             }
             ImGui::PopStyleColor();
@@ -711,11 +775,17 @@ struct WelcomeWindow {
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 dl->AddLine({0.0f, io.DisplaySize.y - bt_h}, {io.DisplaySize.x, io.DisplaySize.y - bt_h},
                             dk2_ui::kColGoldDim, 1.5f);
+                ImGui::BeginDisabled(confirm_defaults);
                 settings_bottom_tick();
+                ImGui::EndDisabled();
                 ImGui::End();
             }
             ImGui::PopStyleColor();
             ImGui::PopStyleVar();
+
+            if (confirm_defaults) {
+                drawConfirmDefaultsModal();
+            }
         } else {
             ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);
             ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);

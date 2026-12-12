@@ -58,6 +58,7 @@ struct OptionsSection {
     void update_changes();
     bool isChanged();
     void reset_defaults();
+    void reset_to_keeper_defaults();
 
 };
 

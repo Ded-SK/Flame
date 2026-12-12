@@ -284,3 +284,186 @@ void OptionsSection::reset_defaults() {
         }
     }
 }
+
+void OptionsSection::reset_to_keeper_defaults() {
+    // 1. Reset gameplay/graphics/AI/Flame options to baseline while preserving user hardware,
+    //    audio preferences, keybindings and player identity.
+    for (auto &root : _roots) {
+        for (auto &cat : root.categories) {
+            for (auto &o : cat.options) {
+                const char *p = o.opt->path;
+                if (std::strncmp(p, "registry:configuration:sound:", 29) == 0) continue;
+                if (std::strcmp(p, "registry:configuration:player:Key_Table") == 0
+                    || std::strcmp(p, "registry:configuration:player:Multiplayer_Name") == 0
+                    || std::strcmp(p, "registry:configuration:player:Mouse_Sensitivity") == 0
+                    || std::strcmp(p, "registry:configuration:game:GameSpeed") == 0
+                    || std::strcmp(p, "registry:configuration:video:D3D_Device_Guid") == 0
+                    || std::strcmp(p, "registry:configuration:video:GUID_Index") == 0
+                    || std::strcmp(p, "registry:configuration:video:GUID_Index_Is_Default") == 0
+                    || std::strcmp(p, "registry:configuration:video:GUID_Index_Verified_Working") == 0) {
+                    continue;
+                }
+                o.value = o.opt->defaultValue;
+            }
+        }
+    }
+
+    auto setB = [&](const char *path, bool v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_Boolean) {
+            it->second->value.bool_value = v;
+        }
+    };
+    auto setI = [&](const char *path, int v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_Int) {
+            it->second->value.int_value = v;
+        }
+    };
+    auto setS = [&](const char *path, const char *v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_String) {
+            it->second->value.str_value = v;
+        }
+    };
+
+    // 2. Verified Flame Visuals & Comfort Setup (1024x768, 32-Bit Color, Bump, Anisotropy, Sine-Wave Water)
+    setB("dk2:32BitDisplay", true);
+    setB("dk2:EnableBumpMapping", true);
+    setB("gog:enabled", true);
+    setB("gog:video:Anisotropy", true);
+    setB("gog:video:Bumpmap", false);
+    setB("flame:skip-intro", true);
+    setB("flame:single-core", true);
+    setB("flame:windowed", false);
+    setI("flame:autosave", 5);
+    setI("flame:limit-tps", 60);
+    setI("flame:experimental:rooms-limit", 255);
+    setB("flame:sandbox:enabled", false);
+    setB("registry:configuration:video:Sine_Wave_Water", true);
+    setI("registry:configuration:video:Screen_Width", 1024);
+    setI("registry:configuration:video:Screen_Height", 768);
+    setI("registry:configuration:video:Screen_Mode_Type", 4);
+    setB("registry:configuration:video:Res_1024_768_Enabled", true);
+
+    // 3. Verified Fair Smart AI v23.4 Master Setup
+    static const char *const kSmartAiTrueFlags[] = {
+        "flame:ai:enabled",
+        "flame:ai:ai-telemetry-snapshots",
+        "flame:ai:arena-forbid-skeletons",
+        "flame:ai:arena-warlock-research-synergy",
+        "flame:ai:counterattack-after-defense",
+        "flame:ai:disable-casino",
+        "flame:ai:disable-map-ai-level-override",
+        "flame:ai:dynamic-imp-control",
+        "flame:ai:fair-call-to-arms",
+        "flame:ai:fair-combat-adaptation",
+        "flame:ai:fair-hand-drops",
+        "flame:ai:fair-imprison-toggle",
+        "flame:ai:fair-opponent-profiling",
+        "flame:ai:fair-room-payment",
+        "flame:ai:fair-sight-of-evil",
+        "flame:ai:fair-vision-attacks",
+        "flame:ai:fair-vision-gold",
+        "flame:ai:fair-vision-rooms",
+        "flame:ai:gold-stall-watchdog",
+        "flame:ai:idle-army-drill",
+        "flame:ai:imp-evacuate-on-threat",
+        "flame:ai:imp-mana-discipline",
+        "flame:ai:mana-expansion-focus",
+        "flame:ai:mana-tile-focus",
+        "flame:ai:match-analytics-summary",
+        "flame:ai:post-skirmish-recovery",
+        "flame:ai:prevent-friendly-slap",
+        "flame:ai:prison-torture-pipeline",
+        "flame:ai:reserve-preserve-on-low-army",
+        "flame:ai:role-aware-drop",
+        "flame:ai:sell-contested-rooms",
+        "flame:ai:smart-anti-stagnation",
+        "flame:ai:smart-arena-first-economy",
+        "flame:ai:smart-arena-mastery",
+        "flame:ai:smart-arena-rotation",
+        "flame:ai:smart-arena-tactics",
+        "flame:ai:smart-breach-detection",
+        "flame:ai:smart-bridge-builder",
+        "flame:ai:smart-burst-wave-drop",
+        "flame:ai:smart-choke-caster-doctrine",
+        "flame:ai:smart-chokepoint-defense",
+        "flame:ai:smart-context-logging",
+        "flame:ai:smart-contextual-strategy",
+        "flame:ai:smart-dig-logistics",
+        "flame:ai:smart-dig-queue-cleanup",
+        "flame:ai:smart-doctrine-planner",
+        "flame:ai:smart-early-roster-sculpt",
+        "flame:ai:smart-elite-pullout",
+        "flame:ai:smart-endgame-economy",
+        "flame:ai:smart-forward-treasury",
+        "flame:ai:smart-graveyard-vampires",
+        "flame:ai:smart-heal-first-economy",
+        "flame:ai:smart-heal-lightning-synergy",
+        "flame:ai:smart-imp-danger-untag",
+        "flame:ai:smart-library-growth",
+        "flame:ai:smart-loose-gold-pickup",
+        "flame:ai:smart-macro-strategy",
+        "flame:ai:smart-mana-arbitrage",
+        "flame:ai:smart-offensive-closer",
+        "flame:ai:smart-opening-imp-ramp",
+        "flame:ai:smart-operational-planner",
+        "flame:ai:smart-outcome-reflection",
+        "flame:ai:smart-payday-room-budget",
+        "flame:ai:smart-prison-torture-priority",
+        "flame:ai:smart-prisoner-haul",
+        "flame:ai:smart-proactive-strategy",
+        "flame:ai:smart-resource-management",
+        "flame:ai:smart-role-micro",
+        "flame:ai:smart-rolling-cta",
+        "flame:ai:smart-room-geometry-fix",
+        "flame:ai:smart-room-planning",
+        "flame:ai:smart-roster-culling",
+        "flame:ai:smart-scouting",
+        "flame:ai:smart-siege-defense",
+        "flame:ai:smart-situation-model",
+        "flame:ai:smart-spell-value",
+        "flame:ai:smart-spells",
+        "flame:ai:smart-straggler-punish",
+        "flame:ai:smart-tactical-doors",
+        "flame:ai:smart-tactical-drop",
+        "flame:ai:smart-tactical-patterns",
+        "flame:ai:smart-target-scoring",
+        "flame:ai:smart-tick-budget",
+        "flame:ai:smart-timing-pressure",
+        "flame:ai:smart-topology-fortify",
+        "flame:ai:smart-trap-chains",
+        "flame:ai:smart-wave-defense",
+        "flame:ai:smart-workshop-budget-guard",
+        "flame:ai:spell-allow-tremor",
+        "flame:ai:spell-allow-turncoat",
+        "flame:ai:straggler-self-preserve",
+        "flame:ai:strict-fog-deep-exploration",
+        "flame:ai:summon-horny",
+        "flame:ai:torture-heal-once",
+        "flame:ai:unconscious-rescue",
+        "flame:ai:unconscious-rescue-in-combat",
+        "flame:ai:wounded-evac-to-lair",
+    };
+    for (const char *f : kSmartAiTrueFlags) setB(f, true);
+
+    setI("flame:ai:profile", 2);
+    setI("flame:ai:arena-heal-cooldown-ticks", 60);
+    setI("flame:ai:chokepoint-interval-ticks", 90);
+    setI("flame:ai:create-gold-min-mana-percent", 45);
+    setI("flame:ai:defender-quality-band", 4);
+    setI("flame:ai:heart-garrison", 2);
+    setI("flame:ai:heart-radius", 6);
+    setI("flame:ai:imp-evacuate-worker-cooldown-ticks", 240);
+    setI("flame:ai:reserve-min-creatures", 4);
+    setI("flame:ai:retreat-radius", 8);
+    setI("flame:ai:room-geometry-interval-ticks", 150);
+    setI("flame:ai:spell-cooldown-ticks", 35);
+    setI("flame:ai:spell-min-mana", 2000);
+    setI("flame:ai:threat-max-distance", 20);
+    setI("flame:ai:wounded-recovery-grace-ticks", 600);
+    setI("flame:ai:wounded-retreat-threshold", 50);
+    setS("flame:ai:log-file", "flame/smart_ai.log");
+    setS("flame:ai:player-telemetry-log", "flame/player_telemetry.log");
+}
