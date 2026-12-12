@@ -327,9 +327,9 @@ void OptionsSection::reset_to_keeper_defaults() {
         }
     };
 
-    // 2. Verified Flame Visuals & Comfort Setup (1024x768, 32-Bit Color, Bump, Anisotropy, Sine-Wave Water)
+    // 2. Verified Flame Visuals & Comfort Setup (1024x768, 32-Bit Color, Anisotropy, Sine-Wave Water; Bump off by default for GPU compat)
     setB("dk2:32BitDisplay", true);
-    setB("dk2:EnableBumpMapping", true);
+    setB("dk2:EnableBumpMapping", false);
     setB("gog:enabled", true);
     setB("gog:video:Anisotropy", true);
     setB("gog:video:Bumpmap", false);

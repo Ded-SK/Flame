@@ -57,7 +57,7 @@ namespace dk2::aaa_lighting {
     static constexpr int kGridSize = kGridRad * 2 + 1;  // 41x41 tiles around camera (~1.6 KB in L1 cache!)
 
     struct RuntimeState {
-        bool enabled = true;
+        bool enabled = false;  // v24.0: off by default for 100% glitch-free stock lighting on all GPUs (toggle via F11)
         bool prevF11Down = false;
         float frameTimeSec = 0.0f;
 

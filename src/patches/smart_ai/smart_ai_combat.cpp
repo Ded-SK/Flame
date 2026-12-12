@@ -3357,7 +3357,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             curTreasuryCap = geoInv.treasury.capacity;
             int curGold = cp->cplayer->money;
             int goldNeed = std::max(curGold + 4000, geoStats.totalWage * 2);
-            desiredTreasurySlabs = (goldNeed >= 30000) ? 20 : ((goldNeed >= 16000) ? 14 : 9);
+            // v24.0: Cap Treasury at 12 slabs (+24k + 16k Heart = 40k) so AI never bloats a 24-slab Treasury & runs out of base space!
+            desiredTreasurySlabs = (goldNeed >= 26000) ? 12 : 9;
             tactics->lairExpandBlocked = false;
         }
     }
@@ -3371,9 +3372,9 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                               && (curLairSlabs < desiredLairSlabs || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
         // Lair and Treasury give full capacity from any contiguous layout (no strict square needed).
         bool wantTreasuryExpand = paydayBudget && room->typeId == CRoom_typeId_Treasury
-                                  && curTreasurySlabs < 24
+                                  && curTreasurySlabs < 12
                                   && (curTreasurySlabs < desiredTreasurySlabs
-                                      || (curTreasuryCap > 0 && cp->cplayer->money * 100 >= curTreasuryCap * 75));
+                                      || (curTreasuryCap > 0 && cp->cplayer->money * 100 >= curTreasuryCap * 85));
         if (!room->destroyed && !room->beingDeleted && room->playerId == myTag
             && (isRoomRequiring3x3Core((int) room->typeId) || wantLairExpand || wantTreasuryExpand)
             && (int) room->typeId != activeBuildRoom
@@ -3445,7 +3446,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                      && (smartArenaRotation() || smartArenaMastery())
                                      && room->typeId == CRoom_typeId_CombatPit
                                      && slabCount < desiredPitSlabs
-                                     && lairDemand >= (smartArenaMastery() ? 8 : 10)
+                                     && (slabCount < 16 ? (lairDemand >= 5) : (lairDemand >= 8))
                                      && !paydayTight;
                 int desiredLibSlabs = (cp->cplayer->money >= 15000) ? 25 : 20;
                 bool undersizedLibrary = !crooked
@@ -3610,11 +3611,13 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                           ? slabCost
                                           : (undersizedTemple
                                              ? (slabCost * 2 + 6000)
-                                             : ((undersizedLibrary && slabCount < 16)
-                                                ? (slabCost * 2 + 1500)
-                                                : ((undersizedPit || undersizedLibrary)
-                                                   ? (slabCost * 2 + 4000)
-                                                   : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost))));
+                                             : ((undersizedPit && slabCount < 16)
+                                                ? (slabCost * 2 + 1200)
+                                                : ((undersizedLibrary && slabCount < 16)
+                                                   ? (slabCost * 2 + 1500)
+                                                   : ((undersizedPit || undersizedLibrary)
+                                                      ? (slabCost * 2 + 4000)
+                                                      : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost)))));
                     const char *upgradeTag = undersizedTemple ? " temple-upgrade"
                                                               : (undersizedPit ? " pit-upgrade"
                                                                  : (undersizedLibrary ? " library-upgrade"
@@ -3632,7 +3635,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     // 1. Expand directly onto adjacent claimed buildable slabs.
                     if (!buildCands.empty() && !blockOnPayday && (slabCost <= 0 || cp->cplayer->money >= minGoldToExpand)) {
                         int built = 0;
-                        int stepCap = (undersizedLibrary && slabCount < 16) ? 4 : 3;
+                        int stepCap = ((undersizedLibrary || undersizedPit) && slabCount < 16) ? 4 : 3;
                         for (size_t bi = 0; bi < buildCands.size() && built < stepCap; ++bi) {
                             if (slabCost > 0 && cp->cplayer->money < slabCost) break;
                             if (cp->cplayer->fun_4C5B40((uint32_t) buildCands[bi].x,

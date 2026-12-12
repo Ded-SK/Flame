@@ -1464,6 +1464,9 @@ namespace patch::smart_ai::detail {
         uint32_t blockedRockNext = 0;
         uint32_t lastRosterCullTick = 0;
         int rosterCullCount = 0;
+        uint32_t lastTempleSacrificeTick = 0;
+        int templeSacrificeCount = 0;
+        uint32_t lastPortalDigTick = 0;
         int wideBreachCount = 0;
         int observedEnemyFortCount = 0;
         bool rosterCullInitLogged = false;

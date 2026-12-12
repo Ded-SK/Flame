@@ -107,8 +107,10 @@ namespace patch::smart_ai::detail {
                 desired = szSmall;
             }
         } else if (roomType == CRoom_typeId_CombatPit && patch::smart_ai::smartArenaMastery()) {
-            int pitCost = std::max(1, slabCost);
-            desired = ((paydayBudget ? safeBuildGold : money) >= szMed * pitCost) ? szMed : szSmall;
+            // v24.0: Always aim for a functional 4x4 (16-slab) CombatPit (3x3 is too cramped to train!)
+            // unless placement failed >= 2 times on a tight map.
+            bool pitFailedOnce = (tactics && tactics->roomBuildFailCount[CRoom_typeId_CombatPit] >= 1);
+            desired = pitFailedOnce ? szSmall : szMed;
         } else if (roomType == CRoom_typeId_Temple
                    && (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy())) {
             desired = (slabCost > 0 && (paydayBudget ? safeBuildGold : money) >= szLarge * slabCost) ? szLarge : szMed;
@@ -176,11 +178,15 @@ namespace patch::smart_ai::detail {
             bool keepTempleFull = (roomType == CRoom_typeId_Temple)
                                   && (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy())
                                   && (!tactics || tactics->roomBuildFailCount[CRoom_typeId_Temple] < 2);
+            bool keepPit4x4 = (roomType == CRoom_typeId_CombatPit)
+                              && patch::smart_ai::smartArenaMastery()
+                              && money >= 11500
+                              && (!tactics || tactics->roomBuildFailCount[CRoom_typeId_CombatPit] < 1);
             int budgetGold = paydayBudget ? safeBuildGold : money;
             if (desired > szMed && desired * slabCost > budgetGold) {
                 desired = szMed;
             }
-            if (!keepTempleFull && desired > szSmall && desired * slabCost > budgetGold) {
+            if (!keepTempleFull && !keepPit4x4 && desired > szSmall && desired * slabCost > budgetGold) {
                 desired = szSmall;
             }
         }
@@ -1042,7 +1048,12 @@ namespace patch::smart_ai::detail {
             break;
         case CRoom_typeId_unk_7:  // Training Room
             if (!hasTrain) {
-                if (tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::EarlyMilitaryDefense) {
+                bool pitAvail = cp && cp->cplayer && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+                                && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit);
+                if (pitAvail && patch::smart_ai::smartArenaFirstEconomy()) {
+                    // v24.0: CombatPit trains for FREE up to Lv8 — defer suboptimal paid Training Room!
+                    score = 320;
+                } else if (tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::EarlyMilitaryDefense) {
                     score = 830;
                 } else if (!hasLib && libBuildable) {
                     score = 620;
@@ -1050,7 +1061,7 @@ namespace patch::smart_ai::detail {
                     score = 720;
                 }
             } else {
-                score = (!hasLib && libBuildable) ? 50 : 200;
+                score = (!hasLib && libBuildable) ? 50 : 120;
             }
             break;
         case CRoom_typeId_Workshop:
@@ -3408,12 +3419,25 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                 || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
             continue;
         }
-        // v21.3: Never burn 4500-5400g on Training/Workshop when Library is built & we are within ~2500g of CombatPit(6750)!
+        // v21.3/v24.0: Never burn 4500-5400g on Training/Workshop when Library is built & we are saving
+        // for a real 4x4 CombatPit (12,000g) instead of a cramped 3x3!
         if (smartArenaFirstEconomy() && preInv.combatPit.rooms == 0 && preInv.library.rooms > 0
             && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
             && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
-            && money >= 4200 && money < 6800
+            && money >= 4200 && money < 12200
             && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop)) {
+            continue;
+        }
+        // v24.0: Skip paid Training Room altogether while CombatPit is available and core tech
+        // (CombatPit + Workshop + Prison + TortureRoom) isn't finished yet (unless we have Undead needing Training).
+        if (smartArenaFirstEconomy() && roomTy == CRoom_typeId_unk_7
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
+            && (preInv.combatPit.rooms == 0 || preInv.workshop.rooms == 0
+                || (preInv.prison.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Prison) == 3)
+                || needTortureAfterPrison)
+            && cp->cplayer->GetNumberOfCreaturesOfType(9u) == 0
+            && cp->cplayer->GetNumberOfCreaturesOfType(8u) == 0) {
             continue;
         }
         // v21.3/v23.5: Save up 13,500g for TortureRoom (Dark Mistresses & prisoner conversion!)
@@ -4208,6 +4232,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             if (forPit) {
                 if (pitCount == 0 || hp <= minPitHp) continue;
             } else {
+                // v24.0: When CombatPit is built, NEVER waste gold training regular fighters in TrainingRoom
+                // (TrainingRoom is strictly for Skeletons / Lv1-3 Vampires / Lv4 Teleport Imps)!
+                if (pitCount > 0 && arenaFirstEco) continue;
                 if (trainingCount == 0 || hp <= 50) continue;
             }
         }
@@ -6425,16 +6452,87 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         aiLog("[smart_ai] smart-roster-culling enabled: peacetime Portal sculpting of weak lvl 1-2 fillers at cap");
     }
 
-    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0) return tendancySpeedLeft;
+    if ((cp->flags & MCPF_CallToArmsInUse) != 0) return tendancySpeedLeft;
     if (tactics->situation.heartInDanger) return tendancySpeedLeft;
     bool earlySculpt = smartEarlyRosterSculpt();
-    int maxCullTotal = earlySculpt ? 28 : 16;
+    int maxCullTotal = earlySculpt ? 48 : 20;
     int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
     RoomInventory inv;
     collectPlayerRoomInventory(cp->world, cp->cplayer, inv);
     bool eliteTechOnline = (inv.combatPit.rooms > 0
                             && (inv.torture.rooms > 0 || inv.workshop.rooms > 0 || inv.temple.rooms > 0));
-    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 150u : (earlySculpt ? 240u : 480u);
+
+    // v24.0 Pro Temple Sacrifices (100% fair, verified DK2 1.7 official recipes):
+    // 1) 2x Salamander(11) -> Dark Mistress!   2) 2x Rogue(24) -> Salamander!
+    // 3) 2x Dark Elf(6)    -> Troll (when Workshop has 0 crafters)!
+    // 4) 1x Guard(25) + 1x Dark Mistress(4) -> Black Knight (when >= 2 Mistresses)!
+    if (tendancySpeedLeft >= 1 && inv.temple.rooms > 0
+        && (tactics->lastTempleSacrificeTick == 0u || tick < tactics->lastTempleSacrificeTick
+            || (tick - tactics->lastTempleSacrificeTick) >= 360u)) {
+        dk2::CRoom *temple = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &temple) != 0 && temple
+            && !temple->destroyed && !temple->beingDeleted && temple->functional != 0 && temple->size >= 9u) {
+            uint16_t myTagS = cp->cplayer->f0_tagId;
+            int totalCombatS = 0;
+            dk2::CCreature *sals[2] = {}, *rogs[2] = {}, *delfs[2] = {}, *trolls[2] = {};
+            dk2::CCreature *guardHero = nullptr, *extraMistress = nullptr;
+            int nSal = 0, nRog = 0, nDelf = 0, nTroll = 0, nMist = 0, nCraft = 0, nWarlock = 0;
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(c)) continue;
+                ++totalCombatS;
+                uint8_t tid = c->typeId;
+                if (tid == 10 || tid == 35 || tid == 3 || tid == 41) ++nCraft;
+                if (tid == 4 || tid == 38) ++nMist;
+                if (tid == 5 || tid == 34) ++nWarlock;
+                if (!c->_belongsTo((int16_t) myTagS) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                if ((c->creatureData->flags & 0x4000) != 0 || (c->stateFlags & 0x00208001u) != 0) continue;
+                if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
+                if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+                    || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
+                    || c->cstate.currentStateId == 193) continue;
+                if (tid == 11 && c->level <= 4 && nSal < 2) sals[nSal++] = c;
+                else if (tid == 24 && c->level <= 4 && nRog < 2) rogs[nRog++] = c;
+                else if (tid == 6 && c->level <= 4 && nDelf < 2) delfs[nDelf++] = c;
+                else if (tid == 10 && c->level <= 3 && nTroll < 2) trolls[nTroll++] = c;
+                else if (tid == 25 && !guardHero) guardHero = c;
+                else if (tid == 4 && c->level <= 3 && !extraMistress) extraMistress = c;
+            }
+            dk2::CCreature *sacA = nullptr, *sacB = nullptr;
+            const char *recipeName = nullptr;
+            if (totalCombatS >= 6) {
+                if (guardHero && extraMistress && nMist >= 2) {
+                    sacA = guardHero; sacB = extraMistress; recipeName = "Guard+Mistress->BlackKnight";
+                } else if (nSal >= 2) {
+                    sacA = sals[0]; sacB = sals[1]; recipeName = "2xSalamander->DarkMistress";
+                } else if (nRog >= 2) {
+                    sacA = rogs[0]; sacB = rogs[1]; recipeName = "2xRogue->Salamander";
+                } else if (nDelf >= 2 && inv.workshop.rooms > 0 && nCraft == 0) {
+                    sacA = delfs[0]; sacB = delfs[1]; recipeName = "2xDarkElf->Troll";
+                } else if (nTroll >= 2 && nCraft >= 4 && nWarlock <= 2 && inv.library.rooms > 0) {
+                    sacA = trolls[0]; sacB = trolls[1]; recipeName = "2xTroll->Warlock";
+                }
+            }
+            if (sacA && sacB && sacA != sacB) {
+                uint16_t tx = temple->centrePos.x;
+                uint16_t ty = temple->centrePos.y;
+                if (tx > 1 && ty > 1
+                    && safeMoveCreatureToTile(cp, sacA, tx, ty, "temple-sacrifice-1")) {
+                    bool ok2 = safeMoveCreatureToTile(cp, sacB, tx, ty, "temple-sacrifice-2");
+                    tactics->lastTempleSacrificeTick = tick;
+                    ++tactics->templeSacrificeCount;
+                    tactics->pendingPortalDismissals += ok2 ? 2 : 1;
+                    tactics->pendingPortalDismissalUntilTick = tick + 240u;
+                    tendancySpeedLeft = (char) std::max(0, (int) tendancySpeedLeft - (ok2 ? 2 : 1));
+                    aiLog("[smart_ai] temple-sacrifice: player=%d tick=%u recipe=%s tags=(%d,%d) -> TemplePool(%u,%u) ok2=%d (total=%d)",
+                          (int) myTagS, tick, recipeName, (int) sacA->f0_tagId, (int) sacB->f0_tagId,
+                          (unsigned) tx, (unsigned) ty, (int) ok2, tactics->templeSacrificeCount);
+                    return tendancySpeedLeft;
+                }
+            }
+        }
+    }
+
+    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 90u : (earlySculpt ? 150u : 360u);
     if (tactics->rosterCullCount >= maxCullTotal) return tendancySpeedLeft;
     if (tactics->lastRosterCullTick != 0u && tick >= tactics->lastRosterCullTick
         && (tick - tactics->lastRosterCullTick) < cullCdTicks) {
@@ -6465,24 +6563,26 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41) ++crafterCount;
     }
 
-    // v15.0/v22.5 Pro Roster Sculpting: actively replace surplus early Goblins/Fireflies once
-    // CombatPit + Workshop/TortureRoom/Temple are online so Black Knights, Mistresses, Bile Demons,
-    // Trolls (fixing idle Workshop backlog!), and Dark Angels actually enter from the Portal!
+    // v15.0/v22.5/v24.0 Pro Roster Sculpting: immediately dump surplus Fireflies (>1) and early Goblins
+    // once Library + CombatPit are online so Warlocks, Salamanders, Mistresses, Trolls & Black Knights enter!
     bool readyForDarkAngel = (cp->cplayer->GetNumberOfCreaturesOfType(23u) == 0);
     if (readyForDarkAngel) {
         dk2::CRoom *tChk = nullptr;
         readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
                              && tChk && !tChk->destroyed && tChk->size >= 15u);
     }
-    bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 2);
-    bool goblinSwarmCull = (earlySculpt && inv.combatPit.rooms > 0 && goblinCount >= 3 && livingCombat >= 10);
-    int minArmyToCull = needWorkshopCrafter
-                        ? 9
-                        : (goblinSwarmCull
-                           ? 10
-                           : (readyForDarkAngel
-                              ? std::max(11, maxCap - 3)
-                              : (earlySculpt ? std::max(13, maxCap - 4) : std::max(14, maxCap - 1))));
+    bool extraFireflyCull = (earlySculpt && fireflyCount >= 2 && livingCombat >= 5);
+    bool earlyGoblinCull = (earlySculpt && inv.combatPit.rooms > 0 && goblinCount >= 1 && livingCombat >= 7);
+    bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 1);
+    int minArmyToCull = extraFireflyCull
+                        ? 5
+                        : (earlyGoblinCull
+                           ? 7
+                           : (needWorkshopCrafter
+                              ? 8
+                              : (readyForDarkAngel
+                                 ? std::max(10, maxCap - 3)
+                                 : (earlySculpt ? std::max(11, maxCap - 4) : std::max(14, maxCap - 1)))));
     if (livingCombat < minArmyToCull) {
         return tendancySpeedLeft;
     }

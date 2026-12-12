@@ -2900,6 +2900,56 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     int visW = 0, visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
+    // v24.0 Fair Portal Discovery & Direct Dig: if we have < 2 owned Portals and a neutral Portal
+    // has been fairly revealed in visGrid, immediately dig straight toward it instead of blindly digging corners!
+    int ownedPortals = 0;
+    {
+        uint16_t rt = cp->cplayer->roomList;
+        for (int g = 0; g < 128 && isValidRoomTag(rt); ++g) {
+            dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rt];
+            if (!rm) break;
+            if (!rm->destroyed && !rm->beingDeleted && rm->typeId == CRoom_typeId_Entrance) ++ownedPortals;
+            if (rm->playerRoomListNodeY == rt) break;
+            rt = rm->playerRoomListNodeY;
+        }
+    }
+    if (ownedPortals < 2 && (tactics->lastPortalDigTick == 0u || tick < tactics->lastPortalDigTick
+                             || (tick - tactics->lastPortalDigTick) >= 240u)) {
+        dk2::CPlayer *neutralPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId);
+        dk2::Pos2us *pHeart = cp->cplayer->getDungeonHeartPosition();
+        if (neutralPl && pHeart) {
+            int bestPX = -1, bestPY = -1, bestPD = INT32_MAX;
+            uint16_t nrt = neutralPl->roomList;
+            for (int g = 0; g < 128 && isValidRoomTag(nrt); ++g) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[nrt];
+                if (!rm) break;
+                if (!rm->destroyed && !rm->beingDeleted && rm->typeId == CRoom_typeId_Entrance) {
+                    int px = (int) rm->centrePos.x, py = (int) rm->centrePos.y;
+                    if (isTileExplored(*tactics, px, py) || isGridCellVisible(visGrid, visW, visH, px, py)) {
+                        int dSq = (px - (int) pHeart->x) * (px - (int) pHeart->x)
+                                  + (py - (int) pHeart->y) * (py - (int) pHeart->y);
+                        if (dSq < bestPD) {
+                            bestPD = dSq;
+                            bestPX = px;
+                            bestPY = py;
+                        }
+                    }
+                }
+                if (rm->playerRoomListNodeY == nrt) break;
+                nrt = rm->playerRoomListNodeY;
+            }
+            if (bestPX > 0 && bestPY > 0) {
+                int sx = -1, sy = -1, fdSq = INT32_MAX;
+                int dug = dispatchDigCorridorToward(cp, bestPX, bestPY, 10, sx, sy, fdSq);
+                if (dug > 0) {
+                    tactics->lastPortalDigTick = tick;
+                    aiLog("[smart_ai] fair-portal-dig: player=%d tick=%u digging %d tile(s) at (%d,%d) -> revealed neutral Portal(%d,%d)",
+                          (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, bestPX, bestPY);
+                }
+            }
+        }
+    }
+
     int targetX = -1;
     int targetY = -1;
     const char *sightTargetKind = "Sector";
@@ -2991,9 +3041,12 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
         };
         int maxDim = std::max(w, h);
-        bool deepBlindMode = (tick >= 2400u && preManaPct >= 40
-                              && (countSeenEnemyContacts(*tactics) == 0
-                                  || !hasRealCombatImpl(cp)));
+        // v24.0: Start mid-ring SightOfEvil scouting earlier (tick>=900, mana>=30%) while seeking a 2nd Portal!
+        bool needSecondPortalScout = (ownedPortals < 2 && tick >= 900u && preManaPct >= 30);
+        bool deepBlindMode = needSecondPortalScout
+                             || (tick >= 2400u && preManaPct >= 40
+                                 && (countSeenEnemyContacts(*tactics) == 0
+                                     || !hasRealCombatImpl(cp)));
         int baseSec = tactics->fairSightSectorIdx & 7;
         tactics->fairSightSectorIdx = (baseSec + 1) & 7;
         if (deepBlindMode) {
