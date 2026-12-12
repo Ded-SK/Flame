@@ -1098,6 +1098,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 kSpellThunderbolt, minReserve, enemyCandidates,
                 [&](const SpellCandidate &c, int manaPen) -> int {
                     bool possessedIntruder = (c.isPossessed && (c.onOwnTile || tactics->situation.heartInDanger));
+                    // v25.0b: Never waste 4,000 mana on Thunderbolt against a 0-3% HP dying target!
+                    if (c.hpPercent <= 3 && !possessedIntruder) {
+                        return INT32_MIN;
+                    }
                     // v14.0 Stage 3 (Heal-First Mana Law): protect combat mana for Heal over
                     // low-value Thunderbolt pokes when mana < 55% or an elite ally needs Heal.
                     if (healFirstEco && !tactics->situation.heartInDanger && !possessedIntruder
@@ -7289,6 +7293,17 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 }
             } else {
                 // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
+                // v25.0b: Protect actively researching Warlocks/Wizards inside Library from being yanked out
+                // every 300t by distant frontline proxy-drops when Heart is safe and research is still pending!
+                if (!tactics->situation.heartInDanger && playerHasPendingResearch(cp)
+                    && (isWarlockCreature(a.c) || isHeroWizard(a.c) || a.c->typeId == 34)
+                    && isValidRoomTag(a.c->roomId)) {
+                    const dk2::CRoom *curRm = (const dk2::CRoom *) dk2::sceneObjects[a.c->roomId];
+                    if (curRm && curRm->typeId == CRoom_typeId_Library
+                        && countActiveResearchers(cp->cplayer) <= 2) {
+                        continue;
+                    }
+                }
                 // v22.3/v22.6: Slow Bile Demons & Giants qualify for hand-drop even from dFight >= 9!
                 bool isBile = isBileDemonCreature(a.c);
                 bool isGiant = (a.c->typeId == 15);

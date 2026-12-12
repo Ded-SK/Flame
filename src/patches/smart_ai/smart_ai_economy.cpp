@@ -3583,6 +3583,12 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         if (firstDisabledIdx >= 0) {
             logRoomBuildBlocked(cp, (int) firstDisabledRoom, "selection");
         }
+        // v25.0b: If all remaining rooms are intentionally cooling down after placement fails,
+        // return true (handled/paused) so fun_4F93B0 does NOT fall through into the vanilla loop
+        // and spam Temple/Graveyard placement 250x/sec!
+        if (cooledFallbackCount > 0) {
+            return true;
+        }
         return false;
     }
 
