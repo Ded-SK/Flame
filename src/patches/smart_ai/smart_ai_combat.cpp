@@ -3570,8 +3570,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             }
         }
 
-        bool wantLairExpand = paydayBudget && room->typeId == CRoom_typeId_unk_2
-                              && (curLairSlabs < desiredLairSlabs || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
+        bool wantLairExpand = paydayBudget && !paydayTight && room->typeId == CRoom_typeId_unk_2
+                              && (curLairSlabs < 9 || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
         // Lair and Treasury give full capacity from any contiguous layout (no strict square needed).
         bool wantTreasuryExpand = paydayBudget && room->typeId == CRoom_typeId_Treasury
                                   && curTreasurySlabs < 12
@@ -3641,27 +3641,35 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                         && room->typeId == CRoom_typeId_Temple
                                         && slabCount < 16
                                         && !paydayTight;
-                int desiredPitSlabs = (smartArenaMastery() && cp->cplayer->money >= 18000)
-                                      ? 25
-                                      : (smartArenaMastery() ? 20 : 16);
+                // v24.6: Keep base expansion cap at 16 slabs (4x4) for Pit/Library/Workshop so room-geometry-fix
+                // does NOT spam 51-68 expansions/match trying to stretch 3 rooms to 5x5 while poor!
+                // Expand ONLY ONE room at a time to 25 slabs (5x5) when genuinely rich (>=18k gold & army>=10)
+                // to unlock Elite 5x5-corner patterns (Almeric -> Knud -> Pit).
+                bool richFor5x5 = (cp->cplayer->money >= 18000 && lairDemand >= 10
+                                   && tactics->activeElitePattern == 0);
+                bool wantLib5x5 = richFor5x5 && !(tactics->eliteAttractedMask & 1u);
+                bool wantWksp5x5 = richFor5x5 && !wantLib5x5 && !(tactics->eliteAttractedMask & 2u);
+                bool wantPit5x5 = richFor5x5 && !wantLib5x5 && !wantWksp5x5
+                                  && cp->cplayer->money >= 24000 && lairDemand >= 14;
+                int desiredPitSlabs = wantPit5x5 ? 25 : 16;
                 bool undersizedPit = !crooked
                                      && (smartArenaRotation() || smartArenaMastery())
                                      && room->typeId == CRoom_typeId_CombatPit
                                      && slabCount < desiredPitSlabs
-                                     && (slabCount < 16 ? (lairDemand >= 5) : (lairDemand >= 8))
+                                     && (slabCount < 16 ? (lairDemand >= 5) : (lairDemand >= 14))
                                      && !paydayTight;
-                int desiredLibSlabs = (cp->cplayer->money >= 10000
-                                       || !(tactics->eliteAttractedMask & 1u)) ? 25 : 20;
+                int desiredLibSlabs = wantLib5x5 ? 25 : 16;
                 bool undersizedLibrary = !crooked
                                          && smartLibraryGrowth()
                                          && room->typeId == CRoom_typeId_Library
                                          && slabCount < desiredLibSlabs
-                                         && (playerHasPendingResearch(cp) || !(tactics->eliteAttractedMask & 1u))
+                                         && (slabCount < 16 ? playerHasPendingResearch(cp) : wantLib5x5)
                                          && !paydayTight;
                 bool undersizedLair = !crooked
                                       && paydayBudget
+                                      && !paydayTight
                                       && room->typeId == CRoom_typeId_unk_2
-                                      && (curLairSlabs < desiredLairSlabs || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
+                                      && (curLairSlabs < 9 || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
                 // v15.6: Canonical expansion for Hatchery, Prison, TortureRoom & Workshop under budget discipline
                 // (scales cleanly with army growth from converted Heroes/neutrals & Sentry/Lightning manufacturing!).
                 bool undersizedHatchery = !crooked && !paydayTight
@@ -3680,8 +3688,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                          && slabCount < 16
                                          && curPrisonUsed >= 1
                                          && cp->cplayer->money >= 10000;
-                int desiredWkspSlabs = (cp->cplayer->money >= 14000
-                                        && !(tactics->eliteAttractedMask & 2u)) ? 25 : 16;
+                int desiredWkspSlabs = wantWksp5x5 ? 25 : 16;
                 bool undersizedWorkshop = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Workshop
                                           && slabCount < desiredWkspSlabs

@@ -3740,7 +3740,7 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     // 3. RoleMicro: understaffed Library (860) / idle Workshop (860) > Temple mana recovery (810) > routine micro (660)
     if (smartRoleMicro()) {
         bool understaffedLib = (inv.library.rooms > 0 && sit.pendingResearchCount > 0
-                                && cp->cplayer->numberOfResearchingCreatures < 2);
+                                && countActiveResearchers(cp->cplayer) < 2);
         bool emptyWksp = (inv.workshop.rooms > 0 && sit.manufactureQueue > 0 && sit.activeManufacturers == 0);
         int u = (understaffedLib || emptyWksp) ? 860 : ((inv.temple.rooms > 0 && manaPct < 45) ? 810 : 660);
         add(u, &tickSmartRoleMicro);

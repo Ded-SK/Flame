@@ -2066,6 +2066,7 @@ namespace patch::smart_ai::detail {
     const char *macroPhaseName(PlayerTactics::MacroPhase phase);
     const char *focusKindName(PlayerTactics::FocusKind kind);
     int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
+    int countActiveResearchers(dk2::CPlayer *player);
     void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
                               uint32_t &sampleTick, int &netPer300Ticks);
     void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,

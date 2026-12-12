@@ -566,7 +566,7 @@ namespace patch::smart_ai::detail {
                     bool allowWarlockPitTrain = patch::smart_ai::arenaWarlockResearchSynergy()
                                                 && isWarlockCreature(creature)
                                                 && (int) creature->level <= 2
-                                                && cp->cplayer->numberOfResearchingCreatures >= 2;
+                                                && countActiveResearchers(cp->cplayer) >= 2;
                     if (allowWarlockPitTrain) {
                         dk2::CRoom *pit = nullptr;
                         allowWarlockPitTrain = (cp->cplayer->findRoomOfType((char) kRoomCombatPit, &pit) != 0
@@ -4132,10 +4132,13 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     bool warlockSyn = arenaWarlockResearchSynergy();
     bool pendingRes = warlockSyn && playerHasPendingResearch(cp);
     bool reserveWarlocksForLib = false;
-    // v15.2: protect researchers (Warlocks / Dark Angels / Vampires) from being pulled into
-    // CombatPit/Training until at least 3 are actively researching pending spells (e.g. Inferno).
+    // v15.2/v24.6: Use true countActiveResearchers() (DK2's player->numberOfResearchingCreatures is
+    // always 0, which previously banned ALL Warlocks/DarkAngels/Vampires from CombatPit forever!).
+    // Reserve researchers only until 2 are in Library pre-Heal, or 1 post-Heal, so surplus casters train!
+    int activeResNow = countActiveResearchers(cp->cplayer);
+    int minResForPit = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) ? 2 : 1;
     if (smartLibraryGrowth() && playerHasPendingResearch(cp)
-        && cp->cplayer->numberOfResearchingCreatures < 3) {
+        && activeResNow < minResForPit) {
         dk2::CRoom *libRoom = nullptr;
         if (cp->cplayer->findRoomOfType(CRoom_typeId_Library, &libRoom)
             && libRoom && !libRoom->destroyed && !libRoom->beingDeleted
@@ -5818,13 +5821,14 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     // for idle/safe Warlocks even while border skirmishes are active.
     bool emergencyHealResearchOnly = false;
     bool emergencyWorkshopOnly = false;
+    int activeResearchers = countActiveResearchers(cp->cplayer);
     if (inCombatOrCta) {
-        bool zeroRes = (cp->cplayer->numberOfResearchingCreatures == 0);
+        bool zeroRes = (activeResearchers == 0);
         bool needHealRes = !tactics->situation.heartInDanger
                            && (zeroRes || (cp->flags & MCPF_CallToArmsInUse) == 0)
                            && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
                            && playerHasPendingResearch(cp)
-                           && cp->cplayer->numberOfResearchingCreatures < (zeroRes ? 1 : 2);
+                           && activeResearchers < (zeroRes ? 1 : 2);
         // v19.7 10-Map Autopsy Fix: Even after Heal is unlocked, do not stall at res=4 for 10,000t
         // during continuous border skirmishes — allow keeping 1 safe rear Warlock researching key spells!
         bool needMidgameTech = !tactics->situation.heartInDanger
@@ -5855,7 +5859,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     if ((smartWorkshopBudgetGuard() || smartLibraryGrowth())
         && !tactics->situation.heartInDanger
         && playerHasPendingResearch(cp)
-        && cp->cplayer->numberOfResearchingCreatures < 3) {
+        && activeResearchers < 2) {
         interval = std::min(interval, 40);
     }
     if (tactics->roleMicroAttempted && tick >= tactics->lastRoleMicroTick
@@ -5960,12 +5964,12 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     uint32_t creatureCd = (uint32_t) roleMicroCreatureCooldownTicks();
     bool pendingResearch = playerHasPendingResearch(cp);
 
-    // v15.2: keep pushing researchers into Library until at least 2 (or 3 if Inferno not yet researched)
-    // are actively researching, so late-game spells like Inferno never stall at rsch=0.
+    // v15.2/v24.6: Use true activeResearchers (countActiveResearchers) so prioritizeWorkshopFirst
+    // actually fires once >= 2 researchers are in Library (restores Workshop crafting & doors/traps!).
     bool infernoPending = pendingResearch && (cp->cplayer->fun_4BAFA0(kSpellInferno) != 3);
     int desiredResearchers = infernoPending ? 3 : 2;
     bool needLibraryBoost = (endgameEco || smartLibraryGrowth()) && pendingResearch
-                            && cp->cplayer->numberOfResearchingCreatures < desiredResearchers;
+                            && activeResearchers < desiredResearchers;
     bool needWorkshopBoost = endgameEco && cp->cplayer->manufactures.numberOfUsedItems > 0
                              && cp->cplayer->numberOfManufacturingCreatures == 0;
     bool wantWorkshopStaff = (smartDoctrinePlanner() || endgameEco) && freeWorkshop != nullptr
@@ -5973,14 +5977,14 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                                  || tactics->activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer);
     bool prioritizeWorkshopFirst = freeWorkshop != nullptr
                                    && ((needWorkshopBoost
-                                        && (cp->cplayer->numberOfResearchingCreatures >= 2
-                                            || (cp->cplayer->numberOfResearchingCreatures >= 1 && tactics->lastRoleMicroWasLibrary)
+                                        && (activeResearchers >= 2
+                                            || (activeResearchers >= 1 && tactics->lastRoleMicroWasLibrary)
                                             || !pendingResearch
                                             || freeLibrary == nullptr))
                                        || (wantWorkshopStaff
                                            && cp->cplayer->manufactures.numberOfUsedItems >= 2
                                            && cp->cplayer->numberOfManufacturingCreatures < 2
-                                           && cp->cplayer->numberOfResearchingCreatures >= 2
+                                           && activeResearchers >= 2
                                            && tactics->lastRoleMicroWasLibrary));
     bool warlockSyn = arenaWarlockResearchSynergy();
     int libraryBudget = maxMoves;
@@ -6004,8 +6008,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             int bestScore = INT32_MIN;
 
             bool needUrgentHealRes = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
-                                      && cp->cplayer->numberOfResearchingCreatures < 2);
-            bool libraryFullyIdle = (needLibraryBoost && cp->cplayer->numberOfResearchingCreatures == 0);
+                                      && activeResearchers < 2);
+            bool libraryFullyIdle = (needLibraryBoost && activeResearchers == 0);
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 bool allowDroppedRes = (needUrgentHealRes || libraryFullyIdle) && creatureHasJob(c, kJobResearch);
                 if (!isCommonEligible(c, creatureCd, needLibraryBoost || needUrgentHealRes, allowDroppedRes)) continue;
@@ -6025,7 +6029,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                     if (curRoom && curRoom->typeId == CRoom_typeId_Library) continue;
                     if (warlockSyn && curRoom && curRoom->typeId == kRoomCombatPit
                         && isWarlockCreature(c) && (int) c->level < 4
-                        && !needLibraryBoost && cp->cplayer->numberOfResearchingCreatures >= 1) {
+                        && !needLibraryBoost && activeResearchers >= 1) {
                         continue;
                     }
                     if (curRoom && (curRoom->typeId == kRoomTraining || curRoom->typeId == kRoomCombatPit)
@@ -6573,7 +6577,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
-    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 150u : (earlySculpt ? 210u : 360u);
+    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 240u : (earlySculpt ? 280u : 360u);
     if (tactics->rosterCullCount >= maxCullTotal) return tendancySpeedLeft;
     if (tactics->lastRosterCullTick != 0u && tick >= tactics->lastRosterCullTick
         && (tick - tactics->lastRosterCullTick) < cullCdTicks) {
@@ -6612,8 +6616,14 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
                              && tChk && !tChk->destroyed && tChk->size >= 15u);
     }
-    bool extraFireflyCull = (earlySculpt && fireflyCount >= 2 && livingCombat >= 5);
-    bool earlyGoblinCull = (earlySculpt && inv.combatPit.rooms > 0 && goblinCount >= 1 && livingCombat >= 7);
+    // v24.6: CombatPit attracts ZERO creatures in DK2! Only run earlyGoblinCull once a 2nd creature-attracting
+    // tech room (Workshop/Torture/Temple/Training) is built alongside Library, otherwise Portal just loops Lv1
+    // Goblins forever (69 culls/match & avgLv drop 3.75->2.68!). Keep surplus Firefly (>1) culling early.
+    bool hasSecondAttractTech = (inv.workshop.rooms > 0 || inv.torture.rooms > 0
+                                 || inv.temple.rooms > 0 || inv.training.rooms > 0);
+    bool extraFireflyCull = (earlySculpt && fireflyCount >= 2 && livingCombat >= 6);
+    bool earlyGoblinCull = (earlySculpt && hasSecondAttractTech && inv.combatPit.rooms > 0
+                            && goblinCount >= 2 && livingCombat >= 9);
     bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 1);
     int minArmyToCull = extraFireflyCull
                         ? 5
@@ -6648,8 +6658,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (shouldSkipRecentlyMicroMoved(cp, c)) continue;  // v24.5: never yank freshly combat-micro'd units!
         uint8_t tid = c->typeId;
         bool isWeakFiller = (tid == 12 || tid == 32 || tid == 7 || tid == 33);
-        int maxCullLevel = (earlySculpt && isWeakFiller)
-                           ? ((eliteTechOnline && tick >= 4200u && (goblinCount >= 4 || readyForDarkAngel)) ? 4 : 3)
+        int maxCullLevel = (earlySculpt && isWeakFiller && livingCombat >= maxCap && eliteTechOnline)
+                           ? 3
                            : 2;
         if (c->level > maxCullLevel) continue;  // preserve trained veterans
         if (isValidRoomTag(c->roomId)) {

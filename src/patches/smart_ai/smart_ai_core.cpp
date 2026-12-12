@@ -557,6 +557,26 @@ namespace patch::smart_ai::detail {
         return true;
     }
 
+    int countActiveResearchers(dk2::CPlayer *player) {
+        if (!player) return 0;
+        int cnt = 0;
+        uint16_t myTag = player->f0_tagId;
+        forEachOwnedCreatureSafe(player, [&](dk2::CCreature *c) -> bool {
+            if (!c || !c->creatureData || !isLivingCombatCreature(c)) return true;
+            if (c->f24_playerId != (int16_t) myTag) return true;
+            if (c->isInBattleFlag != 0 || player->hasThingInHand(c->f0_tagId)) return true;
+            if (!creatureHasJob(c, kJobResearch)) return true;
+            if (!isValidRoomTag(c->roomId)) return true;
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (rm && !rm->destroyed && !rm->beingDeleted
+                && rm->typeId == kRoomLibrary && rm->playerId == myTag) {
+                ++cnt;
+            }
+            return true;
+        });
+        return std::max(cnt, std::max(0, player->numberOfResearchingCreatures));
+    }
+
     PlayerEconomyStats computePlayerEconomyStats(dk2::CWorld *world, dk2::CPlayer *player) {
         PlayerEconomyStats stats;
         if (!world || !player) return stats;
@@ -572,7 +592,7 @@ namespace patch::smart_ai::detail {
             stats.ticksToPayday = player->worldPayDayTime - tick;
         }
         stats.dungeonArea = std::max(0, player->dungeonArea);
-        stats.researchingCount = std::max(0, player->numberOfResearchingCreatures);
+        stats.researchingCount = countActiveResearchers(player);
         stats.manufacturingCount = std::max(0, player->numberOfManufacturingCreatures);
 
         forEachOwnedCreatureSafe(player, [&](dk2::CCreature *c) -> bool {
