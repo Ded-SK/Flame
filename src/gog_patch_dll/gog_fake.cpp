@@ -65,11 +65,14 @@ void gog::Fake_Redraw() {
         gog_assert_failed("Redraw:51");
     }
     if (g_isRendererPaused) return;
+    // Fix Flame issue #119: avoid DDRAW.dll NPE (eip=0) when source surface or DirectDraw is null during transitions.
+    if (orig::pIDirectDrawSurface4_last == nullptr) return;
     HRESULT hr = orig::pIDirectDrawSurface4_coop->Blt(
             &gog::g_renderRect,
             orig::pIDirectDrawSurface4_last, NULL, 0x1000000, NULL);
     if (hr != DDERR_SURFACELOST) return;
     static_assert(DDERR_SURFACELOST == 0x887601C2);
+    if (orig::pIDirectDraw4 == nullptr) return;
     gog_debug("Restoring all surfaces");
     orig::pIDirectDraw4->RestoreAllSurfaces();
     if (gog::g_isColorFill)

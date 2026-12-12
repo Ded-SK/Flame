@@ -12,7 +12,9 @@ bool MyVersionInfo::open() {
     if (vSize == 0) return false;
     cbVersionInfo = vSize + 1;
     versionInfo = malloc(vSize + 1);
-    if (!GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, filePath, dwHandle, vSize, versionInfo)) return false;
+    // Fix Flame issue #136: Wine ignores FILE_VER_GET_NEUTRAL (0x2) in GetFileVersionInfoExW and can
+    // recurse to stack overflow; standard GetFileVersionInfoW works identically on Windows and Wine.
+    if (!GetFileVersionInfoW(filePath, dwHandle, vSize, versionInfo)) return false;
     if (!VerQueryValueW(versionInfo, L"\\VarFileInfo\\Translation", (LPVOID*) &lpTranslate, &cbTranslate)) return false;
     return true;
 }

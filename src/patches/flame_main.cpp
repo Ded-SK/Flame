@@ -33,9 +33,13 @@
 
 namespace {
 
-    // v21.2: Surgical null-pointer guards for two verified stock DKII-DX.exe v1.7 crashes:
-    //  1) CState_leavingDungeon_195_45A000 @ 0x0045A059: dereferences [eax+0x27] when 0x004559B0 returns NULL (no Portal)
-    //  2) sub_512D20 @ 0x00512DD6: dereferences [eax+0x17B] when arr6DA4A8[terrainIdx] is NULL
+    // v21.2 + v25.0b: Surgical null-pointer guards for 6 verified stock DKII-DX.exe v1.7 crashes:
+    //  1) #108 CState_leavingDungeon_195 @ 0x0045A059: [eax+0x27] when 0x004559B0 returns NULL (no Portal)
+    //  2)      sub_512D20                @ 0x00512DD6: [eax+0x17B] when arr6DA4A8[terrainIdx] is NULL
+    //  3) #1/#117 MyTaskStack_508200+10  @ 0x00508210: [esi+eax*2+0x4678] when player->taskStack (esi) is NULL
+    //  4) #5   MyMapElement_sub_454040   @ 0x00454082: [eax+0x18] when sceneObjects[roomId] is NULL
+    //  5) #110 CRoom_sub_4E7CD0+C        @ 0x004E7CDC: [eax+0x43E] when room->roomData (eax) is NULL
+    //  6) #114 CCreature_4D0E60+42       @ 0x004D0EA2: [edx+0x10FC] when creature->f26_pPlayer_owner (edx) is NULL
     const uintptr_t kLeaveOk   = 0x0045A05Cu;
     const uintptr_t kLeaveNull = 0x0045A0C7u;
     __declspec(naked) void leavingDungeon_195_nullGuard() {
@@ -64,19 +68,70 @@ namespace {
         }
     }
 
-    bool patch7ByteJmp(uintptr_t addr, const uint8_t expected[7], void *target) {
+    const uintptr_t kTask5082Next = 0x00508219u;
+    const uintptr_t kTask5082Null = 0x00508279u;
+    __declspec(naked) void myTaskStack_508200_nullGuard() {
+        __asm {
+            test esi, esi
+            jz null_taskstack
+            cmp word ptr [esi + eax*2 + 0x4678], 0
+            jmp dword ptr [kTask5082Next]
+        null_taskstack:
+            jmp dword ptr [kTask5082Null]
+        }
+    }
+
+    const uintptr_t kMap4540Ok   = 0x00454082u;
+    const uintptr_t kMap4540Null = 0x00454094u;
+    __declspec(naked) void myMapElement_454040_nullGuard() {
+        __asm {
+            mov eax, dword ptr [eax*4 + 0x006EE540]
+            test eax, eax
+            jz null_map_room
+            jmp dword ptr [kMap4540Ok]
+        null_map_room:
+            jmp dword ptr [kMap4540Null]
+        }
+    }
+
+    const uintptr_t kRoom4E7COk   = 0x004E7CE9u;
+    const uintptr_t kRoom4E7CNull = 0x004E7F64u;
+    __declspec(naked) void cRoom_4E7CD0_nullGuard() {
+        __asm {
+            test eax, eax
+            jz null_roomdata
+            test byte ptr [eax + 0x43E], 0x10
+            jz null_roomdata
+            jmp dword ptr [kRoom4E7COk]
+        null_roomdata:
+            jmp dword ptr [kRoom4E7CNull]
+        }
+    }
+
+    const uintptr_t kCrea4D0EOk = 0x004D0EA8u;
+    __declspec(naked) void cCreature_4D0E60_nullGuard() {
+        __asm {
+            test edx, edx
+            jz null_owner
+            mov cl, byte ptr [edx + 0x10FC]
+        null_owner:
+            jmp dword ptr [kCrea4D0EOk]
+        }
+    }
+
+    bool patchNByteJmp(uintptr_t addr, const uint8_t *expected, size_t len, void *target) {
+        if (len < 5u) return false;
         auto *dst = reinterpret_cast<uint8_t *>(addr);
-        if (std::memcmp(dst, expected, 7) != 0) return false;
+        if (std::memcmp(dst, expected, len) != 0) return false;
         DWORD oldProt = 0;
-        if (!VirtualProtect(dst, 7, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+        if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
         dst[0] = 0xE9;
         int32_t rel = (int32_t) ((uintptr_t) target - (addr + 5u));
         std::memcpy(dst + 1, &rel, 4);
-        dst[5] = 0x90;
-        dst[6] = 0x90;
+        for (size_t i = 5u; i < len; ++i) dst[i] = 0x90;
         DWORD dummy = 0;
-        VirtualProtect(dst, 7, oldProt, &dummy);
-        FlushInstructionCache(GetCurrentProcess(), dst, 7);
+        VirtualProtect(dst, len, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), dst, len);
         return true;
     }
 
@@ -84,12 +139,20 @@ namespace {
         static bool installed = false;
         if (installed) return;
         installed = true;
-        static const uint8_t kExpLeave[7]  = {0x89, 0x5C, 0x24, 0x1C, 0x8B, 0x40, 0x27};
-        static const uint8_t kExpSub512[7] = {0xF6, 0x80, 0x7B, 0x01, 0x00, 0x00, 0x08};
-        bool okLeave  = patch7ByteJmp(0x0045A055u, kExpLeave,  (void *) &leavingDungeon_195_nullGuard);
-        bool okSub512 = patch7ByteJmp(0x00512DD6u, kExpSub512, (void *) &sub_512D20_nullGuard);
-        patch::log::dbg("[engine_guards] v21.2 stock null guards: leavingDungeon_195=%d sub_512D20=%d",
-                        (int) okLeave, (int) okSub512);
+        static const uint8_t kExpLeave[7]   = {0x89, 0x5C, 0x24, 0x1C, 0x8B, 0x40, 0x27};
+        static const uint8_t kExpSub512[7]  = {0xF6, 0x80, 0x7B, 0x01, 0x00, 0x00, 0x08};
+        static const uint8_t kExpTask508[9] = {0x66, 0x83, 0xBC, 0x46, 0x78, 0x46, 0x00, 0x00, 0x00};
+        static const uint8_t kExpMap454[7]  = {0x8B, 0x04, 0x85, 0x40, 0xE5, 0x6E, 0x00};
+        static const uint8_t kExpRoom4E7[7] = {0xF6, 0x80, 0x3E, 0x04, 0x00, 0x00, 0x10};
+        static const uint8_t kExpCrea4D0[6] = {0x8A, 0x8A, 0xFC, 0x10, 0x00, 0x00};
+        bool okLeave   = patchNByteJmp(0x0045A055u, kExpLeave,   sizeof(kExpLeave),   (void *) &leavingDungeon_195_nullGuard);
+        bool okSub512  = patchNByteJmp(0x00512DD6u, kExpSub512,  sizeof(kExpSub512),  (void *) &sub_512D20_nullGuard);
+        bool okTask508 = patchNByteJmp(0x00508210u, kExpTask508, sizeof(kExpTask508), (void *) &myTaskStack_508200_nullGuard);
+        bool okMap454  = patchNByteJmp(0x0045407Bu, kExpMap454,  sizeof(kExpMap454),  (void *) &myMapElement_454040_nullGuard);
+        bool okRoom4E7 = patchNByteJmp(0x004E7CDCu, kExpRoom4E7, sizeof(kExpRoom4E7), (void *) &cRoom_4E7CD0_nullGuard);
+        bool okCrea4D0 = patchNByteJmp(0x004D0EA2u, kExpCrea4D0, sizeof(kExpCrea4D0), (void *) &cCreature_4D0E60_nullGuard);
+        patch::log::dbg("[engine_guards] stock null guards: leave195=%d sub512=%d task508200=%d map454040=%d room4E7CD0=%d crea4D0E60=%d",
+                        (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0);
     }
 
 }  // namespace
