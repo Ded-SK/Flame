@@ -4711,9 +4711,10 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
     }
 
     if (changes > 0) {
-        // v23.4: 80-tick (4s) hysteresis after toggling a door (unless Heart is in danger)
-        // to stop 1-second LOCK/UNLOCK flapping that breaks unit pathfinding.
-        if (!heartDanger) tactics->lastTacticalDoorTick = tick + 60u;
+        // v23.4/v24.4: Always set 80-tick (4s) hysteresis after toggling a door
+        // (heartDanger still bypasses cooldown on entry to unlock immediately, but
+        // prevents UNLOCK -> instant LOCK flapping 20t later when heartDanger flickers!).
+        tactics->lastTacticalDoorTick = tick + 60u;
         return (char) std::max(0, (int) tendancySpeedLeft - 1);
     }
     return tendancySpeedLeft;

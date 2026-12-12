@@ -6519,8 +6519,22 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                 }
             }
             if (sacA && sacB && sacA != sacB) {
-                uint16_t tx = temple->centrePos.x;
-                uint16_t ty = temple->centrePos.y;
+                // v24.4: Locate the true inner Temple water-pool tile (elem->fC == 4) rather than
+                // generic centrePos (which can land on the stone rim and trigger prayer instead of sacrifice!).
+                uint16_t tx = 0, ty = 0;
+                dk2::Pos2ub tloc = temple->firstSlab;
+                for (int ts = 0; ts < 128 && (tloc.x || tloc.y); ++ts) {
+                    if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tloc.x, (uint32_t) tloc.y)) break;
+                    dk2::MyMapElement *te = cp->world->v_getMapElem((int) tloc.x, (int) tloc.y);
+                    if (!te) break;
+                    if ((te->_roomIdFFF & 0x0FFFu) == temple->f0_tagId && te->fC == 4) {
+                        tx = tloc.x;
+                        ty = tloc.y;
+                        break;
+                    }
+                    if (te->nextSlab.x == tloc.x && te->nextSlab.y == tloc.y) break;
+                    tloc = te->nextSlab;
+                }
                 if (tx > 1 && ty > 1
                     && safeMoveCreatureToTile(cp, sacA, tx, ty, "temple-sacrifice-1")) {
                     bool ok2 = safeMoveCreatureToTile(cp, sacB, tx, ty, "temple-sacrifice-2");
@@ -6538,7 +6552,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
-    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 90u : (earlySculpt ? 150u : 360u);
+    uint32_t cullCdTicks = (earlySculpt && eliteTechOnline) ? 150u : (earlySculpt ? 210u : 360u);
     if (tactics->rosterCullCount >= maxCullTotal) return tendancySpeedLeft;
     if (tactics->lastRosterCullTick != 0u && tick >= tactics->lastRosterCullTick
         && (tick - tactics->lastRosterCullTick) < cullCdTicks) {
@@ -6667,10 +6681,30 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
 
     if (!bestVictim) return tendancySpeedLeft;
 
+    // v24.4: Drop directly into the Entrance vortex center (elem->fC == 4) rather than firstSlab stone rim
+    // so dismissed Goblins/Fireflies actually leave through the Portal on the 1st drop instead of walking off 5-6x!
     uint16_t dropX = 0;
     uint16_t dropY = 0;
-    if (!findValidRoomDropTile(cp->world, myTag, bestVictim, entrance, dropX, dropY)) {
-        return tendancySpeedLeft;
+    {
+        dk2::Pos2ub eloc = entrance->firstSlab;
+        for (int es = 0; es < 32 && (eloc.x || eloc.y); ++es) {
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) eloc.x, (uint32_t) eloc.y)) break;
+            dk2::MyMapElement *ee = cp->world->v_getMapElem((int) eloc.x, (int) eloc.y);
+            if (!ee) break;
+            if ((ee->_roomIdFFF & 0x0FFFu) == entrance->f0_tagId && ee->fC == 4
+                && dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) bestVictim, (int) eloc.x, (int) eloc.y)) {
+                dropX = eloc.x;
+                dropY = eloc.y;
+                break;
+            }
+            if (ee->nextSlab.x == eloc.x && ee->nextSlab.y == eloc.y) break;
+            eloc = ee->nextSlab;
+        }
+    }
+    if (dropX == 0 && dropY == 0) {
+        if (!findValidRoomDropTile(cp->world, myTag, bestVictim, entrance, dropX, dropY)) {
+            return tendancySpeedLeft;
+        }
     }
 
     if (safeMoveCreatureToTile(cp, bestVictim, dropX, dropY, "smart-roster-culling")) {
