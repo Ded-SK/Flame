@@ -1576,8 +1576,9 @@ namespace patch::smart_ai::detail {
         if (softCoreTechOnly) stallWindow *= 2;
         int32_t stallAge = (int32_t) (tick - tactics.goldWatchLastIncreaseTick);
         if (stallAge < stallWindow) return;
-        int backoffMult = (tactics.consecutiveGoldStalls >= 6u) ? 3
-                          : ((tactics.consecutiveGoldStalls >= 3u) ? 2 : 1);
+        int backoffMult = (tactics.consecutiveGoldStalls >= 10u) ? 6
+                          : ((tactics.consecutiveGoldStalls >= 6u) ? 3
+                             : ((tactics.consecutiveGoldStalls >= 3u) ? 2 : 1));
         int recoveryCd = stallWindow * backoffMult;
         if (tactics.lastGoldStallRecoveryTick != 0 && tick >= tactics.lastGoldStallRecoveryTick
             && (int32_t) (tick - tactics.lastGoldStallRecoveryTick) < recoveryCd) {
@@ -1753,7 +1754,10 @@ namespace patch::smart_ai::detail {
                     }
                 }
                 uint16_t curDigTasks = cp->cplayer->taskStack ? cp->cplayer->taskStack->numberInTaskList[1] : 0u;
-                if (curDigTasks < 12u || tactics.impTasksStalled) {
+                // v25.0: On exhausted maps (>=8 consecutive zero-gold stalls), don't pile extra empty-corner
+                // prospect tunnels when >=12 dig tasks are already queued.
+                bool exhaustedSkip = (tactics.consecutiveGoldStalls >= 8u && curDigTasks >= 12u);
+                if (!exhaustedSkip && (curDigTasks < 12u || tactics.impTasksStalled)) {
                     prospectDispatched = tryDispatchProspectDig(cp, tactics, tick);
                 }
             }

@@ -2883,7 +2883,7 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
             && c->cstate.currentStateId != 0xD8
             && !creatureIsRecovering(c)
             && !isWoundedRecoveryActive(cp, c)
-            && !wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, c->f0_tagId, tick, (uint32_t) cooldown)) {
+            && !wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, (uint32_t) cooldown)) {
             int tx = (int) (c->f16_pos.x >> 12);
             int ty = (int) (c->f16_pos.y >> 12);
             if (tx >= 0 && ty >= 0 && cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
@@ -2913,8 +2913,15 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
                     if (worker) {
                         if (allies == 0 && enemies > 0
                             && (onEnemyTile || distFromHeart > maxDist / 2 || hpPct <= hpThreshold)) {
-                            reason = onEnemyTile ? "imp-enemy-tile" : "imp-isolated-threat";
-                            prio = 250 + (100 - hpPct) + enemies * 25 + (onEnemyTile ? 60 : 0);
+                            // v25.0: Use 240t cooldown for healthy (>=80% HP) imp-enemy-tile recalls to cut
+                            // Imp recall ping-pong while still rescuing wounded/under-attack Imps immediately (120t)!
+                            if (onEnemyTile && hpPct >= 80
+                                && wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, 240u)) {
+                                reason = nullptr;
+                            } else {
+                                reason = onEnemyTile ? "imp-enemy-tile" : "imp-isolated-threat";
+                                prio = 250 + (100 - hpPct) + enemies * 25 + (onEnemyTile ? 60 : 0);
+                            }
                         }
                     } else if (allies <= 1 && (distFromHeart > maxDist || onEnemyTile)) {
                         // v18.5: Don't bounce a healthy fighter back within 120t of a pro combat-micro drop.
@@ -2977,13 +2984,15 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
             }
         }
 
-        recordTagCooldown(tactics->selfPreserveCooldowns, 16,
+        recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                           tactics->selfPreserveCooldownNext,
                           cand.creature->f0_tagId, tick, moved);
         if (moved) {
             if (isWorker(cand.creature)) {
-                // v18.5: Sync worker evacuation cooldown so imp-evac doesn't re-grab the same imp 30t later.
+                // v18.5/v25.0: Sync worker evacuation cooldown AND untag dangerous dig/gold tasks around
+                // the recall point so the Imp doesn't walk straight back into the same ambush 5s later!
                 rememberEvacAttempt(*tactics, cand.creature->f0_tagId, tick, true);
+                untagDigTasksNearPoint(cp, *tactics, cand.tx, cand.ty, 5, tick);
             }
             ++movesDone;
             --tendancySpeedLeft;
@@ -3328,6 +3337,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     int curLairSlabs = 0;
     int curLairCap = 0;
     int desiredTreasurySlabs = 9;
+    int maxTreasurySlabs = (tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 16 : 12;
     int curTreasurySlabs = 0;
     int curTreasuryCap = 0;
     int curPrisonUsed = 0;
@@ -3343,12 +3353,14 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             && cp->cplayer->money < 14000) {
             holdForFirstWorkshop = true;
         }
-        // v15.2: if prisoners are already sitting in Prison without a TortureRoom, hold optional
-        // slab expansions briefly so AI finishes the 13,500g TortureRoom and starts converting them.
-        if (smartEndgameEconomy() && geoInv.prison.used > 0 && geoInv.torture.rooms == 0
-            && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
-            && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
-            && cp->cplayer->money < 14500) {
+        // v15.2/v25.0: When Prison exists without a TortureRoom and we have >=8k gold (or live prisoners),
+        // pause optional slab expansions so AI finishes the 13,500g TortureRoom cleanly instead of draining gold!
+        bool needTortureHold = smartEndgameEconomy() && geoInv.torture.rooms == 0
+                               && (geoInv.prison.used > 0 || (geoInv.prison.rooms > 0 && cp->cplayer->money >= 8000))
+                               && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+                               && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
+                               && cp->cplayer->money < 14500;
+        if (needTortureHold) {
             holdForFirstWorkshop = true;
         }
         if (paydayBudget) {
@@ -3362,8 +3374,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             curTreasuryCap = geoInv.treasury.capacity;
             int curGold = cp->cplayer->money;
             int goldNeed = std::max(curGold + 4000, geoStats.totalWage * 2);
-            // v24.0: Cap Treasury at 12 slabs (+24k + 16k Heart = 40k) so AI never bloats a 24-slab Treasury & runs out of base space!
-            desiredTreasurySlabs = (goldNeed >= 26000) ? 12 : 9;
+            // v24.0/v25.0: Cap Treasury at 12 slabs (16 for GoldenTycoon) so bases stay clean & compact.
+            desiredTreasurySlabs = (goldNeed >= 26000) ? maxTreasurySlabs : 9;
             tactics->lairExpandBlocked = false;
         }
     }
@@ -3574,7 +3586,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                               && (curLairSlabs < 9 || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
         // Lair and Treasury give full capacity from any contiguous layout (no strict square needed).
         bool wantTreasuryExpand = paydayBudget && room->typeId == CRoom_typeId_Treasury
-                                  && curTreasurySlabs < 12
+                                  && curTreasurySlabs < maxTreasurySlabs
                                   && (curTreasurySlabs < desiredTreasurySlabs
                                       || (curTreasuryCap > 0 && cp->cplayer->money * 100 >= curTreasuryCap * 85));
         if (!room->destroyed && !room->beingDeleted && room->playerId == myTag
@@ -3641,16 +3653,27 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                         && room->typeId == CRoom_typeId_Temple
                                         && slabCount < 16
                                         && !paydayTight;
-                // v24.6: Keep base expansion cap at 16 slabs (4x4) for Pit/Library/Workshop so room-geometry-fix
-                // does NOT spam 51-68 expansions/match trying to stretch 3 rooms to 5x5 while poor!
-                // Expand ONLY ONE room at a time to 25 slabs (5x5) when genuinely rich (>=18k gold & army>=10)
-                // to unlock Elite 5x5-corner patterns (Almeric -> Knud -> Pit).
-                bool richFor5x5 = (cp->cplayer->money >= 18000 && lairDemand >= 10
+                // v24.6/v25.0: Base cap = 16 slabs (4x4); expand ONLY ONE room at a time to 25 (5x5)
+                // when rich (>=15k gold & army>=10 & not saving for TortureRoom), in ARCHETYPE order:
+                // Engineers (Trapmaster/IronBastion/SiegeBreaker) -> Workshop(Knud) first; others -> Library(Almeric) first!
+                bool richFor5x5 = (!holdForFirstWorkshop && cp->cplayer->money >= 15000 && lairDemand >= 10
                                    && tactics->activeElitePattern == 0);
-                bool wantLib5x5 = richFor5x5 && !(tactics->eliteAttractedMask & 1u);
-                bool wantWksp5x5 = richFor5x5 && !wantLib5x5 && !(tactics->eliteAttractedMask & 2u);
+                bool engEliteOrder = (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                                      || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
+                                      || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker);
+                bool wantLib5x5 = false;
+                bool wantWksp5x5 = false;
+                if (richFor5x5) {
+                    if (engEliteOrder) {
+                        if (!(tactics->eliteAttractedMask & 2u)) wantWksp5x5 = true;
+                        else if (!(tactics->eliteAttractedMask & 1u)) wantLib5x5 = true;
+                    } else {
+                        if (!(tactics->eliteAttractedMask & 1u)) wantLib5x5 = true;
+                        else if (!(tactics->eliteAttractedMask & 2u)) wantWksp5x5 = true;
+                    }
+                }
                 bool wantPit5x5 = richFor5x5 && !wantLib5x5 && !wantWksp5x5
-                                  && cp->cplayer->money >= 24000 && lairDemand >= 14;
+                                  && cp->cplayer->money >= 22000 && lairDemand >= 14;
                 int desiredPitSlabs = wantPit5x5 ? 25 : 16;
                 bool undersizedPit = !crooked
                                      && (smartArenaRotation() || smartArenaMastery())
@@ -3659,10 +3682,13 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                      && (slabCount < 16 ? (lairDemand >= 5) : (lairDemand >= 14))
                                      && !paydayTight;
                 int desiredLibSlabs = wantLib5x5 ? 25 : 16;
+                int libBookTiles = (room->typeId == CRoom_typeId_Library)
+                                   ? countLibraryBookcaseTiles(cp->world, cp->cplayer) : 0;
                 bool undersizedLibrary = !crooked
                                          && smartLibraryGrowth()
                                          && room->typeId == CRoom_typeId_Library
-                                         && slabCount < desiredLibSlabs
+                                         && (slabCount < desiredLibSlabs
+                                             || (playerHasPendingResearch(cp) && libBookTiles < 4 && slabCount < 16))
                                          && (slabCount < 16 ? playerHasPendingResearch(cp) : wantLib5x5)
                                          && !paydayTight;
                 bool undersizedLair = !crooked
@@ -3716,7 +3742,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     undersizedTorture = false;
                     undersizedWorkshop = false;
                     if (slabCount >= 12) undersizedLibrary = false;
-                    if (curTreasurySlabs >= 12) undersizedTreasury = false;
+                    if (curTreasurySlabs >= maxTreasurySlabs) undersizedTreasury = false;
                     if (curLairCap > 0 && lairDemand + 2 < curLairCap) undersizedLair = false;
                 }
                 bool flexCapacityRoom = (undersizedLair || undersizedTreasury);
@@ -7113,7 +7139,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
                 if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;
                 uint32_t sniperCd = (syn.assassinWeight >= 55) ? 240u : 360u;
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, sniperCd)) continue;
                 int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
@@ -7191,7 +7217,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // v18.3 cleanup: Zero ping-pong! Respect recent evacuation, role-micro (Library/Workshop),
             // arena dispatch, and keep Warlocks researching until Heal is unlocked!
             if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-            if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, a.c->f0_tagId, tick, 180u)) continue;
+            if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;
             if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 420u)) continue;
             if (wasTagOnCooldown(tactics->roleMicroCooldowns,
                                  (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
@@ -7494,7 +7520,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
                     if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
                     if (!ic->fun_45A6D0(0) || ic->fun_48F350()) return true;
-                    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, ic->f0_tagId, tick, 120u)) return true;
+                    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 120u)) return true;
                     if (creatureHealthPercent(ic) < 75) return true;
                     int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
                     int dToRaid = std::max(std::abs(ix - raidDropX), std::abs(iy - raidDropY));

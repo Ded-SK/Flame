@@ -557,6 +557,35 @@ namespace patch::smart_ai::detail {
         return true;
     }
 
+    int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player) {
+        if (!world || !player) return 0;
+        int interiorTiles = 0;
+        uint16_t myTag = player->f0_tagId;
+        uint16_t rTag = player->roomList;
+        for (int guard = 0; guard < 256 && isValidRoomTag(rTag); ++guard) {
+            const dk2::CRoom *room = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+            if (!room) break;
+            uint16_t nextTag = room->playerRoomListNodeY;
+            if (!room->destroyed && !room->beingDeleted
+                && room->typeId == CRoom_typeId_Library && room->playerId == myTag) {
+                dk2::Pos2ub loc = room->firstSlab;
+                for (int steps = 0; steps < 256 && (loc.x || loc.y); ++steps) {
+                    if (!world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                    dk2::MyMapElement *me = world->v_getMapElem((int) loc.x, (int) loc.y);
+                    if (!me) break;
+                    if ((me->_roomIdFFF & 0x0FFFu) == room->f0_tagId && me->sub_454110() != 0) {
+                        ++interiorTiles;
+                    }
+                    if (me->nextSlab.x == loc.x && me->nextSlab.y == loc.y) break;
+                    loc = me->nextSlab;
+                }
+            }
+            if (nextTag == rTag) break;
+            rTag = nextTag;
+        }
+        return interiorTiles;
+    }
+
     int countActiveResearchers(dk2::CPlayer *player) {
         if (!player) return 0;
         int cnt = 0;
@@ -1785,7 +1814,7 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     }
     // v18.5/v24.5: Unified cross-module anti-ping-pong guard so vanilla defender/role-drop does not
     // immediately overwrite a fresh self-preserve (120t), combat-micro (90t), or role-micro (120t) drop!
-    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, creature->f0_tagId, tick, 120u)) {
+    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, creature->f0_tagId, tick, 120u)) {
         return true;
     }
     if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, 90u)) {

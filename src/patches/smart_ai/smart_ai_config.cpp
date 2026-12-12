@@ -316,7 +316,7 @@ namespace patch::smart_ai::detail {
     flame_config::define_flame_option<int> o_summon_horny_min_mana(
         "flame:ai:summon-horny-min-mana", flame_config::OG_Config,
         "Minimum mana required before attempting Summon Horny (base spell cost is 100000)\n",
-        120000
+        105000
     );
     flame_config::define_flame_option<int> o_summon_horny_cooldown_ticks(
         "flame:ai:summon-horny-cooldown-ticks", flame_config::OG_Config,

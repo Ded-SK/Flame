@@ -1045,11 +1045,12 @@ namespace patch::smart_ai::detail {
                 if (cp && cp->cplayer && cp->cplayer->fun_4BAFA0(kSpellCreateGold) != 3) score += 80;
                 if (cp && cp->cplayer && cp->cplayer->mana >= 15000) score += 50;
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) score += 45;
-            } else if (rooms.library.rooms == 1 && rooms.library.capacity > 0
-                       && rooms.library.used >= rooms.library.capacity
-                       && cp && cp->world && cp->cplayer
-                       && countPendingResearch(cp->world, cp->cplayer) > 0) {
-                // v24.5: Library bookcases 100% full (e.g. walled-in 3x3 cap=2) -> allow 2nd Library!
+            } else if (rooms.library.rooms == 1 && cp && cp->world && cp->cplayer
+                       && countPendingResearch(cp->world, cp->cplayer) > 0
+                       && (rooms.library.capacity > 0 && rooms.library.used >= rooms.library.capacity
+                           || countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2
+                              <= std::max(2, cp->cplayer->statictics.numberOfThingsResearched))) {
+                // v24.5/v25.0: Library bookcases physically full (DK2 0x004e1bee: 2 books per sub_454110 tile!) -> 2nd Library!
                 score = 560;
             } else {
                 score = 150;
@@ -1181,6 +1182,11 @@ namespace patch::smart_ai::detail {
                 score = (money >= 22000 && (tactics.situation.killsTotal + tactics.totalArmyLosses >= 4)) ? 820 : 760;
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord) {
                     score += 150;
+                } else if (rooms.prison.rooms > 0 && rooms.torture.rooms == 0
+                           && cp && cp->cplayer && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+                           && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)) {
+                    // v25.0: Finish TortureRoom right after Prison before Graveyard (except NecroLord)!
+                    score -= 220;
                 } else if (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
                            || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
                     score += 85;
@@ -1785,12 +1791,14 @@ namespace patch::smart_ai::detail {
             && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55 || tortureArch)) {
             s += tortureArch ? 135 : 110;
         }
-        // v24.5: If our only Library is 100% full of spellbooks (used >= capacity, e.g. walled-in 3x3 cap=2)
-        // and research is still pending, allow building a 2nd Library so research never freezes forever at res=2!
+        // v24.5/v25.0: If our only Library is physically full of spellbooks (DK2 0x004e1bee: 2 books per sub_454110 tile!)
+        // and research is still pending, strongly boost a 2nd Library so research never freezes forever at res=2!
         if (roomType == CRoom_typeId_Library && inv.library.rooms == 1
-            && inv.library.capacity > 0 && inv.library.used >= inv.library.capacity
-            && countPendingResearch(cp->world, cp->cplayer) > 0) {
-            s += 210;
+            && countPendingResearch(cp->world, cp->cplayer) > 0
+            && ((inv.library.capacity > 0 && inv.library.used >= inv.library.capacity)
+                || countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2
+                   <= std::max(2, cp->cplayer->statictics.numberOfThingsResearched))) {
+            s += 240;
         }
         if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && inv.library.rooms > 0 && tortureArch) {
             s += 115;
@@ -1835,7 +1843,7 @@ namespace patch::smart_ai::detail {
         case PlayerTactics::Doctrine::ArcaneResearch:
             if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 200;
             else if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && arenaFirst && libReady) s += 160;
-            else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple && gold >= 48000) s += 160;
+            else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple && gold >= 28000) s += 160;
             else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && libReady) s += 110;
             else if (roomType == CRoom_typeId_TortureRoom && inv.torture.rooms == 0 && inv.prison.rooms > 0) s += 115;
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 75;
@@ -1862,8 +1870,9 @@ namespace patch::smart_ai::detail {
             if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 95;
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 70;
             else if (roomType == CRoom_typeId_CombatPit && arenaFirst && inv.combatPit.rooms == 0 && libReady) s += 80;
-            else if (roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_CombatPit
-                     || roomType == CRoom_typeId_Casino || roomType == CRoom_typeId_Graveyard) {
+            else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple && gold >= 28000) s += 150;
+            else if (roomType == CRoom_typeId_Casino || roomType == CRoom_typeId_Graveyard
+                     || (roomType == CRoom_typeId_TortureRoom && inv.prison.rooms == 0)) {
                 s -= (gold < 8000 || tactics.paydayTight) ? 90 : 25;
             }
             break;
@@ -1875,7 +1884,7 @@ namespace patch::smart_ai::detail {
             else if (roomType == CRoom_typeId_unk_7 && inv.training.rooms == 0) s += 130;
             else if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) s += 115;
             else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple
-                     && (gold >= 48000 || stats.unhappyCount >= 3)) s += 125;
+                     && (gold >= 28000 || stats.unhappyCount >= 3)) s += 145;
             else if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && (inv.training.rooms > 0 || arenaFirst)) s += 95;
             break;
         }
@@ -1893,8 +1902,8 @@ namespace patch::smart_ai::detail {
                        && tactics.goodHeroesSeen && libReady) {
                 s += 210;
             } else if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && !deferTemple
-                       && (gold >= 48000 || stats.unhappyCount >= 3)) {
-                s += 140;
+                       && (gold >= 28000 || stats.unhappyCount >= 3)) {
+                s += 155;
             }
         }
         if (patch::smart_ai::smartTacticalPatterns()) {
@@ -3420,7 +3429,20 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             && !paydayTight) {
             allowSecondPit = true;
         }
-        if (hasExisting && !allowSecondLair && !allowSecondPit) continue;
+        // v25.0: Allow a 2nd Library when our sole Library's interior bookcase tiles (sub_454110() * 2,
+        // verified at DKII-DX.exe 0x004e1bee) are physically full and research is still pending (tick>=3600)!
+        bool allowSecondLibrary = false;
+        if (hasExisting && roomTy == CRoom_typeId_Library
+            && preInv.library.rooms == 1 && tick >= 3600u
+            && countPendingResearch(cp->world, cp->cplayer) > 0
+            && !paydayTight) {
+            int bookCap = countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2;
+            int resNow = std::max(2, cp->cplayer->statictics.numberOfThingsResearched);
+            if (bookCap <= resNow) {
+                allowSecondLibrary = true;
+            }
+        }
+        if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary) continue;
         if (roomTy == (cp->currentRoomToBuild & 0x7F)) continue;
         if (roomTy == CRoom_typeId_Temple && deferTempleNow) continue;
         if (roomTy == CRoom_typeId_Treasury && deferFirstTreasuryNow) continue;
@@ -3465,8 +3487,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                     || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
                 continue;
             }
+            bool isNecroArch = tactics && tactics->synergy.necroWeight >= 55;
             if (!highCapPrio && preInv.workshop.rooms > 0 && money >= 8000 && money < 14000
-                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino)) {
+                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino
+                    || (!isNecroArch && roomTy == CRoom_typeId_Graveyard))) {
                 continue;
             }
         }
@@ -3589,9 +3613,21 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                       : ((paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900)
                          ? 35
                          : (smartEndgameEconomy() ? 50 : 60));
+        // v25.0: Unblock TortureRoom (with Prison) & Temple (with core rooms) from paydayTight when
+        // ticksToPayday > 900 AND 40-50% wage reserve stays intact (previously 50.1% paydayTight froze both!).
+        bool allowTortureMidExit = (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom
+                                    && preInv.prison.rooms > 0 && preInv.torture.rooms == 0
+                                    && preStats.ticksToPayday > 900
+                                    && money >= eligible[i].minCost + (preStats.totalWage * 40) / 100);
+        bool allowTempleMidExit = (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_Temple
+                                   && !deferTempleNow && preInv.temple.rooms == 0
+                                   && preStats.ticksToPayday > 900
+                                   && money >= eligible[i].minCost + (preStats.totalWage * 50) / 100);
         bool allowMidPaydayExit = (!tactics || !tactics->paydayTight)
                                   || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900)
-                                  || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0);
+                                  || (smartEndgameEconomy() && eligible[i].typeId == CRoom_typeId_TortureRoom && arbRooms.prison.used > 0)
+                                  || allowTortureMidExit
+                                  || allowTempleMidExit;
         bool livePrisonerTorture = (eligible[i].typeId == CRoom_typeId_TortureRoom
                                     && preInv.prison.rooms > 0 && arbRooms.prison.used > 0);
         // v21.3 DarkInquisitor & CrimsonAssassin: allow signature TortureRoom through midTechExit once Pit+Prison exist!
@@ -4015,6 +4051,23 @@ int patch::smart_ai::arenaHealCooldownTicks() {
     return std::clamp(o_arena_heal_cooldown_ticks.get(), 15, 6000);
 }
 
+namespace {
+    // v25.0: Shared logical-complement predicate between dispatchSmartArenaTraining (!P) and
+    // tickArenaCare (P) — makes Arena dispatch <-> evacuation ping-pong mathematically impossible!
+    // Allows safe rear CombatPit training & arena-rotation during minor distant border skirmishes
+    // while immediately evacuating on Heart danger, siege, active CTA, small army (<8), or major battles (>33%).
+    bool isArenaCombatEmergency(dk2::MyComputerPlayer *cp, const patch::smart_ai::detail::PlayerTactics *tactics) {
+        if (!patch::smart_ai::detail::hasRealCombatImpl(cp)) return false;
+        if (!tactics) return true;
+        if (tactics->situation.heartInDanger || tactics->siegeAlarmActive) return true;
+        if ((cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) return true;
+        int living = patch::smart_ai::detail::countLivingCombatCreatures(cp);
+        if (living < 8) return true;
+        if (tactics->situation.fightingCount * 3 > living) return true;
+        return false;
+    }
+}
+
 char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !smartArenaTactics()) return tendancySpeedLeft;
     if (!cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
@@ -4022,10 +4075,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;
-    // v16.2 fix: NEVER pull marching fighters off an active Call to Arms push back into CombatPit/Training!
-    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) {
+    // v16.2/v25.0: NEVER pull fighters off an active CTA or real combat emergency; allow safe rear
+    // CombatPit training during minor distant border skirmishes (!isArenaCombatEmergency).
+    if (isArenaCombatEmergency(cp, tactics) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) {
         return tendancySpeedLeft;
     }
+    bool distantSkirmish = hasRealCombatImpl(cp);
 
     uint32_t tick = cp->world->getGameTick();
     if (!g_aiState.arenaTacticsInitLogged) {
@@ -4042,9 +4097,6 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
               (int) arenaForbidSkeletons(), (int) arenaWarlockResearchSynergy());
     }
 
-    if (hasRealCombatImpl(cp)) {
-        return tendancySpeedLeft;
-    }
     if (tactics->arenaCombatEvacUntilTick != 0u && tick < tactics->arenaCombatEvacUntilTick) {
         return tendancySpeedLeft;
     }
@@ -4107,6 +4159,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         roomTag = nextTag;
     }
 
+    if (distantSkirmish) {
+        trainingCount = 0;  // v25.0: Free rear CombatPit only during distant border skirmishes!
+    }
     if (paidTrainBlocked) {
         if (pitCount == 0) {
             if (shouldLogThrottled(tactics->arenaLogSet, tactics->lastArenaLogTick, tick, 600u)) {
@@ -4178,6 +4233,19 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
 
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isCreatureEligibleForSmartTraining(cp, c, tick)) continue;
+        if (distantSkirmish) {
+            if (shouldSkipRecentlyMicroMoved(cp, c)) continue;
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            bool nearHot = false;
+            for (int hi = 0; hi < hotCount; ++hi) {
+                if (std::max(std::abs(cx - (int) hotPoints[hi].x), std::abs(cy - (int) hotPoints[hi].y)) <= 14) {
+                    nearHot = true;
+                    break;
+                }
+            }
+            if (nearHot) continue;
+        }
         if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                              c->f0_tagId, tick, 180u)) {
@@ -4517,11 +4585,13 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                   return a.score > b.score;
               });
 
-    int movesLimit = smartDoctrinePlanner()
-                     ? ((cp->cplayer->money >= 25000 || pitCount > 0)
-                        ? std::min<int>(2, (int) tendancySpeedLeft)
-                        : std::min<int>(1, (int) tendancySpeedLeft))
-                     : std::min<int>(2, (int) tendancySpeedLeft);
+    int movesLimit = distantSkirmish
+                     ? 1
+                     : (smartDoctrinePlanner()
+                        ? ((cp->cplayer->money >= 25000 || pitCount > 0)
+                           ? std::min<int>(2, (int) tendancySpeedLeft)
+                           : std::min<int>(1, (int) tendancySpeedLeft))
+                        : std::min<int>(2, (int) tendancySpeedLeft));
     int movesDone = 0;
     for (const TraineeCandidate &cand : candidates) {
         if (movesDone >= movesLimit || tendancySpeedLeft <= 0) break;
@@ -4655,7 +4725,9 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
 
     // Emergency evacuation of CombatPit fighters when base is under real attack or siege alarm is active.
     // Friendly sparring inside CombatPit does not trigger evacuation.
-    bool combatEmergency = hasRealCombatImpl(cp);
+    // v25.0: Exact logical complement of dispatchSmartArenaTraining() — evacuates CombatPit on real
+    // emergency (Heart danger, siege, CTA, small army, or >33% fighting), NOT on minor distant skirmishes!
+    bool combatEmergency = isArenaCombatEmergency(cp, tactics);
     if (combatEmergency) {
         bool evacOffCd = (tactics->lastArenaCombatEvacTick == 0u || tick < tactics->lastArenaCombatEvacTick
                           || (tick - tactics->lastArenaCombatEvacTick) >= 60u);

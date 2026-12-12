@@ -3677,15 +3677,18 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
         if (tactics) {
             resetFairCtaState(*tactics);
-            // v16.1 fix: If an offensive CTA expired with ZERO own fighters ever arriving,
-            // blacklist the target & dig a breach shaft so AI never loops 19x timer-expired on the same wall!
-            if (!wasDefense && ownNear == 0) {
+            // v16.1/v25.0: If an offensive CTA expired with ZERO own fighters OR ZERO visible enemies,
+            // blacklist the empty/unreachable target (and dig breach if ownNear==0) so AI never loops on dead flags!
+            if (!wasDefense && (ownNear == 0 || visibleEnemiesNear == 0)) {
                 uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick);
                 clearBlockedAttackTarget(cp, *tactics);
-                int digX = -1, digY = -1, fDistSq = INT32_MAX;
-                int tagged = dispatchDigCorridorToward(cp, ctaX, ctaY, 6, digX, digY, fDistSq);
-                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted unreachable/empty target (%d,%d) for %u ticks (timer-expired own=0 breachDug=%d)",
-                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, blkTicks, tagged);
+                int tagged = 0;
+                if (ownNear == 0) {
+                    int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                    tagged = dispatchDigCorridorToward(cp, ctaX, ctaY, 6, digX, digY, fDistSq);
+                }
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted unreachable/empty target (%d,%d) for %u ticks (timer-expired own=%d visEnemies=%d breachDug=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, blkTicks, ownNear, visibleEnemiesNear, tagged);
             }
             aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=timer-expired own=%d visEnemies=%d)",
                   (int) cp->cplayer->f0_tagId, tick, ownNear, visibleEnemiesNear);
@@ -3695,7 +3698,39 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
 
     const char *cancelReason = nullptr;
 
-    if (ownNear > 0 && visibleEnemiesNear == 0) {
+    // v25.0: Check if a live hostile CDoor is within 5 tiles of CTA so Frontier Breach door-bashing
+    // is NEVER treated as an empty room when visEnemiesNear == 0!
+    bool hasHostileDoorNearCta = false;
+    if (ownNear > 0 && visibleEnemiesNear == 0 && cp->world && cp->cplayer) {
+        uint16_t myTagD = cp->cplayer->f0_tagId;
+        int pGuardD = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList;
+             pTag != 0 && pTag < 4096u && dk2::sceneObjectsPresent[pTag] && pGuardD < 32;
+             ++pGuardD) {
+            dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!op) break;
+            pTag = op->nextIdx;
+            if (op->f0_tagId == myTagD || !isHostileKeeperId(cp, op->f0_tagId)) continue;
+            uint16_t dTag = (uint16_t) op->ownedDoor_first;
+            for (int dg = 0; dg < 64 && dTag > 0 && dTag < 4096u && !hasHostileDoorNearCta; ++dg) {
+                dk2::CDoor *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+                if (!dr) break;
+                if (dr->f3C_health > 0) {
+                    int dx = (int) (dr->f16_pos.x >> 12) - ctaX;
+                    int dy = (int) (dr->f16_pos.y >> 12) - ctaY;
+                    if (dx * dx + dy * dy <= 5 * 5) {
+                        hasHostileDoorNearCta = true;
+                        break;
+                    }
+                }
+                if (dr->fC_playerNodeY == dTag) break;
+                dTag = dr->fC_playerNodeY;
+            }
+            if (hasHostileDoorNearCta) break;
+        }
+    }
+
+    if (ownNear > 0 && visibleEnemiesNear == 0 && !hasHostileDoorNearCta) {
         if (tactics) {
             if (tactics->fairCtaNoEnemySinceTick < 0) {
                 tactics->fairCtaNoEnemySinceTick = (int) tick;
@@ -3842,7 +3877,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 }
             }
         }
-    } else if (tactics) {
+    } else if (tactics && (visibleEnemiesNear >= 2 || tactics->situation.fightingCount > 0 || hasHostileDoorNearCta)) {
+        // v25.0: Only reset the empty-CTA timer when real combat, >=2 visible enemies, or a hostile door
+        // is present (stops a single passing scout/Imp from resetting the timer forever on an empty flag!).
         tactics->fairCtaNoEnemySinceTick = -1;
     }
 

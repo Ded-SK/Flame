@@ -1153,7 +1153,7 @@ namespace patch::smart_ai::detail {
 
         bool selfPreserveAttempted = false;
         uint32_t lastSelfPreserveTick = 0;
-        RecentEvacAttempt selfPreserveCooldowns[16];
+        RecentEvacAttempt selfPreserveCooldowns[32];
         uint32_t selfPreserveCooldownNext = 0;
 
         bool looseGoldAttempted = false;
@@ -2067,6 +2067,7 @@ namespace patch::smart_ai::detail {
     const char *focusKindName(PlayerTactics::FocusKind kind);
     int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
     int countActiveResearchers(dk2::CPlayer *player);
+    int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player);
     void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
                               uint32_t &sampleTick, int &netPer300Ticks);
     void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,
