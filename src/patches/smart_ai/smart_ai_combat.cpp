@@ -623,8 +623,20 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         for (dk2::CCreature *enemy : safeOwnedCreatures(enemyPlayer)) {
             if (enemyCandidates.size() >= 32) break;
             if (enemy->f3C_health <= 0 || !enemy->creatureData) continue;
-            // v15.2b: never cast combat spells at unconscious (0xD8) enemies or own prisoners!
-            if (enemy->cstate.currentStateId == 0xD8 || enemy->cstate.currentStateId == 0x4C) continue;
+            // v15.2b/v23.5: never cast combat spells at unconscious, dying, dragged or in-hand enemies!
+            // When an Imp drags an unconscious creature, currentStateId leaves 0xD8 while beingDragged != 0
+            // or stateFlags bit 0x00200000(Unconscious)/0x00000001(Dying) stays set — previously caused
+            // 4x wasted Thunderbolts in a row on a 1% HP unconscious enemy!
+            if (enemy->beingDragged != 0
+                || (enemy->stateFlags & 0x00200001u) != 0
+                || enemyPlayer->hasThingInHand(enemy->f0_tagId)
+                || enemy->cstate.currentStateId == 0xD8
+                || enemy->cstate.currentStateId == 0x4C
+                || enemy->cstate.currentStateId == 51
+                || enemy->cstate.currentStateId == 52
+                || enemy->cstate.currentStateId == 193) {
+                continue;
+            }
             // v15.5: never nuke/sabotage an already-turncoated ally-for-now or waste mana on a defenseless Chicken!
             if (enemy->turncoatTimer != 0) {
                 ++activeTurncoats;
@@ -2618,6 +2630,13 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
 
     for (const VisibleEnemy &ve : visibleEnemies) {
         if (ve.unconscious || !ve.nearTerritory) continue;
+        if (ve.creature->beingDragged != 0
+            || (ve.creature->stateFlags & 0x00200001u) != 0
+            || ve.creature->cstate.currentStateId == 51
+            || ve.creature->cstate.currentStateId == 52
+            || ve.creature->cstate.currentStateId == 193) {
+            continue;
+        }
         uint32_t targetCd = (captureSeriesMode && ve.onOwnTile && !ve.worker) ? 45u : 240u;
         if (wasTagOnCooldown(tactics->stragglerPunishCooldowns, 16,
                              ve.creature->f0_tagId, tick, targetCd)) {
@@ -3591,9 +3610,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                           ? slabCost
                                           : (undersizedTemple
                                              ? (slabCost * 2 + 6000)
-                                             : ((undersizedPit || undersizedLibrary)
-                                                ? (slabCost * 2 + 4000)
-                                                : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost)));
+                                             : ((undersizedLibrary && slabCount < 16)
+                                                ? (slabCost * 2 + 1500)
+                                                : ((undersizedPit || undersizedLibrary)
+                                                   ? (slabCost * 2 + 4000)
+                                                   : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost))));
                     const char *upgradeTag = undersizedTemple ? " temple-upgrade"
                                                               : (undersizedPit ? " pit-upgrade"
                                                                  : (undersizedLibrary ? " library-upgrade"
@@ -3611,7 +3632,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     // 1. Expand directly onto adjacent claimed buildable slabs.
                     if (!buildCands.empty() && !blockOnPayday && (slabCost <= 0 || cp->cplayer->money >= minGoldToExpand)) {
                         int built = 0;
-                        for (size_t bi = 0; bi < buildCands.size() && built < 3; ++bi) {
+                        int stepCap = (undersizedLibrary && slabCount < 16) ? 4 : 3;
+                        for (size_t bi = 0; bi < buildCands.size() && built < stepCap; ++bi) {
                             if (slabCost > 0 && cp->cplayer->money < slabCost) break;
                             if (cp->cplayer->fun_4C5B40((uint32_t) buildCands[bi].x,
                                                         (uint32_t) buildCands[bi].y,

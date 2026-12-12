@@ -3381,10 +3381,14 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             allowSecondLair = (preInv.lair.rooms < 2 && preInv.lair.slabs < 25 && capTight
                                && ((tactics && tactics->lairExpandBlocked) || lairDemand >= preInv.lair.capacity + 1));
         }
+        bool needTortureAfterPrison = (preInv.prison.rooms > 0 && preInv.torture.rooms == 0
+                                       && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+                                       && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
         bool allowSecondPit = false;
         if (hasExisting && smartArenaRotation() && roomTy == CRoom_typeId_CombatPit
             && preInv.combatPit.rooms == 1 && preInv.combatPit.slabs < 16
             && preStats.combatCount >= 12 && hasLibraryOrUnavailable(cp, preInv)
+            && !needTortureAfterPrison
             && (preInv.workshop.rooms > 0 || money >= (tactics && tactics->synergy.tycoonWeight >= 55 ? 12000 : 16000))
             && !paydayTight) {
             allowSecondPit = true;
@@ -3412,17 +3416,19 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop)) {
             continue;
         }
-        // v21.3 DarkInquisitor & CrimsonAssassin: save up 13,500g for signature TortureRoom (Mistresses & conversion)
-        // once Library + CombatPit + Prison are online instead of draining gold into Workshop/Training!
-        if (tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55)
-            && preInv.torture.rooms == 0 && preInv.combatPit.rooms > 0
-            && preInv.library.rooms > 0 && preInv.prison.rooms > 0
-            && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
-            && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
-            && money >= 6500 && money < 14000
-            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
-                || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
-            continue;
+        // v21.3/v23.5: Save up 13,500g for TortureRoom (Dark Mistresses & prisoner conversion!)
+        // once Library + CombatPit + Prison are online instead of draining gold into extra Training/Casino!
+        if (needTortureAfterPrison && preInv.combatPit.rooms > 0 && preInv.library.rooms > 0) {
+            bool highCapPrio = tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55);
+            if (highCapPrio && money >= 6500 && money < 14000
+                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
+                    || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
+                continue;
+            }
+            if (!highCapPrio && preInv.workshop.rooms > 0 && money >= 8000 && money < 14000
+                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino)) {
+                continue;
+            }
         }
         // v13.7 smart-prison-torture-priority: never let TortureRoom (13500g) stall
         // room selection before Prison (6750g) is built when Prison is buildable.
