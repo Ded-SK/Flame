@@ -873,6 +873,34 @@ namespace patch::smart_ai::detail {
         int maxPendingDigTasks = (deepFog && (cp->cplayer->money < 1500 || tactics.paydayTight)) ? 14 : 8;
 
         if (candCount == 0 && deepFog) {
+            // v24.3 Tunnel Commitment: keep digging the CURRENT tunnel target until it is actually
+            // explored or blocked/stalled — instead of abandoning every tunnel after 8 tiles to start
+            // a star-pattern of half-dug random tunnels!
+            if (!hasStalledTarget && tactics.lastDigTargetX > 1 && tactics.lastDigTargetY > 1
+                && !isTileExplored(tactics, tactics.lastDigTargetX, tactics.lastDigTargetY)
+                && cp->cplayer->taskStack->numberOfFreeTasks > 20) {
+                uint16_t packedPrev = (uint16_t) (((tactics.lastDigTargetX & 0xFF) << 8)
+                                                  | (tactics.lastDigTargetY & 0xFF));
+                if (!wasTagOnCooldown(tactics.failedProspectTargets, 8, packedPrev, tick, 1800u)) {
+                    int startX = -1, startY = -1, frontierDistSq = INT32_MAX;
+                    int tagged = dispatchDigCorridorToward(cp, tactics.lastDigTargetX, tactics.lastDigTargetY,
+                                                           10, startX, startY, frontierDistSq);
+                    if (tagged > 0) {
+                        ++tactics.outcome.digDispatchesWindow;
+                        tactics.lastProspectX = (uint16_t) startX;
+                        tactics.lastProspectY = (uint16_t) startY;
+                        if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
+                            aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u continue-tunnel %d tile(s) at (%d,%d) toward (%d,%d)",
+                                  (int) myTag, tick, tagged, startX, startY,
+                                  tactics.lastDigTargetX, tactics.lastDigTargetY);
+                        }
+                        return true;
+                    } else if (packedPrev != 0) {
+                        recordTagCooldown(tactics.failedProspectTargets, 8, tactics.failedProspectNext,
+                                          packedPrev, tick, true);
+                    }
+                }
+            }
             // v16.2b: On first gold-stall prospect when map center is still unexplored, probe toward center
             // (where main gold/gem veins usually lie) before fanning out to outer map corners!
             int midX = w / 2;
@@ -880,9 +908,11 @@ namespace patch::smart_ai::detail {
             if (tactics.goldStallRecoveries == 0 && !isTileExplored(tactics, midX, midY)
                 && cp->cplayer->taskStack->numberOfFreeTasks > 20) {
                 int startX = -1, startY = -1, frontierDistSq = INT32_MAX;
-                int tagged = dispatchDigCorridorToward(cp, midX, midY, 8, startX, startY, frontierDistSq);
+                int tagged = dispatchDigCorridorToward(cp, midX, midY, 10, startX, startY, frontierDistSq);
                 if (tagged > 0) {
                     ++tactics.outcome.digDispatchesWindow;
+                    tactics.lastDigTargetX = midX;
+                    tactics.lastDigTargetY = midY;
                     if (shouldLogThrottled(tactics.fairGoldLogSet, tactics.lastFairGoldLogTick, tick, 300u)) {
                         aiLog("[smart_ai] fair-vision-gold: player=%d tick=%u center-prospect %d tile(s) at (%d,%d) toward (%d,%d MapCenter)",
                               (int) myTag, tick, tagged, startX, startY, midX, midY);
@@ -900,13 +930,10 @@ namespace patch::smart_ai::detail {
                 if (packedTgt != 0 && wasTagOnCooldown(tactics.failedProspectTargets, 8, packedTgt, tick, 1800u)) {
                     continue;
                 }
-                if (tCount > 1 && targets[ti].x == tactics.lastDigTargetX && targets[ti].y == tactics.lastDigTargetY) {
-                    continue;
-                }
                 int startX = -1;
                 int startY = -1;
                 int frontierDistSq = INT32_MAX;
-                int tagged = dispatchDigCorridorToward(cp, targets[ti].x, targets[ti].y, 8,
+                int tagged = dispatchDigCorridorToward(cp, targets[ti].x, targets[ti].y, 10,
                                                        startX, startY, frontierDistSq);
                 if (tagged > 0) {
                     ++tactics.outcome.digDispatchesWindow;
