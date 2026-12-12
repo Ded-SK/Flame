@@ -185,7 +185,10 @@ namespace dk2 {
                     }
                     if (!heartUnderAttack && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
                         ++scan.recoveryHeld;
-                        if (distanceSq < recoveryResortDistanceSq) {
+                        // v23.4: Never yank severely wounded (<=60% HP) elites out of Lair recovery
+                        // onto a distant skirmish via recoveryResortCreature (343x suicide drops!).
+                        if (patch::smart_ai::creatureHealthPercent(i_creature) > 60
+                            && distanceSq < recoveryResortDistanceSq) {
                             recoveryResortDistanceSq = distanceSq;
                             recoveryResortCreature = i_creature;
                         }

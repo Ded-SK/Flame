@@ -4349,8 +4349,9 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    if (tactics->lastTacticalDoorTick != 0u && tick >= tactics->lastTacticalDoorTick
-        && (tick - tactics->lastTacticalDoorTick) < 20u) {
+    bool heartDanger = tactics->situation.heartInDanger;
+    if (!heartDanger && tactics->lastTacticalDoorTick != 0u
+        && (tick < tactics->lastTacticalDoorTick || (tick - tactics->lastTacticalDoorTick) < 20u)) {
         return tendancySpeedLeft;
     }
     tactics->lastTacticalDoorTick = tick;
@@ -4362,7 +4363,6 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
     int visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
     bool ctaActive = (cp->flags & MCPF_CallToArmsInUse) != 0;
-    bool heartDanger = tactics->situation.heartInDanger;
     dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
     uint16_t myTag = cp->cplayer->f0_tagId;
 
@@ -4427,6 +4427,9 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
     }
 
     if (changes > 0) {
+        // v23.4: 80-tick (4s) hysteresis after toggling a door (unless Heart is in danger)
+        // to stop 1-second LOCK/UNLOCK flapping that breaks unit pathfinding.
+        if (!heartDanger) tactics->lastTacticalDoorTick = tick + 60u;
         return (char) std::max(0, (int) tendancySpeedLeft - 1);
     }
     return tendancySpeedLeft;
@@ -7180,27 +7183,36 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
         }
         if (raidDropX >= 0) {
-            dk2::CCreature *raidImp = nullptr;
-            int bestImpScore = INT32_MIN;
+            int livingImps = 0;
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
-                if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
-                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
-                if ((ic->stateFlags & 0x00200001u) != 0) return true;
-                if (creatureHealthPercent(ic) < 75) return true;
-                int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
-                int dToRaid = std::max(std::abs(ix - raidDropX), std::abs(iy - raidDropY));
-                if (dToRaid <= 4) return true;  // already right there
-                dk2::MyMapElement *ime = cp->world->v_testCoordsInBounds_509090((uint32_t) ix, (uint32_t) iy)
-                                         ? cp->world->v_getMapElem(ix, iy) : nullptr;
-                if (!ime || (ime->_playerIdFFF & 0x0FFFu) != myTag) return true;
-                // Strongly prefer Lv4+ Teleport Imps!
-                int sc = (ic->level >= 4 ? 300 : 0) + (int) ic->level * 40 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
-                if (sc > bestImpScore) {
-                    bestImpScore = sc;
-                    raidImp = ic;
-                }
+                if (ic && isWorker(ic) && ic->f3C_health > 0) ++livingImps;
                 return true;
             });
+            dk2::CCreature *raidImp = nullptr;
+            int bestImpScore = INT32_MIN;
+            if (livingImps >= 5) {
+                forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                    if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                    if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                    if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
+                    if (!ic->fun_45A6D0(0) || ic->fun_48F350()) return true;
+                    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 16, ic->f0_tagId, tick, 120u)) return true;
+                    if (creatureHealthPercent(ic) < 75) return true;
+                    int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+                    int dToRaid = std::max(std::abs(ix - raidDropX), std::abs(iy - raidDropY));
+                    if (dToRaid <= 4) return true;  // already right there
+                    dk2::MyMapElement *ime = cp->world->v_testCoordsInBounds_509090((uint32_t) ix, (uint32_t) iy)
+                                             ? cp->world->v_getMapElem(ix, iy) : nullptr;
+                    if (!ime || (ime->_playerIdFFF & 0x0FFFu) != myTag) return true;
+                    // Strongly prefer Lv4+ Teleport Imps!
+                    int sc = (ic->level >= 4 ? 300 : 0) + (int) ic->level * 40 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
+                    if (sc > bestImpScore) {
+                        bestImpScore = sc;
+                        raidImp = ic;
+                    }
+                    return true;
+                });
+            }
             if (raidImp && isValidOwnDropTile(raidImp, raidDropX, raidDropY)
                 && safeMoveCreatureToTile(cp, raidImp, (uint16_t) raidDropX, (uint16_t) raidDropY, "imp-room-raid")) {
                 tactics->lastImpRaidTick = tick;

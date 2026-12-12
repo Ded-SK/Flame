@@ -3127,6 +3127,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     //    Dungeon Heart so CTA never places on a distant flank while Heart is threatened,
     //    which would cause tickFairCallToArmsMonitor to cancel it on the same tick).
     dk2::Pos2us *heartPosCta = cp->cplayer->getDungeonHeartPosition();
+    uint32_t tickNow = cp->world->getGameTick();
     int bestThreatDistSq = INT32_MAX;
     bool hasHeartThreat = false;
     for (int i = 0; i < 3; ++i) {
@@ -3137,6 +3138,12 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 int dy = (int) cp->respondToAttack[i].y - (int) heartPosCta->y;
                 dSq = dx * dx + dy * dy;
                 if (dSq <= 14 * 14) hasHeartThreat = true;
+            }
+            // v23.4: Respect CTA blacklist on distant non-Heart threats so stalled-no-contact
+            // does not loop onto the exact same dead threat tile 360t later!
+            if (dSq > 14 * 14
+                && isCtaTargetBlocked(*tactics, cp->respondToAttack[i].x, cp->respondToAttack[i].y, tickNow)) {
+                continue;
             }
             if (!source || dSq < bestThreatDistSq) {
                 bestThreatDistSq = dSq;
@@ -3171,7 +3178,6 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     }
 
     if (!source || (!targetX && !targetY)) return tendancySpeedLeft;
-    uint32_t tickNow = cp->world->getGameTick();
     bool isDefense = (std::strcmp(source, "threat") == 0);
     if (!isDefense) {
         int visW = 0;
@@ -3774,11 +3780,14 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     }
     if (!cancelReason && smartOperationalPlanner()) {
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        bool ctaNearHeart = false;
         if (heart) {
             int ctaHeartDx = ctaX - (int) heart->x;
             int ctaHeartDy = ctaY - (int) heart->y;
-            bool ctaNearHeart = (ctaHeartDx * ctaHeartDx + ctaHeartDy * ctaHeartDy <= 14 * 14);
-            if (!tactics || !tactics->fairCtaIsDefense || !ctaNearHeart) {
+            ctaNearHeart = (ctaHeartDx * ctaHeartDx + ctaHeartDy * ctaHeartDy <= 14 * 14);
+            // v23.4: If the CTA flag is ALREADY defending near our Heart (even if placed by vanilla AI!),
+            // NEVER cancel it with reason=heart-in-danger!
+            if (!ctaNearHeart) {
                 for (int ti = 0; ti < 3; ++ti) {
                     if (cp->respondToAttack[ti]._threatLevel > 0) {
                         int dx = (int) cp->respondToAttack[ti].x - (int) heart->x;
@@ -3791,7 +3800,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 }
             }
         }
-        if (!cancelReason && tactics && activeDuration >= 40
+        // v23.4: Never cancel a Heart defense or a winning assault (ownNear > enemies) on heavy-losses!
+        if (!cancelReason && !ctaNearHeart && tactics && activeDuration >= 40
+            && ownNear <= std::max(4, visibleEnemiesNear)
             && (tactics->totalArmyLosses - tactics->fairCtaStartLosses) >= 3) {
             cancelReason = "heavy-losses";
         }
