@@ -6021,6 +6021,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 if (isHeroWizard(c)) {
                     score += 350;  // v22.6: Converted Wizards research faster than Warlocks!
                 }
+                if (c->typeId == 34 /*Almeric*/) {
+                    score += 650;  // v24.2: Almeric researches 3.6x faster than normal Warlocks!
+                }
                 if (warlockSyn && isWarlockCreature(c) && (int) c->level >= 4) {
                     score += 300;
                 }
@@ -6101,6 +6104,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 int prodSpeed = (int) c->creatureData->level1ProductionSpeed;
                 int score = (isIdle ? 1000 : 0) + prodSpeed * 20 + (int) c->level * 30 + hp;
                 if (isWorkshopSpecialist(c)) score += 250;
+                if (c->typeId == 35 /*Knud*/) score += 500;  // v24.2: Knud crafts 2.5x faster than normal Trolls!
                 if (isBileDemonCreature(c)) score += 180;
                 if (!bestCrafter || score > bestScore) {
                     bestCrafter = c;
@@ -6600,6 +6604,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if ((c->stateFlags & 0x00208001u) != 0) continue;
         if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
         if (isConvertedHeroFighter(c)) continue;  // v22.6: never dismiss converted Hero forces!
+        if (c->typeId >= 32 && c->typeId <= 44) continue;  // v24.2: NEVER dismiss unique once-per-match Elite creatures!
         if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193) {

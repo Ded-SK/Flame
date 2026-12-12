@@ -3362,12 +3362,12 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C
                     || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
                 if (isCreatureInCombatPit(c)) continue;
-                if (warlockHoldHeal && (c->typeId == 5 || isHeroWizard(c))) continue;
+                if (warlockHoldHeal && (c->typeId == 5 || c->typeId == 34 || isHeroWizard(c))) continue;
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-                    if (rm && rm->typeId == kRoomLibrary && (c->typeId == 5 || isHeroWizard(c)) && warlockHoldHeal) continue;
+                    if (rm && rm->typeId == kRoomLibrary && (c->typeId == 5 || c->typeId == 34 || isHeroWizard(c)) && warlockHoldHeal) continue;
                     if (rm && rm->typeId == CRoom_typeId_Workshop && wkspQueued
-                        && (c->typeId == 10 || isBileDemonCreature(c))) continue;
+                        && (c->typeId == 10 || c->typeId == 35 || isBileDemonCreature(c))) continue;
                 }
                 int hp = creatureHealthPercent(c);
                 if (hp < 75) continue;
@@ -3385,7 +3385,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 else if (c->typeId == 15 /*Giant*/) sc += 210;
                 else if (isDarkAngelCreature(c)) sc += 200;
                 else if (isHeroMonk(c)) sc += 175;
-                else if (c->typeId == 13 /*Knight*/ || c->typeId == 22 /*BlackKnight*/ || isMistressCreature(c)) sc += 150;
+                else if (c->typeId == 13 /*Knight*/ || c->typeId == 22 /*BlackKnight*/
+                         || c->typeId == 43 /*Kaleb*/ || c->typeId == 44 /*Zachariah*/
+                         || isMistressCreature(c)) sc += 150;
+                else if (c->typeId >= 34 && c->typeId <= 42) sc += 135;
                 else if (isHeroWizard(c) || c->typeId == 17 /*Elf*/ || c->typeId == 20 /*Fairy*/) sc += 120;
                 else if (creatureDropRole(c) == DropRole::Melee) sc += 60;
                 picks.push_back({c, sc});

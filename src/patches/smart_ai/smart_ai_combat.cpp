@@ -1733,7 +1733,8 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                         int hTier = heroConversionTier(creature->typeId);
                         int maxRackHeals = (hTier >= 8) ? 3
                                            : ((hTier >= 3 || creature->typeId == 4 || creature->typeId == 8
-                                               || creature->typeId == 22 || creature->typeId == 23) ? 2 : 1);
+                                               || creature->typeId == 22 || creature->typeId == 23
+                                               || (creature->typeId >= 34 && creature->typeId <= 44)) ? 2 : 1);
                         if (getTortureHealCount(*tactics, creature->f0_tagId) < maxRackHeals) {
                             int hp = creatureHealthPercent(creature);
                             int effHpThresh = (maxRackHeals >= 2 || creature->level >= 3)
@@ -1777,7 +1778,8 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                 continue;
                             }
                             bool valuable = (creature->level >= 3 || tid == 4 || tid == 5 || tid == 8
-                                             || tid == 22 || tid == 23 || heroConversionTier((uint8_t) tid) >= 3);
+                                             || tid == 22 || tid == 23 || (tid >= 34 && tid <= 44)
+                                             || heroConversionTier((uint8_t) tid) >= 3);
                             int hp = creatureHealthPercent(creature);
                             if (valuable && hp <= 34) {
                                 TortureHealCandidate cand;
@@ -1807,7 +1809,8 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                 bool valuableTarget = (target.level >= 2 || heroConversionTier(target.creature->typeId) >= 3
                                        || target.creature->typeId == 4 || target.creature->typeId == 5
                                        || target.creature->typeId == 8 || target.creature->typeId == 22
-                                       || target.creature->typeId == 23);
+                                       || target.creature->typeId == 23
+                                       || (target.creature->typeId >= 34 && target.creature->typeId <= 44));
                 // v22.9: Heal costs only ~2,500 mana! Previously requiring `tortureHealMinMana() + 2*spellMinMana()` (55k!)
                 // + !siegeAlarm starved torture-heal to 0 across 36 matches because prisoners arrive during/after fights!
                 bool allowMinorCombatHeal = !tactics->situation.heartInDanger
@@ -3303,7 +3306,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     tactics->roomGeoAttempted = true;
     tactics->lastRoomGeoTick = tick;
 
-    if (hasRealCombatImpl(cp)) {
+    if (tactics->situation.heartInDanger) {
         return tendancySpeedLeft;
     }
 
@@ -3365,10 +3368,207 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
+    // v24.2 Phase 1: Restore the 4 corner slabs of an active Elite Creature 5x5 pattern once the
+    // Elite has arrived from the Portal (checked via stock DK2 flag @ CPlayer+0xFCE+id*4 AND live roster!).
+    if (tactics->activeElitePattern != 0) {
+        uint8_t targetEliteId = (tactics->activeElitePattern == 1u) ? 34u /*Almeric*/
+                                : ((tactics->activeElitePattern == 2u) ? 35u /*Knud*/ : 37u /*Bane*/);
+        const char *eliteName = (tactics->activeElitePattern == 1u) ? "Almeric"
+                                : ((tactics->activeElitePattern == 2u) ? "Knud" : "Bane");
+        uint32_t engineAttrFlag = *(const uint32_t *) ((const uint8_t *) cp->cplayer + 0xFCEu + (size_t) targetEliteId * 4u);
+        int liveEliteCount = 0;
+        for (dk2::CCreature *ec : safeOwnedCreatures(cp->cplayer)) {
+            if (ec && ec->f3C_health > 0 && ec->typeId == targetEliteId) ++liveEliteCount;
+        }
+        bool arrived = (engineAttrFlag != 0u || liveEliteCount > 0);
+        bool timedOut = (tick >= tactics->elitePatternStartTick
+                         && (tick - tactics->elitePatternStartTick) >= 2400u);
+        if (arrived || timedOut) {
+            int restored = 0;
+            int baseCost = roomSlabCost(cp->world, (int) tactics->eliteBaseRoomType);
+            for (int ci = 0; ci < 4; ++ci) {
+                int cx = (int) tactics->eliteCornerX[ci];
+                int cy = (int) tactics->eliteCornerY[ci];
+                if (cx < 2 || cy < 2 || cx >= mapW - 2 || cy >= mapH - 2) continue;
+                if (cp->world->fun_5092B0(cx, cy, (int16_t) myTag)) {
+                    cp->world->rooms.sub_4F0840(cx, cy, cx, cy);
+                    cp->cplayer->destroyRoom(cx, cy, 1);
+                    cp->world->rooms.sub_4F09B0((uint32_t) cx, (uint32_t) cy, (uint32_t) cx, (uint32_t) cy);
+                }
+                if (baseCost <= 0 || cp->cplayer->money >= baseCost) {
+                    if (cp->cplayer->fun_4C5B40((uint32_t) cx, (uint32_t) cy,
+                                                (int) tactics->eliteBaseRoomType, 0, 0)) {
+                        ++restored;
+                    }
+                }
+            }
+            tactics->eliteAttractedMask |= (uint8_t) (1u << (tactics->activeElitePattern - 1u));
+            tactics->activeElitePattern = 0u;
+            tactics->eliteBaseRoomTag = 0u;
+            invalidateTickCaches(cp);
+            --tendancySpeedLeft;
+            aiLog("[smart_ai] elite-attract: player=%d tick=%u %s %s(id=%u,flag=%u,live=%d) -> restored %d/4 corner slabs to %s",
+                  (int) myTag, tick, arrived ? "ARRIVED" : "TIMEOUT", eliteName, (unsigned) targetEliteId,
+                  engineAttrFlag, liveEliteCount, restored, friendlyRoomName((int) tactics->eliteBaseRoomType));
+            return tendancySpeedLeft;
+        }
+    }
+
+    // v24.2 Phase 2: Fair 5x5-Corner Elite Creature Attraction (Almeric=34, Knud=35, Bane=37)!
+    // Runs BEFORE generic room-expansion loop so early returns from other rooms never starve it.
+    if (tendancySpeedLeft > 0 && tactics->activeElitePattern == 0u
+        && !tactics->situation.heartInDanger && cp->cplayer->money >= 2500) {
+        dk2::CRoom *entChk = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_Entrance, &entChk) != 0 && entChk && !entChk->destroyed) {
+            struct EliteSpec {
+                uint8_t patternId;
+                uint8_t eliteTypeId;
+                uint8_t baseRoom;
+                uint8_t cornerRoom;
+                const char *name;
+            };
+            static const EliteSpec kSpecs[3] = {
+                {1u, 34u, CRoom_typeId_Library,  CRoom_typeId_unk_2,    "Almeric"},  // 5x5 Library + 4 Lair corners (3.6x research!)
+                {2u, 35u, CRoom_typeId_Workshop, CRoom_typeId_unk_2,    "Knud"},     // 5x5 Workshop + 4 Lair corners (2.5x craft!)
+                {3u, 37u, CRoom_typeId_Prison,   CRoom_typeId_Treasury, "Bane"},     // 5x5 Prison + 4 Treasury corners (0 wage!)
+            };
+            for (const EliteSpec &sp : kSpecs) {
+                uint8_t bit = (uint8_t) (1u << (sp.patternId - 1u));
+                if ((tactics->eliteAttractedMask & bit) != 0) continue;
+                uint32_t alreadyAttr = *(const uint32_t *) ((const uint8_t *) cp->cplayer + 0xFCEu + (size_t) sp.eliteTypeId * 4u);
+                if (alreadyAttr != 0u) {
+                    tactics->eliteAttractedMask |= bit;
+                    continue;
+                }
+                if (cp->cplayer->fun_4BAB20(sp.cornerRoom) != 3) continue;
+                dk2::CRoom *baseRm = nullptr;
+                if (cp->cplayer->findRoomOfType((char) sp.baseRoom, &baseRm) == 0 || !baseRm
+                    || baseRm->destroyed || baseRm->beingDeleted || baseRm->size < 21u) {
+                    continue;
+                }
+                int cornerPlayerAndRoom = (int) myTag | ((int) sp.cornerRoom << 16);
+                int rCx = (int) baseRm->centrePos.x, rCy = (int) baseRm->centrePos.y;
+                int foundX0 = -1, foundY0 = -1;
+                for (int y0 = std::max(2, rCy - 4); y0 <= std::min(mapH - 7, rCy) && foundX0 < 0; ++y0) {
+                    for (int x0 = std::max(2, rCx - 4); x0 <= std::min(mapW - 7, rCx) && foundX0 < 0; ++x0) {
+                        bool cross21Ok = true;
+                        for (int dy = 0; dy < 5 && cross21Ok; ++dy) {
+                            for (int dx = 0; dx < 5; ++dx) {
+                                bool isCorner = ((dx == 0 || dx == 4) && (dy == 0 || dy == 4));
+                                if (isCorner) continue;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(x0 + dx, y0 + dy);
+                                if (!me || (me->_roomIdFFF & 0x0FFFu) != baseRm->f0_tagId) {
+                                    cross21Ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!cross21Ok) continue;
+                        int cxArr[4] = {x0, x0 + 4, x0, x0 + 4};
+                        int cyArr[4] = {y0, y0, y0 + 4, y0 + 4};
+                        bool cornersOk = true;
+                        for (int ci = 0; ci < 4; ++ci) {
+                            dk2::MyMapElement *cme = cp->world->v_getMapElem(cxArr[ci], cyArr[ci]);
+                            if (!cme) { cornersOk = false; break; }
+                            // v24.2 (verified @ 0x004DD1D6): DK2 checks `cornerRoom->size == 1`!
+                            // Reject corner if orthogonally adjacent to another room of type `sp.cornerRoom` (would merge to size > 1!).
+                            static const int kAdj4[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+                            for (int ad = 0; ad < 4; ++ad) {
+                                dk2::MyMapElement *ame = cp->world->v_getMapElem(cxArr[ci] + kAdj4[ad][0], cyArr[ci] + kAdj4[ad][1]);
+                                uint16_t arId = ame ? (uint16_t) (ame->_roomIdFFF & 0x0FFFu) : 0u;
+                                if (arId != 0 && isValidRoomTag(arId)) {
+                                    const dk2::CRoom *ar = (const dk2::CRoom *) dk2::sceneObjects[arId];
+                                    if (ar && ar->playerId == myTag && ar->typeId == sp.cornerRoom) {
+                                        cornersOk = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!cornersOk) break;
+                            uint16_t crId = (uint16_t) (cme->_roomIdFFF & 0x0FFFu);
+                            if (crId == baseRm->f0_tagId) {
+                                if (!cp->world->fun_5092B0(cxArr[ci], cyArr[ci], (int16_t) myTag)) {
+                                    cornersOk = false; break;
+                                }
+                            } else if (crId != 0) {
+                                const dk2::CRoom *cr = isValidRoomTag(crId) ? (const dk2::CRoom *) dk2::sceneObjects[crId] : nullptr;
+                                if (!cr || cr->playerId != myTag || cr->typeId != sp.cornerRoom) {
+                                    cornersOk = false; break;
+                                }
+                            } else {
+                                if (!cp->world->v_sub_509280(cxArr[ci], cyArr[ci], cornerPlayerAndRoom, (int) sp.cornerRoom)) {
+                                    cornersOk = false; break;
+                                }
+                            }
+                        }
+                        if (cornersOk) {
+                            foundX0 = x0;
+                            foundY0 = y0;
+                        }
+                    }
+                }
+                if (foundX0 >= 0) {
+                    int cxArr[4] = {foundX0, foundX0 + 4, foundX0, foundX0 + 4};
+                    int cyArr[4] = {foundY0, foundY0, foundY0 + 4, foundY0 + 4};
+                    int builtCorners = 0;
+                    for (int ci = 0; ci < 4; ++ci) {
+                        dk2::MyMapElement *cme = cp->world->v_getMapElem(cxArr[ci], cyArr[ci]);
+                        uint16_t crId = cme ? (uint16_t) (cme->_roomIdFFF & 0x0FFFu) : 0u;
+                        if (crId == baseRm->f0_tagId) {
+                            cp->world->rooms.sub_4F0840(cxArr[ci], cyArr[ci], cxArr[ci], cyArr[ci]);
+                            cp->cplayer->destroyRoom(cxArr[ci], cyArr[ci], 1);
+                            cp->world->rooms.sub_4F09B0((uint32_t) cxArr[ci], (uint32_t) cyArr[ci],
+                                                        (uint32_t) cxArr[ci], (uint32_t) cyArr[ci]);
+                            crId = 0u;
+                        }
+                        if (crId == 0u) {
+                            if (cp->cplayer->fun_4C5B40((uint32_t) cxArr[ci], (uint32_t) cyArr[ci],
+                                                        (int) sp.cornerRoom, 0, 0)) {
+                                ++builtCorners;
+                            }
+                        } else {
+                            ++builtCorners;
+                        }
+                        tactics->eliteCornerX[ci] = (uint8_t) cxArr[ci];
+                        tactics->eliteCornerY[ci] = (uint8_t) cyArr[ci];
+                    }
+                    tactics->activeElitePattern = sp.patternId;
+                    tactics->eliteBaseRoomType = sp.baseRoom;
+                    tactics->eliteCornerRoomType = sp.cornerRoom;
+                    tactics->eliteBaseRoomTag = baseRm->f0_tagId;
+                    tactics->elitePatternStartTick = tick;
+                    invalidateTickCaches(cp);
+                    --tendancySpeedLeft;
+                    aiLog("[smart_ai] elite-attract: player=%d tick=%u BUILT 5x5 %s(%d,%d) + %d/4 %s corners for %s(id=%u)!",
+                          (int) myTag, tick, friendlyRoomName((int) sp.baseRoom), foundX0, foundY0,
+                          builtCorners, friendlyRoomName((int) sp.cornerRoom), sp.name, (unsigned) sp.eliteTypeId);
+                    return tendancySpeedLeft;
+                }
+            }
+        }
+    }
+
     uint16_t roomTag = cp->cplayer->roomList;
     for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
         dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
         uint16_t nextRoomTag = room->playerRoomListNodeY;
+        if (tactics->activeElitePattern != 0) {
+            bool isProtectedElitePart = (room->f0_tagId == tactics->eliteBaseRoomTag);
+            if (!isProtectedElitePart && room->typeId == tactics->eliteCornerRoomType && room->size <= 2u) {
+                for (int ci = 0; ci < 4; ++ci) {
+                    if (room->firstSlab.x == tactics->eliteCornerX[ci]
+                        && room->firstSlab.y == tactics->eliteCornerY[ci]) {
+                        isProtectedElitePart = true;
+                        break;
+                    }
+                }
+            }
+            if (isProtectedElitePart) {
+                if (nextRoomTag == roomTag) break;
+                roomTag = nextRoomTag;
+                continue;
+            }
+        }
 
         bool wantLairExpand = paydayBudget && room->typeId == CRoom_typeId_unk_2
                               && (curLairSlabs < desiredLairSlabs || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
@@ -3450,12 +3650,13 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                      && slabCount < desiredPitSlabs
                                      && (slabCount < 16 ? (lairDemand >= 5) : (lairDemand >= 8))
                                      && !paydayTight;
-                int desiredLibSlabs = (cp->cplayer->money >= 15000) ? 25 : 20;
+                int desiredLibSlabs = (cp->cplayer->money >= 10000
+                                       || !(tactics->eliteAttractedMask & 1u)) ? 25 : 20;
                 bool undersizedLibrary = !crooked
                                          && smartLibraryGrowth()
                                          && room->typeId == CRoom_typeId_Library
                                          && slabCount < desiredLibSlabs
-                                         && playerHasPendingResearch(cp)
+                                         && (playerHasPendingResearch(cp) || !(tactics->eliteAttractedMask & 1u))
                                          && !paydayTight;
                 bool undersizedLair = !crooked
                                       && paydayBudget
@@ -3479,9 +3680,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                          && slabCount < 16
                                          && curPrisonUsed >= 1
                                          && cp->cplayer->money >= 10000;
+                int desiredWkspSlabs = (cp->cplayer->money >= 14000
+                                        && !(tactics->eliteAttractedMask & 2u)) ? 25 : 16;
                 bool undersizedWorkshop = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Workshop
-                                          && slabCount < 16
+                                          && slabCount < desiredWkspSlabs
                                           && (cp->cplayer->money >= 12000
                                               || (tactics->situation.valid && tactics->situation.manufactureQueue >= 2));
                 bool undersizedTreasury = !crooked && wantTreasuryExpand;
@@ -3532,7 +3735,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     };
 
                     int targetSide = ((undersizedLibrary && desiredLibSlabs >= 25)
-                                      || (undersizedPit && desiredPitSlabs >= 25)) ? 5
+                                      || (undersizedPit && desiredPitSlabs >= 25)
+                                      || (undersizedWorkshop && desiredWkspSlabs >= 25)) ? 5
                                      : (wantCanonical4x4 ? 4
                                         : (undersizedLair ? (desiredLairSlabs >= 25 ? 5 : 4) : 3));
                     // v24.1 Clean Rectangular Room Expansion: pick ONE best side (0=Left,1=Right,2=Top,3=Bottom)
@@ -3551,7 +3755,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                 if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) return;
                                 if (cp->world->v_sub_509280(tx, ty, playerAndRoom, (int) room->typeId)) {
                                     ++buildable;
-                                } else if (isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, false)) {
+                                } else if (isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, true)
+                                           && !isProtectedChokeWall(tactics, tx, ty)) {
                                     ++diggable;
                                 }
                             }
@@ -3590,6 +3795,9 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                 widenPrio = adjOwnRoom * 60;
                             } else {
                                 bool insideRect = (ax >= minX && ax <= maxX && ay >= minY && ay <= maxY);
+                                // v24.2: NEVER stretch a canonical room beyond targetSide (fixes 10x4 sausages & guarantees clean 5x5 for Elites!).
+                                if (!insideRect && (ax < minX || ax > maxX) && bbW >= targetSide) continue;
+                                if (!insideRect && (ay < minY || ay > maxY) && bbH >= targetSide) continue;
                                 if (insideRect) {
                                     widenPrio += 500;  // Always square off partial rectangles first!
                                 } else if (bestSide >= 0) {
@@ -3611,16 +3819,21 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                 }
                             } else {
                                 bool digOk = isTileDiggableForPlayer(cp->world, myTag, ax, ay, mapW, mapH, false);
-                                if (!digOk && flexCapacityRoom && !isProtectedChokeWall(tactics, ax, ay)
+                                if (!digOk && (flexCapacityRoom || wantCanonical4x4 || crooked)
+                                    && !isProtectedChokeWall(tactics, ax, ay)
                                     && isTileDiggableForPlayer(cp->world, myTag, ax, ay, mapW, mapH, true)) {
                                     int bx = ax + kDirs[d][0];
                                     int by = ay + kDirs[d][1];
                                     if (bx >= 2 && by >= 2 && bx < mapW - 2 && by < mapH - 2) {
                                         dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
                                         if (bme) {
-                                            bool ownFloorBeyond = ((bme->_playerIdFFF & 0x0FFFu) == myTag)
+                                            uint16_t bOwn = (uint16_t) (bme->_playerIdFFF & 0x0FFFu);
+                                            bool safeSolid = (bOwn == 0u || bOwn == myTag)
+                                                             && !isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx))
+                                                             && bme->arr6DA4A8_idx != 1 && bme->arr6DA4A8_idx != 4 && bme->arr6DA4A8_idx != 5;
+                                            bool ownFloorBeyond = (bOwn == myTag)
                                                                   && isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx));
-                                            if (!ownFloorBeyond) digOk = true;
+                                            if (flexCapacityRoom ? !ownFloorBeyond : safeSolid) digOk = true;
                                         }
                                     }
                                 }
@@ -3661,8 +3874,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                              ? (slabCost * 2 + 6000)
                                              : ((undersizedPit && slabCount < 16)
                                                 ? (slabCost * 2 + 1200)
-                                                : ((undersizedLibrary && slabCount < 16)
-                                                   ? (slabCost * 2 + 1500)
+                                                : ((undersizedLibrary && (slabCount < 16 || !(tactics->eliteAttractedMask & 1u)))
+                                                   ? (slabCost * 2 + 1200)
                                                    : ((undersizedPit || undersizedLibrary)
                                                       ? (slabCost * 2 + 4000)
                                                       : (undersizedLair && !lairBedEmergency ? (slabCost + lairHalfBuffer) : slabCost)))));
@@ -6512,8 +6725,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (!rm || rm->destroyed) return false;
         // Never yank Warlocks/converted Wizards out of Library or active crafters out of a queued Workshop!
         // v22.3/v22.6: When Workshop queue is EMPTY (0 items), Bile Demons are free to hand-drop into combat!
-        if (rm->typeId == kRoomLibrary && (c->typeId == 5 /*Warlock*/ || isHeroWizard(c))) return true;
-        if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || isBileDemonCreature(c))
+        if (rm->typeId == kRoomLibrary && (c->typeId == 5 /*Warlock*/ || c->typeId == 34 /*Almeric*/ || isHeroWizard(c))) return true;
+        if (rm->typeId == kRoomWorkshop && (c->typeId == 10 /*Troll*/ || c->typeId == 35 /*Knud*/ || isBileDemonCreature(c))
             && cp->cplayer->manufactures.numberOfUsedItems > 0) {
             return true;
         }
@@ -6547,6 +6760,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     auto isTrueBacklinerType = [](int tid) -> bool {
         return tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/ || tid == 8 /*Vampire*/
                || tid == 23 /*DarkAngel*/ || tid == 4 /*Mistress*/
+               || tid == 34 /*Almeric*/ || tid == 36 /*Zenobia*/ || tid == 38 /*Dominique*/
+               || tid == 42 /*Kessler*/ || tid == 44 /*Zachariah*/
                || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/;
     };
 
@@ -6584,6 +6799,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         ai.isScout = (tid == 12 /*Firefly*/);
         ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
                       || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/
+                      || (tid >= 34 && tid <= 44)  // v24.2: all DK2 1.7 Elite Creatures!
                       || isHeroBossCreature(c) || isHeroEliteTank(c)
                       || isHeroWizard(c) || isHeroMonk(c)
                       || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/);
@@ -6973,7 +7189,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                                  (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                                  a.c->f0_tagId, tick, 180u)) continue;
-            if (a.c->typeId == 5 /*Warlock*/ && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) continue;
+            if ((a.c->typeId == 5 /*Warlock*/ || a.c->typeId == 34 /*Almeric*/)
+                && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) continue;
             if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;
 
             int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));

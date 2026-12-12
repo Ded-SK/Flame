@@ -1768,9 +1768,10 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, 90u)) {
         return true;
     }
-    // v19.6/v23.2 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock or converted
-    // Wizard OUT of Library before Heal (spell 10) is researched!
-    if (cp->cplayer && (creature->typeId == 5 /*Warlock*/ || creature->typeId == 16 /*Wizard*/)
+    // v19.6/v23.2/v24.2 Loser-Autopsy Fix: Never let vanilla threat-response yank a Warlock,
+    // Elite Warlock (Almeric=34), or converted Wizard OUT of Library before Heal is researched!
+    if (cp->cplayer && (creature->typeId == 5 /*Warlock*/ || creature->typeId == 34 /*Almeric*/
+                        || creature->typeId == 16 /*Wizard*/)
         && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
         && isValidRoomTag(creature->roomId)) {
         const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
@@ -2170,11 +2171,13 @@ int patch::smart_ai::creatureCombatScore(const dk2::CCreature *creature) {
 
 patch::smart_ai::DropRole patch::smart_ai::creatureDropRole(const dk2::CCreature *creature) {
     if (!creature) return DropRole::Melee;
-    // v23.2: Classify innate ranged/magic types BEFORE their first fight/cast (attackRangeSquared is 0 when idle!).
+    // v23.2/v24.2: Classify innate ranged/magic types (including Elite variants 34..44!) BEFORE first cast!
     int tid = (int) creature->typeId;
     if (tid == 4 /*DarkMistress*/ || tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/
         || tid == 8 /*Vampire*/ || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/
-        || tid == 20 /*Fairy*/ || tid == 23 /*DarkAngel*/) {
+        || tid == 20 /*Fairy*/ || tid == 23 /*DarkAngel*/
+        || tid == 34 /*Almeric*/ || tid == 36 /*Zenobia*/ || tid == 38 /*Dominique*/
+        || tid == 42 /*Kessler*/ || tid == 44 /*Zachariah*/) {
         return DropRole::RangedOrMagic;
     }
     if (creature->fight.attackRangeSquared > 0) return DropRole::RangedOrMagic;

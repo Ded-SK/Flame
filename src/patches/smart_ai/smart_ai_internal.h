@@ -1484,6 +1484,15 @@ namespace patch::smart_ai::detail {
         uint32_t lastTempleSacrificeTick = 0;
         int templeSacrificeCount = 0;
         uint32_t lastPortalDigTick = 0;
+        // v24.2 Elite Creature 5x5-Corner Pattern State (bit0=Almeric, bit1=Knud, bit2=Bane)
+        uint8_t eliteAttractedMask = 0;
+        uint8_t activeElitePattern = 0;      // 0=none, 1=Almeric(34), 2=Knud(35), 3=Bane(37)
+        uint8_t eliteBaseRoomType = 0;
+        uint8_t eliteCornerRoomType = 0;
+        uint16_t eliteBaseRoomTag = 0;
+        uint32_t elitePatternStartTick = 0;
+        uint8_t eliteCornerX[4] = {};
+        uint8_t eliteCornerY[4] = {};
         int wideBreachCount = 0;
         int observedEnemyFortCount = 0;
         bool rosterCullInitLogged = false;
