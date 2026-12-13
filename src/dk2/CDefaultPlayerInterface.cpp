@@ -909,8 +909,10 @@ int dk2::CDefaultPlayerInterface::sub_40C710() {
             pCursor->size.w = dwWidth * pCursor->imgSize.w / 640;
             pCursor->size.h = dwHeight * pCursor->imgSize.h / 480;
 
-            pCursor->pointerOffs.x = dwWidth * pCursor->imgPointerOffs.x / 640;
-            pCursor->pointerOffs.y = dwHeight * pCursor->imgPointerOffs.y / 480;
+            // Fix signed cursor offset scaling: HoldGold.png has negative imgPointerOffs.x (-18 / 0xFFFFFFEE);
+            // unsigned multiplication + unsigned division by 640 placed it +6.7M px off-screen!
+            pCursor->pointerOffs.x = (int) dwWidth * pCursor->imgPointerOffs.x / 640;
+            pCursor->pointerOffs.y = (int) dwHeight * pCursor->imgPointerOffs.y / 480;
         }
 
         bool surfCreated;
