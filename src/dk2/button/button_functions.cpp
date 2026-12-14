@@ -10,9 +10,11 @@
 #include "dk2/button/CVerticalSlider.h"
 #include "dk2/dk2_memory.h"
 #include "dk2/text/TbMBStringVTag.h"
+#include "dk2/text/textmap/MyMbStringList.h"
 #include "dk2_functions.h"
 #include "dk2_globals.h"
 #include "patches/logging.h"
+#include "patches/smart_ai.h"
 #include "weanetr_dll/MLDPlay.h"
 
 
@@ -1087,6 +1089,75 @@ uint8_t __cdecl dk2::Button_addAiPlayer(int a1, int a2, CFrontEndComponent *a3_f
             g_MyPlayerConfig_instance_arr[v5_playerIdx]._physMem_mb,
             MultiByteStr);
     return (uint8_t) ++g__aiPlayersCount;
+}
+
+namespace {
+    int handleChangeAiTypeClick(dk2::CFrontEndComponent *front, bool isRightClick) {
+        if (!front) return 0;
+        memset(front->listItemToPlayerIdx, 0xFF, sizeof(front->listItemToPlayerIdx));
+        int listPos = 0;
+        for (int i = 0; i < (int) front->playersCount && i < 8 && listPos < 8; ++i) {
+            if ((dk2::g_MyPlayerConfig_instance_arr[i].flags & 7) != 0) {
+                front->listItemToPlayerIdx[listPos++] = (uint8_t) i;
+            }
+        }
+        if (dk2::g_listItemNum >= 8u) return 0;
+        int slot = (int) (int8_t) front->listItemToPlayerIdx[dk2::g_listItemNum];
+        dk2::CButton *btn = nullptr;
+        if (dk2::CWindow *curWin = front->getCurrentWindow()) {
+            btn = front->findBtnBySomeId(681, (int) curWin->f40_id);
+        }
+        if (!btn || slot < 0 || slot >= 8) return 0;
+        dk2::MyPlayerConfig &cfg = dk2::g_MyPlayerConfig_instance_arr[slot];
+        if ((cfg.flags & 7) != 1) return 0;
+
+        if (patch::smart_ai::enabled()) {
+            // Smart AI active: lock Skirmish/MP AI selector exclusively to Ded_AI_v26 (slot 0 -> baked index 8)
+            *(DWORD *) cfg.name_or_aiId = 0;
+            btn->f30_arg = (uint32_t *) 8;
+            return 0;
+        }
+
+        // Vanilla fallback (exact original 9-personality cycle when Smart AI is disabled)
+        static const uint32_t kLeftNextId[9]  = {1, 2, 3, 4, 5, 6, 7, 8, 0};
+        static const uint32_t kLeftBtnArg[9]  = {6, 7, 5, 4, 3, 2, 1, 0, 8};
+        static const uint32_t kRightNextId[9] = {8, 0, 1, 2, 3, 4, 5, 6, 7};
+        static const uint32_t kRightBtnArg[9] = {8, 7, 6, 5, 4, 3, 2, 1, 0};
+        uint32_t cur = *(DWORD *) cfg.name_or_aiId;
+        if (cur > 8u) return 0;
+        *(DWORD *) cfg.name_or_aiId = isRightClick ? kRightNextId[cur] : kLeftNextId[cur];
+        btn->f30_arg = (uint32_t *) (uintptr_t) (isRightClick ? kRightBtnArg[cur] : kLeftBtnArg[cur]);
+        return 0;
+    }
+}
+
+int __cdecl dk2::Button_changeAiType_leftClick(int a1, int a2, CFrontEndComponent *a3_frontend) {
+    (void) a1;
+    (void) a2;
+    return handleChangeAiTypeClick(a3_frontend, false);
+}
+
+int __cdecl dk2::Button_changeAiType_rightClick(int a1, int a2, CFrontEndComponent *a3_frontend) {
+    (void) a1;
+    (void) a2;
+    return handleChangeAiTypeClick(a3_frontend, true);
+}
+
+uint8_t *__cdecl dk2::MyMbStringList_idx1091_getMbString(uint32_t strId) {
+    if (strId >= 1604u && strId <= 1612u && patch::smart_ai::enabled()) {
+        static uint8_t s_dedAiMb[64] = {};
+        static bool s_dedAiReady = false;
+        if (!s_dedAiReady) {
+            wchar_t wname[] = L"Ded_AI_v26";
+            if (UniToMb_convert(wname, s_dedAiMb, (int) sizeof(s_dedAiMb)) && s_dedAiMb[0] != 0) {
+                s_dedAiReady = true;
+            }
+        }
+        if (s_dedAiReady) {
+            return s_dedAiMb;
+        }
+    }
+    return (uint8_t *) g_pMyMbStringList_idx1091->getString(strId);
 }
 
 char dk2::CFrontEndComponent::lobbyMapWasChanged(int a2) {

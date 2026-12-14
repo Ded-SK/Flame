@@ -206,7 +206,7 @@ namespace patch::smart_ai::detail {
         }
 
         outStats = computePlayerEconomyStats(cp->world, cp->cplayer);
-        collectPlayerRoomInventory(cp->world, cp->cplayer, outInv);
+        collectRoomInventory(cp, outInv);
 
         int curMoney = cp->cplayer->money;
         updateGoldFlowSample(curMoney, tick, tactics.goldFlowInit, tactics.goldFlowSampleMoney,
@@ -336,12 +336,31 @@ namespace patch::smart_ai::detail {
             if (t > 0u && tick >= t && (tick - t) <= 2400u) ++s.recentAttackCount;
         }
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-        // v16.0 Phase 1: heartInDanger ONLY on real visible enemy combat creatures within 8 tiles of Heart
-        // OR actual heart-damaged siege alarm (eliminates 471x false Imprison OFF & permanent UnderSiege locks!).
+        // v16.0 Phase 1 + v26.0 Wave 4G (#45): heartInDanger ONLY on openly-reachable visible enemy combat
+        // creatures within 8 tiles of Heart (O(1) cached open-grid!) OR actual heart-damaged siege alarm —
+        // eliminates 75k permanent UnderSiege/EmergencyDefense from sealed Hero pockets behind solid rock (Caverns_4P!).
         if (heart) {
             int visW = 0, visH = 0;
             const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
-            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) heart->x, (int) heart->y, 8) >= 1) {
+            bool reachableThreatNearHeart = false;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && !reachableThreatNearHeart; ) {
+                dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                if (!other) break;
+                pTag = other->nextIdx;
+                if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
+                for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
+                    if (!isLivingCombatCreature(ec)) continue;
+                    int ex = (int) (ec->f16_pos.x >> 12);
+                    int ey = (int) (ec->f16_pos.y >> 12);
+                    if (std::max(std::abs(ex - (int) heart->x), std::abs(ey - (int) heart->y)) <= 8
+                        && isGridCellVisible(visGrid, visW, visH, ex, ey)
+                        && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) ex, (uint16_t) ey)) {
+                        reachableThreatNearHeart = true;
+                        break;
+                    }
+                }
+            }
+            if (reachableThreatNearHeart) {
                 s.heartInDanger = true;
             }
         }
@@ -864,7 +883,9 @@ namespace patch::smart_ai::detail {
                 }
 
                 uint8_t role = 0;  // FlankPath
-                if (facingEnemy && dist <= 18) {
+                // v26.0 Wave 4H-C (#6): Narrow MainHeartApproach to dist <= 14 so genuine outer flank
+                // corridors keep role = 0 (FlankPath) instead of all collapsing into MainHeartApproach!
+                if (facingEnemy && dist <= 14) {
                     role = 1;  // MainHeartApproach
                     score += 120;
                 } else if (nearCritRoom && width < 4) {
@@ -1305,7 +1326,7 @@ namespace patch::smart_ai::detail {
                                           ? *cachedStats
                                           : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
         RoomInventory localInv;
-        if (!cachedInv) collectPlayerRoomInventory(cp->world, cp->cplayer, localInv);
+        if (!cachedInv) collectRoomInventory(cp, localInv);
         const RoomInventory &inv = cachedInv ? *cachedInv : localInv;
 
         int window = patch::smart_ai::paydayProtectWindowTicks();
@@ -1411,7 +1432,7 @@ namespace patch::smart_ai::detail {
                                           ? *cachedStats
                                           : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
         RoomInventory localInv;
-        if (!cachedInv) collectPlayerRoomInventory(cp->world, cp->cplayer, localInv);
+        if (!cachedInv) collectRoomInventory(cp, localInv);
         const RoomInventory &inv = cachedInv ? *cachedInv : localInv;
         checkAndLogRoomMilestones(false, cp->cplayer->f0_tagId, tick, inv, tactics.loggedRoomMilestonesMask);
 
@@ -1481,7 +1502,11 @@ namespace patch::smart_ai::detail {
         }
 
         int lossTrigger = std::max(3, tactics.rollingArmyPeak / 4);
-        if (stats.combatCount > 0
+        // v26.0 Wave 4H-C (#4): Don't trigger 600t proactive recovery when army is strong & healthy
+        // (avgHp >= 75%, >= 12 fighters, >= 80% healthy) — stops killing winning counterattacks!
+        bool strongHealthyArmy = (stats.avgHpPercent >= 75 && stats.combatCount >= 12
+                                  && stats.healthyCount * 100 >= stats.combatCount * 80);
+        if (stats.combatCount > 0 && !strongHealthyArmy
             && ((tactics.rollingArmyPeak >= 4 && (tactics.rollingArmyPeak - stats.combatCount) >= lossTrigger)
                 || stats.avgHpPercent < 60)) {
             tactics.recoveryUntilTick = tick + (uint32_t) patch::smart_ai::proactiveRecoveryTicks();
@@ -1508,7 +1533,13 @@ namespace patch::smart_ai::detail {
 
         PlayerTactics::TempoState prevTempo = tactics.tempoState;
         PlayerTactics::TempoState nextTempo = PlayerTactics::TempoState::Building;
-        if (inRecovery || tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
+        // v26.0 Wave 4H-B (#2 / #68): Do NOT flip a healthy army (>=75% HP & >=75% healthy) into
+        // TempoState::Recovering solely because MacroPhase == UnderSiege — EmergencyDefense already handles
+        // defense, while forcing Recovering killed 79.3% of counterattack-after-defense windows!
+        bool siegeNeedsRecovery = (tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege)
+                                  && (stats.avgHpPercent < 75
+                                      || stats.healthyCount * 100 < std::max(1, stats.combatCount) * 75);
+        if (inRecovery || siegeNeedsRecovery) {
             nextTempo = PlayerTactics::TempoState::Recovering;
         } else if (armyReady && ecoReady) {
             nextTempo = PlayerTactics::TempoState::PowerWindow;
@@ -1589,8 +1620,11 @@ namespace patch::smart_ai::detail {
         }
 
         uint16_t beforeTasks = cp->cplayer->taskStack->numberInTaskList[2];
-        // v23.3: Never sabotage live gold-mining tasks while imps are still actively walking/digging!
-        if (beforeTasks > 0 && !tactics.impTasksStalled && stallAge < stallWindow * 2) {
+        // v23.3 + v26.0 Wave 4H-B (#13): Never sabotage live opening gold-mining tasks while Imps are still
+        // digging to the initial tagged vein (fixes G01 P3 2,700t opening gold=300 stall!).
+        if (beforeTasks > 0
+            && ((!tactics.impTasksStalled && stallAge < stallWindow * 2)
+                || (tick < 1500u && cp->goldDeposits[0].x == 0 && cp->goldDeposits[0].y == 0))) {
             return;
         }
         int cleared = 0;
@@ -1633,14 +1667,36 @@ namespace patch::smart_ai::detail {
         bool prospectDispatched = false;
 
         if (afterTasks == 0) {
-            if (patch::smart_ai::smartDigLogistics() && tactics.outcome.consecutiveDigStalls >= 2
-                && tryDispatchProspectDig(cp, tactics, tick)) {
-                tactics.lastGoldStallRecoveryTick = tick;
-                tactics.goldWatchLastIncreaseTick = tick;
-                ++tactics.goldStallRecoveries;
-                if (tactics.consecutiveGoldStalls < 250u) ++tactics.consecutiveGoldStalls;
-                return;
+            // v26.0 Wave 4D (#32): Clear stale distant non-gold dig tasks (taskList[1], dist > 14 from Heart)
+            // BEFORE routing to known gold deposits — fixes 4,700t eco-zero-mining when deep-prospect buried
+            // Imps under 70 tiles of corner earth while a known gold vein sat right beside base!
+            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+            if (heart && cp->cplayer->taskStack->numberInTaskList[1] >= 8) {
+                std::vector<uint32_t> farDigs;
+                dk2::MyTask dTask{};
+                if (cp->cplayer->taskStack->getTaskByListHeadIdx(1u, (char *) &dTask)) {
+                    for (int guard = 0; guard < 256; ++guard) {
+                        int ddx = (int) dTask.positionX - (int) heart->x;
+                        int ddy = (int) dTask.positionY - (int) heart->y;
+                        if (ddx * ddx + ddy * ddy > 14 * 14) {
+                            farDigs.push_back(((uint32_t) dTask.positionY << 16) | (uint32_t) dTask.positionX);
+                        }
+                        if (!cp->cplayer->taskStack->getTaskByIdx(dTask.id, &dTask)) break;
+                    }
+                }
+                for (uint32_t packed : farDigs) {
+                    dk2::GameAction act{};
+                    act.data1 = packed;
+                    act.data2 = packed;
+                    act.data3 = 0;
+                    act.actionKind = 41;
+                    act.playerTagId = cp->cplayer->f0_tagId;
+                    if (cp->world->callActionHandler(&act) != 0) ++cleared;
+                }
             }
+
+            // Always check KNOWN safe gold deposits FIRST, and fall back to blind tryDispatchProspectDig()
+            // ONLY when candCount == 0 (inverted broken priority order from L1636)!
             struct GoldSeamTarget {
                 int x = 0;
                 int y = 0;
@@ -1648,7 +1704,6 @@ namespace patch::smart_ai::detail {
             };
             GoldSeamTarget cands[20];
             int candCount = 0;
-            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
             bool canBridge = playerCanBuildBridge(cp->cplayer);
 
             int wVis = 0;
@@ -1665,7 +1720,8 @@ namespace patch::smart_ai::detail {
                     return;
                 }
                 if (!patch::smart_ai::fairVisionGold() || isTileExplored(tactics, gx, gy)) {
-                    if (!goldHintHasRemainingGold(cp->world, gx, gy, 3)) return;
+                    if (!goldHintHasRemainingGold(cp->world, gx, gy, 3,
+                                                  patch::smart_ai::fairVisionGold() ? &tactics : nullptr)) return;
                 }
                 for (int i = 0; i < candCount; ++i) {
                     if (std::max(std::abs(cands[i].x - gx), std::abs(cands[i].y - gy)) <= 3) return;
@@ -2049,14 +2105,7 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                 invalidateTickCaches(cp);
                 tactics->fairSightAttempted = true;
                 tactics->lastFairSightTick = tick;
-                PlayerTactics::SightReveal &slot = tactics->sightReveals[tactics->sightRevealNext & 7u];
-                tactics->sightRevealNext = (tactics->sightRevealNext + 1u) & 7u;
-                slot.x = (uint16_t) sx;
-                slot.y = (uint16_t) sy;
-                slot.expireTick = tick + 360u;
-                slot.used = true;
-                tactics->fairVisibilityUpdated = false;
-                invalidateFairVisibilityCache(*tactics);
+                recordSightOfEvilReveal(*tactics, sx, sy, tick);
                 updateFairVisibilityAndMemory(cp);
                 recordFocusAction(*tactics, PlayerTactics::FocusKind::Scout, tick);
                 aiLog("[smart_ai] smart-scouting: player=%d tick=%u sight-of-evil (%d,%d) target=%s",
@@ -2211,6 +2260,15 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
         }
 
         if (pathBlocked) {
+            // v26.0 Wave 4D (#32): Never bury Imps under extra scouting tunnels when already busy (>=8 dig tasks)
+            // OR when cash-tight while a known gold vein/active mining exists! (Under strict-fog with 0 known
+            // veins & <8 dig tasks, scouting continues cleanly to find new gold!)
+            int curDigTasks = cp->cplayer->taskStack ? (int) cp->cplayer->taskStack->numberInTaskList[1] : 0;
+            bool hasKnownOrActiveGold = (cp->goldDeposits[0].x != 0 || cp->goldDeposits[0].y != 0
+                                         || (cp->cplayer->taskStack && cp->cplayer->taskStack->numberInTaskList[2] > 0));
+            if (curDigTasks >= 8 || (hasKnownOrActiveGold && (tactics->paydayTight || cp->cplayer->money < 3000))) {
+                continue;
+            }
             int digX = -1;
             int digY = -1;
             int frontierDistSq = INT32_MAX;
@@ -2410,8 +2468,16 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
         tactics->trackedDoorCount = newDoorCount;
 
         if (alertDoor && alertDoor->typeData) {
+            // v26.0 Anti-Horny guard (unified helper): do NOT feed door-alert defenders into enemy Horned Reaper!
+            bool reaperAtAlertDoor = false;
+            if (!tactics->situation.heartInDanger) {
+                int visW = 0, visH = 0;
+                const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+                reaperAtAlertDoor = isVisibleEnemyReaperNear(cp, visGrid, visW, visH,
+                                                             (int) alertDoorX, (int) alertDoorY, 8);
+            }
             int reinforced = 0;
-            for (int tries = 0; tries < 2 && tendancySpeedLeft > 0; ++tries) {
+            for (int tries = 0; !reaperAtAlertDoor && tries < 2 && tendancySpeedLeft > 0; ++tries) {
                 dk2::CCreature *bestDef = nullptr;
                 int bestScore = INT32_MIN;
                 for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
@@ -2419,6 +2485,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                     if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                     if ((c->stateFlags & 0x00208001u) != 0) continue;
                     if (isCreatureInCombatPit(c)) continue;
+                    if (isProtectedResearcher(cp, c)) continue;  // 5th call site: never yank Library researcher!
                     if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
                         || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) {
                         continue;
@@ -2439,6 +2506,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                     break;
                 }
                 if (safeMoveCreatureToTile(cp, bestDef, dropX, dropY, "chokepoint-door-defense")) {
+                    invalidateTickCaches(cp);
                     ++reinforced;
                     --tendancySpeedLeft;
                 } else {
@@ -2447,6 +2515,36 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
             }
             if (reinforced > 0) {
                 tactics->lastDoorAlertTick = tick;
+                // v26.0 Wave 4H-A (#72): Anti-Possession door-sniping counter — if the attacked door is LOCKED
+                // and 0 enemies are visible nearby (ranged sniper in fog!), cast SightOfEvil (if !hornyBank)
+                // or unlock for a sally once >= 2 defenders are at the door (with tacticalDoorCooldowns guard!).
+                if (alertWasDrop && alertDoor->doorLock != 0 && !reaperAtAlertDoor) {
+                    int visWS = 0, visHS = 0;
+                    const std::vector<uint8_t> &visS = getFairVisibilityGrid(cp, *tactics, 3, 5, visWS, visHS);
+                    int visEnAtDoor = countFairEnemyCombatNearTile(cp, visS, visWS, visHS, (int) alertDoorX, (int) alertDoorY, 6);
+                    if (visEnAtDoor == 0) {
+                        bool castSight = false;
+                        if (fairSightOfEvil() && (cp->flags2 & MCPF2_UseSightOfEvil) != 0
+                            && cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
+                            && !isHornyManaBankingActive(cp, tactics, tick)
+                            && cp->cplayer->mana >= 20000 && tendancySpeedLeft > 0) {
+                            dk2::Vec3i sPos = {((int) alertDoorX << 12) + 2048, ((int) alertDoorY << 12) + 2048, 0};
+                            if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &sPos, nullptr)) {
+                                invalidateTickCaches(cp);
+                                recordSightOfEvilReveal(*tactics, (int) alertDoorX, (int) alertDoorY, tick);
+                                updateFairVisibilityAndMemory(cp);
+                                --tendancySpeedLeft;
+                                castSight = true;
+                            }
+                        }
+                        if (!castSight && countOwnCombatNearTile(cp, (int) alertDoorX, (int) alertDoorY, 5) >= 2
+                            && !wasTagOnCooldown(tactics->tacticalDoorCooldowns, 16, alertDoor->f0_tagId, tick, 80u)) {
+                            alertDoor->sub_4A6800(0);
+                            recordTagCooldown(tactics->tacticalDoorCooldowns, 16,
+                                              tactics->tacticalDoorCooldownNext, alertDoor->f0_tagId, tick, true);
+                        }
+                    }
+                }
                 aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u reinforced attacked door "
                       "tag=%u(%s) at (%u,%u) hp=%d/%u sent=%d",
                       (int) myTag, tick, (unsigned) alertDoor->f0_tagId,
@@ -2482,13 +2580,23 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                     }
                 }
                 if (urgent) {
+                    // v26.0 Anti-Horny guard (unified helper): do NOT feed trap-alert defenders into enemy Horned Reaper!
+                    bool reaperAtTrap = false;
+                    if (!tactics->situation.heartInDanger) {
+                        int visW = 0, visH = 0;
+                        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+                        reaperAtTrap = isVisibleEnemyReaperNear(cp, visGrid, visW, visH,
+                                                                (int) trapX, (int) trapY, 8);
+                    }
                     dk2::CCreature *bestDef = nullptr;
                     int bestScore = INT32_MIN;
                     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                        if (reaperAtTrap) break;
                         if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                         if ((c->stateFlags & 0x00208001u) != 0) continue;
                         if (isCreatureInCombatPit(c)) continue;
+                        if (isProtectedResearcher(cp, c)) continue;
                         if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
                             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) {
                             continue;
@@ -2506,6 +2614,7 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                     uint16_t dropY = 0;
                     if (bestDef && findValidDropTileAroundPoint(cp->world, myTag, bestDef, trapX, trapY, 2, dropX, dropY)
                         && safeMoveCreatureToTile(cp, bestDef, dropX, dropY, "topology-trap-alert")) {
+                        invalidateTickCaches(cp);
                         tactics->lastTrapAlertTick = tick;
                         --tendancySpeedLeft;
                         aiLog("[smart_ai] smart-topology-fortify: trap-alert player=%d tick=%u trap=%u(%s) "
@@ -2607,7 +2716,29 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         protectedReserve = computePaydayCushion(stats.totalWage, stats.ticksToPayday,
                                                 protectedReserve, 0, false, true);
     }
+    // v26.0 Wave 4H-C (#12 DarkInquisitor): Once Prison + >= 2 basic doors exist without TortureRoom,
+    // protect 13,500g so secondary traps & softFlankFortBudget never delay DarkInquisitor's signature TortureRoom!
+    RoomInventory fortInv;
+    collectRoomInventory(cp, fortInv);
+    bool inquisitorTortureHold = (tactics->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
+                                  && fortInv.prison.rooms > 0 && fortInv.torture.rooms == 0
+                                  && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+                                  && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
+                                  && stats.doorCount >= 2 && cp->cplayer->money < 14000);
+    if (inquisitorTortureHold) {
+        protectedReserve = std::max(protectedReserve, 13500);
+    }
     int spendableGold = cp->cplayer->money - protectedReserve - 800;
+    // v26.0 Wave 4H-B (#73): 2-level soft paydayTight guard — when Payday is > 450 ticks away and we hold
+    // >= 2,500g, allow up to 1,500g for cheap flank doors/traps (stops 0-fortification naked bases while
+    // NEVER draining cash right before Payday or overriding inquisitorTortureHold!).
+    bool softFlankFortBudget = false;
+    if (spendableGold <= 0 && !inquisitorTortureHold
+        && stats.ticksToPayday > 450 && cp->cplayer->money >= 2500
+        && (stats.doorCount < 2 || stats.trapCount < 3)) {
+        spendableGold = 1500;
+        softFlankFortBudget = true;
+    }
     if (spendableGold <= 0) return tendancySpeedLeft;
 
     bool ecoConstrained = topoMode && ((spendableGold < 2500)
@@ -2672,7 +2803,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             const PlayerTactics::ChokepointTile *bestChoke = nullptr;
 
             for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
-                if (ecoConstrained && cpTile.role != 1 && cpTile.role != 2) continue;
+                if (ecoConstrained && !softFlankFortBudget && cpTile.role != 1 && cpTile.role != 2
+                    && !(stats.doorCount >= 2 && (cpTile.role == 0 || cpTile.role == 3))) continue;
                 if (!isFortTileSafe((int) cpTile.x, (int) cpTile.y)) continue;
                 if (hasDoorNear((int) cpTile.x, (int) cpTile.y, 2)) continue;
 
@@ -2687,6 +2819,18 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
                     int score = (int) ddata->health / 3 + cost / 12;
                     score += (cpTile.role == 1) ? 180 : (cpTile.role == 2) ? 140 : (cpTile.role == 3) ? 80 : 20;
+                    // v26.0 Wave 4H-B (#67): Reserve ~25-30% fortification quota for FlankPath (0) /
+                    // NarrowBottleneck (3) once MainHeartApproach has >= 2 doors so flank tunnels stay sealed!
+                    if (stats.doorCount >= 2 && (cpTile.role == 0 || cpTile.role == 3)) {
+                        score += 170;
+                    }
+                    // v26.0 (#12b): Never waste a MainHeartApproach / PrimaryChoke slot on a fragile Barricade (5)
+                    // when Steel (2), Braced (3) or Magic (4) Door is unlocked and affordable!
+                    if (dt == 5 && (cpTile.role == 1 || cpTile.role == 2) && spendableGold >= 1500
+                        && (cp->cplayer->fun_4BACD0(2u) == 3 || cp->cplayer->fun_4BACD0(4u) == 3
+                            || cp->cplayer->fun_4BACD0(3u) == 3)) {
+                        continue;
+                    }
                     if (dt == 5) {
                         score += (cpTile.role == 0) ? 60 : -400;
                     } else if (cpTile.role == 1 || cpTile.role == 2) {
@@ -2804,6 +2948,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         int ownedBoulders = 0;
         int ownedSentries = 0;
         int ownedLightnings = 0;
+        int ownedJackInBoxes = 0;
         {
             uint16_t ftTag = (uint16_t) cp->cplayer->ownedTrap_first;
             for (int guard = 0; guard < 128 && ftTag > 0 && ftTag < 4096; ++guard) {
@@ -2814,6 +2959,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     else if (t->typeId == 2) ++ownedBoulders;
                     else if (t->typeId == 3) ++ownedSentries;
                     else if (t->typeId == 6) ++ownedLightnings;
+                    else if (t->typeId == 16) ++ownedJackInBoxes;
                 }
                 if (t->fC_playerNodeY == ftTag) break;
                 ftTag = t->fC_playerNodeY;
@@ -2883,8 +3029,18 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     if (tdata->_manaCost > 0 && netMana < 15) continue;
 
                     if (tt == 2) {
-                        // Boulder only in genuine straight 1-tile corridor centers with run >= 4, capped at 2
-                        if (!isCenterTile || corridorRun < 4 || role == 4 || ownedBoulders >= 2) continue;
+                        // v26.0 Wave 4H-B (#67): Boulder in genuine straight 1-tile corridor centers with run >= 3, capped at 2
+                        if (!isCenterTile || corridorRun < 3 || role == 4 || ownedBoulders >= 2) continue;
+                    }
+                    // v26.0 (#12a + Wave 4H-C #12 PyroDespot): Require >= 2 doors BEFORE placing expensive
+                    // Fireburst (5, 6000g) so enemies actually stack on a door for full AoE value!
+                    if (tt == 5) {
+                        bool richPyro = (tactics->synergy.pyroWeight >= 55 && spendableGold >= 14000);
+                        if (stats.doorCount < 2 || (tick < 6000u && !richPyro) || hasTrapNear(tx, ty, 2, 5)) continue;
+                    }
+                    // v26.0 (#13): Patch 1.7 Jack-In-The-Box (16) ambush trap — cap at 2, flanks & open zones!
+                    if (tt == 16) {
+                        if (ownedJackInBoxes >= 2 || (role != 3 && role != 4 && role != 0)) continue;
                     }
                     // v15.6/v22.2 Fear Trap discipline & NecroLord Undead Immunity Synergy!
                     // Undead (Skeletons & Vampires) are 100% immune to Fear Trap (tt == 8), while living
@@ -2900,8 +3056,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                             if (!nearOwnedDoor && adjTraps == 0 && role != 1 && role != 3) continue;
                         }
                     }
-                    // v15.6 Open Fire-Zone (role == 4): only ranged turrets / active damage traps!
-                    if (role == 4 && tt != 3 && tt != 6 && tt != 5 && tt != 7 && tt != 1 && tt != 4) {
+                    // v15.6 + v26.0 Open Fire-Zone (role == 4): ranged turrets, active damage traps & Jack-In-The-Box!
+                    if (role == 4 && tt != 3 && tt != 6 && tt != 5 && tt != 7 && tt != 1 && tt != 4 && tt != 16) {
                         continue;
                     }
 
@@ -2994,6 +3150,21 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     if (tt == 5 && tactics->synergy.pyroWeight >= 55) {
                         score += 180;
                     }
+                    // v26.0 (#12c/#13 + Wave 4H-B #67): Straight tunnel Boulder bonus (run >= 3), flank quota, Fear & Jack-In-The-Box!
+                    if (tt == 2 && corridorRun >= 3) {
+                        score += (corridorRun >= 5) ? 180 : 120;
+                    }
+                    if (stats.trapCount >= 3 && (role == 0 || role == 3)) {
+                        score += 110;
+                    }
+                    if (tt == 8 && nearOwnedDoor && (hasSentryNear4 || hasLightningNear4)) {
+                        score += 75;
+                    }
+                    if (tt == 16) {
+                        bool ambushArch = (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                                           || tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider);
+                        score += ambushArch ? 220 : 120;
+                    }
                     // v22.2 NecroLord: Fear Trap (8) specialist paired with Freeze/Sentry/Lightning/Doors!
                     if (tt == 8 && tactics->synergy.necroWeight >= 55) {
                         score += 240 + ((hasSentryNear4 || hasLightningNear4 || hasFreezeNear4 || nearOwnedDoor) ? 95 : 0);
@@ -3039,7 +3210,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             };
 
             for (const PlayerTactics::ChokepointTile &cpTile : tactics->chokepoints) {
-                if (ecoConstrained && cpTile.role != 1 && cpTile.role != 2) continue;
+                if (ecoConstrained && !softFlankFortBudget && cpTile.role != 1 && cpTile.role != 2
+                    && !(stats.trapCount >= 3 && (cpTile.role == 0 || cpTile.role == 3))) continue;
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
                         evalTrapTile((int) cpTile.x + dx, (int) cpTile.y + dy,
@@ -3221,6 +3393,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                 if (c->isInBattleFlag != 0 || c->carryingId != 0 || c->draggingId != 0) continue;
                 if ((c->stateFlags & 0x00208001u) != 0) continue;
                 if (c->cstate.sub_478A20() != 5) continue;
+                if (isProtectedResearcher(cp, c)) continue;
                 if (creatureHealthPercent(c) < 80 || isWoundedRecoveryActive(cp, c)) continue;
                 if (isNearTile(c, topChoke.x, topChoke.y, 4)) continue;
                 if (heart && nearHeart <= minHeartKeep && isNearTile(c, heart->x, heart->y, heartRadius())) {
@@ -3239,6 +3412,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                 uint16_t dropY = 0;
                 if (findValidDropTileAroundPoint(cp->world, myTag, bestGuard, (uint16_t) anchorX, (uint16_t) anchorY, 2, dropX, dropY)
                     && safeMoveCreatureToTile(cp, bestGuard, dropX, dropY, "proactive-choke-garrison")) {
+                    invalidateTickCaches(cp);
                     recordFocusAction(*tactics, PlayerTactics::FocusKind::Defense, tick);
                     aiLog("[smart_ai] smart-proactive: player=%d tick=%u stationed garrison tag=%d at (%u,%u) near choke(%u,%u)",
                           (int) myTag, tick, (int) bestGuard->f0_tagId, (unsigned) dropX, (unsigned) dropY,

@@ -83,7 +83,7 @@ namespace patch::smart_ai::detail {
         if ((roomType == 0 || roomType == CRoom_typeId_unk_2 || roomType == CRoom_typeId_Hatchery)
             && cp && cp->cplayer && money < 18000) {
             RoomInventory curInv;
-            collectPlayerRoomInventory(cp->world, cp->cplayer, curInv);
+            collectRoomInventory(cp, curInv);
             bool needLib = (curInv.library.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
                             && !isRoomBuildDisabled(cp, CRoom_typeId_Library));
             bool needArena = (curInv.combatPit.rooms == 0 && curInv.training.rooms == 0
@@ -91,12 +91,18 @@ namespace patch::smart_ai::detail {
                                   || (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_unk_7))));
             openingCompactCore = (needLib || needArena);
         }
-        // v16.1/v24.5: Build first TortureRoom & Graveyard as compact 3x3 (szSmall), and Library as
-        // 4x4 (szMed = 8 spellbook slots!) whenever affordable (>=11k gold, 0 fails) so Keepers do NOT
-        // hit the hard DK2 3x3 bookcase cap (cap=2 -> permanent research freeze at res=2 after Heal+Bolt!).
+        // v16.1/v24.5 + v26.0 Wave 4H-A (#58): ALWAYS build the 1st Library as a fast, compact 3x3 (szSmall = 5,400g)
+        // for instant Heal unlock (fixes G15 P4 dying at t=3933 trying to carve a 16-slab 9,600g 1st Library!),
+        // then let atomic room-geometry-fix + lib-dig-imp expand it cleanly 3x3 -> 4x3 -> 4x4!
         if (roomType == CRoom_typeId_Library) {
+            RoomInventory libSzInv;
+            if (cp && cp->cplayer) collectRoomInventory(cp, libSzInv);
             bool libFailedOnce = (tactics && tactics->roomBuildFailCount[CRoom_typeId_Library] >= 1);
-            desired = (!libFailedOnce && (paydayBudget ? safeBuildGold : money) >= 11000) ? szMed : szSmall;
+            if (libSzInv.library.rooms == 0) {
+                desired = szSmall;
+            } else {
+                desired = (!libFailedOnce && (paydayBudget ? safeBuildGold : money) >= 11000) ? szMed : szSmall;
+            }
         } else if (openingCompactCore || roomType == CRoom_typeId_TortureRoom || roomType == CRoom_typeId_Graveyard) {
             desired = szSmall;
         } else if (roomType == CRoom_typeId_unk_2 && paydayBudget && tactics && tactics->needLairOrHatchery) {
@@ -115,7 +121,11 @@ namespace patch::smart_ai::detail {
             desired = pitFailedOnce ? szSmall : szMed;
         } else if (roomType == CRoom_typeId_Temple
                    && (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy())) {
-            desired = (slabCost > 0 && (paydayBudget ? safeBuildGold : money) >= szLarge * slabCost) ? szLarge : szMed;
+            // v26.0 Wave 4H-C (#10): Build a 4x4 Temple (16 slabs) immediately when money >= 52k (or safeBuildGold
+            // covers 4x4) and 0 fails; drop cleanly to 3x3 (9 slabs, 27k) on tight budgets or 1st fail!
+            bool templeFailed = (tactics && tactics->roomBuildFailCount[CRoom_typeId_Temple] >= 1);
+            bool richFor4x4 = (slabCost > 0 && ((paydayBudget ? safeBuildGold : money) >= szMed * slabCost || money >= 52000));
+            desired = (!templeFailed && richFor4x4) ? szMed : szSmall;
         } else if (money < tightGold) {
             desired = szSmall;
         } else if (roomType == CRoom_typeId_Casino) {
@@ -130,16 +140,10 @@ namespace patch::smart_ai::detail {
             desired = szMed;
         }
 
-        // v12.2 doctrine-guided adaptive room sizing & repeated fail recovery
+        // v12.2 + v26.0 Wave 4H-C (#10): doctrine-guided adaptive room sizing & instant 1st-fail recovery to 3x3
         if (patch::smart_ai::smartDoctrinePlanner() && tactics) {
             if (roomType > 0 && roomType < 32 && tactics->roomBuildFailCount[roomType] >= 1) {
-                if (roomType == CRoom_typeId_Temple
-                    && (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy())
-                    && tactics->roomBuildFailCount[roomType] < 2) {
-                    desired = szMed;
-                } else {
-                    desired = szSmall;
-                }
+                desired = szSmall;
             } else if (!openingCompactCore && roomType != CRoom_typeId_Library
                        && roomType != CRoom_typeId_TortureRoom && roomType != CRoom_typeId_Graveyard) {
                 switch (tactics->activeDoctrine) {
@@ -149,7 +153,8 @@ namespace patch::smart_ai::detail {
                     }
                     break;
                 case PlayerTactics::Doctrine::ArcaneResearch:
-                    if (roomType == CRoom_typeId_Temple && money >= tightGold * 4) {
+                    if (roomType == CRoom_typeId_Temple && money >= 78000
+                        && tactics->roomBuildFailCount[CRoom_typeId_Temple] == 0) {
                         desired = std::max(desired, szLarge);
                     }
                     break;
@@ -288,8 +293,14 @@ namespace patch::smart_ai::detail {
         }
 
         // Destination drop failed; restore creature safely so it never stays stuck in hand.
+        // v26.0 Wave 4H-B (#17 Defense-in-Depth): Check checkPlayerAllowToDrop before restoring to origX,origY;
+        // if original tile was enemy/unowned, drop straight onto our Dungeon Heart!
         if (cp->cplayer->hasThingInHand(creature->f0_tagId)) {
-            if (!dropCreatureAt(cp, creature, origX, origY)) {
+            bool origAllowed = (cp->world
+                                && dk2::checkPlayerAllowToDrop(cp->world, cp->cplayer->f0_tagId,
+                                                               (dk2::CThing *) creature,
+                                                               (int) origX, (int) origY));
+            if (!origAllowed || !dropCreatureAt(cp, creature, origX, origY)) {
                 dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
                 if (heart) {
                     dropCreatureAt(cp, creature, heart->x, heart->y);
@@ -297,8 +308,8 @@ namespace patch::smart_ai::detail {
             }
         }
         uint32_t tick = cp->world ? cp->world->getGameTick() : 0u;
-        aiLog("[smart_ai] %s: tick=%u creature tag %d could not be dropped at %u,%u (restored)",
-              reason ? reason : "move", tick, creature->f0_tagId,
+        aiLog("[smart_ai] %s: player=%d tick=%u creature tag %d could not be dropped at %u,%u (restored)",
+              reason ? reason : "move", (int) cp->cplayer->f0_tagId, tick, creature->f0_tagId,
               (unsigned) destX, (unsigned) destY);
         return false;
     }
@@ -787,6 +798,15 @@ namespace patch::smart_ai::detail {
                                   && ((!underFire && manaPct >= 20)
                                       || (underFire && manaPct >= 35 && outLosses300 < 3));
 
+        // v26.0 Wave 4A (#17): Close the imps == 3 meatgrinder bypass during active combat!
+        // When fighting & >=3 Imp deaths happened in the last 300t, pause CreateImp (180t for imps==3,
+        // 240t for imps>=4), while preserving instant emergency spawn for critical imps <= 2!
+        if (underFire && outLosses300 >= 3 && currentImps >= 3 && tactics.lastImpLossTick != 0u
+            && tick >= tactics.lastImpLossTick
+            && (tick - tactics.lastImpLossTick) <= (currentImps >= 4 ? 240u : 180u)) {
+            outReason = "recent-imp-meatgrinder";
+            return false;
+        }
         if (!safeWorkerRecovery && outLosses300 >= 3 && tactics.lastImpLossTick != 0u
             && tick >= tactics.lastImpLossTick
             && (tick - tactics.lastImpLossTick) <= 240u && currentImps >= 4) {
@@ -841,7 +861,7 @@ namespace patch::smart_ai::detail {
                            || (patch::smart_ai::smartProactiveStrategy() && tactics.proactiveCashTight);
 
         RoomInventory rooms;
-        collectPlayerRoomInventory(cp->world, cp->cplayer, rooms);
+        collectRoomInventory(cp, rooms);
         PlayerEconomyStats stats = computePlayerEconomyStats(cp->world, cp->cplayer);
 
         bool hasLair = (rooms.lair.rooms > 0);
@@ -923,11 +943,16 @@ namespace patch::smart_ai::detail {
             tactics.lastContextualModeChangeTick = tick;
             chosen = bestMode;
         } else if (bestMode != prevMode) {
+            // v26.0 Wave 4H-C (#9): Anti-flicker hysteresis on GoldRecoveryMode (entry >= 60t, exit >= 2500g or goldFlow > 0)
+            bool antiFlicker60 = (tick < tactics.lastContextualModeChangeTick)
+                                 || ((tick - tactics.lastContextualModeChangeTick) >= 60u);
             bool urgentGold = (bestMode == PlayerTactics::RoomStrategyMode::GoldRecoveryMode
-                               && money < 1500 && goldFlow <= 0);
+                               && money < 1500 && goldFlow <= 0 && antiFlicker60);
             bool cooldownOk = (tick < tactics.lastContextualModeChangeTick)
                               || ((tick - tactics.lastContextualModeChangeTick) >= 180u);
-            if (urgentGold || (cooldownOk && bestW >= curW + 15)) {
+            bool allowGoldExit = (prevMode != PlayerTactics::RoomStrategyMode::GoldRecoveryMode)
+                                 || (money >= 2500 || goldFlow > 0);
+            if (urgentGold || (cooldownOk && allowGoldExit && bestW >= curW + 15)) {
                 chosen = bestMode;
                 tactics.lastContextualModeChangeTick = tick;
             }
@@ -1041,16 +1066,18 @@ namespace patch::smart_ai::detail {
         case CRoom_typeId_Library:
             if (!hasLib) {
                 score = (tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::TechLibraryFirst) ? 880 : 790;
-                if (cp && cp->cplayer && cp->cplayer->fun_4BAFA0(kSpellCreateGold) != 3) score += 80;
+                if (isSpellPendingResearch(cp, kSpellCreateGold)) score += 80;
                 if (cp && cp->cplayer && cp->cplayer->mana >= 15000) score += 50;
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) score += 45;
             } else if (rooms.library.rooms == 1 && cp && cp->world && cp->cplayer
                        && countPendingResearch(cp->world, cp->cplayer) > 0
-                       && (rooms.library.capacity > 0 && rooms.library.used >= rooms.library.capacity
-                           || countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2
-                              <= std::max(2, cp->cplayer->statictics.numberOfThingsResearched))) {
-                // v24.5/v25.0: Library bookcases physically full (DK2 0x004e1bee: 2 books per sub_454110 tile!) -> 2nd Library!
-                score = 560;
+                       && ((rooms.library.capacity > 0 && rooms.library.used >= rooms.library.capacity)
+                           || !hasFreeLibraryBookcaseSlotCached(cp))) {
+                // v24.5/v25.0 + v26.0 Wave 4C (#23): Physical Library bookcases 100% full (DK2 0x004E10D4)!
+                // When stuck at low tech (res <= 4 or Heal still pending), outscore TortureRoom(13.5k)/Prison/Temple!
+                int resDone = cp->cplayer->statictics.numberOfThingsResearched;
+                bool urgentSecondLib = (resDone <= 4 || isSpellPendingResearch(cp, kSpellHeal));
+                score = urgentSecondLib ? 920 : 560;
             } else {
                 score = 150;
             }
@@ -1133,11 +1160,16 @@ namespace patch::smart_ai::detail {
                 score += 220;
             }
             break;
-        case CRoom_typeId_CombatPit:
+        case CRoom_typeId_CombatPit: {
+            bool bloodWarlordSecondPit = (rooms.combatPit.rooms == 1 && rooms.workshop.rooms > 0
+                                          && tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                                          && money >= 16000 && stats.avgLevelTenths < 45);
             score = (rooms.combatPit.rooms == 0)
                     ? (patch::smart_ai::smartArenaFirstEconomy() ? (hasLib ? 900 : 560)
                                                                  : (tactics.macroPhase >= PlayerTactics::MacroPhase::Midgame ? 610 : 410))
-                    : 140;
+                    : (bloodWarlordSecondPit ? 720 : 140);
+            // v26.0 Wave 4H-C (#12): Include PyroDespot & ArcaneOverlord in early CombatPit priority
+            // (previously omitted -> worst avgLv 2.41 / 2.04 and 0/11 & 1/5 KO winrates!).
             if (rooms.combatPit.rooms == 0 && hasLib
                 && (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor
                     || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
@@ -1146,20 +1178,26 @@ namespace patch::smart_ai::detail {
                     || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
                     || tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin
                     || tactics.archetype == PlayerTactics::KeeperArchetype::Trapmaster
-                    || tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion)) {
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::PyroDespot
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord)) {
                 score += (tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord) ? 95
                          : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 90);
             }
             break;
+        }
         case CRoom_typeId_Temple:
             if (rooms.temple.rooms == 0) {
+                uint32_t tNow = (cp && cp->world) ? cp->world->getGameTick() : 0u;
                 if (patch::smart_ai::smartEndgameEconomy() || patch::smart_ai::smartArenaFirstEconomy()) {
                     if (!hasCoreRoomsBeforeTemple(cp, rooms) && stats.unhappyCount < 3) {
                         score = 100;
-                    } else if (money >= 27000 || stats.unhappyCount >= 3) {
-                        // v22.2: Build 3x3 starter Temple (27k) in Midgame for immediate Warlock mana prayer
-                        // & mood stability, then expand organically to 4x4 (16 slabs) for Dark Angels!
-                        score = (stats.unhappyCount > 0) ? 810 : ((money >= 40000) ? 740 : 650);
+                    } else if (money >= 27000 || stats.unhappyCount >= 3 || tNow >= 5500u) {
+                        // v22.2 + v26.0: Prioritize midgame Temple (t>=5500 once core rooms are up) to prevent
+                        // late-game 0% mana droughts and unlock Warlock prayer, Maidens, Dark Angels & sacrifices!
+                        score = (stats.unhappyCount > 0) ? 840
+                                : ((tNow >= 5500u && money >= 27000) ? 820
+                                   : ((money >= 40000) ? 760 : 680));
                     } else {
                         score = 260;
                     }
@@ -1790,13 +1828,11 @@ namespace patch::smart_ai::detail {
             && (tactics.synergy.casterPreserveWeight >= 60 || tactics.synergy.pyroWeight >= 55 || tortureArch)) {
             s += tortureArch ? 135 : 110;
         }
-        // v24.5/v25.0: If our only Library is physically full of spellbooks (DK2 0x004e1bee: 2 books per sub_454110 tile!)
-        // and research is still pending, strongly boost a 2nd Library so research never freezes forever at res=2!
+        // v24.5/v25.0 + v26.0 Wave 4C (#23): Physical Library bookcase shelves 100% full (DK2 0x004E10D4)!
         if (roomType == CRoom_typeId_Library && inv.library.rooms == 1
             && countPendingResearch(cp->world, cp->cplayer) > 0
             && ((inv.library.capacity > 0 && inv.library.used >= inv.library.capacity)
-                || countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2
-                   <= std::max(2, cp->cplayer->statictics.numberOfThingsResearched))) {
+                || !hasFreeLibraryBookcaseSlotCached(cp))) {
             s += 240;
         }
         if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms == 0 && inv.library.rooms > 0 && tortureArch) {
@@ -1951,7 +1987,7 @@ namespace patch::smart_ai::detail {
         const PlayerEconomyStats &stats = cachedStats ? *cachedStats
                                                       : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
         const RoomInventory &inv = cachedInv ? *cachedInv
-                                             : (collectPlayerRoomInventory(cp->world, cp->cplayer, localInv), localInv);
+                                             : (collectRoomInventory(cp, localInv), localInv);
 
         int pendingRes = tactics.situation.valid ? tactics.situation.pendingResearchCount
                                                  : countPendingResearch(cp->world, cp->cplayer);
@@ -1989,15 +2025,16 @@ namespace patch::smart_ai::detail {
         if (stats.combatCount > 0 && (stats.magicCount * 100) / std::max(1, stats.combatCount) >= 35) scores[1] += 18;
         if (inv.library.rooms == 0 && pendingRes > 0) scores[1] += 12;
         if (manaPct < 55 || netMana < 25) scores[1] += 15;
-        // 2: FortifiedEngineer
+        // 2: FortifiedEngineer (v26.0 Wave 4H-C #6: Trim inflated choke/pressure base bonuses by -23
+        // so non-fort archetypes keep ArcaneResearch/EarlyPressure/EconomyBoom instead of 63-94% FortifiedEngineer!)
         scores[2] = 35;
-        if (tactics.adaptedPressureLevel >= 1) scores[2] += 22;
-        if (tactics.chokepoints.size() >= 2u) scores[2] += 18;
-        else if (!tactics.chokepoints.empty()) scores[2] += 10;
-        if (crafterCount >= 2 && inv.workshop.rooms == 0) scores[2] += 18;
+        if (tactics.adaptedPressureLevel >= 1) scores[2] += 14;
+        if (tactics.chokepoints.size() >= 2u) scores[2] += 10;
+        else if (!tactics.chokepoints.empty()) scores[2] += 6;
+        if (crafterCount >= 2 && inv.workshop.rooms == 0) scores[2] += 16;
         if (stats.doorCount < (int) tactics.chokepoints.size()
             || stats.trapCount < (int) tactics.chokepoints.size() * 2) {
-            scores[2] += 15;
+            scores[2] += 8;
         }
         // 3: EarlyPressure
         scores[3] = 30;
@@ -2038,6 +2075,10 @@ namespace patch::smart_ai::detail {
         case PlayerTactics::KeeperArchetype::BloodWarlord:
             scores[0] += 16;
             scores[3] += 16;
+            // v26.0 Wave 4H-B (#64): Lift BloodWarlord Tech priority until res >= 6 so it stops fighting spell-starved!
+            if (cp->cplayer->statictics.numberOfThingsResearched < 6 && pendingRes > 0) {
+                scores[1] += 26;
+            }
             break;
         case PlayerTactics::KeeperArchetype::ShadowRaider:
             scores[3] += 14;
@@ -2068,21 +2109,34 @@ namespace patch::smart_ai::detail {
             scores[0] += 10;
             break;
         }
+        // v26.0 Wave 4H-B (#16): Stop 70.8% FortifiedEngineer drift — split opponent counter-doctrines
+        // cleanly by archetype identity (Arcane/Aggressive Keepers counter HeavySiege/TurtleFortifier with
+        // ArcaneResearch/EarlyPressure instead of all collapsing into FortifiedEngineer!).
+        bool isFortArch = (tactics.archetype == PlayerTactics::KeeperArchetype::Trapmaster
+                           || tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion);
+        bool isArcaneArch = (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                             || tactics.archetype == PlayerTactics::KeeperArchetype::PyroDespot
+                             || tactics.archetype == PlayerTactics::KeeperArchetype::NecroLord
+                             || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor);
         if (patch::smart_ai::fairOpponentProfiling() && tactics.opponentConfidence >= 55) {
             switch (tactics.opponentProfile) {
             case PlayerTactics::OpponentProfile::EarlyRaider:
             case PlayerTactics::OpponentProfile::FlankTunneler:
-                scores[2] += 14;
+                if (isFortArch) scores[2] += 14;
+                else if (isArcaneArch) { scores[1] += 10; scores[2] += 6; }
+                else { scores[3] += 10; scores[2] += 6; }
                 break;
             case PlayerTactics::OpponentProfile::TurtleFortifier:
-                scores[1] += 12;
+                scores[1] += 16;
+                if (!isFortArch) scores[3] += 12;
                 break;
             case PlayerTactics::OpponentProfile::EcoBoomer:
-                scores[3] += 14;
+                scores[3] += 18;
                 break;
             case PlayerTactics::OpponentProfile::HeavySiege:
-                scores[2] += 10;
-                scores[1] += 8;
+                if (isFortArch) scores[2] += 12;
+                else if (isArcaneArch) scores[1] += 16;
+                else scores[3] += 14;
                 break;
             default:
                 break;
@@ -2162,7 +2216,9 @@ namespace patch::smart_ai::detail {
             syn.tempoBlitzWeight = 20
                 + (arch == PlayerTactics::KeeperArchetype::TempoAggressor ? 45 : 0)
                 + (arch == PlayerTactics::KeeperArchetype::SiegeBreaker ? 25 : 0)
-                + (arch == PlayerTactics::KeeperArchetype::BloodWarlord && tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::BloodWarlord
+                   && (tactics.tempoState == PlayerTactics::TempoState::PowerWindow
+                       || (stats.combatCount >= 10 && stats.avgLevelTenths >= 32)) ? 25 : 0)
                 + (tactics.activeDoctrine == PlayerTactics::Doctrine::EarlyPressure ? 20 : 0)
                 + (tactics.tempoState == PlayerTactics::TempoState::PowerWindow ? 20 : 0)
                 + (tactics.activeOpPlan == PlayerTactics::OpPlan::PressAdvantage ? 15 : 0)
@@ -2308,17 +2364,47 @@ namespace patch::smart_ai::detail {
         }
 
         int maxObsPower = 0;
+        int minAliveObsPower = INT32_MAX;
+        int aliveKnownKeepers = 0;
         bool anyKnownTarget = false;
-        for (int i = 0; i < 16; ++i) {
-            bool hasBr = cp->enemyBreaches[i].tunnelsLeft > 0;
-            const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[i];
+        // v26.0 Wave 4G (#47): Track minAliveObsPower strictly across LIVE hostile Keepers (excluding
+        // eliminated players, g_goodPlayerId Heroes & g_neutralPlayerId!). Identical to maxObsPower in 1v1,
+        // and breaks 3P/4P FFA ContainChokes deadlocks where 3 players hid behind a distant leader's maxObsPower!
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other == cp->cplayer || other->status != 0) continue;
+            if (other->f0_tagId == dk2::g_goodPlayerId || other->f0_tagId == dk2::g_neutralPlayerId) continue;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            int idx = (int) (other->playerNumber & 15u);
+            bool hasBr = cp->enemyBreaches[idx].tunnelsLeft > 0;
+            const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[idx];
             if (mem.seen || hasBr) {
-                if (hasBr || mem.hasDiscoveredRoom || mem.lastContactX || mem.lastContactY) {
-                    anyKnownTarget = true;
-                }
+                bool hasCoord = (hasBr || mem.hasDiscoveredRoom || mem.lastContactX || mem.lastContactY);
+                if (hasCoord) anyKnownTarget = true;
                 maxObsPower = std::max(maxObsPower, mem.observedPower);
+                if (hasCoord && mem.observedPower > 0) {
+                    ++aliveKnownKeepers;
+                    minAliveObsPower = std::min(minAliveObsPower, mem.observedPower);
+                }
             }
         }
+        // Fallback for non-Keeper hostile contacts (e.g. Hero-only maps with 0 enemy Keepers)
+        if (!anyKnownTarget) {
+            for (int i = 0; i < 16; ++i) {
+                bool hasBr = cp->enemyBreaches[i].tunnelsLeft > 0;
+                const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[i];
+                if (mem.seen || hasBr) {
+                    if (hasBr || mem.hasDiscoveredRoom || mem.lastContactX || mem.lastContactY) {
+                        anyKnownTarget = true;
+                    }
+                    maxObsPower = std::max(maxObsPower, mem.observedPower);
+                }
+            }
+        }
+        int targetObsPower = (aliveKnownKeepers >= 2 && minAliveObsPower < INT32_MAX && minAliveObsPower > 0)
+                             ? minAliveObsPower : maxObsPower;
 
         int scores[5] = {};
         // 0: ContainChokes
@@ -2328,10 +2414,28 @@ namespace patch::smart_ai::detail {
         int opManaPct = (cp->cplayer->maxMana > 0)
                         ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
                         : 0;
-        if (anyKnownTarget && stats.combatCount >= std::max(4, (int) cp->iAMinimumCreatures)
-            && stats.avgHpPercent >= 68 && !tactics.paydayTight
-            && ownPower * 100 >= std::max(300, maxObsPower) * 115) {
+        // v26.0 (#6a + Wave 4G #47): Discount stale peak obsPwr proportionally to kill advantage & use targetObsPower
+        // across ALL 5 PressAdvantage/FlankProbe branches so 3P/4P armies cleanly break the +18 hysteresis (103)!
+        int killsAdv = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled - tactics.totalArmyLosses);
+        int effObsPower = std::max(targetObsPower * 55 / 100, targetObsPower - killsAdv * 55);
+        bool goldExhausted = isMapGoldExhausted(cp, tactics, tick);
+        // v26.0 Wave 4H-B (#64): Restrain ShadowRaider early aggressive push until Heal is unlocked AND
+        // army >= 8 combat units (fixes 1/7 winrate from premature early feed!).
+        bool shadowRaiderEarlyHold = (tactics.archetype == PlayerTactics::KeeperArchetype::ShadowRaider
+                                      && !goldExhausted
+                                      && (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3 || stats.combatCount < 8));
+        if (!shadowRaiderEarlyHold
+            && anyKnownTarget && stats.combatCount >= std::max(4, (int) cp->iAMinimumCreatures)
+            && stats.avgHpPercent >= 68 && (!tactics.paydayTight || goldExhausted)
+            && ownPower * 100 >= std::max(300, effObsPower) * 110) {
             scores[1] = 88;
+        }
+        // v26.0 Wave 4D (#29): On an exhausted-gold map, waiting for gold that no longer exists guarantees
+        // infinite ContainChokes/RegroupRecover stalemates! Break hysteresis (+18) cleanly & press!
+        if (goldExhausted && anyKnownTarget && !heartThreat && stats.combatCount >= 8
+            && stats.avgHpPercent >= 68
+            && ownPower * 100 >= std::max(300, effObsPower) * 100) {
+            scores[1] = std::max(scores[1], 106);
         }
         // v13.6 smart-timing-pressure: launch a calculated timing push when AI hits strong
         // army/level/mana tempo and fair vision shows an unfortified/greedy opponent.
@@ -2339,7 +2443,7 @@ namespace patch::smart_ai::detail {
             && stats.combatCount >= 12 && stats.avgLevelTenths >= 32
             && stats.avgHpPercent >= 72 && opManaPct >= 45
             && tactics.observedEnemyFortCount == 0
-            && ownPower * 100 >= std::max(300, maxObsPower) * 105) {
+            && ownPower * 100 >= std::max(300, targetObsPower) * 105) {
             scores[1] = std::max(scores[1], 96);
         }
         // v15.0/v22.2 Kill-Switch Dominance & Post-Skirmish Counter-Push:
@@ -2348,24 +2452,26 @@ namespace patch::smart_ai::detail {
         bool winningCounterPush = anyKnownTarget && !heartThreat && stats.combatCount >= 8
                                   && stats.avgHpPercent >= 72
                                   && isPostSkirmishWindowActive(&tactics, tick)
-                                  && ownPower * 100 >= std::max(300, maxObsPower) * 100;
+                                  && ownPower * 100 >= std::max(300, targetObsPower) * 100;
         if (winningCounterPush) {
             scores[1] = std::max(scores[1], 116);
         }
         if (anyKnownTarget && !heartThreat && stats.combatCount >= 11 && stats.avgHpPercent >= 72
             && (killsTotalDom >= tactics.totalArmyLosses + 8
-                || ownPower * 100 >= std::max(300, maxObsPower) * 135)) {
+                || ownPower * 100 >= std::max(300, targetObsPower) * 135)) {
             scores[1] = std::max(scores[1], 114);
         }
         // 2: FlankProbe
         scores[2] = 20;
         if (stats.combatCount >= 5 && stats.avgHpPercent >= 70 && !tactics.paydayTight) {
             if (!anyKnownTarget && !tactics.briefingPois.empty()) scores[2] = 78;
-            else if (anyKnownTarget && ownPower * 100 >= std::max(300, maxObsPower) * 85) scores[2] = 74;
+            else if (anyKnownTarget && ownPower * 100 >= std::max(300, targetObsPower) * 85) scores[2] = 74;
         }
-        // 3: RegroupRecover (v22.2: never hijack a healthy winning army just over 2 grumpy minions or a won skirmish!)
+        // 3: RegroupRecover (v22.2 + v26.0 #29: never hijack a healthy winning army OR an exhausted-gold
+        // army just because creatures are unhappy from zero map gold!)
         scores[3] = 25;
-        bool trulyHurt = (stats.avgHpPercent < 62 || stats.unconsciousCount >= 2 || stats.unhappyCount >= 5);
+        bool trulyHurt = (stats.avgHpPercent < 62 || stats.unconsciousCount >= 2
+                          || (!goldExhausted && stats.unhappyCount >= 5));
         bool recoveringLow = (tactics.tempoState == PlayerTactics::TempoState::Recovering && stats.avgHpPercent < 72);
         bool postSkirmishNeedHeal = (isPostSkirmishWindowActive(&tactics, tick) && !winningCounterPush);
         if (trulyHurt || recoveringLow || postSkirmishNeedHeal) {
@@ -2397,17 +2503,17 @@ namespace patch::smart_ai::detail {
                 changed = true;
                 if (patch::smart_ai::aiTelemetrySnapshots()) {
                     char reasonBuf[128];
-                    snprintf(reasonBuf, sizeof(reasonBuf), "ownPwr=%d obs=%d avgHp=%d%% heartThreat=%d",
-                             ownPower, maxObsPower, stats.avgHpPercent, (int) heartThreat);
+                    snprintf(reasonBuf, sizeof(reasonBuf), "ownPwr=%d tgtObs=%d maxObs=%d avgHp=%d%% heartThreat=%d",
+                             ownPower, targetObsPower, maxObsPower, stats.avgHpPercent, (int) heartThreat);
                     logAiDecision(cp, &tactics, tick, "opPlan", opPlanName(bestPlan), opPlanName(prevPlan), reasonBuf);
                 }
             }
         }
 
         if (changed || shouldLogThrottled(tactics.opPlanLogSet, tactics.lastOpPlanLogTick, tick, 600u)) {
-            aiLog("[smart_ai] smart-op-plan: player=%d tick=%u plan=%s score=%d ownPwr=%d obsPwr=%d avgHp=%d%% knownTarget=%d",
+            aiLog("[smart_ai] smart-op-plan: player=%d tick=%u plan=%s score=%d ownPwr=%d tgtObs=%d maxObs=%d avgHp=%d%% knownTarget=%d",
                   (int) cp->cplayer->f0_tagId, tick, opPlanName(tactics.activeOpPlan),
-                  scores[(int) tactics.activeOpPlan], ownPower, maxObsPower, stats.avgHpPercent, (int) anyKnownTarget);
+                  scores[(int) tactics.activeOpPlan], ownPower, targetObsPower, maxObsPower, stats.avgHpPercent, (int) anyKnownTarget);
         }
     }
 
@@ -2438,7 +2544,7 @@ namespace patch::smart_ai::detail {
         const PlayerEconomyStats &stats = cachedStats ? *cachedStats
                                                       : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
         const RoomInventory &inv = cachedInv ? *cachedInv
-                                             : (collectPlayerRoomInventory(cp->world, cp->cplayer, localInv), localInv);
+                                             : (collectRoomInventory(cp, localInv), localInv);
 
         int gold = cp->cplayer->money;
         int flow = tactics.goldNetPer300Ticks;
@@ -2715,7 +2821,7 @@ namespace patch::smart_ai::detail {
                                  : (tactics.situation.valid ? tactics.situation.totalRooms : 0);
         if (!cachedInv && !tactics.situation.valid) {
             RoomInventory localInv;
-            collectPlayerRoomInventory(cp->world, cp->cplayer, localInv);
+            collectRoomInventory(cp, localInv);
             curRooms = localInv.totalRooms;
         }
         (void) cachedStats;
@@ -2804,7 +2910,11 @@ namespace patch::smart_ai::detail {
             oc.confBuild += 6;
         }
 
-        if (dGoldMined == 0 && cp->cplayer->money < 3000) {
+        // v26.0 Wave 4G (#54) + Wave 4H-A (#70): Never fire false eco-zero-mining on opening (t < 900 && dArea >= 20,
+        // while carving starter rooms!) OR on genuinely gold-exhausted maps!
+        if (dGoldMined == 0 && cp->cplayer->money < 3000
+            && !(tick < 900u && dArea >= 20)
+            && !isMapGoldExhausted(cp, tactics, tick)) {
             oc.confEconomy -= 8;
             oc.forcePatternReeval = true;
             if (strcmp(errTag, "none") == 0) {
@@ -2993,28 +3103,39 @@ namespace patch::smart_ai::detail {
         PlayerTactics::OpponentProfile cand = PlayerTactics::OpponentProfile::Unknown;
         int conf = 0;
         if (anySeen || recentAtk > 0) {
+            // v26.0 Wave 4H-A (#61): Competitive scoring across ALL 6 opponent profiles instead of
+            // FlankTunneler short-circuiting first forever (fixes 99.1% FlankTunneler(95) -> FortifiedEngineer collapse!).
             cand = PlayerTactics::OpponentProfile::Balanced;
             conf = 45;
-            if (sectors >= 3 || (sectors >= 2 && recentAtk >= 2)) {
-                cand = PlayerTactics::OpponentProfile::FlankTunneler;
-                conf = std::min(95, 55 + sectors * 12);
-            } else if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4800u
-                       && recentAtk >= 2) {
-                cand = PlayerTactics::OpponentProfile::EarlyRaider;
-                conf = std::min(95, 60 + recentAtk * 10);
-            } else if ((totObsDoors + totObsTraps) >= 4
-                       || (anyWorkshop && recentAtk == 0 && tick > 5000u)) {
-                cand = PlayerTactics::OpponentProfile::TurtleFortifier;
-                conf = std::min(95, 50 + (totObsDoors + totObsTraps) * 8);
-            } else if (totObsCombat >= 3 && (totObsMagic * 100) / totObsCombat >= 40) {
-                cand = PlayerTactics::OpponentProfile::ArcaneController;
-                conf = std::min(95, 50 + (totObsMagic * 40) / std::max(1, totObsCombat));
-            } else if (maxObsLvl >= 5 || maxObsPwr >= 450) {
-                cand = PlayerTactics::OpponentProfile::HeavySiege;
-                conf = std::min(95, 55 + maxObsLvl * 6);
-            } else if (totObsRooms >= 4 && recentAtk == 0 && tick > 3600u) {
-                cand = PlayerTactics::OpponentProfile::EcoBoomer;
-                conf = std::min(90, 50 + totObsRooms * 7);
+            auto considerProf = [&](PlayerTactics::OpponentProfile p, int sc) {
+                sc = std::clamp(sc, 0, 95);
+                if (sc > conf) {
+                    cand = p;
+                    conf = sc;
+                }
+            };
+            if (tactics.firstObservedAttackTick > 0 && tactics.firstObservedAttackTick < 4800u
+                && recentAtk >= 2 && tick < 12000u) {
+                considerProf(PlayerTactics::OpponentProfile::EarlyRaider, 60 + recentAtk * 10);
+            }
+            if ((totObsDoors + totObsTraps) >= 4
+                || (anyWorkshop && recentAtk == 0 && tick > 5000u)) {
+                considerProf(PlayerTactics::OpponentProfile::TurtleFortifier, 52 + (totObsDoors + totObsTraps) * 7);
+            }
+            if (totObsCombat >= 3 && (totObsMagic * 100) / totObsCombat >= 40) {
+                considerProf(PlayerTactics::OpponentProfile::ArcaneController,
+                             50 + (totObsMagic * 42) / std::max(1, totObsCombat));
+            }
+            if (maxObsLvl >= 5 || maxObsPwr >= 550) {
+                considerProf(PlayerTactics::OpponentProfile::HeavySiege, 54 + maxObsLvl * 5);
+            }
+            if (totObsRooms >= 4 && recentAtk == 0 && tick > 3600u) {
+                considerProf(PlayerTactics::OpponentProfile::EcoBoomer, 50 + totObsRooms * 6);
+            }
+            // FlankTunneler requires genuine multi-angle pressure (>=4 attack octants + >=3 recent attacks,
+            // NOT just normal AI-vs-AI scouting!) so doctrines stay diverse!
+            if (sectors >= 4 && recentAtk >= 3 && (totObsDoors + totObsTraps) < 6) {
+                considerProf(PlayerTactics::OpponentProfile::FlankTunneler, 54 + sectors * 7 + recentAtk * 3);
             }
         }
 
@@ -3109,11 +3230,42 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
         return;
     }
 
-    // v25.0b (#8): Block vanilla fallback from building a redundant 3rd/4th Lair or Hatchery when
-    // capacity already has a large surplus (prevents 4,800g 4th Lair draining gold right before Payday!).
-    if (baseType == CRoom_typeId_unk_2 || baseType == CRoom_typeId_Hatchery) {
+    // v26.0 Wave 4E (#38): 600t cooldown against rebuilding a just-sold stalled 2x2 room while cash-poor (<4500g).
+    if (PlayerTactics *sellTac = findTactics(cp)) {
+        if (sellTac->lastBrokenRoomSellType != 0u && baseType == (int) sellTac->lastBrokenRoomSellType
+            && sellTac->lastBrokenRoomSellTick > 0u && tick >= sellTac->lastBrokenRoomSellTick
+            && (tick - sellTac->lastBrokenRoomSellTick) < 600u && money < 4500) {
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            cp->nextRoomToBuild = CRoom_typeId_Entrance;
+            return;
+        }
+    }
+
+    // v26.0 Wave 4G (#51): Protect 1st Library from being overwritten by vanilla Workshop/CombatPit/Training/Prison
+    // while money < 11,000g (fixes G05_DwarfMines P4 finishing 19.5k ticks with Lib=0, res=0!).
+    if (baseType == CRoom_typeId_Workshop || baseType == CRoom_typeId_CombatPit
+        || baseType == CRoom_typeId_unk_7 || baseType == CRoom_typeId_Prison) {
+        if (money < 11000 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
+            && !isRoomBuildDisabled(cp, CRoom_typeId_Library)) {
+            RoomInventory libChkInv;
+            collectRoomInventory(cp, libChkInv);
+            if (libChkInv.library.rooms == 0 && libChkInv.lair.rooms > 0 && libChkInv.hatchery.rooms > 0) {
+                cp->flags &= ~MCPF_NextRoomToBuildSet;
+                cp->nextRoomToBuild = CRoom_typeId_Entrance;
+                return;
+            }
+        }
+    }
+
+    // v25.0b (#8) + v26.0 Wave 4A (#16): Block vanilla fallback from:
+    //  1) building redundant 3rd/4th Lair or Hatchery,
+    //  2) bloating Treasury to 46 slabs on Gem maps (cap at 16 / 20 GoldenTycoon, or while core tech is missing!),
+    //  3) ordering redundant Training Room before CombatPit + Workshop (when no Undead & gold < 25k).
+    if (baseType == CRoom_typeId_unk_2 || baseType == CRoom_typeId_Hatchery
+        || baseType == CRoom_typeId_Treasury || baseType == CRoom_typeId_unk_7) {
         RoomInventory capInv;
-        collectPlayerRoomInventory(cp->world, cp->cplayer, capInv);
+        collectRoomInventory(cp, capInv);
+        PlayerTactics *sanTactics = findTactics(cp);
         if (baseType == CRoom_typeId_unk_2 && capInv.lair.rooms >= 2) {
             PlayerEconomyStats capStats = computePlayerEconomyStats(cp->world, cp->cplayer);
             int lairDemand = std::max(capInv.lair.used, capStats.combatCount);
@@ -3127,6 +3279,31 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
             cp->flags &= ~MCPF_NextRoomToBuildSet;
             cp->nextRoomToBuild = CRoom_typeId_Entrance;
             return;
+        } else if (baseType == CRoom_typeId_Treasury) {
+            int maxTrsSlabs = (sanTactics && sanTactics->synergy.tycoonWeight >= 55) ? 20 : 16;
+            bool missingCoreTech =
+                (capInv.library.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_Library))
+                || (capInv.combatPit.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
+                || (capInv.workshop.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_Workshop))
+                || (capInv.prison.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Prison) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_Prison))
+                || (capInv.torture.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom))
+                || (capInv.temple.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 3 && !isRoomBuildDisabled(cp, CRoom_typeId_Temple));
+            if (capInv.treasury.slabs >= maxTrsSlabs
+                || (capInv.treasury.slabs >= 9 && money >= 32000 && missingCoreTech)) {
+                cp->flags &= ~MCPF_NextRoomToBuildSet;
+                cp->nextRoomToBuild = CRoom_typeId_Entrance;
+                return;
+            }
+        } else if (baseType == CRoom_typeId_unk_7 && smartArenaFirstEconomy()
+                   && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+                   && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
+                   && cp->cplayer->GetNumberOfCreaturesOfType(9u) == 0
+                   && cp->cplayer->GetNumberOfCreaturesOfType(8u) == 0
+                   && money < 25000
+                   && (capInv.combatPit.rooms == 0 || capInv.workshop.rooms == 0)) {
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            cp->nextRoomToBuild = CRoom_typeId_Entrance;
+            return;
         }
     }
 
@@ -3135,24 +3312,26 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
     if ((smartRoomPlanning() || smartPaydayRoomBudget() || smartEndgameEconomy())
         && baseType == CRoom_typeId_Library) {
         RoomInventory libInv;
-        collectPlayerRoomInventory(cp->world, cp->cplayer, libInv);
+        collectRoomInventory(cp, libInv);
         if (libInv.library.rooms >= 1) {
             bool needWorkshop = (libInv.workshop.rooms == 0
                                  && cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3
                                  && !isRoomBuildDisabled(cp, CRoom_typeId_Workshop));
-            bool needTraining = (libInv.training.rooms == 0
-                                 && cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) == 3
-                                 && !isRoomBuildDisabled(cp, CRoom_typeId_unk_7));
-            if (needWorkshop || needTraining) {
+            bool needArenaOrTraining = (libInv.combatPit.rooms == 0 && libInv.training.rooms == 0
+                                        && ((cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+                                             && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
+                                            || (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) == 3
+                                                && !isRoomBuildDisabled(cp, CRoom_typeId_unk_7))));
+            if (needWorkshop || needArenaOrTraining) {
                 cp->flags &= ~MCPF_NextRoomToBuildSet;
                 cp->nextRoomToBuild = CRoom_typeId_Entrance;
                 PlayerTactics *tactics = findOrCreateTactics(cp);
                 if (!tactics || shouldLogThrottled(tactics->dupLibBlockLogSet,
                                                    tactics->lastDupLibBlockLogTick, tick, 300u)) {
                     aiLog("[smart_ai] smart-room-planning: player=%d tick=%u blocked duplicate Library "
-                          "(Lib=%d) until core rooms built (needWorkshop=%d needTraining=%d)",
+                          "(Lib=%d) until core rooms built (needWorkshop=%d needArenaOrTraining=%d)",
                           (int) cp->cplayer->f0_tagId, tick, libInv.library.rooms,
-                          (int) needWorkshop, (int) needTraining);
+                          (int) needWorkshop, (int) needArenaOrTraining);
                 }
                 return;
             }
@@ -3171,7 +3350,7 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
                 evaluateContextualRoomStrategy(cp, *tactics);
             }
             RoomInventory rooms;
-            collectPlayerRoomInventory(cp->world, cp->cplayer, rooms);
+            collectRoomInventory(cp, rooms);
             int trainCount = rooms.training.rooms;
             int minCost3x3 = slabCost * 9;
             int reserve = (smartContextualStrategy() && tactics)
@@ -3382,7 +3561,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
     bool doctrineActive = smartDoctrinePlanner() && tactics != nullptr;
 
     RoomInventory preInv;
-    collectPlayerRoomInventory(cp->world, cp->cplayer, preInv);
+    collectRoomInventory(cp, preInv);
     PlayerEconomyStats preStats = computePlayerEconomyStats(cp->world, cp->cplayer);
     bool paydayBudget = smartPaydayRoomBudget();
     int paydayWin = paydayProtectWindowTicks();
@@ -3435,35 +3614,55 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         if (hasExisting && paydayBudget && roomTy == CRoom_typeId_unk_2) {
             int lairDemand = std::max(preInv.lair.used, preStats.combatCount);
             bool capTight = (preInv.lair.capacity > 0 && lairDemand + 1 >= preInv.lair.capacity);
-            allowSecondLair = (preInv.lair.rooms < 2 && preInv.lair.slabs < 25 && capTight
-                               && ((tactics && tactics->lairExpandBlocked) || lairDemand >= preInv.lair.capacity + 1));
+            bool boxedRichLair = (preInv.lair.slabs < 20 && tactics && tactics->lairExpandBlocked && money >= 30000);
+            allowSecondLair = (preInv.lair.rooms < 2 && preInv.lair.slabs < 25
+                               && (boxedRichLair
+                                   || (capTight && ((tactics && tactics->lairExpandBlocked) || lairDemand >= preInv.lair.capacity + 1))));
         }
         bool needTortureAfterPrison = (preInv.prison.rooms > 0 && preInv.torture.rooms == 0
                                        && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
                                        && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
         bool allowSecondPit = false;
+        bool bwSecondPitEligible = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                                    && preInv.combatPit.rooms == 1 && preInv.combatPit.slabs <= 25
+                                    && preInv.workshop.rooms > 0 && money >= 16000
+                                    && preStats.avgLevelTenths < 45);
         if (hasExisting && smartArenaRotation() && roomTy == CRoom_typeId_CombatPit
-            && preInv.combatPit.rooms == 1 && preInv.combatPit.slabs < 16
-            && preStats.combatCount >= 12 && hasLibraryOrUnavailable(cp, preInv)
+            && preInv.combatPit.rooms == 1
+            && (preInv.combatPit.slabs < 16 || bwSecondPitEligible)
+            && (preStats.combatCount >= 12 || bwSecondPitEligible) && hasLibraryOrUnavailable(cp, preInv)
             && !needTortureAfterPrison
             && (preInv.workshop.rooms > 0 || money >= (tactics && tactics->synergy.tycoonWeight >= 55 ? 12000 : 16000))
             && !paydayTight) {
             allowSecondPit = true;
         }
-        // v25.0: Allow a 2nd Library when our sole Library's interior bookcase tiles (sub_454110() * 2,
-        // verified at DKII-DX.exe 0x004e1bee) are physically full and research is still pending (tick>=3600)!
+        // v25.0 + v26.0 Wave 4C (#23) + Wave 4E (#39) + Wave 4G (#51): Allow a 2nd Library when our sole Library's
+        // physical bookcase shelves have 0 free slots (0x004E0EC0..0x004E10D8) and research is pending!
+        // Fallback at t>=6000 & res<=4 & money>=5400 handles busy-Imp dig-expand stalls (G20_BastionFour P6)!
         bool allowSecondLibrary = false;
         if (hasExisting && roomTy == CRoom_typeId_Library
             && preInv.library.rooms == 1 && tick >= 2400u
             && countPendingResearch(cp->world, cp->cplayer) > 0
-            && (!paydayTight || money >= 6000)) {
-            int bookCap = countLibraryBookcaseTiles(cp->world, cp->cplayer) * 2;
-            int resNow = std::max(2, cp->cplayer->statictics.numberOfThingsResearched);
-            if (bookCap <= resNow) {
+            && (!paydayTight
+                || (tactics && tactics->libExpandBlocked && money >= 6000)
+                || (tick >= 6000u && cp->cplayer->statictics.numberOfThingsResearched <= 4 && money >= 5400))) {
+            if (!hasFreeLibraryBookcaseSlotCached(cp)) {
                 allowSecondLibrary = true;
             }
         }
-        if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary) continue;
+        // v26.0 (#7): Allow a proper home Treasury ONLY when we have <2 Treasuries AND either only a tiny
+        // <=6-slab forward depot exists OR real gold vault capacity (slabs*3000 + 16000 Heart) is nearly full!
+        // NOTE: DK2 CRoom::totalCapacity for Treasury is in SLABS (1 slab = 3,000g), NOT gold!
+        bool allowSecondTreasury = false;
+        if (hasExisting && roomTy == CRoom_typeId_Treasury && preInv.treasury.rooms < 2) {
+            int vaultGoldCap = preInv.treasury.slabs * 3000 + 16000;
+            int desiredVaultCap = std::max(34000, preStats.totalWage * 2);
+            if (preInv.treasury.slabs <= 6
+                || (vaultGoldCap < desiredVaultCap && money >= vaultGoldCap - 4000)) {
+                allowSecondTreasury = true;
+            }
+        }
+        if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary && !allowSecondTreasury) continue;
         // v25.0b (#11): Defensive archetypes (Trapmaster / IronBastion / SiegeBreaker) optionally build
         // a compact GuardPost once core tech (Library + CombatPit + Workshop + Prison + TortureRoom) is online
         // and gold is abundant (>=12k, never stealing TortureRoom's gold!).
@@ -3481,15 +3680,15 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         if (roomTy == (cp->currentRoomToBuild & 0x7F)) continue;
         if (roomTy == CRoom_typeId_Temple && deferTempleNow) continue;
         if (roomTy == CRoom_typeId_Treasury && deferFirstTreasuryNow) continue;
-        // v21.2 NecroLord: save up 18,000g for signature Graveyard once Library + CombatPit + Prison are online!
+        // v21.2 + v26.0 Wave 4H-C (#12 NecroLord): save 18,000g for Graveyard AFTER Workshop is also built!
         if (tactics && tactics->synergy.necroWeight >= 55
             && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
             && preInv.library.rooms > 0 && preInv.prison.rooms > 0
+            && (preInv.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop))
             && cp->cplayer->fun_4BAB20(CRoom_typeId_Graveyard) == 3
             && !isRoomBuildDisabled(cp, CRoom_typeId_Graveyard)
             && money >= 8500 && money < 18500
-            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
-                || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
+            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
             continue;
         }
         // v21.3/v24.0: Never burn 4500-5400g on Training/Workshop when Library is built & we are saving
@@ -3501,22 +3700,30 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop)) {
             continue;
         }
-        // v24.0: Skip paid Training Room altogether while CombatPit is available and core tech
-        // (CombatPit + Workshop + Prison + TortureRoom) isn't finished yet (unless we have Undead needing Training).
+        // v24.0 + v26.0 (#16c + Wave 4H-C #12 PyroDespot): Skip redundant 3x3 Training Room when CombatPit is
+        // available (PyroDespot allowed from money >= 14,000 AFTER CombatPit+Workshop+Prison, never early drain!).
         if (smartArenaFirstEconomy() && roomTy == CRoom_typeId_unk_7
             && cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
             && !isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
+            && cp->cplayer->GetNumberOfCreaturesOfType(9u) == 0
+            && cp->cplayer->GetNumberOfCreaturesOfType(8u) == 0
             && (preInv.combatPit.rooms == 0 || preInv.workshop.rooms == 0
                 || (preInv.prison.rooms == 0 && cp->cplayer->fun_4BAB20(CRoom_typeId_Prison) == 3)
-                || needTortureAfterPrison)
-            && cp->cplayer->GetNumberOfCreaturesOfType(9u) == 0
-            && cp->cplayer->GetNumberOfCreaturesOfType(8u) == 0) {
+                || needTortureAfterPrison
+                || (money < 25000 && (!tactics || tactics->archetype != PlayerTactics::KeeperArchetype::PyroDespot || money < 14000)))) {
             continue;
         }
-        // v21.3/v23.5: Save up 13,500g for TortureRoom (Dark Mistresses & prisoner conversion!)
-        // once Library + CombatPit + Prison are online instead of draining gold into extra Training/Casino!
+        // v26.0 Wave 4E (#38): Skip rebuilding a just-sold stalled func=0 secondary room for 600t while money < 4500.
+        if (tactics && tactics->lastBrokenRoomSellType != 0u && roomTy == (int) tactics->lastBrokenRoomSellType
+            && tactics->lastBrokenRoomSellTick > 0u && tick >= tactics->lastBrokenRoomSellTick
+            && (tick - tactics->lastBrokenRoomSellTick) < 600u && money < 4500) {
+            continue;
+        }
+        // v21.3/v23.5 + v26.0 Wave 4F (#43): Save up 13,500g for TortureRoom (Dark Mistresses & prisoner conversion!)
+        // once Library + CombatPit + Prison are online — especially when live prisoners are ALREADY waiting in Prison!
         if (needTortureAfterPrison && preInv.combatPit.rooms > 0 && preInv.library.rooms > 0) {
-            bool highCapPrio = tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55);
+            bool highCapPrio = (preInv.prison.used >= 1)
+                               || (tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55));
             if (highCapPrio && money >= 6500 && money < 14000
                 && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Workshop
                     || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
@@ -3598,7 +3805,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             evaluateContextualRoomStrategy(cp, *tactics);
         }
         RoomInventory ctxRooms;
-        collectPlayerRoomInventory(cp->world, cp->cplayer, ctxRooms);
+        collectRoomInventory(cp, ctxRooms);
         PlayerEconomyStats ctxStats = computePlayerEconomyStats(cp->world, cp->cplayer);
         std::stable_sort(eligible, eligible + eligibleCount,
                          [&](const EligibleRoom &a, const EligibleRoom &b) {
@@ -3635,7 +3842,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
     RoomInventory arbRooms;
     PlayerEconomyStats arbStats;
     if (smartManaArbitrage()) {
-        collectPlayerRoomInventory(cp->world, cp->cplayer, arbRooms);
+        collectRoomInventory(cp, arbRooms);
         arbStats = computePlayerEconomyStats(cp->world, cp->cplayer);
     }
     for (int i = 0; i < eligibleCount; ++i) {
@@ -3886,7 +4093,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                             break;
                         }
                         dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-                        if (!isTerrainWalkableFloor(td)) {
+                        int pAndR = (int) myTag | ((int) roomTy << 16);
+                        if (!isTerrainWalkableFloor(td)
+                            || !cp->world->v_sub_509280(tx, ty, pAndR, (int) roomTy)) {
                             ok = false;
                             break;
                         }
@@ -4125,9 +4334,12 @@ namespace {
     // Allows safe rear CombatPit training & arena-rotation during minor distant border skirmishes
     // while immediately evacuating on Heart danger, siege, active CTA, small army (<8), or major battles (>33%).
     bool isArenaCombatEmergency(dk2::MyComputerPlayer *cp, const patch::smart_ai::detail::PlayerTactics *tactics) {
+        // v26.0 Wave 4G (#53): Check heartInDanger / siegeAlarmActive BEFORE !hasRealCombatImpl(cp) so a
+        // 1-tick combat flicker during siege never leaks fighters into CombatPit only for tickArenaCare to
+        // evacuate them 10t later (eliminates 326x arena-dispatch -> arena-care ping-pongs while keeping exact complement!).
+        if (tactics && (tactics->situation.heartInDanger || tactics->siegeAlarmActive)) return true;
         if (!patch::smart_ai::detail::hasRealCombatImpl(cp)) return false;
         if (!tactics) return true;
-        if (tactics->situation.heartInDanger || tactics->siegeAlarmActive) return true;
         if ((cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) return true;
         int living = patch::smart_ai::detail::countLivingCombatCreatures(cp);
         if (living < 8) return true;
@@ -4143,14 +4355,15 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;
-    // v16.2/v25.0: NEVER pull fighters off an active CTA or real combat emergency; allow safe rear
-    // CombatPit training during minor distant border skirmishes (!isArenaCombatEmergency).
-    if (isArenaCombatEmergency(cp, tactics) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) {
+    uint32_t tick = cp->world->getGameTick();
+    // v16.2/v25.0 + v26.0 Wave 4G (#53): NEVER pull fighters off an active CTA, real combat emergency,
+    // or within 180t of a CombatPit emergency evacuation!
+    if (isArenaCombatEmergency(cp, tactics) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive
+        || (tactics->lastArenaCombatEvacTick != 0u && tick >= tactics->lastArenaCombatEvacTick
+            && (tick - tactics->lastArenaCombatEvacTick) < 180u)) {
         return tendancySpeedLeft;
     }
     bool distantSkirmish = hasRealCombatImpl(cp);
-
-    uint32_t tick = cp->world->getGameTick();
     if (!g_aiState.arenaTacticsInitLogged) {
         g_aiState.arenaTacticsInitLogged = true;
         aiLog("[smart_ai] smart-arena-tactics enabled: nativeTrainCap=%d (Obj6F2550::f3AC) "
@@ -4228,8 +4441,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         roomTag = nextTag;
     }
 
-    if (distantSkirmish) {
-        trainingCount = 0;  // v25.0: Free rear CombatPit only during distant border skirmishes!
+    if (distantSkirmish && cp->cplayer->money < 25000) {
+        trainingCount = 0;  // v25.0 + v26.0 (#19): Keep Training active on rich bases (>=25k) even during distant border skirmishes!
     }
     if (paidTrainBlocked) {
         if (pitCount == 0) {
@@ -4260,7 +4473,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     // always 0, which previously banned ALL Warlocks/DarkAngels/Vampires from CombatPit forever!).
     // Reserve researchers only until 2 are in Library pre-Heal, or 1 post-Heal, so surplus casters train!
     int activeResNow = countActiveResearchers(cp->cplayer);
-    int minResForPit = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) ? 2 : 1;
+    int minResForPit = isSpellPendingResearch(cp, kSpellHeal) ? 2 : 1;
     if (smartLibraryGrowth() && playerHasPendingResearch(cp)
         && activeResNow < minResForPit) {
         dk2::CRoom *libRoom = nullptr;
@@ -4284,7 +4497,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     ++nonFillerCombat;
                 }
             }
-            if (nonFillerCombat >= 3) {
+            if (nonFillerCombat >= 2) {
                 skipFillersInPit = true;
             }
         }
@@ -4324,7 +4537,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         int lvl = (int) c->level;
         bool isSkel = forbidSkels && isSkeletonCreature(c);
         bool isWarlock = isWarlockCreature(c);
-        if (reserveWarlocksForLib && creatureHasJob(c, kJobResearch)) {
+        // v26.0 Wave 4B (#19): Unified isProtectedResearcher() — protects needed Library researchers while
+        // freeing Almeric & surplus Warlocks to power-level in CombatPit once core spells (Heal+Bolt+Inferno) are unlocked!
+        bool fullCoreSpellsNow = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 2
+                                  && cp->cplayer->fun_4BAFA0(kSpellThunderbolt) != 2
+                                  && cp->cplayer->fun_4BAFA0(kSpellInferno) != 2);
+        if (isProtectedResearcher(cp, c)
+            || isProtectedWorkshopCrafter(cp, c)
+            || (!fullCoreSpellsNow && reserveWarlocksForLib && creatureHasJob(c, kJobResearch))) {
             continue;
         }
         bool isEarlyFiller = (c->typeId == 7 || c->typeId == 33 || c->typeId == 12 || c->typeId == 32);
@@ -4348,8 +4568,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 continue;
             }
         }
-        // v17.1/v22.6: Until Heal (spell 10) is researched, keep Warlocks & converted Wizards researching in Library!
-        if ((isWarlock || isHeroWizard(c)) && pendingRes && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3) {
+        // v17.1/v22.6 + v26.0: Until Heal (if enabled on this map!) is researched, keep Warlocks & converted Wizards in Library!
+        if ((isWarlock || isHeroWizard(c)) && pendingRes && isSpellPendingResearch(cp, kSpellHeal)) {
             continue;
         }
         DropRole role = creatureDropRole(c);
@@ -4613,9 +4833,29 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             }
         }
 
+        // v26.0 Wave 4H-B/C (#73 / #12): Archetype-tuned frontline melee tank quota (PyroDespot 35%,
+        // ArcaneOverlord 30%, others 25%) + Salamander/BlackKnight training priority for PyroDespot!
+        int totMeleeAr = 0, totCombatAr = 0;
+        for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(ac)) continue;
+            ++totCombatAr;
+            if (creatureDropRole(ac) == DropRole::Melee) ++totMeleeAr;
+        }
+        int wantMeleePctAr = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
+                             : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25);
+        bool needFrontlineTanksAr = (totCombatAr >= 6 && totMeleeAr * 100 < totCombatAr * wantMeleePctAr);
+        bool isPyroAr = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot);
+
         // Re-score CombatPit candidates to lift army average level (avgLv) instead of
         // letting a lone lvl 6-8 veteran monopolize the pit while novices sit idle.
         for (TraineeCandidate &cand : candidates) {
+            if (needFrontlineTanksAr && cand.role == DropRole::Melee) {
+                cand.score += 180;
+            }
+            if (isPyroAr && cand.creature
+                && (cand.creature->typeId == 11u || cand.creature->typeId == 39u || cand.creature->typeId == 22u)) {
+                cand.score += 110;
+            }
             if (!cand.preferPit) continue;
             bool matchesExistingPit = false;
             bool hasEmptyPit = false;
@@ -5468,9 +5708,9 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int emLosses300 = 0;
         bool emDiscAllowed = updateAndCheckImpManaDiscipline(cp, *tactics, tick, currentImps, true,
                                                              underCombatStress, emDiscReason, emLosses300);
-        // v17.1 Self-Play Audit Fix: Anti-zero-imp death spiral! When imps <= 3 & mana >= 6k,
-        // ALWAYS allow emergency CreateImp (even under combat/heart stress) so economy never paralyzes.
-        bool criticalZeroImp = (currentImps <= 3 && cp->cplayer->mana >= 6000);
+        // v17.1 + v26.0 Wave 4A (#17): True critical zero/near-zero emergency strictly at imps <= 2
+        // (so imps == 3 respects recent-imp-meatgrinder 180t brake during active combat!).
+        bool criticalZeroImp = (currentImps <= 2 && cp->cplayer->mana >= 6000);
         if (emImpTarget > 0 && currentImps < emImpTarget && (!heartInDanger || criticalZeroImp)) {
             if (!emDiscAllowed && !criticalZeroImp) {
                 if (shouldLogThrottled(tactics->impDisciplineSkipLogged,
@@ -5485,8 +5725,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 }
             } else {
                 int impCd = criticalZeroImp ? std::min(emergencyImpCooldownTicks(), 90) : emergencyImpCooldownTicks();
-                bool offCooldown = !tactics->emergencyImpAttempted || tick < tactics->lastEmergencyImpTick
-                                   || (int32_t) (tick - tactics->lastEmergencyImpTick) >= impCd;
+                uint32_t lastAnyImpTick = tactics->impSpawnTicks[(tactics->impSpawnTickNext + 7u) & 7u];
+                bool sharedImpCool = (lastAnyImpTick != 0u && tick >= lastAnyImpTick && (tick - lastAnyImpTick) < 30u);
+                bool offCooldown = !sharedImpCool
+                                   && (!tactics->emergencyImpAttempted || tick < tactics->lastEmergencyImpTick
+                                       || (int32_t) (tick - tactics->lastEmergencyImpTick) >= impCd);
                 if (offCooldown) {
                     int spellCost = 0;
                     const char *availReason = nullptr;
@@ -5540,11 +5783,19 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int cgArmyWage = tactics->totalArmyWage;
         bool cgHornyReady = summonHorny() && (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 3);
         bool cgEnemyPressure = (tactics->situation.observedEnemyContacts > 0 || tactics->situation.recentAttackCount > 0);
-        // v16.2b: Allow CreateGold overflow/bankruptcy relief cleanly:
-        // peace: gold < 4,500 & mana >= 55k (or mana >= 95% & gold < 15k);
-        // combat: gold < 2,000 & mana >= 50% (100k -> leaves >= 75k = 15x Heal!).
-        bool manaOverflowDump = (!heartInDanger && ((cgCurManaPct >= 95 && curGold < 15000 && !fighting)
-                                                    || (cgCurManaPct >= 50 && curGold < 2000)));
+        // v16.2b + v26.0 (#5 + Wave 4D #31): Allow CreateGold relief cleanly:
+        // peace: mana >= 45% & gold < 20k (without undercutting Horny reserve when Horny is ready + pressured!);
+        // combat: gold < 2,000 & mana >= 50%;
+        // exhausted-gold endgame: gold < 1,500 & mana >= max(55k, 35%) (bypasses L5644 active-combat lock!).
+        bool hornyManaProtected = (cgHornyReady && cgEnemyPressure && cgCurMana >= 85000);
+        bool exhaustedGoldRelief = (curGold < 1500
+                                    && isMapGoldExhausted(cp, *tactics, tick)
+                                    && cgCurMana >= std::max(55000, (int) ((int64_t) cgMaxMana * 35 / 100)));
+        bool manaOverflowDump = (!heartInDanger
+                                 && ((cgCurManaPct >= 95 && curGold < 20000 && !fighting)
+                                     || (!fighting && !hornyManaProtected && cgCurManaPct >= 45 && curGold < 20000)
+                                     || (cgCurManaPct >= 50 && curGold < 2000)
+                                     || exhaustedGoldRelief));
         if (tendancySpeedLeft > 0 && ((emGoldBelow > 0 && curGold < emGoldBelow) || manaOverflowDump) && !heartInDanger) {
             int emGoldCd = emergencyCreateGoldCooldownTicks();
             int peaceGoldCd = createGoldCooldownTicks();
@@ -5568,14 +5819,19 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (cgMinManaPct > 0 && !manaOverflowDump && !richManaBankruptcy) {
                     int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
                     int postPct = (int) ((int64_t) std::max(0, cgCurMana - estCost) * 100 / cgMaxMana);
+                    // v20.1 + v26.0 Wave 4E (#34): Hoist rebellionRelief above if(fighting), check estCost + 25k,
+                    // preserve user spellMinMana() floor via std::max(emReserve, 25000), and do NOT override with 45% reserve!
+                    bool rebellionRelief = false;
                     if (fighting) {
-                        // v20.1: Break the gold=0 anger-rebellion deadlock! When gold < 500 & unhappy/paydayTight
-                        // and mana >= 45k (leaving >= 30k = 6x Heal after 15k CreateGold), allow emergency CreateGold.
-                        bool rebellionRelief = (curGold < 500 && cgCurMana >= 45000 && !heartInDanger
-                                                && (tactics->unhappyCount > 0 || tactics->paydayTight));
+                        rebellionRelief = (curGold < 500
+                                           && cgCurMana >= std::max(45000, estCost + 25000)
+                                           && !heartInDanger
+                                           && (tactics->unhappyCount > 0 || tactics->paydayTight));
                         if (!rebellionRelief) {
                             blockedByDiscipline = true;
                             discReason = "active-combat";
+                        } else {
+                            emReserve = std::max(emReserve, 25000);
                         }
                     } else if (veinlessEmergency) {
                         if (postPct < 15) {
@@ -5593,7 +5849,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                         blockedByDiscipline = true;
                         discReason = "mana-floor";
                     }
-                    if (!blockedByDiscipline && !veinlessEmergency && cgArmyWage >= 3500) {
+                    if (!blockedByDiscipline && !veinlessEmergency && !rebellionRelief && cgArmyWage >= 3500) {
                         emReserve = std::max(emReserve, (int) ((int64_t) cgMaxMana * cgMinManaPct / 100));
                     }
                 }
@@ -5657,7 +5913,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                     aiLog("[smart_ai] smart-resource: emergency-create-gold skip player=%d tick=%u "
                           "reason=%s gold=%d mana=%d cost=%d reserve=%d",
                           cp->cplayer->f0_tagId, tick, availReason, curGold,
-                          cp->cplayer->mana, spellCost, spellMinMana());
+                          cp->cplayer->mana, spellCost, emReserve);
                 }
             }
         }
@@ -5675,6 +5931,299 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
     tactics->resourceAttempted = true;
     tactics->lastResourceTick = tick;
 
+    // v26.0 (#5): Pro Human Gold-Shuttle (forward Treasury -> own Heart/home Treasury) & Depleted Depot Sell!
+    // Runs on peace resource interval REGARDLESS of mana level so full forward depots get drained into our
+    // Heart/home vault while Imps keep mining, then empty dry depots get sold cleanly for refund gold!
+    if (tendancySpeedLeft > 0 && !fighting && !heartInDanger && cp->cplayer->thingsInHand_count == 0u) {
+        dk2::Pos2us *hPos = cp->cplayer->getDungeonHeartPosition();
+        if (hPos) {
+            uint16_t myTag = cp->cplayer->f0_tagId;
+            int mapW = cp->world->v_getCMapWidth_508FA0();
+            int mapH = cp->world->v_getCMapHeight_508FB0();
+            dk2::CRoom *heartRoom = nullptr;
+            cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &heartRoom);
+            dk2::CRoom *homeTreasury = nullptr;
+            int homeTreasurySlabs = 0;
+            dk2::CRoom *fullForwardDepot = nullptr;
+            dk2::CRoom *emptyForwardDepot = nullptr;
+
+            uint16_t rTag = cp->cplayer->roomList;
+            for (int rg = 0; rg < 256 && isValidRoomTag(rTag); ++rg) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                if (!rm) break;
+                uint16_t nextR = rm->playerRoomListNodeY;
+                if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag
+                    && rm->typeId == CRoom_typeId_Treasury) {
+                    int dx = (int) rm->centrePos.x - (int) hPos->x;
+                    int dy = (int) rm->centrePos.y - (int) hPos->y;
+                    int dSq = dx * dx + dy * dy;
+                    if (dSq < 12 * 12) {
+                        homeTreasurySlabs += (int) rm->size;
+                        int rmUsed = std::max((int) rm->usedCapacity, (int) rm->usedObjectCapacity);
+                        int htUsed = homeTreasury ? std::max((int) homeTreasury->usedCapacity, (int) homeTreasury->usedObjectCapacity) : 0;
+                        if (!homeTreasury || ((int) rm->totalCapacity - rmUsed) > ((int) homeTreasury->totalCapacity - htUsed)) {
+                            homeTreasury = rm;
+                        }
+                    } else if (rm->size <= 8u) {
+                        int depotUsed = std::max((int) rm->usedCapacity, (int) rm->usedObjectCapacity);
+                        if (rm->totalCapacity > 0u && depotUsed >= 1 && depotUsed * 2 >= (int) rm->totalCapacity) {
+                            fullForwardDepot = rm;
+                        } else if (rm->size <= 6u && depotUsed == 0) {
+                            emptyForwardDepot = rm;
+                        }
+                    }
+                }
+                if (nextR == rTag) break;
+                rTag = nextR;
+            }
+
+            // A) Shuttle a gold stack from forward depot directly onto a valid Home Treasury / Heart slab!
+            // v26.0 Stage 1 #4: Require genuine home Treasury (>=9 slabs, dist<12) AND for Heart sum actual
+            // heartGold in heartRoom->objectList (never confuse total player money with Heart's 16,000g cap!).
+            if (fullForwardDepot && homeTreasury != nullptr && homeTreasurySlabs >= 9) {
+                dk2::CObject *bestGold = nullptr;
+                int bestAmt = 0;
+                uint16_t oTag = fullForwardDepot->objectList;
+                for (int og = 0; og < 64 && oTag > 0u && oTag < 4096u && dk2::sceneObjectsPresent[oTag]; ++og) {
+                    dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[oTag];
+                    if (!th || th->fE_type != 2) break;
+                    dk2::CObject *obj = (dk2::CObject *) th;
+                    uint16_t nextO = obj->roomNode.y;
+                    if (obj->typeObj && (obj->typeObj->flags & 0x40) != 0
+                        && obj->unionData.l40_gold.goldHeld >= 1000
+                        && obj->unionData.l40_gold.goldHeld > bestAmt) {
+                        bestGold = obj;
+                        bestAmt = obj->unionData.l40_gold.goldHeld;
+                    }
+                    if (nextO == oTag) break;
+                    oTag = nextO;
+                }
+                dk2::CRoom *dstRoom = nullptr;
+                if (bestGold) {
+                    int htUsed = std::max((int) homeTreasury->usedCapacity, (int) homeTreasury->usedObjectCapacity);
+                    if (htUsed < (int) homeTreasury->totalCapacity) {
+                        dstRoom = homeTreasury;
+                    } else if (heartRoom && !heartRoom->destroyed) {
+                        int heartGold = 0;
+                        uint16_t hoTag = heartRoom->objectList;
+                        for (int og = 0; og < 64 && hoTag > 0u && hoTag < 4096u && dk2::sceneObjectsPresent[hoTag]; ++og) {
+                            dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[hoTag];
+                            if (!th || th->fE_type != 2) break;
+                            dk2::CObject *hobj = (dk2::CObject *) th;
+                            uint16_t nextO = hobj->roomNode.y;
+                            if (hobj->typeObj && (hobj->typeObj->flags & 0x40) != 0) {
+                                heartGold += std::max(0, hobj->unionData.l40_gold.goldHeld);
+                            }
+                            if (nextO == hoTag) break;
+                            hoTag = nextO;
+                        }
+                        if (heartGold + bestAmt <= 16000) {
+                            dstRoom = heartRoom;
+                        }
+                    }
+                }
+                if (dstRoom && bestGold) {
+                    uint16_t dstX = 0, dstY = 0;
+                    dk2::Pos2ub loc = dstRoom->firstSlab;
+                    for (int s = 0; s < 64 && (loc.x || loc.y); ++s) {
+                        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem((int) loc.x, (int) loc.y);
+                        if (!me) break;
+                        if ((me->_roomIdFFF & 0x0FFFu) == dstRoom->f0_tagId
+                            && dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) bestGold,
+                                                           (int) loc.x, (int) loc.y)) {
+                            dstX = loc.x;
+                            dstY = loc.y;
+                            break;
+                        }
+                        if (me->nextSlab.x == loc.x && me->nextSlab.y == loc.y) break;
+                        loc = me->nextSlab;
+                    }
+                    if (dstX > 0 && dstY > 0 && safeMoveGoldObjectToTile(cp, bestGold, dstX, dstY)) {
+                        invalidateTickCaches(cp);
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] forward-gold-shuttle: player=%d tick=%u moved %dg (tag=%u) depot(%u,%u) -> %s(%u,%u)",
+                              (int) myTag, tick, bestAmt, (unsigned) bestGold->f0_tagId,
+                              (unsigned) fullForwardDepot->centrePos.x, (unsigned) fullForwardDepot->centrePos.y,
+                              (dstRoom == heartRoom) ? "Heart" : "HomeTreasury",
+                              (unsigned) dstX, (unsigned) dstY);
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
+
+            // B) Sell empty depleted forward depot (0 fairly-explored kTerrainGold/kTerrainGems within r=5) once home Treasury exists!
+            if (emptyForwardDepot && homeTreasurySlabs >= 9) {
+                int cx = (int) emptyForwardDepot->centrePos.x;
+                int cy = (int) emptyForwardDepot->centrePos.y;
+                bool hasGoldNear = false;
+                for (int yy = std::max(1, cy - 5); yy <= std::min(mapH - 2, cy + 5) && !hasGoldNear; ++yy) {
+                    for (int xx = std::max(1, cx - 5); xx <= std::min(mapW - 2, cx + 5); ++xx) {
+                        if (!isTileExplored(*tactics, xx, yy)) continue;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem(xx, yy);
+                        if (me && (me->arr6DA4A8_idx == kTerrainGold || me->arr6DA4A8_idx == kTerrainGems)) {
+                            hasGoldNear = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasGoldNear) {
+                    int sold = 0;
+                    dk2::Pos2ub loc = emptyForwardDepot->firstSlab;
+                    std::vector<dk2::Pos2ub> depotSlabs;
+                    for (int s = 0; s < 16 && (loc.x || loc.y); ++s) {
+                        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem((int) loc.x, (int) loc.y);
+                        if (!me) break;
+                        depotSlabs.push_back(loc);
+                        if (me->nextSlab.x == loc.x && me->nextSlab.y == loc.y) break;
+                        loc = me->nextSlab;
+                    }
+                    for (const dk2::Pos2ub &sl : depotSlabs) {
+                        if (cp->world->fun_5092B0((int) sl.x, (int) sl.y, (int16_t) myTag)) {
+                            cp->world->rooms.sub_4F0840((int) sl.x, (int) sl.y, (int) sl.x, (int) sl.y);
+                            cp->cplayer->destroyRoom((int) sl.x, (int) sl.y, 1);
+                            cp->world->rooms.sub_4F09B0((uint32_t) sl.x, (uint32_t) sl.y, (uint32_t) sl.x, (uint32_t) sl.y);
+                            ++sold;
+                        }
+                    }
+                    if (sold > 0) {
+                        invalidateTickCaches(cp);
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] depleted-depot-sell: player=%d tick=%u sold %d empty forward Treasury slabs at (%d,%d) (gold=%d)",
+                              (int) myTag, tick, sold, cx, cy, cp->cplayer->money);
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
+
+            // C) v26.0 Wave 4B (#20) + Wave 4C (#27): Safe cleanup of far empty CAPTURED enemy duplicate rooms!
+            // Calls updateRoomOwners() unconditionally (works even if sell-contested-rooms=false) and requires
+            // isRoomCapturedByPlayer() so our own 2x2 Forward Proxy Hatchery & forward depots are NEVER sold!
+            if ((cp->flags & MCPF_CallToArmsInUse) == 0 && tick >= 4500u) {
+                updateRoomOwners(cp->world, tick);
+                bool hasHomeRoom[17] = {};
+                uint16_t hrTag = cp->cplayer->roomList;
+                for (int rg = 0; rg < 256 && isValidRoomTag(hrTag); ++rg) {
+                    dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[hrTag];
+                    if (!rm) break;
+                    uint16_t nextR = rm->playerRoomListNodeY;
+                    if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag
+                        && rm->typeId < 17u && rm->size >= 9u) {
+                        int dx = (int) rm->centrePos.x - (int) hPos->x;
+                        int dy = (int) rm->centrePos.y - (int) hPos->y;
+                        if (dx * dx + dy * dy < 18 * 18) {
+                            hasHomeRoom[rm->typeId] = true;
+                        }
+                    }
+                    if (nextR == hrTag) break;
+                    hrTag = nextR;
+                }
+                dk2::CRoom *farDup = nullptr;
+                uint16_t frTag = cp->cplayer->roomList;
+                for (int rg = 0; rg < 256 && isValidRoomTag(frTag); ++rg) {
+                    dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[frTag];
+                    if (!rm) break;
+                    uint16_t nextR = rm->playerRoomListNodeY;
+                    if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag
+                        && isRoomCapturedByPlayer(rm->f0_tagId, myTag)
+                        && (rm->typeId == CRoom_typeId_Treasury || rm->typeId == CRoom_typeId_unk_2
+                            || rm->typeId == CRoom_typeId_Hatchery || rm->typeId == CRoom_typeId_unk_7
+                            || rm->typeId == CRoom_typeId_Workshop)
+                        && hasHomeRoom[rm->typeId]
+                        && rm->size <= 64u
+                        && rm->usedCapacity == 0u && rm->usedObjectCapacity == 0u
+                        && rm->objectList == 0u && rm->creatureList == 0u) {
+                        // Never sell any room participating in an active Elite Creature pattern!
+                        bool isElitePart = false;
+                        if (tactics->activeElitePattern != 0u) {
+                            if (rm->f0_tagId == tactics->eliteBaseRoomTag) {
+                                isElitePart = true;
+                            } else {
+                                int nProt = std::clamp((int) tactics->eliteTileCount, 0, 24);
+                                for (int ci = 0; ci < nProt; ++ci) {
+                                    if (rm->firstSlab.x == tactics->eliteCornerX[ci]
+                                        && rm->firstSlab.y == tactics->eliteCornerY[ci]) {
+                                        isElitePart = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (isElitePart) {
+                            if (nextR == frTag) break;
+                            frTag = nextR;
+                            continue;
+                        }
+                        int cx = (int) rm->centrePos.x, cy = (int) rm->centrePos.y;
+                        int dx = cx - (int) hPos->x, dy = cy - (int) hPos->y;
+                        if (dx * dx + dy * dy >= 24 * 24) {
+                            bool keepRoom = false;
+                            if (rm->typeId == CRoom_typeId_Treasury) {
+                                for (int yy = std::max(1, cy - 6); yy <= std::min(mapH - 2, cy + 6) && !keepRoom; ++yy) {
+                                    for (int xx = std::max(1, cx - 6); xx <= std::min(mapW - 2, cx + 6); ++xx) {
+                                        if (!isTileExplored(*tactics, xx, yy)) continue;
+                                        dk2::MyMapElement *me = cp->world->v_getMapElem(xx, yy);
+                                        if (me && (me->arr6DA4A8_idx == kTerrainGold || me->arr6DA4A8_idx == kTerrainGems)) {
+                                            keepRoom = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if (rm->typeId == CRoom_typeId_Hatchery) {
+                                // Preserve Forward Proxy Hatchery (v18.1) near any known enemy frontline!
+                                for (int ei = 0; ei < 16 && !keepRoom; ++ei) {
+                                    if (!tactics->enemyMemory[ei].seen) continue;
+                                    int ex = (int) tactics->enemyMemory[ei].lastContactX;
+                                    int ey = (int) tactics->enemyMemory[ei].lastContactY;
+                                    if (std::max(std::abs(cx - ex), std::abs(cy - ey)) <= 16) {
+                                        keepRoom = true;
+                                    }
+                                }
+                            }
+                            if (!keepRoom) {
+                                farDup = rm;
+                                break;
+                            }
+                        }
+                    }
+                    if (nextR == frTag) break;
+                    frTag = nextR;
+                }
+                if (farDup) {
+                    int cx = (int) farDup->centrePos.x, cy = (int) farDup->centrePos.y;
+                    uint8_t rType = farDup->typeId;
+                    std::vector<dk2::Pos2ub> dupSlabs;
+                    dk2::Pos2ub loc = farDup->firstSlab;
+                    for (int s = 0; s < 128 && (loc.x || loc.y); ++s) {
+                        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem((int) loc.x, (int) loc.y);
+                        if (!me) break;
+                        dupSlabs.push_back(loc);
+                        if (me->nextSlab.x == loc.x && me->nextSlab.y == loc.y) break;
+                        loc = me->nextSlab;
+                    }
+                    int sold = 0;
+                    for (const dk2::Pos2ub &sl : dupSlabs) {
+                        if (cp->world->fun_5092B0((int) sl.x, (int) sl.y, (int16_t) myTag)) {
+                            cp->world->rooms.sub_4F0840((int) sl.x, (int) sl.y, (int) sl.x, (int) sl.y);
+                            cp->cplayer->destroyRoom((int) sl.x, (int) sl.y, 1);
+                            cp->world->rooms.sub_4F09B0((uint32_t) sl.x, (uint32_t) sl.y, (uint32_t) sl.x, (uint32_t) sl.y);
+                            ++sold;
+                        }
+                    }
+                    if (sold > 0) {
+                        invalidateTickCaches(cp);
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] far-dup-room-sell: player=%d tick=%u sold %d empty far %s slabs at (%d,%d) (gold=%d)",
+                              (int) myTag, tick, sold, friendlyRoomName((int) rType), cx, cy, cp->cplayer->money);
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
+        }
+    }
+
     int mana = cp->cplayer->mana;
     int maxMana = cp->cplayer->maxMana;
     int manaPct = (maxMana > 0) ? std::clamp((int) ((int64_t) mana * 100 / maxMana), 0, 100) : 0;
@@ -5691,24 +6240,24 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
     int goldBelow = createGoldBelowGold();
     int gold = cp->cplayer->money;
     bool urgentGoldTopUp = smartManaArbitrage() && !heartInDanger && goldBelow > 0 && gold < 3000;
+    bool proGoldConvert = !heartInDanger && manaPct >= 45 && gold < 20000
+                          && cp->cplayer->fun_4BAFA0(kSpellCreateGold) == 3;
     if (!highMana && !doctrineSurplusHeal && !proactiveRecoveryHeal && !postSkirmishHeal
-        && !proactiveCashTopUp && !urgentGoldTopUp) {
+        && !proactiveCashTopUp && !urgentGoldTopUp && !proGoldConvert) {
         return tendancySpeedLeft;
     }
 
-    // Priority 1: Peace-time Heal on wounded conscious allies using surplus mana
-    // (or immediately during proactive Recovering / post-skirmish / doctrine mana surplus).
-    int healThreshold = peaceHealHpPercent();
-    if ((proactiveRecoveryHeal || postSkirmishHeal) && healThreshold > 0) {
-        healThreshold = std::max(healThreshold, 80);
+    // Priority 1 (v26.0 #2): Disciplined peace-time Heal — never waste 5,000 mana healing an 89% HP
+    // unit at 25% mana, and NEVER heal Turncoat/Chicken/captive units!
+    int healThreshold = std::min(peaceHealHpPercent(), 70);
+    if ((proactiveRecoveryHeal || postSkirmishHeal) && healThreshold > 0 && manaPct >= 55) {
+        healThreshold = std::min(70, std::max(healThreshold, 65));
     }
-    if (doctrineSurplusHeal && healThreshold > 0) {
-        healThreshold = std::max(healThreshold, 90);
+    if (manaPct >= 80 && !heartInDanger && healThreshold > 0) {
+        healThreshold = std::min(75, std::max(healThreshold, 70));
     }
-    if (smartEndgameEconomy() && manaPct >= 70 && !heartInDanger && healThreshold > 0) {
-        healThreshold = std::max(healThreshold, 85);
-    }
-    if ((highMana || doctrineSurplusHeal || proactiveRecoveryHeal || postSkirmishHeal) && healThreshold > 0
+    if (manaPct >= 45 && (highMana || doctrineSurplusHeal || proactiveRecoveryHeal || postSkirmishHeal)
+        && healThreshold > 0
         && (!tactics->peaceHealAttempted || tick < tactics->lastPeaceHealTick
             || (int32_t) (tick - tactics->lastPeaceHealTick) >= 60)) {
         const char *healArbReason = nullptr;
@@ -5727,6 +6276,7 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if ((c->stateFlags & 0x00200001u) != 0) continue;
                 if (c->cstate.currentStateId == 0xD8) continue;
+                if (c->turncoatTimer != 0 || c->chickenTimer != 0) continue;
                 // v24.1: NEVER peace-heal our own captured creatures inside enemy Prison / TortureRoom!
                 if (isHeldCaptiveByEnemy(cp->cplayer, c)) continue;
 
@@ -5967,23 +6517,25 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         bool zeroRes = (activeResearchers == 0);
         bool needHealRes = !tactics->situation.heartInDanger
                            && (zeroRes || (cp->flags & MCPF_CallToArmsInUse) == 0)
-                           && cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
+                           && isSpellPendingResearch(cp, kSpellHeal)
                            && playerHasPendingResearch(cp)
                            && activeResearchers < (zeroRes ? 1 : 2);
-        // v19.7 10-Map Autopsy Fix: Even after Heal is unlocked, do not stall at res=4 for 10,000t
-        // during continuous border skirmishes — allow keeping 1 safe rear Warlock researching key spells!
+        // v19.7 + v26.0 Wave 4C (#23): Even when losing (4-7 fighters, res <= 4), keep 1 safe rear Warlock
+        // researching in an empty Library with free shelves (fixes 6,300t res=2 freeze on KO_AI_LavaFort!).
+        int minArmyForMidgameTech = (cp->cplayer->statictics.numberOfThingsResearched <= 4) ? 4 : 8;
         bool needMidgameTech = !tactics->situation.heartInDanger
                                && zeroRes
                                && (cp->flags & MCPF_CallToArmsInUse) == 0
                                && playerHasPendingResearch(cp)
-                               && countLivingCombatCreatures(cp) >= 8;
-        // v23.3: Allow 1 safe rear specialist crafter (Troll/BileDemon) into an empty queued Workshop
-        // during distant border skirmishes so traps/doors never freeze at craft=0 for 10,000 ticks!
+                               && hasFreeLibraryBookcaseSlotCached(cp)
+                               && countLivingCombatCreatures(cp) >= minArmyForMidgameTech;
+        // v23.3 + v26.0 Wave 4D (#33): Allow 1 safe rear specialist crafter (Troll/BileDemon) into an empty
+        // queued Workshop during distant border skirmishes even with 5-7 fighters (fixes 17-snap stalled queue!).
         bool needRearWorkshop = !tactics->situation.heartInDanger
                                 && (cp->flags & MCPF_CallToArmsInUse) == 0
                                 && cp->cplayer->manufactures.numberOfUsedItems > 0
-                                && cp->cplayer->numberOfManufacturingCreatures == 0
-                                && countLivingCombatCreatures(cp) >= 8;
+                                && countActiveCrafters(cp->cplayer) == 0
+                                && countLivingCombatCreatures(cp) >= 5;
         if (!needHealRes && !needMidgameTech && !needRearWorkshop) {
             return tendancySpeedLeft;
         }
@@ -6093,6 +6645,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         int job = c->cstate.fun_478050();
         if (job == 13 || job == 16 || job == 22) return false;
         if (isWoundedRecoveryActive(cp, c)) return false;
+        if (isProtectedResearcher(cp, c)) return false;
         if (wasTagOnCooldown(tactics->roleMicroCooldowns,
                              (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
                              c->f0_tagId, tick, cdTicks)) {
@@ -6106,10 +6659,23 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     uint32_t creatureCd = (uint32_t) roleMicroCreatureCooldownTicks();
     bool pendingResearch = playerHasPendingResearch(cp);
 
-    // v15.2/v24.6: Use true activeResearchers (countActiveResearchers) so prioritizeWorkshopFirst
-    // actually fires once >= 2 researchers are in Library (restores Workshop crafting & doors/traps!).
-    bool infernoPending = pendingResearch && (cp->cplayer->fun_4BAFA0(kSpellInferno) != 3);
-    int desiredResearchers = infernoPending ? 3 : 2;
+    // v15.2/v24.6 + v26.0 (#19 + Wave 4H-B #9): Sync desiredResearchers with pendingResearch so
+    // Library NEVER sits at rsch=0 for 15 minutes when 1-2 Warlocks exist & Chicken/Turncoat/Horny remain!
+    bool healPending = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 2);
+    bool boltPending = (cp->cplayer->fun_4BAFA0(kSpellThunderbolt) == 2);
+    bool infernoPending = pendingResearch && (cp->cplayer->fun_4BAFA0(kSpellInferno) == 2);
+    bool midSpellsPending = pendingResearch
+                            && (cp->cplayer->fun_4BAFA0(kSpellChicken) == 2
+                                || cp->cplayer->fun_4BAFA0(kSpellTurncoat) == 2
+                                || cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 2);
+    bool fullCoreSpellsRole = (!healPending && !boltPending && !infernoPending && !midSpellsPending);
+    int desiredResearchers = (infernoPending || midSpellsPending) ? 3 : 2;
+    if (fullCoreSpellsRole) {
+        int totalCastersRole = (int) cp->cplayer->GetNumberOfCreaturesOfType(5u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(34u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(16u);
+        desiredResearchers = (totalCastersRole >= 1 && pendingResearch) ? 1 : 0;
+    }
     bool needLibraryBoost = (endgameEco || smartLibraryGrowth()) && pendingResearch
                             && activeResearchers < desiredResearchers;
     bool needWorkshopBoost = endgameEco && cp->cplayer->manufactures.numberOfUsedItems > 0
@@ -6146,11 +6712,13 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     auto runLibraryPhase = [&]() {
         while (movesDone < maxMoves && libMovesDone < libraryBudget
                && tendancySpeedLeft > 0 && pendingResearch && freeLibrary != nullptr) {
+            if (fullCoreSpellsRole && activeResearchers >= desiredResearchers) break;
+            // v26.0 Wave 4C (#23): Stop dropping Warlocks into 100% physically full Library shelves (120x waste)!
+            if (!hasFreeLibraryBookcaseSlotCached(cp)) break;
             dk2::CCreature *bestResearcher = nullptr;
             int bestScore = INT32_MIN;
 
-            bool needUrgentHealRes = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3
-                                      && activeResearchers < 2);
+            bool needUrgentHealRes = (healPending && activeResearchers < 2);
             bool libraryFullyIdle = (needLibraryBoost && activeResearchers == 0);
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 bool allowDroppedRes = (needUrgentHealRes || libraryFullyIdle) && creatureHasJob(c, kJobResearch);
@@ -6321,196 +6889,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         runWorkshopPhase();
     }
 
-    // v22.2: Two-Stage Organic Dark Angel Temple Expansion!
-    // Once a 3x3 (9-slab) starter Temple is built for Warlock mana prayer & mood, organically grow it
-    // tile-by-tile on adjacent own claimed empty floor up to 16 slabs (4x4) to attract Dark Angels!
-    if (templeCount > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger && !tactics->paydayTight
-        && (tactics->lastTempleExpandTick == 0u || tick < tactics->lastTempleExpandTick
-            || (tick - tactics->lastTempleExpandTick) >= 180u)) {
-        int slabCost = std::max(1, roomSlabCost(cp->world, CRoom_typeId_Temple));
-        if (cp->cplayer->money >= slabCost * 2 + 8000) {
-            tactics->lastTempleExpandTick = tick;
-            dk2::CRoom *smallTemple = nullptr;
-            bool wantSecondAngel = (cp->cplayer->money >= slabCost * 4 + 24000)
-                                   && (tactics->synergy.casterPreserveWeight >= 60
-                                       || tactics->synergy.bastionWeight >= 55
-                                       || tactics->synergy.tycoonWeight >= 55);
-            uint16_t targetTempleSlabs = wantSecondAngel ? 25u : 16u;
-            for (int ti = 0; ti < templeCount; ++ti) {
-                if (temples[ti] && !temples[ti]->destroyed && temples[ti]->size < targetTempleSlabs) {
-                    smallTemple = temples[ti];
-                    break;
-                }
-            }
-            if (smallTemple) {
-                int mapW = cp->world->v_getCMapWidth_508FA0();
-                int mapH = cp->world->v_getCMapHeight_508FB0();
-                uint16_t myTag = cp->cplayer->f0_tagId;
-                uint16_t tRoomTag = smallTemple->f0_tagId;
-                int tCx = (int) smallTemple->centrePos.x;
-                int tCy = (int) smallTemple->centrePos.y;
-                int minX = std::max(2, tCx - 6), maxX = std::min(mapW - 3, tCx + 6);
-                int minY = std::max(2, tCy - 6), maxY = std::min(mapH - 3, tCy + 6);
-                static const int kDT[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-                int added = 0;
-                int need = std::min(3, (int) targetTempleSlabs - (int) smallTemple->size);
-                for (int pass = 0; pass < need && cp->cplayer->money >= slabCost + 6000; ++pass) {
-                    int bestX = -1, bestY = -1, bestAdj = 0;
-                    for (int y = minY; y <= maxY; ++y) {
-                        for (int x = minX; x <= maxX; ++x) {
-                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
-                            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
-                                || (me->_roomIdFFF & 0x0FFFu) != 0 || me->sub_454110()) continue;
-                            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-                            if (!isTerrainWalkableFloor(td)) continue;
-                            int adjT = 0;
-                            for (int d = 0; d < 4; ++d) {
-                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kDT[d][0], y + kDT[d][1]);
-                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == tRoomTag) ++adjT;
-                            }
-                            if (adjT > bestAdj) {
-                                bestAdj = adjT;
-                                bestX = x;
-                                bestY = y;
-                            }
-                        }
-                    }
-                    if (bestX < 0) break;
-                    if (cp->cplayer->fun_4C5B40((uint32_t) bestX, (uint32_t) bestY, CRoom_typeId_Temple, 0, 0)) {
-                        ++added;
-                    } else {
-                        break;
-                    }
-                }
-                // v22.4: If Temple is enclosed by earth/walls and still < targetTempleSlabs, dig out 1 ring!
-                int dug = 0;
-                if (smallTemple->size < targetTempleSlabs && added == 0 && cp->cplayer->taskStack
-                    && cp->cplayer->taskStack->numberOfFreeTasks > 24
-                    && cp->cplayer->taskStack->numberInTaskList[1] < 16) {
-                    for (int y = minY; y <= maxY && dug < 4; ++y) {
-                        for (int x = minX; x <= maxX && dug < 4; ++x) {
-                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
-                            if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) continue;
-                            if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
-                            if (hasTileDigTask(cp->cplayer, x, y)) continue;
-                            bool adjT = false;
-                            for (int d = 0; d < 4; ++d) {
-                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kDT[d][0], y + kDT[d][1]);
-                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == tRoomTag) { adjT = true; break; }
-                            }
-                            if (!adjT) continue;
-                            dk2::GameAction act{};
-                            act.data1 = ((uint32_t) (uint16_t) y << 16) | (uint16_t) x;
-                            act.data2 = act.data1;
-                            act.actionKind = 40;
-                            act.playerTagId = myTag;
-                            if (cp->world->callActionHandler(&act) != 0) ++dug;
-                        }
-                    }
-                }
-                if (added > 0 || dug > 0) {
-                    tactics->templeExpandSlabs += added;
-                    if (added > 0) invalidateTickCaches(cp);
-                    aiLog("[smart_ai] temple-dark-angel-expand: player=%d tick=%u grew Temple(roomTag=%u) +%d slabs (dug=%d) -> %u/%u (gold=%d)",
-                          (int) myTag, tick, (unsigned) tRoomTag, added, dug, (unsigned) smallTemple->size,
-                          (unsigned) targetTempleSlabs, cp->cplayer->money);
-                }
-            }
-        }
-    }
-
-    // v22.3: Bile Demon Hatchery 5x5 (25-slab) Unlock!
-    // Verified directly from DK2 1.7 Creatures.kwd (+0x0DB0): Bile Demon requires BOTH Workshop(10) AND
-    // Hatchery(4) >= 25 slabs! Once Library + CombatPit + Workshop are online, expand Hatchery to 25 slabs
-    // (only 300g/slab!) for Bile-synergy archetypes so Bile Demons actually enter from the Portal!
-    if (workshopCount > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger && !tactics->paydayTight
-        && (tactics->synergy.trapKillboxWeight >= 55 || tactics->synergy.bastionWeight >= 55
-            || tactics->synergy.siegeWeight >= 55 || tactics->synergy.pyroWeight >= 55
-            || tactics->synergy.tycoonWeight >= 55)
-        && (tactics->lastHatcheryExpandTick == 0u || tick < tactics->lastHatcheryExpandTick
-            || (tick - tactics->lastHatcheryExpandTick) >= 180u)) {
-        dk2::CRoom *hatch = nullptr;
-        dk2::CRoom *pitChk = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_Hatchery, &hatch) != 0 && hatch && !hatch->destroyed
-            && hatch->size < 25u
-            && cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitChk) != 0 && pitChk) {
-            int hSlabCost = std::max(1, roomSlabCost(cp->world, CRoom_typeId_Hatchery));
-            if (cp->cplayer->money >= hSlabCost * 4 + 3500) {
-                tactics->lastHatcheryExpandTick = tick;
-                int mapW = cp->world->v_getCMapWidth_508FA0();
-                int mapH = cp->world->v_getCMapHeight_508FB0();
-                uint16_t myTag = cp->cplayer->f0_tagId;
-                uint16_t hRoomTag = hatch->f0_tagId;
-                int hCx = (int) hatch->centrePos.x;
-                int hCy = (int) hatch->centrePos.y;
-                int minX = std::max(2, hCx - 6), maxX = std::min(mapW - 3, hCx + 6);
-                int minY = std::max(2, hCy - 6), maxY = std::min(mapH - 3, hCy + 6);
-                static const int kD[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-                int added = 0;
-                int need = std::min(6, 25 - (int) hatch->size);
-                for (int pass = 0; pass < need && cp->cplayer->money >= hSlabCost + 2500; ++pass) {
-                    int bestX = -1, bestY = -1, bestAdj = 0;
-                    for (int y = minY; y <= maxY; ++y) {
-                        for (int x = minX; x <= maxX; ++x) {
-                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
-                            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
-                                || (me->_roomIdFFF & 0x0FFFu) != 0 || me->sub_454110()) continue;
-                            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-                            if (!isTerrainWalkableFloor(td)) continue;
-                            int adjH = 0;
-                            for (int d = 0; d < 4; ++d) {
-                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
-                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == hRoomTag) ++adjH;
-                            }
-                            if (adjH > bestAdj) {
-                                bestAdj = adjH;
-                                bestX = x;
-                                bestY = y;
-                            }
-                        }
-                    }
-                    if (bestX < 0) break;
-                    if (cp->cplayer->fun_4C5B40((uint32_t) bestX, (uint32_t) bestY, CRoom_typeId_Hatchery, 0, 0)) {
-                        ++added;
-                    } else {
-                        break;
-                    }
-                }
-                // If enclosed by earth/own walls and still < 25 slabs, dig out 1 ring adjacent to Hatchery!
-                int dug = 0;
-                if (hatch->size < 25u && added == 0 && cp->cplayer->taskStack
-                    && cp->cplayer->taskStack->numberOfFreeTasks > 24
-                    && cp->cplayer->taskStack->numberInTaskList[1] < 16) {
-                    for (int y = minY; y <= maxY && dug < 4; ++y) {
-                        for (int x = minX; x <= maxX && dug < 4; ++x) {
-                            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
-                            if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) continue;
-                            if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
-                            if (hasTileDigTask(cp->cplayer, x, y)) continue;
-                            bool adjH = false;
-                            for (int d = 0; d < 4; ++d) {
-                                dk2::MyMapElement *nme = cp->world->v_getMapElem(x + kD[d][0], y + kD[d][1]);
-                                if (nme && (nme->_roomIdFFF & 0x0FFFu) == hRoomTag) { adjH = true; break; }
-                            }
-                            if (!adjH) continue;
-                            dk2::GameAction act{};
-                            act.data1 = ((uint32_t) (uint16_t) y << 16) | (uint16_t) x;
-                            act.data2 = act.data1;
-                            act.actionKind = 40;
-                            act.playerTagId = myTag;
-                            if (cp->world->callActionHandler(&act) != 0) ++dug;
-                        }
-                    }
-                }
-                if (added > 0 || dug > 0) {
-                    tactics->hatcheryExpandSlabs += added;
-                    if (added > 0) invalidateTickCaches(cp);
-                    aiLog("[smart_ai] hatchery-bile-expand: player=%d tick=%u grew Hatchery(roomTag=%u) +%d slabs (dug=%d) -> %u/25 (gold=%d)",
-                          (int) myTag, tick, (unsigned) hRoomTag, added, dug, (unsigned) hatch->size, cp->cplayer->money);
-                }
-            }
-        }
-    }
+    // v26.0: Temple (4x4 -> 5x5) & Hatchery (4x4 -> 5x5 for Bile Demons & Bloz(41)) expansions are now
+    // unified inside tickRoomGeometryRepair() using strict atomic full-side rectangular expansion +
+    // v_sub_509280 + !isProtectedChokeWall (eliminates greedy 1-slab stubs & preserves clean 5x5 Elite squares!).
 
     // Phase 2: Send mana-generating creatures (f6A2 > 0) when mana is low, OR angry minions (anger.state > 0)
     // to calm down in the Temple (v16.0 Phase 3 — prevents strikes & desertion!).
@@ -6627,7 +7008,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     int maxCullTotal = earlySculpt ? 48 : 20;
     int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
     RoomInventory inv;
-    collectPlayerRoomInventory(cp->world, cp->cplayer, inv);
+    collectRoomInventory(cp, inv);
     bool eliteTechOnline = (inv.combatPit.rooms > 0
                             && (inv.torture.rooms > 0 || inv.workshop.rooms > 0 || inv.temple.rooms > 0));
 
@@ -6669,10 +7050,19 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
             }
             dk2::CCreature *sacA = nullptr, *sacB = nullptr;
             const char *recipeName = nullptr;
+            // v26.0 Wave 4H-C (#12): Protect Salamanders for PyroDespot & when melee share is below quota!
+            int sacMeleeCnt = 0;
+            for (dk2::CCreature *sc : safeOwnedCreatures(cp->cplayer)) {
+                if (isLivingCombatCreature(sc) && creatureDropRole(sc) == DropRole::Melee) ++sacMeleeCnt;
+            }
+            int wantMeleePctSac = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
+                                  : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25);
+            bool allowSalSac = (!tactics || tactics->archetype != PlayerTactics::KeeperArchetype::PyroDespot)
+                               && (sacMeleeCnt * 100 >= std::max(1, totalCombatS) * wantMeleePctSac);
             if (totalCombatS >= 6) {
                 if (guardHero && extraMistress && nMist >= 2) {
                     sacA = guardHero; sacB = extraMistress; recipeName = "Guard+Mistress->BlackKnight";
-                } else if (nSal >= 2) {
+                } else if (nSal >= 2 && allowSalSac) {
                     sacA = sals[0]; sacB = sals[1]; recipeName = "2xSalamander->DarkMistress";
                 } else if (nRog >= 2) {
                     sacA = rogs[0]; sacB = rogs[1]; recipeName = "2xRogue->Salamander";
@@ -6700,11 +7090,15 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                     if (te->nextSlab.x == tloc.x && te->nextSlab.y == tloc.y) break;
                     tloc = te->nextSlab;
                 }
+                // v26.0: Pre-check BOTH sacA and sacB droppability before dropping sacA (never waste 1st sacrifice alone!)
                 if (tx > 1 && ty > 1
+                    && dk2::checkPlayerAllowToDrop(cp->world, myTagS, (dk2::CThing *) sacA, (int) tx, (int) ty)
+                    && dk2::checkPlayerAllowToDrop(cp->world, myTagS, (dk2::CThing *) sacB, (int) tx, (int) ty)
                     && safeMoveCreatureToTile(cp, sacA, tx, ty, "temple-sacrifice-1")) {
                     bool ok2 = safeMoveCreatureToTile(cp, sacB, tx, ty, "temple-sacrifice-2");
-                    recordTagCooldown(tactics->roleMicroCooldowns, 32, tactics->roleMicroCooldownNext, sacA->f0_tagId, tick, true);
-                    if (ok2) recordTagCooldown(tactics->roleMicroCooldowns, 32, tactics->roleMicroCooldownNext, sacB->f0_tagId, tick, true);
+                    invalidateTickCaches(cp);
+                    recordTagCooldown(tactics->roleMicroCooldowns, tactics->roleMicroCooldownNext, sacA->f0_tagId, tick, true);
+                    if (ok2) recordTagCooldown(tactics->roleMicroCooldowns, tactics->roleMicroCooldownNext, sacB->f0_tagId, tick, true);
                     tactics->lastTempleSacrificeTick = tick;
                     ++tactics->templeSacrificeCount;
                     tactics->pendingPortalDismissals += ok2 ? 2 : 1;
@@ -6758,24 +7152,28 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
                              && tChk && !tChk->destroyed && tChk->size >= 15u);
     }
-    // v24.6: CombatPit attracts ZERO creatures in DK2! Only run earlyGoblinCull once a 2nd creature-attracting
-    // tech room (Workshop/Torture/Temple/Training) is built alongside Library, otherwise Portal just loops Lv1
-    // Goblins forever (69 culls/match & avgLv drop 3.75->2.68!). Keep surplus Firefly (>1) culling early.
+    // v24.6 + v26.0 (#13): Dismiss weak Lv1 Goblins & surplus Fireflies immediately once Library +
+    // a 2nd creature-attracting room (or >=4 real non-filler fighters) exist!
+    int nonFillerCombat = std::max(0, livingCombat - fireflyCount - goblinCount);
     bool hasSecondAttractTech = (inv.workshop.rooms > 0 || inv.torture.rooms > 0
                                  || inv.temple.rooms > 0 || inv.training.rooms > 0);
-    bool extraFireflyCull = (earlySculpt && fireflyCount >= 2 && livingCombat >= 6);
-    bool earlyGoblinCull = (earlySculpt && hasSecondAttractTech && inv.combatPit.rooms > 0
-                            && goblinCount >= 2 && livingCombat >= 9);
+    bool extraFireflyCull = (earlySculpt && fireflyCount >= 2 && livingCombat >= 5);
+    bool earlyGoblinCull = (earlySculpt && inv.library.rooms > 0 && goblinCount >= 1
+                            && ((hasSecondAttractTech && nonFillerCombat >= 4)
+                                || (inv.combatPit.rooms > 0 && nonFillerCombat >= 6)));
     bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 1);
-    int minArmyToCull = extraFireflyCull
-                        ? 5
-                        : (earlyGoblinCull
-                           ? 7
-                           : (needWorkshopCrafter
-                              ? 8
-                              : (readyForDarkAngel
-                                 ? std::max(10, maxCap - 3)
-                                 : (earlySculpt ? std::max(11, maxCap - 4) : std::max(14, maxCap - 1)))));
+    bool needElitePortalSlot = (tactics && tactics->activeElitePattern != 0u && livingCombat >= maxCap);
+    int minArmyToCull = needElitePortalSlot
+                        ? maxCap
+                        : (extraFireflyCull
+                           ? 5
+                           : (earlyGoblinCull
+                              ? 7
+                              : (needWorkshopCrafter
+                                 ? 8
+                                 : (readyForDarkAngel
+                                    ? std::max(10, maxCap - 3)
+                                    : (earlySculpt ? std::max(11, maxCap - 4) : std::max(14, maxCap - 1))))));
     if (livingCombat < minArmyToCull) {
         return tendancySpeedLeft;
     }
@@ -6783,6 +7181,18 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     dk2::CCreature *bestVictim = nullptr;
     int bestScore = INT32_MIN;
     uint16_t myTag = cp->cplayer->f0_tagId;
+    // v26.0 Wave 4H-B (#73): Soft >= 25% frontline melee tank quota — protect melee tanks from culling
+    // when melee share falls below 25% (except weak Lv1-2 Goblins when portal slot is urgently needed).
+    int cullMeleeCount = 0;
+    for (dk2::CCreature *mc : safeOwnedCreatures(cp->cplayer)) {
+        if (isLivingCombatCreature(mc) && mc->_belongsTo((int16_t) myTag)
+            && creatureDropRole(mc) == DropRole::Melee) {
+            ++cullMeleeCount;
+        }
+    }
+    int wantMeleePctCull = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
+                           : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25);
+    bool protectMeleeQuota = (livingCombat >= 8 && cullMeleeCount * 100 < livingCombat * wantMeleePctCull);
 
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
@@ -6791,7 +7201,11 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if ((c->stateFlags & 0x00208001u) != 0) continue;
         if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
         if (isConvertedHeroFighter(c)) continue;  // v22.6: never dismiss converted Hero forces!
-        if (c->typeId >= 32 && c->typeId <= 44) continue;  // v24.2: NEVER dismiss unique once-per-match Elite creatures!
+        if (c->typeId >= 32 && c->typeId <= 45) continue;  // v24.2 + v26.0: NEVER dismiss unique Elites or Maiden of the Nest (45)!
+        if (protectMeleeQuota && !needElitePortalSlot && creatureDropRole(c) == DropRole::Melee
+            && c->typeId != 7 && c->typeId != 33) {
+            continue;
+        }
         if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5 || c->cstate.currentStateId == 0xD8
             || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
             || c->cstate.currentStateId == 193) {
@@ -6800,7 +7214,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (shouldSkipRecentlyMicroMoved(cp, c)) continue;  // v24.5: never yank freshly combat-micro'd units!
         uint8_t tid = c->typeId;
         bool isWeakFiller = (tid == 12 || tid == 32 || tid == 7 || tid == 33);
-        int maxCullLevel = (earlySculpt && isWeakFiller && livingCombat >= maxCap && eliteTechOnline)
+        int maxCullLevel = ((earlySculpt && isWeakFiller && livingCombat >= maxCap && eliteTechOnline)
+                            || (needElitePortalSlot && (isWeakFiller || tid == 10)))
                            ? 3
                            : 2;
         if (c->level > maxCullLevel) continue;  // preserve trained veterans
@@ -6951,7 +7366,13 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     }
 
     int currentImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
-    int maxImps = (int) cp->maximumImps;
+    // v26.0 (#12): Balanced pro Imp ceiling (15 normal, 18 GoldenTycoon) + shared cooldown with emergency-imp!
+    int archImpCap = (tactics->synergy.tycoonWeight >= 55) ? 18 : 15;
+    int maxImps = std::min((int) cp->maximumImps, archImpCap);
+    uint32_t lastAnyImpTick = tactics->impSpawnTicks[(tactics->impSpawnTickNext + 7u) & 7u];
+    if (lastAnyImpTick != 0u && tick >= lastAnyImpTick && (tick - lastAnyImpTick) < 30u) {
+        return tendancySpeedLeft;
+    }
     bool dynFighting = hasRealCombatImpl(cp);
     const char *dynDiscReason = nullptr;
     int dynLosses300 = 0;
@@ -7004,11 +7425,11 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         desiredImps = std::min(maxImps, std::max(desiredImps, workFloor));
     }
     if (dynFighting) {
-        // v18.5/v21.0: During ongoing distant skirmishes, maintain 6-10 working imps smoothly
-        // (up to 14 for GoldenTycoon when mana >= 25% & Heart safe!) without draining Heal mana.
+        // v26.0 (#12): Stop feeding 67 Imps into battle meatgrinders while keeping 9 working Imps alive
+        // (11 for GoldenTycoon when mana >= 25% & Heart safe)!
         int maxFightImps = (tactics->synergy.tycoonWeight >= 55 && !tactics->situation.heartInDanger
                             && cp->cplayer->maxMana > 0
-                            && (int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana >= 25) ? 14 : 10;
+                            && (int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana >= 25) ? 11 : 9;
         desiredImps = std::min(desiredImps, std::min(maxImps, maxFightImps));
     }
     if (manaExpansionFocus() && cp->cplayer->maxManaGainPerSecond > 0u
@@ -7054,6 +7475,20 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         return tendancySpeedLeft;
     }
 
+    // v26.0 Wave 4H-B (#4): Dynamic-Imp Mana Discipline (closes the #1 mana vampire: 17.7M mana burned!).
+    // 1) During Horny Mana-Banking, pause Imp creation above critical floor (currentImps > 4).
+    // 2) For >= 10th Imp (cost >= 10.5k!), require mana >= 60% AND zero recent Imp bleeding (dynLosses300 == 0).
+    // 3) For >= 8th Imp, enforce post-cast combat reserve >= min(25000, maxMana * 25 / 100).
+    int dynManaPct = (cp->cplayer->maxMana > 0)
+                     ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana)
+                     : 100;
+    if (isHornyManaBankingActive(cp, tactics, tick) && currentImps > 4) {
+        return tendancySpeedLeft;
+    }
+    if (currentImps >= 10 && (dynManaPct < 60 || dynLosses300 > 0)) {
+        return tendancySpeedLeft;
+    }
+
     const char *impArbReason = nullptr;
     int reserve = (currentImps < floorImps) ? spellMinMana() : effectiveManaReserve(cp);
     if (currentImps >= floorImps && smartManaArbitrage()) {
@@ -7080,6 +7515,12 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
                 reserve = std::max(reserve, proactiveSkirmishManaReserve());
             }
         }
+    }
+    // v26.0 Wave 4H-B (#4): Enforce post-cast combat reserve floor AFTER smartManaArbitrage()
+    // so computeArbitratedManaReserve never overwrites impCombatFloor for >= 8th Imp!
+    if (currentImps >= 8) {
+        int impCombatFloor = std::min(25000, (int) ((int64_t) std::max(1, cp->cplayer->maxMana) * 25 / 100));
+        reserve = std::max(reserve, impCombatFloor);
     }
     int spellCost = 0;
     const char *availReason = nullptr;
@@ -7156,7 +7597,7 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
     }
 
     uint16_t myTag = cp->cplayer->f0_tagId;
-    bool needHealResearch = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3);
+    bool needHealResearch = isSpellPendingResearch(cp, kSpellHeal);
     int activeImpTasks = playerActiveImpTaskCount(cp);
     int mfgQueue = (int) cp->cplayer->manufactures.numberOfUsedItems;
 

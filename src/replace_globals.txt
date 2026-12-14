@@ -99,6 +99,9 @@
 005391F0 void __cdecl changeGui(int, int, CFrontEndComponent *)
 00543840 int __cdecl __onMapSelected(CButton *, int, CFrontEndComponent *)
 00545FC0 uint8_t __cdecl Button_addAiPlayer(int, int, CFrontEndComponent *)
+005475A0 int __cdecl Button_changeAiType_leftClick(int, int, CFrontEndComponent *)
+00547720 int __cdecl Button_changeAiType_rightClick(int, int, CFrontEndComponent *)
+00553A60 uint8_t *__cdecl MyMbStringList_idx1091_getMbString(uint32_t)
 005540B0 int *__cdecl loadArtToSurfaceEx(int *, MyDdSurfaceEx *, MyDir_CFileManager *, const char *, uint16_t)
 #00556650 LRESULT d_CWindowTest_proc(HWND, uint32_t, WPARAM, LPARAM)
 00557820 BOOL __cdecl ge_isDeviceSuitableForGame(int)
@@ -543,6 +546,7 @@
 0059D7F0 int CPCEngineInterface::drawScene()
 0059D900 int CPCEngineInterface::init3d()
 005A2570 int CPCEngineInterface::createDynamicHeightField_water(uint32_t, uint32_t, CWorldEntry *, Obj448C20 *, int, int, Color3ub *, int)
+005A3310 NewObj571B3B *CPCEngineInterface::fun_5A3310(int, int)
 
 # MyNBitTexture
 005B3340 uint8_t *__cdecl MyNBitTexture_f14_renderIfInScreen(int, int, int, Bgraf)

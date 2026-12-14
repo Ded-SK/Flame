@@ -138,6 +138,12 @@ namespace dk2 {
                                     && patch::smart_ai::isThreatNearHeart(cp, threatTileX, threatTileY);
             bool criticalDefense = patch::smart_ai::enabled()
                                    && (patch::smart_ai::isSiegeCombatAlarmActive(cp) || heartUnderAttack);
+            // v26.0 Wave 4H-A (#72): Expand defender pickup radius from 20 -> 36 during critical base/Heart
+            // defense so healthy defenders across the dungeon aren't rejected as tooFar!
+            if (criticalDefense && threatMaxDistance > 0 && threatMaxDistance < 36) {
+                threatMaxDistance = 36;
+                scan.maxDistance = 36;
+            }
             bool allowPitPull = patch::smart_ai::enabled()
                                 && (patch::smart_ai::smartArenaTactics() || heartUnderAttack);
             for(
@@ -1030,13 +1036,11 @@ int dk2::MyComputerPlayer::tick() {
     }
     if (!tendancySpeedLeft) return 1;
 
-    if ((this->flags2 & MCPF2_UseSightOfEvil) != 0) {
-        if (patch::smart_ai::enabled() && patch::smart_ai::fairSightOfEvil()) {
-            tendancySpeedLeft = (uint8_t) patch::smart_ai::castFairSightOfEvil(
-                    this, (char) tendancySpeedLeft);
-        } else {
-            tendancySpeedLeft = this->fun_5003A0(tendancySpeedLeft);
-        }
+    if (patch::smart_ai::enabled() && patch::smart_ai::fairSightOfEvil()) {
+        tendancySpeedLeft = (uint8_t) patch::smart_ai::castFairSightOfEvil(
+                this, (char) tendancySpeedLeft);
+    } else if ((this->flags2 & MCPF2_UseSightOfEvil) != 0) {
+        tendancySpeedLeft = this->fun_5003A0(tendancySpeedLeft);
     }
     for (int taskLoopGuard = 0; tendancySpeedLeft && taskLoopGuard < 16; ++taskLoopGuard) {
         int prevRoomTask = getTask(this);

@@ -120,7 +120,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
             v64.accumulateDirectionalLight(&color, &xObj->vec0, &xObj->vec10);
             aaa_lighting::applyArchitectureLighting(color, xObj->vec0, xObj->vec10);
 
-            Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);
+            Uv2f uv = UQ15_to_Uv2f(xObj->uv_UQ15);
 
             Color3f cols[2] {color, color};
             Uv2f uvs[2] {uv, uv};
@@ -131,7 +131,7 @@ void dk2::Obj57AD20::_addRenderObj_sub1(
             v64.accumulateDirectionalLight(&color, &yObj->vec0, &yObj->vec10);
             aaa_lighting::applyArchitectureLighting(color, yObj->vec0, yObj->vec10);
 
-            Uv2f uv = UQ15_to_Uv2f(zObj->uv_UQ15);
+            Uv2f uv = UQ15_to_Uv2f(yObj->uv_UQ15);
 
             Color3f cols[2] {color, color};
             Uv2f uvs[2] {uv, uv};

@@ -858,7 +858,7 @@ namespace patch::smart_ai::detail {
         uint32_t lastRoleMicroTick = 0;
         bool roleMicroSkipLogged = false;
         uint32_t lastRoleMicroSkipLogTick = 0;
-        RecentEvacAttempt roleMicroCooldowns[16];
+        RecentEvacAttempt roleMicroCooldowns[32];
         uint32_t roleMicroCooldownNext = 0;
 
         bool dynamicImpAttempted = false;
@@ -1028,6 +1028,7 @@ namespace patch::smart_ai::detail {
         int fairCtaTotalOriginTick = -1;
         uint8_t fairSightDeepRingIdx = 0;
         int fairCtaNoEnemySinceTick = -1;
+        bool fairCtaSawCombat = false;
         bool fairAttackLogSet = false;
         uint32_t lastFairAttackLogTick = 0;
         bool fairCtaLogSet = false;
@@ -1193,6 +1194,10 @@ namespace patch::smart_ai::detail {
         uint32_t lastLairExpandLogTick = 0;
         bool lairExpandLogSet = false;
         bool lairExpandBlocked = false;
+        bool libExpandBlocked = false;
+        uint32_t lastLibDigImpTick = 0;
+        uint8_t lastBrokenRoomSellType = 0;
+        uint32_t lastBrokenRoomSellTick = 0;
 
         bool slapBlockLogSet = false;
         uint32_t lastSlapBlockLogTick = 0;
@@ -1485,16 +1490,20 @@ namespace patch::smart_ai::detail {
         uint32_t lastTempleSacrificeTick = 0;
         int templeSacrificeCount = 0;
         uint32_t lastPortalDigTick = 0;
-        // v24.2 Elite Creature 5x5-Corner Pattern State (bit0=Almeric, bit1=Knud, bit2=Bane)
-        uint8_t eliteAttractedMask = 0;
-        uint8_t activeElitePattern = 0;      // 0=none, 1=Almeric(34), 2=Knud(35), 3=Bane(37)
+        // v24.2 + v26.0 Elite Creature Pattern State (bits 0..8: Almeric, Knud, Bane, Furnace, Gervaise, Dominique, Kaleb, Zachariah, Bloz)
+        uint16_t eliteAttractedMask = 0;
+        uint8_t activeElitePattern = 0;      // 0=none, 1..5=5x5+4corners, 6=Dominique, 7=Kaleb, 8=Zachariah, 9=Bloz
         uint8_t eliteBaseRoomType = 0;
         uint8_t eliteCornerRoomType = 0;
         uint16_t eliteBaseRoomTag = 0;
         uint32_t elitePatternStartTick = 0;
         uint32_t eliteFlagDetectedTick = 0;
-        uint8_t eliteCornerX[4] = {};
-        uint8_t eliteCornerY[4] = {};
+        uint32_t eliteTeardownStartTick = 0;
+        uint8_t eliteTileCount = 0;
+        bool eliteRestoreToBase = true;
+        uint8_t eliteCornerX[24] = {};
+        uint8_t eliteCornerY[24] = {};
+        uint8_t portalScoutQuadIdx = 0;
         int wideBreachCount = 0;
         int observedEnemyFortCount = 0;
         bool rosterCullInitLogged = false;
@@ -1508,12 +1517,31 @@ namespace patch::smart_ai::detail {
 
         // v14.0 Stage 1 state: burst-wave drop, offensive closer, tactical doors & graveyard corpses
         uint32_t lastBurstDropTick = 0;
+        bool burstDropLogSet = false;
+        uint32_t lastBurstDropLogTick = 0;
+        uint32_t lastCadExtLogTick = 0;
+        uint32_t lastCadEndTick = 0;
+        uint32_t lastRoleDropLogTick = 0;
+        uint16_t lastCtaDoorTag = 0;
+        int lastCtaDoorHp = 0;
+        uint32_t hornyBankStartTick = 0;
+        int hornyBankStartMana = 0;
+        uint32_t hornyBankCooldownUntilTick = 0;
+        uint32_t lastCombatSightTick = 0;
+        uint32_t lastKiteBackTick = 0;
+        uint32_t lastPeelDropTick = 0;
+        uint16_t lastRollingCtaX = 0;
+        uint16_t lastRollingCtaY = 0;
         int burstDropCount = 0;
         uint32_t lastFlankDigTick = 0;
         uint8_t flankDigSideToggle = 0;
+        int16_t flankCommitX = -1;
+        int16_t flankCommitY = -1;
         int flankDigCount = 0;
         uint32_t lastTacticalDoorTick = 0;
         int doorLockActions = 0;
+        RecentEvacAttempt tacticalDoorCooldowns[16];
+        uint32_t tacticalDoorCooldownNext = 0;
         uint32_t lastGraveyardSweepTick = 0;
         RecentEvacAttempt corpseCooldowns[12];
         uint32_t corpseCooldownNext = 0;
@@ -1587,9 +1615,11 @@ namespace patch::smart_ai::detail {
         int proxyHatcheriesBuilt = 0;
         int impRoomRaids = 0;
         int shadowFlankDigs = 0;
-        // v22.2: Grandmaster Tempo, Anti-Spam Inferno, Wall-Breach Tremor & Two-Stage Dark Angel Temple
+        // v22.2: Grandmaster Tempo, Anti-Spam Inferno/Tremor, Wall-Breach Tremor & Two-Stage Dark Angel Temple
         uint32_t lastInfernoCastTick = 0;
+        uint32_t lastTremorCastTick = 0;
         uint32_t lastBreachTremorTick = 0;
+        bool lastBreachDugZero = false;
         int16_t lastBreachWallX = -1;
         int16_t lastBreachWallY = -1;
         int16_t pendingBreachDigX = -1;
@@ -1643,13 +1673,27 @@ namespace patch::smart_ai::detail {
         RecentEvacAttempt failedProspectTargets[8];
         uint32_t failedProspectNext = 0;
 
-        // v15.0 Phase 1: per-tick caches (explicitly invalidated on any world mutation)
+        // v15.0 Phase 1 + v26.0: per-tick caches (explicitly invalidated on any world mutation)
         RoomInventory cachedRoomInv;
         uint32_t cachedRoomInvTick = 0;
         bool cachedRoomInvValid = false;
         PlayerEconomyStats cachedEcoStats;
         uint32_t cachedEcoStatsTick = 0;
         bool cachedEcoStatsValid = false;
+        std::vector<uint8_t> cachedOpenGrid;
+        int cachedOpenGridW = 0;
+        int cachedOpenGridH = 0;
+        uint32_t cachedOpenGridTick = 0;
+        bool cachedOpenGridValid = false;
+        std::vector<uint8_t> cachedHeartConnGrid;
+        int cachedHeartConnW = 0;
+        int cachedHeartConnH = 0;
+        uint32_t cachedHeartConnTick = 0;
+        bool cachedHeartConnValid = false;
+        uint32_t cachedLibStatusTick = 0;
+        bool cachedLibStatusValid = false;
+        bool cachedHasFreeBookSlot = false;
+        int cachedPendingResearch = 0;
     };
 
     struct HumanTelemetryState {
@@ -1940,6 +1984,17 @@ namespace patch::smart_ai::detail {
                           uint32_t tick, uint32_t cooldownTicks);
     void recordTagCooldown(RecentEvacAttempt *arr, int count, uint32_t &nextIdx,
                            uint16_t tag, uint32_t tick, bool success);
+    // Compile-time bounds-safe overloads (makes OOB hardcoded array-count bugs impossible!).
+    template <size_t N>
+    inline bool wasTagOnCooldown(const RecentEvacAttempt (&arr)[N], uint16_t tag,
+                                 uint32_t tick, uint32_t cooldownTicks) {
+        return wasTagOnCooldown(arr, (int) N, tag, tick, cooldownTicks);
+    }
+    template <size_t N>
+    inline void recordTagCooldown(RecentEvacAttempt (&arr)[N], uint32_t &nextIdx,
+                                  uint16_t tag, uint32_t tick, bool success) {
+        recordTagCooldown(arr, (int) N, nextIdx, tag, tick, success);
+    }
     int nativeTrainingRoomMaxLevel();
     bool creatureIsInRoom(const dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
                           const dk2::CRoom *room);
@@ -2045,10 +2100,13 @@ namespace patch::smart_ai::detail {
     bool hasTileDigTask(dk2::CPlayer *player, int x, int y);
     bool isTileDiggableForPlayer(dk2::CWorld *world, uint16_t myTag, int x, int y, int w, int h,
                                  bool allowOwnReinforcedWall);
-    int countGoldTilesNear(dk2::CWorld *world, int gx, int gy, int radius);
-    bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius);
+    int countGoldTilesNear(dk2::CWorld *world, int gx, int gy, int radius,
+                           const PlayerTactics *exploredFilter = nullptr);
+    bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius,
+                                  const PlayerTactics *exploredFilter = nullptr);
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
-                                  int &outStartX, int &outStartY, int &outBestFrontierDistSq);
+                                  int &outStartX, int &outStartY, int &outBestFrontierDistSq,
+                                  const std::vector<uint8_t> *seedMask = nullptr);
     int collectStrictFogSectorTargets(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                       int maxOut, StrictFogTarget *outTargets);
     bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
@@ -2070,7 +2128,24 @@ namespace patch::smart_ai::detail {
     const char *focusKindName(PlayerTactics::FocusKind kind);
     int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
     int countActiveResearchers(dk2::CPlayer *player);
+    bool isProtectedResearcher(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    int countActiveCrafters(dk2::CPlayer *player);
+    bool isProtectedWorkshopCrafter(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    bool isMapGoldExhausted(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, uint32_t tick);
+    bool isVisibleEnemyReaperNear(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
+                                  int visW, int visH, int x, int y, int radius);
+    // Unified check: spell is genuinely pending research (status == 2), NOT disabled on map (0/4) or unlocked (3)!
+    inline bool isSpellPendingResearch(const dk2::MyComputerPlayer *cp, int spellId) {
+        return cp && cp->cplayer && cp->cplayer->fun_4BAFA0(spellId) == 2;
+    }
+    const std::vector<uint8_t> *getHeartConnectedGrid(dk2::MyComputerPlayer *cp);
+    bool isTileConnectedToHeart(dk2::MyComputerPlayer *cp, uint16_t targetX, uint16_t targetY);
     int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player);
+    bool hasFreeLibraryBookcaseSlot(dk2::CWorld *world, dk2::CPlayer *player);
+    bool hasFreeLibraryBookcaseSlotCached(dk2::MyComputerPlayer *cp);
+    bool isHornyManaBankingActive(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick);
+    bool isCreatureHornedReaper(const dk2::CWorld *world, const dk2::CCreature *c);
+    void recordSightOfEvilReveal(PlayerTactics &tactics, int x, int y, uint32_t tick);
     void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
                               uint32_t &sampleTick, int &netPer300Ticks);
     void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,

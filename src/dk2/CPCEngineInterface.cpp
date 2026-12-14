@@ -2,10 +2,14 @@
 // Created by DiaLight on 9/19/2025.
 //
 #include <dk2/CPCEngineInterface.h>
+#include <dk2/CBridge.h>
+#include <dk2/Obj58EF80.h>
+#include <dk2/world/MyCTremor.h>
 #include "dk2/engine/game_engine.h"
 #include "dk2_functions.h"
 #include "dk2_globals.h"
 #include "patches/opengl/opengl_patch.h"
+#include "tools/flame_config.h"
 #include "dk2/engine/scene/MyDirectDraw_flags.h"
 #include "dk2/engine/scene/MyDirectDraw_engine.h"
 #include "dk2/utils/Vec3d.h"
@@ -15,8 +19,19 @@
 #include "dk2/utils/Vec3q12.h"
 #include "dk2/MyDLVec2i.h"
 #include "dk2/MyLVec3f.h"
+#include <algorithm>
 #include <cmath>
 #include <exception>
+#include <string>
+
+flame_config::define_flame_option<std::string> o_tremor_effect_mode(
+    "flame:tremor-effect-mode", flame_config::OG_Config,
+    "Tremor spell terrain deformation visual mode:\n"
+    "- smooth  : time-locked coherent seismic wave with radial/time fade (crisp at 60-240 FPS, zero blur)\n"
+    "- off     : disable terrain vertex distortion (keeps falling rocks, sound & gameplay damage)\n"
+    "- vanilla : original 1999 per-frame random vertex jitter\n",
+    "smooth"
+);
 
 int dk2::CPCEngineInterface::init3d() {
     __int16 v2_flags = MyResources_instance.video_settings.selected_3D_engine == EngineType_Software3D_MMX;
@@ -350,4 +365,86 @@ void __cdecl dk2::MyCameraState_applyToGlobalState(MyCameraState *pState, float 
     g_unused7651F0 = 0;
     static_g_NewObj571B3B_sub_576230();
     appendAllToSceneObject2EList();
+}
+
+dk2::NewObj571B3B *dk2::CPCEngineInterface::fun_5A3310(int tileX, int tileY) {
+    const std::string &mode = o_tremor_effect_mode.get();
+    if (mode == "off") {
+        return nullptr;
+    }
+    if (!this->f4_pCBridge) {
+        return nullptr;
+    }
+    uint32_t tremorRaw = 0;
+    if (!this->f4_pCBridge->v_f13C(tileX, tileY, &tremorRaw)) {
+        return nullptr;
+    }
+    const MyCTremor *tremor = reinterpret_cast<const MyCTremor *>(tremorRaw);
+    if (!tremor) {
+        return nullptr;
+    }
+
+    Obj58EF80 grid;
+    Obj58EF80_init(&grid, (float) tileX, (float) tileY, -2.5f);
+
+    if (mode == "vanilla") {
+        // Original 1999 DKII.EXE per-frame random vertex jitter
+        static uint32_t s_vanillaSeed = 1u;
+        ++s_vanillaSeed;
+        uint32_t ampXY = randomInt(0x4000u, &s_vanillaSeed, __FILE__, __LINE__) + 1u;
+        uint32_t ampZ  = randomInt(0x4000u, &s_vanillaSeed, __FILE__, __LINE__) + 1u;
+        float halfXY = (float) (ampXY >> 1);
+        constexpr double kScale = 7.62939453125e-06;  // 1 / 131072
+        for (int i = 1; i >= 0; --i) {
+            for (int j = 1; j >= 0; --j) {
+                for (int k = 3; k >= 1; --k) {
+                    Vec3f &pt = grid.arr[i][j][k];
+                    float dz = (float) ((double) randomInt(ampZ,  &s_vanillaSeed, __FILE__, __LINE__) * kScale);
+                    float dy = (float) (((double) randomInt(ampXY, &s_vanillaSeed, __FILE__, __LINE__) - halfXY) * kScale);
+                    float dx = (float) (((double) randomInt(ampXY, &s_vanillaSeed, __FILE__, __LINE__) - halfXY) * kScale);
+                    pt.x += dx;
+                    pt.y += dy;
+                    pt.z += dz;
+                }
+            }
+        }
+        return Obj58EF80_sub_575FD0(&grid);
+    }
+
+    // Default ("smooth"): FPS-independent, spatially coherent seismic wave with smooth radial & temporal fade.
+    // Perturbs k = 1..3 (exact same interior Z layers as vanilla 0x005A3310, keeping top/bottom anchors locked).
+    float cx = (float) tremor->worldX * (1.0f / 4096.0f);
+    float cy = (float) tremor->worldY * (1.0f / 4096.0f);
+    float rad = std::max(1.0f, (float) tremor->radius * (1.0f / 4096.0f));
+    float elapsed = (this->gameTick >= tremor->startedAt)
+                    ? (float) (this->gameTick - tremor->startedAt)
+                    : 0.0f;
+    float dur = std::max(1.0f, (float) tremor->duration);
+    float tNorm = std::clamp(elapsed / dur, 0.0f, 1.0f);
+    float timeFade = (1.0f - 0.55f * tNorm) * std::min(1.0f, (1.0f - tNorm) * 4.0f);
+    float tSec = (float) (getTimeMs() % 600000u) * 0.001f;
+
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            for (int k = 1; k <= 3; ++k) {
+                Vec3f &pt = grid.arr[i][j][k];
+                float dxC = pt.x - cx;
+                float dyC = pt.y - cy;
+                float dist = std::sqrt(dxC * dxC + dyC * dyC);
+                float u = std::clamp(1.0f - dist / rad, 0.0f, 1.0f);
+                float env = u * u * (3.0f - 2.0f * u) * timeFade;
+                if (env <= 0.0005f) continue;
+
+                float phase = dist * 2.4f - tSec * 36.0f;
+                float rumble = tSec * 52.0f;
+                float ampXY = 0.022f * env;
+                float ampZ  = 0.045f * env;
+                pt.x += ampXY * (0.65f * std::sin(rumble + pt.x * 1.7f) + 0.35f * std::cos(phase + pt.y * 1.3f));
+                pt.y += ampXY * (0.65f * std::cos(rumble * 0.93f + pt.y * 1.7f) + 0.35f * std::sin(phase - pt.x * 1.3f));
+                pt.z += ampZ  * (0.70f * std::sin(phase) + 0.30f * std::sin(rumble * 1.15f + (pt.x + pt.y) * 1.1f));
+            }
+        }
+    }
+
+    return Obj58EF80_sub_575FD0(&grid);
 }
