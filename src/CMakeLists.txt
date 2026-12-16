@@ -157,10 +157,16 @@ add_library(${TARGET} SHARED
         patches/micro_patches.cpp
         patches/smart_ai/smart_ai_config.cpp
         patches/smart_ai/smart_ai_core.cpp
-        patches/smart_ai/smart_ai_combat.cpp
+        patches/smart_ai/smart_ai_spells.cpp
+        patches/smart_ai/smart_ai_elites.cpp
+        patches/smart_ai/smart_ai_doors.cpp
+        patches/smart_ai/smart_ai_micro.cpp
+        patches/smart_ai/smart_ai_rooms.cpp
         patches/smart_ai/smart_ai_economy.cpp
+        patches/smart_ai/smart_ai_workers.cpp
         patches/smart_ai/smart_ai_navigation.cpp
         patches/smart_ai/smart_ai_strategy.cpp
+        patches/smart_ai/smart_ai_tactics.cpp
         patches/game_version_patch.cpp
         patches/logging.cpp
         patches/inspect_tools.cpp
@@ -175,6 +181,7 @@ add_library(${TARGET} SHARED
         patches/remember_window_location_and_size.cpp
         patches/wine_support.cpp
         patches/show_wireframe.cpp
+        patches/live_hud.cpp
         patches/alternative_resources.cpp
         patches/preselected_map.cpp
 

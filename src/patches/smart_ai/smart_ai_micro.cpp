@@ -1,0 +1,3842 @@
+#include "smart_ai_internal.h"
+
+using namespace patch::smart_ai::detail;
+
+bool patch::smart_ai::prisonTorturePipeline() {
+    return o_prison_torture_pipeline.get();
+}
+
+int patch::smart_ai::prisonTortureCooldownTicks() {
+    return std::clamp(o_prison_torture_cooldown_ticks.get(), 30, 36000);
+}
+
+bool patch::smart_ai::tortureHealOnce() {
+    return o_torture_heal_once.get();
+}
+
+int patch::smart_ai::tortureHealHpPercent() {
+    return std::clamp(o_torture_heal_hp_percent.get(), 1, 90);
+}
+
+int patch::smart_ai::tortureHealMinMana() {
+    return std::clamp(o_torture_heal_min_mana.get(), 0, 500000);
+}
+
+int patch::smart_ai::tortureHealCooldownTicks() {
+    return std::clamp(o_torture_heal_cooldown_ticks.get(), 0, 36000);
+}
+
+char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || (!prisonTorturePipeline() && !tortureHealOnce())) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.prisonTortureInitLogged) {
+        g_aiState.prisonTortureInitLogged = true;
+        aiLog("[smart_ai] prison-torture enabled: origHandler=0x005006D0, tortureDevice=(0x00454110|0x00454230), "
+              "isTortured=0x00485210, healRule=0x00517800(spell=10, validate=0x004BBA40, cast=0x004BBF90) | "
+              "pipeline=%d cooldown=%d healOnce=%d hp=%d%% minMana=%d healCooldown=%d",
+              (int) prisonTorturePipeline(), prisonTortureCooldownTicks(),
+              (int) tortureHealOnce(), tortureHealHpPercent(), tortureHealMinMana(),
+              tortureHealCooldownTicks());
+    }
+
+    std::vector<dk2::CRoom *> prisons;
+    std::vector<dk2::CRoom *> tortureRooms;
+    uint16_t roomTag = cp->cplayer->roomList;
+    for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
+        dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
+        uint16_t nextTag = room->playerRoomListNodeY;
+        if (!room->destroyed && !room->beingDeleted && room->playerId == cp->cplayer->f0_tagId) {
+            if (room->typeId == CRoom_typeId_Prison) prisons.push_back(room);
+            else if (room->typeId == CRoom_typeId_TortureRoom) tortureRooms.push_back(room);
+        }
+        if (nextTag == roomTag) break;
+        roomTag = nextTag;
+    }
+
+    // Part A: Prison -> Torture Chamber transfer.
+    if (prisonTorturePipeline() && tendancySpeedLeft > 0 && !prisons.empty()) {
+        int transferCooldown = prisonTortureCooldownTicks();
+        bool onCooldown = tactics->prisonTransferAttempted
+                          && tick >= tactics->lastPrisonTransferTick
+                          && (int32_t) (tick - tactics->lastPrisonTransferTick) < transferCooldown;
+        if (!onCooldown) {
+            uint32_t minDropWait = smartEndgameEconomy() ? 120u : 300u;
+            int maxTransfers = (smartEndgameEconomy() && tendancySpeedLeft >= 2) ? 2 : 1;
+            struct PrisonerChoice {
+                dk2::CCreature *creature = nullptr;
+                dk2::CRoom *prison = nullptr;
+                int level = 1;
+                int combatScore = 0;
+                int hpPercent = 100;
+                bool isGoodHero = false;
+            };
+            std::vector<PrisonerChoice> candidates;
+            for (dk2::CRoom *prison : prisons) {
+                uint16_t cTag = prison->creatureList;
+                for (int guard = 0; guard < 128 && isValidCreatureTag(cTag); ++guard) {
+                    dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cTag];
+                    uint16_t nextCTag = creature->roomNodeY;
+                    if (creature->f3C_health > 0 && creature->creatureData
+                        && cp->cplayer->fun_4BF390(creature->f24_playerId) != 0
+                        && (creature->lastDroppedCounter > minDropWait || tick <= minDropWait)
+                        && !cp->cplayer->hasThingInHand(creature->f0_tagId)
+                        && creature->cstate.currentStateId != 76
+                        && !creature->fun_48F350()
+                        && creature->_belongsTo((int16_t) cp->cplayer->f0_tagId)) {
+                        PrisonerChoice choice;
+                        choice.creature = creature;
+                        choice.prison = prison;
+                        choice.level = (int) creature->level;
+                        choice.combatScore = creatureCombatScore(creature);
+                        choice.hpPercent = creatureHealthPercent(creature);
+                        choice.isGoodHero = (creature->f24_playerId == dk2::g_goodPlayerId);
+                        candidates.push_back(choice);
+                    }
+                    if (nextCTag == cTag) break;
+                    cTag = nextCTag;
+                }
+            }
+
+            if (!candidates.empty()) {
+                if (tortureRooms.empty()) {
+                    if (shouldLogThrottled(tactics->prisonSkipLogged, tactics->lastPrisonSkipLogTick, tick, 300u)) {
+                        aiLog("[smart_ai] prison-torture skip: player=%d tick=%u reason=no-torture-room "
+                              "eligiblePrisoners=%d",
+                              cp->cplayer->f0_tagId, tick, (int) candidates.size());
+                    }
+                } else {
+                    std::sort(candidates.begin(), candidates.end(),
+                              [](const PrisonerChoice &a, const PrisonerChoice &b) {
+                                  // v22.6: Prioritize high-value Heroes (Bosses > Wizard/Monk/Knight/Giant > Elf/Fairy)
+                                  // so elite Good forces ALWAYS get the first TortureRoom racks!
+                                  int aTier = heroConversionTier(a.creature->typeId);
+                                  int bTier = heroConversionTier(b.creature->typeId);
+                                  int aEff = a.level + (aTier > 0 ? aTier : (a.isGoodHero ? 2 : 0));
+                                  int bEff = b.level + (bTier > 0 ? bTier : (b.isGoodHero ? 2 : 0));
+                                  if (aEff != bEff) return aEff > bEff;
+                                  if (a.combatScore != b.combatScore) return a.combatScore > b.combatScore;
+                                  return a.hpPercent > b.hpPercent;
+                              });
+                    int freeTortureRacks = 0;
+                    for (dk2::CRoom *tr : tortureRooms) {
+                        freeTortureRacks += std::max(0, (int) tr->totalCapacity - (int) tr->usedCreatureCapacity);
+                    }
+                    int transfersDone = 0;
+                    bool fullLogged = false;
+                    for (const PrisonerChoice &best : candidates) {
+                        if (transfersDone >= maxTransfers || tendancySpeedLeft <= 0) break;
+                        // v26.0 Wave 4H-A (#79): Prisoner split — keep Lv 1-2 fodder (Goblin/Firefly/Troll) in
+                        // Prison to starve into free Skeletons when Torture racks are scarce (<= 1 free rack)
+                        // instead of clogging racks needed for Lv3+ / Warlock / Mistress / BlackKnight / Heroes!
+                        uint8_t bTid = best.creature->typeId;
+                        bool isLowFiller = (best.level <= 2
+                                            && (bTid == 7 || bTid == 10 || bTid == 12 || bTid == 32 || bTid == 33));
+                        if (isLowFiller && (freeTortureRacks - transfersDone) <= 1) {
+                            continue;
+                        }
+                        dk2::CRoom *targetTorture = nullptr;
+                        dk2::Vec3i dropPos = {0, 0, 0};
+                        uint8_t dropTileX = 0;
+                        uint8_t dropTileY = 0;
+                        for (dk2::CRoom *room : tortureRooms) {
+                            if (findFreeTortureSlab(cp->world, room, dropPos, dropTileX, dropTileY)) {
+                                targetTorture = room;
+                                break;
+                            }
+                        }
+
+                        if (!targetTorture) {
+                            if (transfersDone == 0 && !fullLogged
+                                && shouldLogThrottled(tactics->prisonSkipLogged, tactics->lastPrisonSkipLogTick, tick, 300u)) {
+                                fullLogged = true;
+                                aiLog("[smart_ai] prison-torture skip: player=%d tick=%u reason=torture-room-full "
+                                      "eligiblePrisoners=%d tortureRooms=%d",
+                                      cp->cplayer->f0_tagId, tick, (int) candidates.size(), (int) tortureRooms.size());
+                            }
+                            break;
+                        }
+
+                        tactics->prisonTransferAttempted = true;
+                        tactics->lastPrisonTransferTick = tick;
+
+                        cp->cplayer->fun_4BFBD0(best.creature);
+                        cp->cplayer->takeThingInHand(best.creature->f0_tagId);
+                        if (cp->cplayer->hasThingInHand(best.creature->f0_tagId)) {
+                            uint16_t dir = 0;
+                            cp->cplayer->dropThingFromHand(&dropPos, &dir);
+                            if (!cp->cplayer->hasThingInHand(best.creature->f0_tagId)) {
+                                invalidateTickCaches(cp);
+                                ++transfersDone;
+                                --tendancySpeedLeft;
+                                aiLog("[smart_ai] prison-torture: player=%d tick=%u moved prisonerTag=%d "
+                                      "type=%u level=%d hp=%d%% prisonTag=%d -> tortureTag=%d slab=%u,%u",
+                                      cp->cplayer->f0_tagId, tick, best.creature->f0_tagId,
+                                      (unsigned) best.creature->typeId, best.level, best.hpPercent,
+                                      best.prison->f0_tagId, targetTorture->f0_tagId,
+                                      (unsigned) dropTileX, (unsigned) dropTileY);
+                                // P1 #8: Lower immediate-on-rack mana floor to 12,000 for Lv 3+ / valuable captives!
+                                int effRackMana = (best.level >= 3 || best.hpPercent <= 30)
+                                                  ? std::min(12000, tortureHealMinMana())
+                                                  : tortureHealMinMana();
+                                if (tortureHealOnce() && !isLowFiller && best.hpPercent <= 35
+                                    && !tactics->situation.heartInDanger
+                                    && cp->cplayer->mana >= effRackMana
+                                    && cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                    && cp->cplayer->sub_4BBA40(kSpellHeal, best.creature->f0_tagId, 0)) {
+                                    int mBefore = cp->cplayer->mana;
+                                    if (invokeThingTargetSpell(cp, kSpellHeal, best.creature->f0_tagId)) {
+                                        markTortureHealedTag(*tactics, best.creature->f0_tagId);
+                                        tactics->tortureHealAttempted = true;
+                                        tactics->lastTortureHealTick = tick;
+                                        if (tendancySpeedLeft > 0) --tendancySpeedLeft;
+                                        aiLog("[smart_ai] torture-heal: player=%d tick=%u healed prisonerTag=%d "
+                                              "level=%d hp=%d%% tortureTag=%d mana=%d->%d (immediate-on-rack)",
+                                              cp->cplayer->f0_tagId, tick, best.creature->f0_tagId,
+                                              best.level, best.hpPercent, targetTorture->f0_tagId,
+                                              mBefore, cp->cplayer->mana);
+                                    }
+                                }
+                            } else {
+                                // Safely return to the Prison center so the creature cannot stay stuck in hand.
+                                dk2::Vec3i fallbackPos = {
+                                    ((int) best.prison->centrePos.x << 12) + 2048,
+                                    ((int) best.prison->centrePos.y << 12) + 2048,
+                                    0
+                                };
+                                uint16_t fallbackDir = 0;
+                                cp->cplayer->dropThingFromHand(&fallbackPos, &fallbackDir);
+                                aiLog("[smart_ai] prison-torture: player=%d tick=%u drop failed at tortureTag=%d "
+                                      "slab=%u,%u, returned prisonerTag=%d to prisonTag=%d (inHand=%d)",
+                                      cp->cplayer->f0_tagId, tick, targetTorture->f0_tagId,
+                                      (unsigned) dropTileX, (unsigned) dropTileY,
+                                      best.creature->f0_tagId, best.prison->f0_tagId,
+                                      cp->cplayer->hasThingInHand(best.creature->f0_tagId));
+                            }
+                        } else if (shouldLogThrottled(tactics->prisonSkipLogged, tactics->lastPrisonSkipLogTick, tick, 300u)) {
+                            aiLog("[smart_ai] prison-torture skip: player=%d tick=%u reason=pickup-failed "
+                                  "prisonerTag=%d",
+                                  cp->cplayer->f0_tagId, tick, best.creature->f0_tagId);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Part B: One-time Heal (spellId = 10) on tortured prisoners inside Torture Chamber.
+    if (tortureHealOnce() && tendancySpeedLeft > 0 && !tortureRooms.empty()) {
+        int healCooldown = tortureHealCooldownTicks();
+        bool onCooldown = tactics->tortureHealAttempted
+                          && healCooldown > 0
+                          && tick >= tactics->lastTortureHealTick
+                          && (int32_t) (tick - tactics->lastTortureHealTick) < healCooldown;
+        if (!onCooldown) {
+            int hpThreshold = tortureHealHpPercent();
+            struct TortureHealCandidate {
+                dk2::CCreature *creature = nullptr;
+                dk2::CRoom *room = nullptr;
+                int hpPercent = 100;
+                int level = 1;
+                int combatScore = 0;
+            };
+            std::vector<TortureHealCandidate> healCandidates;
+            for (dk2::CRoom *room : tortureRooms) {
+                uint16_t cTag = room->creatureList;
+                for (int guard = 0; guard < 128 && isValidCreatureTag(cTag); ++guard) {
+                    dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cTag];
+                    uint16_t nextCTag = creature->roomNodeY;
+                    if (creature->f3C_health > 0 && creature->creatureData
+                        && cp->cplayer->fun_4BF390(creature->f24_playerId) != 0
+                        && creature->roomId == room->f0_tagId
+                        && (creature->stateFlags & 0x200000) == 0
+                        && (creature->fun_485210() != 0 || creature->torturedDuration > 0)) {
+                        // v22.6 + v26.0 Wave 4F (#43) + Wave 4H-A (#79): Never burn 5,000 mana on torture-heal
+                        // for Lv 1-2 fodder (Goblin/Firefly/Troll) — save mana & racks for VIPs / Heroes!
+                        uint8_t hTid = creature->typeId;
+                        bool isLowFillerHeal = (creature->level <= 2
+                                                && (hTid == 7 || hTid == 10 || hTid == 12 || hTid == 32 || hTid == 33));
+                        if (isLowFillerHeal) {
+                            if (nextCTag == cTag) break;
+                            cTag = nextCTag;
+                            continue;
+                        }
+                        int hTier = heroConversionTier(creature->typeId);
+                        int maxRackHeals = (hTier >= 8 || creature->level >= 6) ? 3
+                                           : ((hTier >= 3 || creature->level >= 3
+                                               || creature->typeId == 4 || creature->typeId == 5
+                                               || creature->typeId == 8 || creature->typeId == 11 /*Salamander*/
+                                               || creature->typeId == 22 || creature->typeId == 23
+                                               || isBileDemonCreature(creature)
+                                               || (creature->typeId >= 34 && creature->typeId <= 45)) ? 2 : 1);
+                        if (getTortureHealCount(*tactics, creature->f0_tagId) < maxRackHeals) {
+                            int hp = creatureHealthPercent(creature);
+                            int effHpThresh = (maxRackHeals >= 2 || creature->level >= 3)
+                                              ? std::max(hpThreshold, 45) : hpThreshold;
+                            if (hp <= effHpThresh) {
+                                TortureHealCandidate cand;
+                                cand.creature = creature;
+                                cand.room = room;
+                                cand.hpPercent = hp;
+                                cand.level = (int) creature->level;
+                                cand.combatScore = creatureCombatScore(creature);
+                                healCandidates.push_back(cand);
+                            }
+                        }
+                    }
+                    if (nextCTag == cTag) break;
+                    cTag = nextCTag;
+                }
+            }
+
+            // v18.0 "Living Keeper": Also heal valuable starving prisoners inside Prison (Biervampir signature!)
+            // when TortureRoom exists (or DarkInquisitor archetype) so elite captives survive until conversion!
+            if (healCandidates.empty() && !prisons.empty()
+                && (!tortureRooms.empty() || tactics->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor)
+                && cp->cplayer->mana >= 45000 && !tactics->situation.heartInDanger) {
+                for (dk2::CRoom *pr : prisons) {
+                    uint16_t cTag = pr->creatureList;
+                    for (int guard = 0; guard < 128 && isValidCreatureTag(cTag); ++guard) {
+                        dk2::CCreature *creature = (dk2::CCreature *) dk2::sceneObjects[cTag];
+                        uint16_t nextCTag = creature->roomNodeY;
+                        if (creature->f3C_health > 0 && creature->creatureData
+                            && cp->cplayer->fun_4BF390(creature->f24_playerId) != 0
+                            && creature->roomId == pr->f0_tagId
+                            && (creature->stateFlags & 0x200000) == 0
+                            && !hasTortureHealedTag(*tactics, creature->f0_tagId)) {
+                            int tid = creature->typeId;
+                            // v21.0 NecroLord: deliberately let weak lv1-2 prisoners starve into free Skeletons!
+                            if (tactics->synergy.necroWeight >= 55 && creature->level <= 2) {
+                                if (nextCTag == cTag) break;
+                                cTag = nextCTag;
+                                continue;
+                            }
+                            bool valuable = (creature->level >= 3 || tid == 4 || tid == 5 || tid == 8
+                                             || tid == 22 || tid == 23 || (tid >= 34 && tid <= 45)
+                                             || heroConversionTier((uint8_t) tid) >= 3);
+                            int hp = creatureHealthPercent(creature);
+                            if (valuable && hp <= 34) {
+                                TortureHealCandidate cand;
+                                cand.creature = creature;
+                                cand.room = pr;
+                                cand.hpPercent = hp;
+                                cand.level = (int) creature->level;
+                                cand.combatScore = creatureCombatScore(creature);
+                                healCandidates.push_back(cand);
+                            }
+                        }
+                        if (nextCTag == cTag) break;
+                        cTag = nextCTag;
+                    }
+                }
+            }
+
+            if (!healCandidates.empty()) {
+                std::sort(healCandidates.begin(), healCandidates.end(),
+                          [](const TortureHealCandidate &a, const TortureHealCandidate &b) {
+                              if (a.hpPercent != b.hpPercent) return a.hpPercent < b.hpPercent;
+                              if (a.level != b.level) return a.level > b.level;
+                              return a.combatScore > b.combatScore;
+                          });
+                const TortureHealCandidate &target = healCandidates.front();
+                bool activeCombat = hasRealCombatImpl(cp);
+                bool valuableTarget = (target.level >= 2 || heroConversionTier(target.creature->typeId) >= 3
+                                       || target.creature->typeId == 4 || target.creature->typeId == 5
+                                       || target.creature->typeId == 8 || target.creature->typeId == 22
+                                       || target.creature->typeId == 23
+                                       || (target.creature->typeId >= 34 && target.creature->typeId <= 45));
+                // P1 #8: Fix 156x active-combat skips + 12k vs 25k reserve mismatch in Part B torture-heal!
+                bool vipRackTarget = (valuableTarget || target.level >= 3 || target.hpPercent <= 35);
+                bool allowMinorCombatHeal = !tactics->situation.heartInDanger
+                                            && cp->cplayer->mana >= (vipRackTarget ? 12000 : tortureHealMinMana());
+                if (activeCombat && !allowMinorCombatHeal) {
+                    if (shouldLogThrottled(tactics->tortureHealSkipLogged,
+                                           tactics->lastTortureHealSkipLogTick, tick, 300u)) {
+                        aiLog("[smart_ai] torture-heal skip: player=%d tick=%u reason=active-combat "
+                              "candidates=%d",
+                              cp->cplayer->f0_tagId, tick, (int) healCandidates.size());
+                    }
+                } else {
+                    int cost = 0;
+                    const char *availReason = nullptr;
+                    int minReserve = vipRackTarget
+                                     ? std::min(12000, tortureHealMinMana())
+                                     : tortureHealMinMana();
+                    if (!canPlayerCastSpellNow(cp, kSpellHeal, minReserve, cost, availReason)) {
+                        if (shouldLogThrottled(tactics->tortureHealSkipLogged,
+                                               tactics->lastTortureHealSkipLogTick, tick, 300u)) {
+                            aiLog("[smart_ai] torture-heal skip: player=%d tick=%u reason=%s "
+                                  "targetTag=%d mana=%d cost=%d reserve=%d",
+                                  cp->cplayer->f0_tagId, tick, availReason,
+                                  target.creature->f0_tagId, cp->cplayer->mana, cost, minReserve);
+                        }
+                    } else if (!cp->cplayer->sub_4BBA40(kSpellHeal, target.creature->f0_tagId, 0)) {
+                        if (shouldLogThrottled(tactics->tortureHealSkipLogged,
+                                               tactics->lastTortureHealSkipLogTick, tick, 300u)) {
+                            aiLog("[smart_ai] torture-heal skip: player=%d tick=%u reason=sub_4BBA40-rejected "
+                                  "targetTag=%d roomTag=%d",
+                                  cp->cplayer->f0_tagId, tick, target.creature->f0_tagId,
+                                  target.room->f0_tagId);
+                        }
+                    } else {
+                        int manaBefore = cp->cplayer->mana;
+                        if (invokeThingTargetSpell(cp, kSpellHeal, target.creature->f0_tagId)) {
+                            invalidateTickCaches(cp);
+                            markTortureHealedTag(*tactics, target.creature->f0_tagId);
+                            tactics->tortureHealAttempted = true;
+                            tactics->lastTortureHealTick = tick;
+                            --tendancySpeedLeft;
+                            aiLog("[smart_ai] torture-heal: player=%d tick=%u healed prisonerTag=%d "
+                                  "level=%d hp=%d%% tortureTag=%d cost=%d mana=%d->%d (one-time)",
+                                  cp->cplayer->f0_tagId, tick, target.creature->f0_tagId,
+                                  target.level, target.hpPercent, target.room->f0_tagId,
+                                  cost, manaBefore, cp->cplayer->mana);
+                        } else if (shouldLogThrottled(tactics->tortureHealSkipLogged,
+                                                      tactics->lastTortureHealSkipLogTick, tick, 300u)) {
+                            aiLog("[smart_ai] torture-heal skip: player=%d tick=%u reason=sub_4BBF90-failed "
+                                  "targetTag=%d",
+                                  cp->cplayer->f0_tagId, tick, target.creature->f0_tagId);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+bool patch::smart_ai::sellContestedRooms() {
+    return o_sell_contested_rooms.get();
+}
+
+bool patch::smart_ai::sellRoomCapturedOnly() {
+    return o_sell_room_captured_only.get();
+}
+
+bool patch::smart_ai::sellRoomRequireThreat() {
+    return o_sell_room_require_threat.get();
+}
+
+int patch::smart_ai::sellRoomMinHeartDistance() {
+    return std::clamp(o_sell_room_min_heart_distance.get(), 6, 128);
+}
+
+int patch::smart_ai::sellRoomIntervalTicks() {
+    return std::clamp(o_sell_room_interval_ticks.get(), 60, 36000);
+}
+
+int patch::smart_ai::sellRoomMaxPerMatch() {
+    return std::clamp(o_sell_room_max_per_match.get(), 1, 32);
+}
+
+char patch::smart_ai::tickSellContestedRooms(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !sellContestedRooms()) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    // Always keep room ownership history updated even when at cap or on cooldown.
+    updateRoomOwners(cp->world, tick);
+
+    if (!g_aiState.sellRoomsInitLogged) {
+        g_aiState.sellRoomsInitLogged = true;
+        aiLog("[smart_ai] sell-contested-rooms enabled: destroyRoom=0x004C5DB0, actionN30=0x00512890, "
+              "sub_4F0840=0x004F0840, sub_4F09B0=0x004F09B0, canSell=0x005092B0/0x0044F770, "
+              "changeOwner=0x004E5650 | capturedOnly=%d requireThreat=%d minHeartDist=%d "
+              "interval=%d maxPerMatch=%d",
+              (int) sellRoomCapturedOnly(), (int) sellRoomRequireThreat(),
+              sellRoomMinHeartDistance(), sellRoomIntervalTicks(), sellRoomMaxPerMatch());
+    }
+
+    int maxPerMatch = sellRoomMaxPerMatch();
+    int effectiveMaxSell = std::max(maxPerMatch, 8);
+    if (tactics->roomsSoldCount >= effectiveMaxSell) return tendancySpeedLeft;
+
+    int interval = sellRoomIntervalTicks();
+    if (tactics->sellRoomAttempted && tick >= tactics->lastSellRoomTick
+        && (int32_t) (tick - tactics->lastSellRoomTick) < interval) {
+        return tendancySpeedLeft;
+    }
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    HotPoint hotPoints[16];
+    int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+    int lairCount = 0;
+    int hatcheryCount = 0;
+    int treasuryCount = 0;
+    uint16_t roomTag = cp->cplayer->roomList;
+    for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
+        dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
+        uint16_t nextTag = room->playerRoomListNodeY;
+        if (!room->destroyed && !room->beingDeleted && room->playerId == cp->cplayer->f0_tagId) {
+            if (room->typeId == CRoom_typeId_unk_2) ++lairCount;
+            else if (room->typeId == CRoom_typeId_Hatchery) ++hatcheryCount;
+            else if (room->typeId == CRoom_typeId_Treasury) ++treasuryCount;
+        }
+        if (nextTag == roomTag) break;
+        roomTag = nextTag;
+    }
+
+    bool capturedOnly = sellRoomCapturedOnly();
+    bool requireThreat = sellRoomRequireThreat();
+    int minDist = sellRoomMinHeartDistance();
+    int minDistSq = minDist * minDist;
+
+    dk2::CRoom *bestRoom = nullptr;
+    int bestScore = INT32_MIN;
+    bool bestCaptured = false;
+    bool bestThreat = false;
+    int bestDistSq = 0;
+    int capturedSkipped = 0;
+    const char *capturedSkipReason = nullptr;
+
+    roomTag = cp->cplayer->roomList;
+    for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
+        dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
+        uint16_t nextTag = room->playerRoomListNodeY;
+        if (!room->destroyed && !room->beingDeleted && room->playerId == cp->cplayer->f0_tagId) {
+            // v26.0: Never sell any room participating in an active Elite Creature pattern!
+            if (tactics->activeElitePattern != 0u) {
+                bool isElitePart = (room->f0_tagId == tactics->eliteBaseRoomTag);
+                if (!isElitePart) {
+                    int nProt = std::clamp((int) tactics->eliteTileCount, 0, 24);
+                    for (int ci = 0; ci < nProt; ++ci) {
+                        if (room->firstSlab.x == tactics->eliteCornerX[ci]
+                            && room->firstSlab.y == tactics->eliteCornerY[ci]) {
+                            isElitePart = true;
+                            break;
+                        }
+                    }
+                }
+                if (isElitePart) {
+                    if (nextTag == roomTag) break;
+                    roomTag = nextTag;
+                    continue;
+                }
+            }
+            bool captured = isRoomCapturedByPlayer(room->f0_tagId, cp->cplayer->f0_tagId);
+            // v27.0 Pro Loot-And-Sell + Audit Fix (3.6): Only loot & sell a captured enemy Treasury if we have
+            // AT LEAST ONE OTHER Treasury (treasuryCount >= 2) or our money fits inside our Dungeon Heart (<14k)!
+            bool capturedEnemyTreasury = (captured && room->typeId == CRoom_typeId_Treasury
+                                          && (treasuryCount >= 2 || cp->cplayer->money < 14000));
+            if ((!isProtectedRoomType(room->typeId) || capturedEnemyTreasury)
+                && !(room->typeId == CRoom_typeId_unk_2 && lairCount <= 1)
+                && !(room->typeId == CRoom_typeId_Hatchery && hatcheryCount <= 1)
+                && !(tactics->roomsSoldCount >= maxPerMatch && !captured)) {
+                int dx = (int) room->centrePos.x - (int) heart->x;
+                int dy = (int) room->centrePos.y - (int) heart->y;
+                int distSq = dx * dx + dy * dy;
+                bool nearThreat = isTileNearAnyHotPoint(room->centrePos.x, room->centrePos.y,
+                                                        hotPoints, hotCount, 8)
+                                  || (room->gameTickStartFight > 0
+                                      && tick >= (uint32_t) room->gameTickStartFight
+                                      && (tick - (uint32_t) room->gameTickStartFight) <= 300u);
+
+                if (distSq < minDistSq) {
+                    // v26.0 Wave 4H-A (#70): Silently skip near-Heart rooms (kills 833 spam log lines!).
+                } else if (capturedOnly && !captured) {
+                    // Not captured, skip silently.
+                } else if (requireThreat && !nearThreat) {
+                    if (captured) {
+                        ++capturedSkipped;
+                        capturedSkipReason = "no-active-threat";
+                    }
+                } else {
+                    // v22.9: Check ALL slabs of the captured room (not just firstSlab!) so a single occupied/contested
+                    // corner slab never falsely marks an entire captured room as engine-unsellable!
+                    bool hasAnySellableSlab = false;
+                    int rCx = (int) room->centrePos.x, rCy = (int) room->centrePos.y;
+                    for (int sy = std::max(1, rCy - 3); sy <= rCy + 3 && !hasAnySellableSlab; ++sy) {
+                        for (int sx = std::max(1, rCx - 3); sx <= rCx + 3 && !hasAnySellableSlab; ++sx) {
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) continue;
+                            dk2::MyMapElement *sme = cp->world->v_getMapElem(sx, sy);
+                            if (!sme || (sme->_roomIdFFF & 0x0FFFu) != room->f0_tagId) continue;
+                            if (cp->world->fun_5092B0((uint32_t) sx, (uint32_t) sy, (int16_t) cp->cplayer->f0_tagId)) {
+                                hasAnySellableSlab = true;
+                            }
+                        }
+                    }
+                    if (!hasAnySellableSlab) {
+                        if (captured) {
+                            ++capturedSkipped;
+                            capturedSkipReason = "engine-unsellable";
+                        }
+                    } else {
+                        int score = (captured ? 10000 : 0)
+                                    + (nearThreat ? 5000 : 0)
+                                    + std::min(distSq, 4000)
+                                    - (int) room->usedCreatureCapacity * 150;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestRoom = room;
+                            bestCaptured = captured;
+                            bestThreat = nearThreat;
+                            bestDistSq = distSq;
+                        }
+                    }
+                }
+            }
+        }
+        if (nextTag == roomTag) break;
+        roomTag = nextTag;
+    }
+
+    if (!bestRoom) {
+        if (capturedSkipped > 0 && capturedSkipReason
+            && shouldLogThrottled(tactics->sellRoomSkipLogged,
+                                  tactics->lastSellRoomSkipLogTick, tick, 600u)) {
+            aiLog("[smart_ai] sell-room skip: player=%d tick=%u reason=%s capturedCount=%d",
+                  cp->cplayer->f0_tagId, tick, capturedSkipReason, capturedSkipped);
+        }
+        return tendancySpeedLeft;
+    }
+
+    // Collect all slabs before calling destroyRoom(), since destroyRoom() splits/frees CRoom.
+    std::vector<dk2::Pos2ub> slabs;
+    dk2::Pos2ub loc = bestRoom->firstSlab;
+    for (int steps = 0; steps < 256 && (loc.x || loc.y); ++steps) {
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+        dk2::MyMapElement *mapElem = cp->world->v_getMapElem(loc.x, loc.y);
+        if (!mapElem) break;
+        dk2::Pos2ub nextLoc = mapElem->nextSlab;
+        if ((mapElem->_roomIdFFF & 0x0FFF) == bestRoom->f0_tagId) {
+            slabs.push_back(loc);
+        }
+        if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
+        loc = nextLoc;
+    }
+
+    if (slabs.empty()) return tendancySpeedLeft;
+
+    uint16_t soldRoomTag = bestRoom->f0_tagId;
+    uint8_t soldRoomType = bestRoom->typeId;
+    uint16_t centreX = bestRoom->centrePos.x;
+    uint16_t centreY = bestRoom->centrePos.y;
+    int goldBefore = cp->cplayer->money;
+
+    tactics->sellRoomAttempted = true;
+    tactics->lastSellRoomTick = tick;
+
+    // v27.0 Pro Loot-And-Sell + Audit Fix (3.6): Before selling a captured enemy Treasury, scoop gold piles
+    // within our hand action budget (<= min(4, tendancySpeedLeft)) straight into our OTHER own Treasury (or Heart)!
+    if (soldRoomType == CRoom_typeId_Treasury && bestCaptured && cp->cplayer->thingsInHand_count == 0
+        && tendancySpeedLeft > 1) {
+        uint16_t myTagS = cp->cplayer->f0_tagId;
+        // Audit Fix (3.5): Reserve 1 action slot for destroyRoom below so tendancySpeedLeft never goes negative!
+        int maxLootNow = std::min<int>(4, std::max(0, (int) tendancySpeedLeft - 1));
+        int lootedPiles = 0;
+        int lootedGold = 0;
+        // Prefer another own home Treasury over Dungeon Heart (avoids 16k Heart cap overflow!)
+        dk2::CRoom *homeTreasury = nullptr;
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *r) {
+            if (!r || r->destroyed || r->beingDeleted || r->f0_tagId == soldRoomTag) return;
+            if (r->typeId == CRoom_typeId_Treasury && r->functional != 0 && !homeTreasury) {
+                homeTreasury = r;
+            }
+        });
+        auto lootPlayerGoldOnRoom = [&](dk2::CPlayer *owner) {
+            if (!owner) return;
+            int16_t firstT = owner->ownedObject_first;
+            if (firstT <= 0) return;
+            uint16_t oTag = (uint16_t) firstT;
+            for (int og = 0; og < 2048 && oTag > 0u && oTag < 4096u && lootedPiles < maxLootNow; ++og) {
+                if (!dk2::sceneObjectsPresent[oTag]) break;
+                dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[oTag];
+                if (!th) break;
+                uint16_t nextO = th->fC_playerNodeY;
+                if (th->fE_type == 2) {
+                    dk2::CObject *obj = (dk2::CObject *) th;
+                    if (obj->typeId >= 1 && obj->typeId <= 3 && obj->typeObj && (obj->typeObj->flags & 0x40) != 0
+                        && obj->unionData.l40_gold.goldHeld > 0 && !obj->v_f74()
+                        && !cp->cplayer->hasThingInHand(obj->f0_tagId)) {
+                        int ox = (int) (obj->f16_pos.x >> 12);
+                        int oy = (int) (obj->f16_pos.y >> 12);
+                        bool onSoldRoom = false;
+                        for (const dk2::Pos2ub &sl : slabs) {
+                            if ((int) sl.x == ox && (int) sl.y == oy) { onSoldRoom = true; break; }
+                        }
+                        if (onSoldRoom && obj->sub_49C160((int16_t) myTagS)) {
+                            uint16_t hDropX = 0, hDropY = 0;
+                            bool gotDest = false;
+                            if (homeTreasury) {
+                                dk2::Pos2ub tloc = homeTreasury->firstSlab;
+                                for (int ts = 0; ts < 64 && (tloc.x || tloc.y); ++ts) {
+                                    if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tloc.x, (uint32_t) tloc.y)) break;
+                                    dk2::MyMapElement *tme = cp->world->v_getMapElem((int) tloc.x, (int) tloc.y);
+                                    if (!tme) break;
+                                    if ((tme->_roomIdFFF & 0x0FFFu) == homeTreasury->f0_tagId
+                                        && dk2::checkPlayerAllowToDrop(cp->world, myTagS, (dk2::CThing *) obj,
+                                                                       (int) tloc.x, (int) tloc.y)) {
+                                        hDropX = tloc.x;
+                                        hDropY = tloc.y;
+                                        gotDest = true;
+                                        break;
+                                    }
+                                    if (tme->nextSlab.x == tloc.x && tme->nextSlab.y == tloc.y) break;
+                                    tloc = tme->nextSlab;
+                                }
+                            }
+                            if (!gotDest) {
+                                gotDest = findClosestValidRoomSlabForThing(cp->world, myTagS, (dk2::CThing *) obj,
+                                                                           CRoom_typeId_DungeonHeart, ox, oy, hDropX, hDropY);
+                            }
+                            if (gotDest && safeMoveGoldObjectToTile(cp, obj, hDropX, hDropY)) {
+                                ++lootedPiles;
+                                --tendancySpeedLeft;
+                                lootedGold += obj->unionData.l40_gold.goldHeld;
+                            }
+                        }
+                    }
+                }
+                if (nextO == oTag) break;
+                oTag = nextO;
+            }
+        };
+        lootPlayerGoldOnRoom(cp->cplayer);
+        if (dk2::g_neutralPlayerId > 0 && dk2::g_neutralPlayerId < 4096u && dk2::sceneObjectsPresent[dk2::g_neutralPlayerId]) {
+            lootPlayerGoldOnRoom((dk2::CPlayer *) dk2::sceneObjects[dk2::g_neutralPlayerId]);
+        }
+        if (lootedPiles > 0) {
+            aiLog("[smart_ai] captured-treasury-loot: player=%d tick=%u scooped %d gold pile(s) (%dg) -> %s before selling roomTag=%d",
+                  (int) myTagS, tick, lootedPiles, lootedGold, homeTreasury ? "Treasury" : "Heart", (int) soldRoomTag);
+        }
+    }
+
+    int soldSlabs = 0;
+    for (const dk2::Pos2ub &slab : slabs) {
+        int sx = (int) slab.x;
+        int sy = (int) slab.y;
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) continue;
+        if (!cp->world->fun_5092B0(sx, sy, (int16_t) cp->cplayer->f0_tagId)) continue;
+        cp->world->rooms.sub_4F0840(sx, sy, sx, sy);
+        int ok = cp->cplayer->destroyRoom(sx, sy, 1);
+        cp->world->rooms.sub_4F09B0((uint32_t) sx, (uint32_t) sy, (uint32_t) sx, (uint32_t) sy);
+        if (ok) ++soldSlabs;
+    }
+
+    if (soldSlabs > 0) {
+        ++tactics->roomsSoldCount;
+        invalidateTickCaches(cp);
+        tactics->lastAiRoomSaleTick = tick;
+        --tendancySpeedLeft;
+        aiLog("[smart_ai] sell-room: player=%d tick=%u roomTag=%d type=%u(%s) centre=%u,%u "
+              "slabs=%d/%d captured=%d threat=%d distSq=%d gold=%d->%d soldCount=%d/%d",
+              cp->cplayer->f0_tagId, tick, soldRoomTag, (unsigned) soldRoomType,
+              friendlyRoomName(soldRoomType), (unsigned) centreX, (unsigned) centreY,
+              soldSlabs, (int) slabs.size(), (int) bestCaptured, (int) bestThreat, bestDistSq,
+              goldBefore, cp->cplayer->money, tactics->roomsSoldCount, maxPerMatch);
+    } else if (shouldLogThrottled(tactics->sellRoomSkipLogged,
+                                  tactics->lastSellRoomSkipLogTick, tick, 600u)) {
+        aiLog("[smart_ai] sell-room skip: player=%d tick=%u reason=destroyRoom-returned-0 "
+              "roomTag=%d type=%u slabs=%d",
+              cp->cplayer->f0_tagId, tick, soldRoomTag, (unsigned) soldRoomType, (int) slabs.size());
+    }
+
+    return tendancySpeedLeft;
+}
+
+bool patch::smart_ai::smartStragglerPunish() {
+    return o_smart_straggler_punish.get();
+}
+
+int patch::smart_ai::stragglerPunishIntervalTicks() {
+    return std::clamp(o_straggler_punish_interval_ticks.get(), 30, 1200);
+}
+
+int patch::smart_ai::stragglerPunishHpPercent() {
+    return std::clamp(o_straggler_punish_hp_percent.get(), 20, 100);
+}
+
+int patch::smart_ai::stragglerPunishMaxGroup() {
+    return std::clamp(o_straggler_punish_max_group.get(), 1, 5);
+}
+
+int patch::smart_ai::stragglerPunishManaReserve() {
+    return std::clamp(o_straggler_punish_mana_reserve.get(), 0, 200000);
+}
+
+bool patch::smart_ai::stragglerSelfPreserve() {
+    return o_straggler_self_preserve.get();
+}
+
+int patch::smart_ai::stragglerPreserveIntervalTicks() {
+    return std::clamp(o_straggler_preserve_interval_ticks.get(), 15, 600);
+}
+
+int patch::smart_ai::stragglerPreserveMaxDist() {
+    return std::clamp(o_straggler_preserve_max_dist.get(), 6, 48);
+}
+
+int patch::smart_ai::stragglerPreserveHpPercent() {
+    return std::clamp(o_straggler_preserve_hp_percent.get(), 25, 100);
+}
+
+int patch::smart_ai::stragglerPreserveCooldownTicks() {
+    return std::clamp(o_straggler_preserve_cooldown_ticks.get(), 60, 3600);
+}
+
+bool patch::smart_ai::smartLooseGoldPickup() {
+    return o_smart_loose_gold_pickup.get();
+}
+
+int patch::smart_ai::looseGoldIntervalTicks() {
+    return std::clamp(o_loose_gold_interval_ticks.get(), 30, 1200);
+}
+
+int patch::smart_ai::looseGoldMinAmount() {
+    return std::clamp(o_loose_gold_min_amount.get(), 1, 5000);
+}
+
+int patch::smart_ai::looseGoldMaxMoves() {
+    return std::clamp(o_loose_gold_max_moves.get(), 1, 4);
+}
+
+namespace patch::smart_ai::detail {
+
+    bool isImpOnRecentArray(const RecentImpMove *arr, int count, uint16_t impTag,
+                            uint32_t tick, uint32_t cooldownTicks) {
+        if (!arr || !impTag) return false;
+        for (int i = 0; i < count; ++i) {
+            if (arr[i].used && arr[i].tag == impTag && tick >= arr[i].tick
+                && (tick - arr[i].tick) < cooldownTicks) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void recordImpOnRecentArray(RecentImpMove *arr, int count, uint16_t impTag,
+                                uint32_t tick, bool success) {
+        if (!arr || !impTag) return;
+        for (int i = 0; i < count; ++i) {
+            if (!arr[i].used || arr[i].tag == impTag) {
+                arr[i].tag = impTag;
+                arr[i].tick = tick;
+                arr[i].success = success;
+                arr[i].used = true;
+                return;
+            }
+        }
+        // Replace oldest entry if all slots are occupied.
+        int oldestIdx = 0;
+        for (int i = 1; i < count; ++i) {
+            if (arr[i].tick < arr[oldestIdx].tick) oldestIdx = i;
+        }
+        arr[oldestIdx].tag = impTag;
+        arr[oldestIdx].tick = tick;
+        arr[oldestIdx].success = success;
+        arr[oldestIdx].used = true;
+    }
+
+    bool isHostileKeeperId(dk2::MyComputerPlayer *cp, uint16_t playerId) {
+        if (!cp || !cp->cplayer || playerId == 0 || playerId >= 4096u) return false;
+        if (playerId == cp->cplayer->f0_tagId || playerId == dk2::g_neutralPlayerId) return false;
+        if (!dk2::sceneObjectsPresent[playerId]) return false;
+        return cp->cplayer->fun_4BF390(playerId) != 0;
+    }
+
+    bool isNearOwnTerritory(dk2::CWorld *world, uint16_t myTag, int tx, int ty, int radius) {
+        if (!world) return false;
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                int cx = tx + dx;
+                int cy = ty + dy;
+                if (cx < 0 || cy < 0) continue;
+                if (!world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) continue;
+                dk2::MyMapElement *me = world->v_getMapElem(cx, cy);
+                if (!me) continue;
+                if ((me->_playerIdFFF & 0x0FFF) == myTag) return true;
+            }
+        }
+        return false;
+    }
+
+    void collectFreeIdleImps(dk2::MyComputerPlayer *cp, const HotPoint *hotPoints, int hotCount,
+                             std::vector<dk2::CCreature *> &outImps) {
+        outImps.clear();
+        if (!cp || !cp->cplayer) return;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int guard = 0;
+        for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
+             c && guard < 512;
+             ++guard) {
+            uint16_t nextTag = c->fC_playerNodeY;
+            if (c->creatureData && isWorker(c)
+                && c->f3C_health > 0
+                && c->_belongsTo((int16_t) myTag)
+                && !cp->cplayer->hasThingInHand(c->f0_tagId)
+                && c->carryingId == 0 && c->draggingId == 0
+                && c->isInBattleFlag == 0
+                && (c->stateFlags & 0x00200001u) == 0
+                && c->cstate.currentStateId != 51
+                && c->cstate.currentStateId != 52
+                && c->cstate.currentStateId != 193
+                && c->cstate.currentStateId != 0xD8
+                && (hotCount <= 0 || !isNearAnyHotPoint(c, hotPoints, hotCount, 3))) {
+                outImps.push_back(c);
+            }
+            if (nextTag == 0 || nextTag == c->f0_tagId || nextTag >= 4096u || !dk2::sceneObjectsPresent[nextTag]) {
+                break;
+            }
+            c = (dk2::CCreature *) dk2::sceneObjects[nextTag];
+        }
+    }
+
+    dk2::CCreature *pickNearestIdleImp(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                       const std::vector<dk2::CCreature *> &imps,
+                                       const RecentImpMove *localCooldowns, int localCooldownCount,
+                                       uint16_t targetX, uint16_t targetY, uint32_t tick) {
+        dk2::CCreature *bestImp = nullptr;
+        int bestDistSq = INT32_MAX;
+        for (dk2::CCreature *imp : imps) {
+            if (!imp || imp->f3C_health <= 0 || cp->cplayer->hasThingInHand(imp->f0_tagId)) continue;
+            if (wasRecentlyImpMoved(tactics, imp->f0_tagId, tick, 180)) continue;
+            if (isImpOnRecentArray(localCooldowns, localCooldownCount, imp->f0_tagId, tick, 180u)) {
+                continue;
+            }
+            int dSq = patch::smart_ai::distanceToThreatSq(imp, targetX, targetY);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                bestImp = imp;
+            }
+        }
+        return bestImp;
+    }
+
+    bool isInsideFriendlyCallToArms(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, int tx, int ty) {
+        if (!cp || !cp->cplayer) return false;
+        if (tactics.fairCtaActive && (tactics.fairCtaTargetX || tactics.fairCtaTargetY)) {
+            if (std::max(std::abs(tx - (int) tactics.fairCtaTargetX),
+                         std::abs(ty - (int) tactics.fairCtaTargetY)) <= 8) {
+                return true;
+            }
+        }
+        if ((cp->flags & MCPF_CallToArmsInUse) != 0) {
+            uint16_t ctaTag = cp->cplayer->callToArmsTag;
+            if (ctaTag > 0 && ctaTag < 4096u && dk2::sceneObjectsPresent[ctaTag] && dk2::sceneObjects[ctaTag]) {
+                dk2::CThing *ctaThing = (dk2::CThing *) dk2::sceneObjects[ctaTag];
+                int cx = (int) (ctaThing->f16_pos.x >> 12);
+                int cy = (int) (ctaThing->f16_pos.y >> 12);
+                if (std::max(std::abs(tx - cx), std::abs(ty - cy)) <= 8) return true;
+            }
+        }
+        return false;
+    }
+
+    bool isGoldObjectAlreadyStored(dk2::CWorld *world, uint16_t myTag, const dk2::CObject *obj) {
+        if (!world || !obj) return false;
+        if (isValidRoomTag(obj->roomId)) {
+            dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[obj->roomId];
+            if (r && r->playerId == myTag
+                && (r->typeId == kRoomTreasury || r->typeId == CRoom_typeId_DungeonHeart)) {
+                return true;
+            }
+        }
+        int tx = (int) (obj->f16_pos.x >> 12);
+        int ty = (int) (obj->f16_pos.y >> 12);
+        if (tx >= 0 && ty >= 0 && world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
+            dk2::MyMapElement *me = world->v_getMapElem(tx, ty);
+            if (me) {
+                uint16_t roomTag = me->_roomIdFFF & 0x0FFFu;
+                if (isValidRoomTag(roomTag)) {
+                    dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[roomTag];
+                    if (r && r->playerId == myTag
+                        && (r->typeId == kRoomTreasury || r->typeId == CRoom_typeId_DungeonHeart)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool findClosestValidRoomSlabForThing(dk2::CWorld *world, uint16_t playerTagId,
+                                          dk2::CThing *thing, int targetRoomType,
+                                          int srcX, int srcY,
+                                          uint16_t &outX, uint16_t &outY) {
+        if (!world || !thing) return false;
+        dk2::CRoom *rooms = world->rooms.CRoom_arr_p;
+        if (!rooms) return false;
+        int limit = (int) patch::override_max_room_count::getLimit() * 7;
+
+        int bestDistSq = INT32_MAX;
+        bool found = false;
+        for (int i = 0; i < limit; ++i) {
+            const dk2::CRoom *room = &rooms[i];
+            if (room->f0_tagId == 0 || room->typeId != targetRoomType) continue;
+            if (room->playerId != playerTagId || room->destroyed || room->beingDeleted) continue;
+
+            dk2::Pos2ub loc = room->firstSlab;
+            for (int steps = 0; steps < 256 && (loc.x || loc.y); ++steps) {
+                if (!world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+                dk2::MyMapElement *elem = world->v_getMapElem((int) loc.x, (int) loc.y);
+                if (!elem) break;
+                dk2::Pos2ub nextLoc = elem->nextSlab;
+                if ((elem->_roomIdFFF & 0x0FFFu) == room->f0_tagId
+                    && dk2::checkPlayerAllowToDrop(world, playerTagId, thing, (int) loc.x, (int) loc.y)) {
+                    int dx = (int) loc.x - srcX;
+                    int dy = (int) loc.y - srcY;
+                    int dSq = dx * dx + dy * dy;
+                    if (dSq < bestDistSq) {
+                        bestDistSq = dSq;
+                        outX = loc.x;
+                        outY = loc.y;
+                        found = true;
+                    }
+                }
+                if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
+                loc = nextLoc;
+            }
+        }
+        return found;
+    }
+
+    bool findLooseGoldDropTile(dk2::MyComputerPlayer *cp, dk2::CObject *obj,
+                               uint16_t &outX, uint16_t &outY, const char *&outDestName) {
+        outDestName = "none";
+        if (!cp || !cp->world || !cp->cplayer || !obj) return false;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int gx = (int) (obj->f16_pos.x >> 12);
+        int gy = (int) (obj->f16_pos.y >> 12);
+
+        // v27.0 Live-Spectator Pro Hook: Stack loose gold directly onto the Dungeon Heart before Payday
+        // (ticksToPayday <= 450) OR when holding >= 14,000g (Heart stacks gold infinitely and auto-refills
+        // up to 16,000g the moment rooms/traps are built, and creatures grab wages right at the Heart!).
+        PlayerTactics *tactics = findTactics(cp);
+        bool preferHeartGoldStack = (tactics && tactics->ticksToPayday > 0 && tactics->ticksToPayday <= 450)
+                                    || cp->cplayer->money >= 14000;
+        if (preferHeartGoldStack
+            && findClosestValidRoomSlabForThing(cp->world, myTag, (dk2::CThing *) obj,
+                                                CRoom_typeId_DungeonHeart, gx, gy, outX, outY)) {
+            outDestName = "HeartStack";
+            return true;
+        }
+        if (findClosestValidRoomSlabForThing(cp->world, myTag, (dk2::CThing *) obj,
+                                             kRoomTreasury, gx, gy, outX, outY)) {
+            outDestName = "Treasury";
+            return true;
+        }
+        if (findClosestValidRoomSlabForThing(cp->world, myTag, (dk2::CThing *) obj,
+                                             CRoom_typeId_DungeonHeart, gx, gy, outX, outY)) {
+            outDestName = "Heart";
+            return true;
+        }
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (heart) {
+            for (int r = 0; r <= 2; ++r) {
+                for (int dy = -r; dy <= r; ++dy) {
+                    for (int dx = -r; dx <= r; ++dx) {
+                        if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
+                        int tx = (int) heart->x + dx;
+                        int ty = (int) heart->y + dy;
+                        if (tx < 0 || ty < 0) continue;
+                        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                        if (dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) obj, tx, ty)) {
+                            outX = (uint16_t) tx;
+                            outY = (uint16_t) ty;
+                            outDestName = "Heart";
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool dropObjectSafeAt(dk2::CPlayer *player, dk2::CObject *obj, uint16_t destX, uint16_t destY) {
+        if (!player || !obj) return false;
+        dk2::Vec3i dropLoc = { ((int) destX << 12) + 2048, ((int) destY << 12) + 2048, 0 };
+        uint16_t direction = 0;
+        // CPlayer::dropThingFromHand reads inst__playerAction.evData3 to assign
+        // whoGetsThisFromADrop to a creature; zero it cleanly for room/ground gold drops.
+        uint32_t savedEvData3 = player->inst__playerAction.evData3;
+        player->inst__playerAction.evData3 = 0;
+        int dropped = player->dropThingFromHand(&dropLoc, &direction);
+        player->inst__playerAction.evData3 = savedEvData3;
+        return dropped != 0 && !player->hasThingInHand(obj->f0_tagId);
+    }
+
+    bool safeMoveGoldObjectToTile(dk2::MyComputerPlayer *cp, dk2::CObject *obj,
+                                  uint16_t destX, uint16_t destY) {
+        if (!cp || !cp->cplayer || !cp->world || !obj || obj->f0_tagId == 0 || obj->fE_type != 2) {
+            return false;
+        }
+        dk2::CPlayer *p = cp->cplayer;
+        if (p->thingsInHand_count != 0 || p->maxNumberOfThingsInHand == 0) return false;
+        if (p->hasThingInHand(obj->f0_tagId)) return false;
+        if (!obj->sub_49C160((int16_t) p->f0_tagId)) return false;
+        if (!dk2::checkPlayerAllowToDrop(cp->world, p->f0_tagId, (dk2::CThing *) obj,
+                                         (int) destX, (int) destY)) {
+            return false;
+        }
+
+        uint16_t origX = (uint16_t) (obj->f16_pos.x >> 12);
+        uint16_t origY = (uint16_t) (obj->f16_pos.y >> 12);
+        if (!p->takeThingInHand(obj->f0_tagId)) return false;
+        if (dropObjectSafeAt(p, obj, destX, destY)) {
+            invalidateTickCaches(cp);
+            return true;
+        }
+
+        if (p->hasThingInHand(obj->f0_tagId)) {
+            if (!dropObjectSafeAt(p, obj, origX, origY)) {
+                dk2::Pos2us *heart = p->getDungeonHeartPosition();
+                if (heart) dropObjectSafeAt(p, obj, heart->x, heart->y);
+            }
+        }
+        return false;
+    }
+
+}  // namespace patch::smart_ai::detail
+
+char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !smartStragglerPunish()) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world || !isActiveComputerPlayer(cp->cplayer) || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.stragglerPunishInitLogged) {
+        g_aiState.stragglerPunishInitLogged = true;
+        aiLog("[smart_ai] smart-straggler-punish enabled: fair-vis=true | interval=%d hp<=%d%% maxGroup=%d manaReserve=%d",
+              stragglerPunishIntervalTicks(), stragglerPunishHpPercent(),
+              stragglerPunishMaxGroup(), stragglerPunishManaReserve());
+    }
+
+    int interval = stragglerPunishIntervalTicks();
+    if (tactics->stragglerPunishAttempted && tick >= tactics->lastStragglerPunishTick
+        && (int32_t) (tick - tactics->lastStragglerPunishTick) < interval) {
+        return tendancySpeedLeft;
+    }
+    tactics->stragglerPunishAttempted = true;
+    tactics->lastStragglerPunishTick = tick;
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    RoomInventory rooms;
+    collectRoomInventory(cp, rooms);
+    bool hasPrisonSpace = (rooms.prison.rooms > 0 && rooms.prison.used < rooms.prison.capacity);
+
+    // v27.0 Wave 1 Polish: O(1) BeliefBlackboard early-exit when ZERO enemies are visible on visGrid!
+    const PlayerTactics::BeliefBlackboard &bbStrag = refreshBeliefBlackboard(cp, *tactics);
+    if (bbStrag.visibleEnemySnapCount == 0) {
+        return tendancySpeedLeft;
+    }
+
+    HotPoint hotPoints[16];
+    int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+    struct VisibleEnemy {
+        dk2::CCreature *creature = nullptr;
+        uint16_t ownerTag = 0;
+        uint16_t tx = 0;
+        uint16_t ty = 0;
+        int hpPct = 100;
+        int level = 1;
+        bool worker = false;
+        bool unconscious = false;
+        bool onOwnTile = false;
+        bool nearTerritory = false;
+    };
+    std::vector<VisibleEnemy> visibleEnemies;
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int pGuard = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
+
+        int cGuard = 0;
+        for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(other->ownedCreature_first);
+             ec && cGuard < 512;
+             ++cGuard) {
+            uint16_t nextCTag = ec->fC_playerNodeY;
+            bool ecIsUnconscious = (ec->cstate.currentStateId == 0xD8);
+            bool ecValidFlags = ecIsUnconscious
+                                ? ((ec->stateFlags & 0x00000001u) == 0 && !other->hasThingInHand(ec->f0_tagId))
+                                : ((ec->stateFlags & 0x00200001u) == 0);
+            bool ecInOwnCaptiveRoom = (ec->cstate.currentStateId == 0x4C)
+                                      || (ec->turncoatTimer != 0)
+                                      || (ec->chickenTimer != 0);
+            if (!ecInOwnCaptiveRoom && isValidRoomTag(ec->roomId)) {
+                const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
+                if (er && er->playerId == myTag
+                    && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
+                    ecInOwnCaptiveRoom = true;
+                }
+            }
+            if (ec->creatureData && ec->f3C_health > 0 && ecValidFlags && !ecInOwnCaptiveRoom
+                && !isCreatureHornedReaper(cp->world, ec)) {
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
+                    VisibleEnemy ve;
+                    ve.creature = ec;
+                    ve.ownerTag = other->f0_tagId;
+                    ve.tx = (uint16_t) ex;
+                    ve.ty = (uint16_t) ey;
+                    ve.hpPct = creatureHealthPercent(ec);
+                    ve.level = (int) ec->level;
+                    ve.worker = isWorker(ec);
+                    ve.unconscious = (ec->cstate.currentStateId == 0xD8);
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(ex, ey);
+                    ve.onOwnTile = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
+                    ve.nearTerritory = ve.onOwnTile || isNearOwnTerritory(cp->world, myTag, ex, ey, 4);
+                    visibleEnemies.push_back(ve);
+                }
+            }
+            if (nextCTag == 0 || nextCTag == ec->f0_tagId || nextCTag >= 4096u || !dk2::sceneObjectsPresent[nextCTag]) {
+                break;
+            }
+            ec = (dk2::CCreature *) dk2::sceneObjects[nextCTag];
+        }
+    }
+
+    if (visibleEnemies.empty()) return tendancySpeedLeft;
+
+    // 1. Capture an unconscious enemy straggler (0xD8) when a Prison has free capacity
+    //    and no conscious enemy fighters are guarding it nearby.
+    if (hasPrisonSpace && tendancySpeedLeft > 0) {
+        const VisibleEnemy *bestCapture = nullptr;
+        for (const VisibleEnemy &ve : visibleEnemies) {
+            if (!ve.unconscious || !ve.nearTerritory) continue;
+            if (ve.creature->beingDragged != 0) continue;
+            if (isValidRoomTag(ve.creature->roomId)) {
+                dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[ve.creature->roomId];
+                if (r && r->playerId == myTag && r->typeId == kRoomPrison) continue;
+            }
+            if (wasTagOnCooldown(tactics->stragglerPunishCooldowns, 16,
+                                 ve.creature->f0_tagId, tick, 240u)) {
+                continue;
+            }
+            bool guarded = false;
+            for (const VisibleEnemy &otherE : visibleEnemies) {
+                if (otherE.unconscious || otherE.worker) continue;
+                if (std::max(std::abs((int) otherE.tx - (int) ve.tx),
+                             std::abs((int) otherE.ty - (int) ve.ty)) <= 3) {
+                    guarded = true;
+                    break;
+                }
+            }
+            if (guarded) continue;
+
+            // Skip if one of our healthy imps is already adjacent.
+            bool impNear = false;
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
+                    && isNearTile(c, ve.tx, ve.ty, 2)) {
+                    impNear = true;
+                    break;
+                }
+            }
+            if (impNear) continue;
+
+            if (!bestCapture || ve.level > bestCapture->level) {
+                bestCapture = &ve;
+            }
+        }
+
+        if (bestCapture) {
+            std::vector<dk2::CCreature *> freeImps;
+            collectFreeIdleImps(cp, hotPoints, hotCount, freeImps);
+            dk2::CCreature *bestImp = pickNearestIdleImp(
+                cp, *tactics, freeImps, tactics->stragglerImpCooldowns, 8,
+                bestCapture->tx, bestCapture->ty, tick);
+            uint16_t dropX = 0;
+            uint16_t dropY = 0;
+            if (bestImp && findValidDropTileAroundPoint(cp->world, myTag, bestImp,
+                                                        bestCapture->tx, bestCapture->ty, 2, dropX, dropY)) {
+                bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "straggler-capture-imp");
+                recordTagCooldown(tactics->stragglerPunishCooldowns, 16,
+                                  tactics->stragglerPunishCooldownNext,
+                                  bestCapture->creature->f0_tagId, tick, moved);
+                recordImpOnRecentArray(tactics->stragglerImpCooldowns, 8, bestImp->f0_tagId, tick, moved);
+                if (moved) {
+                    --tendancySpeedLeft;
+                    aiLog("[smart_ai] straggler-punish: player=%d tick=%u capture-imp tag=%d -> "
+                          "unconscious enemy tag=%d(lvl=%d) at (%u,%u) drop=%u,%u",
+                          (int) myTag, tick, bestImp->f0_tagId, bestCapture->creature->f0_tagId,
+                          bestCapture->level, (unsigned) bestCapture->tx, (unsigned) bestCapture->ty,
+                          (unsigned) dropX, (unsigned) dropY);
+                }
+            }
+        }
+    }
+
+    // 2. Finish off / disable a detached conscious enemy straggler with Thunderbolt / Chicken,
+    //    or deliver a Thunderbolt capture series onto an enemy standing on own territory when
+    //    Prison has free space (Prison -> TortureRoom synergy).
+    bool captureSeriesMode = smartHealLightningSynergy() && hasPrisonSpace;
+    uint32_t spellCooldown = captureSeriesMode ? (uint32_t) std::min(interval, 45)
+                                               : (uint32_t) std::max(interval, 120);
+    if (tendancySpeedLeft <= 0
+        || (tactics->lastStragglerSpellTick != 0 && tick >= tactics->lastStragglerSpellTick
+            && (tick - tactics->lastStragglerSpellTick) < spellCooldown)) {
+        return tendancySpeedLeft;
+    }
+
+    int maxGroup = stragglerPunishMaxGroup();
+    int maxHpPct = stragglerPunishHpPercent();
+    const VisibleEnemy *bestTarget = nullptr;
+    int bestTargetGroup = 0;
+    int bestScore = INT32_MIN;
+
+    for (const VisibleEnemy &ve : visibleEnemies) {
+        if (ve.unconscious || !ve.nearTerritory) continue;
+        if (ve.creature->beingDragged != 0
+            || (ve.creature->stateFlags & 0x00200001u) != 0
+            || ve.creature->cstate.currentStateId == 51
+            || ve.creature->cstate.currentStateId == 52
+            || ve.creature->cstate.currentStateId == 193) {
+            continue;
+        }
+        uint32_t targetCd = (captureSeriesMode && ve.onOwnTile && !ve.worker) ? 45u : 240u;
+        if (wasTagOnCooldown(tactics->stragglerPunishCooldowns, 16,
+                             ve.creature->f0_tagId, tick, targetCd)) {
+            continue;
+        }
+
+        int nearbyGroup = 0;
+        for (const VisibleEnemy &otherE : visibleEnemies) {
+            if (otherE.unconscious || otherE.worker) continue;
+            if (otherE.ownerTag != ve.ownerTag) continue;
+            if (std::max(std::abs((int) otherE.tx - (int) ve.tx),
+                         std::abs((int) otherE.ty - (int) ve.ty)) <= 5) {
+                ++nearbyGroup;
+            }
+        }
+        int effectiveGroup = std::max(1, nearbyGroup);
+        if (effectiveGroup > maxGroup) continue;
+
+        bool lowHp = (ve.hpPct <= maxHpPct);
+        bool loneTrespasser = (ve.onOwnTile && effectiveGroup == 1 && (!ve.worker || ve.hpPct <= 75));
+        bool captureCandidate = captureSeriesMode && ve.onOwnTile && !ve.worker && effectiveGroup <= 2;
+        if (!lowHp && !loneTrespasser && !captureCandidate) continue;
+
+        if (smartSpellValue() && !captureCandidate && ve.hpPct <= 25 && ve.level <= 4) {
+            int ownFightersNear = 0;
+            for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(oc) || oc->f3C_health <= 0) continue;
+                if (isNearTile(oc, ve.tx, ve.ty, 2)) ++ownFightersNear;
+            }
+            if (ownFightersNear >= 2) continue;
+        }
+
+        int score = (100 - ve.hpPct) * 3 + ve.level * 25
+                    + (ve.onOwnTile ? (captureCandidate ? 120 : 40) : 0)
+                    + (!ve.worker ? 35 : 0)
+                    + (hasPrisonSpace ? 20 : 0)
+                    - effectiveGroup * 15;
+        if (score > bestScore) {
+            bestScore = score;
+            bestTarget = &ve;
+            bestTargetGroup = effectiveGroup;
+        }
+    }
+
+    if (!bestTarget) return tendancySpeedLeft;
+
+    // v14.0 Heal-First sync: during active main combat, never drain combat Heal mana
+    // on low-value straggler pokes or enemy workers when mana is below safe headroom.
+    if (smartHealFirstEconomy() && hasRealCombatImpl(cp) && cp->cplayer->maxMana > 0) {
+        int sManaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100);
+        if (bestTarget->worker && sManaPct < 70) {
+            return tendancySpeedLeft;
+        }
+        bool highValueCapture = (captureSeriesMode && bestTarget->onOwnTile
+                                 && !bestTarget->worker && bestTarget->hpPct <= 45);
+        if (sManaPct < 55 && !highValueCapture) {
+            return tendancySpeedLeft;
+        }
+    }
+
+    const char *stragArbReason = nullptr;
+    int baseReserve = smartManaArbitrage()
+                      ? computeArbitratedManaReserve(cp, tactics, ManaConsumer::StragglerPunish, &stragArbReason)
+                      : effectiveManaReserve(cp);
+    int minReserve = std::max(baseReserve, stragglerPunishManaReserve());
+    int spellCost = 0;
+    const char *availReason = "unknown";
+    int chosenSpell = 0;
+    bool preferBoltForCapture = captureSeriesMode && bestTarget->onOwnTile && !bestTarget->worker;
+    bool canChickenStraggler = !bestTarget->worker
+                               && !isCreatureImmuneToChicken(bestTarget->creature)
+                               && bestTarget->level >= 4 && bestTarget->hpPct >= 60
+                               && countOwnCombatNearTile(cp, bestTarget->tx, bestTarget->ty, 5) > 0;
+    int chickenStragReserve = std::max(minReserve, 12000);
+    if (preferBoltForCapture
+        && canPlayerCastSpellNow(cp, kSpellThunderbolt, minReserve, spellCost, availReason)) {
+        chosenSpell = kSpellThunderbolt;
+    } else if (smartSpellValue() && canChickenStraggler && bestTarget->level >= 5
+        && canPlayerCastSpellNow(cp, kSpellChicken, chickenStragReserve, spellCost, availReason)) {
+        chosenSpell = kSpellChicken;
+    } else if (canPlayerCastSpellNow(cp, kSpellThunderbolt, minReserve, spellCost, availReason)) {
+        chosenSpell = kSpellThunderbolt;
+    } else if (canChickenStraggler
+               && canPlayerCastSpellNow(cp, kSpellChicken, chickenStragReserve, spellCost, availReason)) {
+        chosenSpell = kSpellChicken;
+    }
+
+    if (chosenSpell == 0) {
+        if (smartManaArbitrage() && availReason && strcmp(availReason, "mana-reserve") == 0
+            && cp->cplayer->mana >= std::max(spellCost, stragglerPunishManaReserve())
+            && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
+            aiLog("[smart_ai] mana-arbitrage: player=%d tick=%u consumer=%s held reserve=%d mana=%d cost=%d reason=%s",
+                  (int) myTag, tick, manaConsumerName(ManaConsumer::StragglerPunish),
+                  minReserve, cp->cplayer->mana, spellCost, stragArbReason ? stragArbReason : "reserve");
+        }
+        return tendancySpeedLeft;
+    }
+
+    int manaBefore = cp->cplayer->mana;
+    const char *castMode = "unknown";
+    const char *failReason = "unknown";
+    bool castOk = castSpellAtTargetCreature(cp, chosenSpell, bestTarget->creature, castMode, failReason);
+    recordTagCooldown(tactics->stragglerPunishCooldowns, 16,
+                      tactics->stragglerPunishCooldownNext,
+                      bestTarget->creature->f0_tagId, tick, castOk);
+    if (castOk) {
+        tactics->lastStragglerSpellTick = tick;
+        --tendancySpeedLeft;
+        aiLog("[smart_ai] straggler-punish: player=%d tick=%u cast %s(%s) -> enemy tag=%d(lvl=%d hp=%d%% grp=%d) "
+              "at (%u,%u) cost=%d mana=%d->%d",
+              (int) myTag, tick, keeperSpellName(chosenSpell), castMode,
+              bestTarget->creature->f0_tagId, bestTarget->level, bestTarget->hpPct, bestTargetGroup,
+              (unsigned) bestTarget->tx, (unsigned) bestTarget->ty,
+              spellCost, manaBefore, cp->cplayer->mana);
+        if (smartSpellValue() && aiTelemetrySnapshots()) {
+            char chosenBuf[64];
+            snprintf(chosenBuf, sizeof(chosenBuf), "%s->tag%d(straggler)",
+                     keeperSpellName(chosenSpell), bestTarget->creature->f0_tagId);
+            char rBuf[96];
+            snprintf(rBuf, sizeof(rBuf), "lvl=%d hp=%d%% grp=%d",
+                     bestTarget->level, bestTarget->hpPct, bestTargetGroup);
+            logAiDecision(cp, tactics, tick, "spell", chosenBuf, "SaveMana", rBuf);
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !stragglerSelfPreserve()) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world || !isActiveComputerPlayer(cp->cplayer) || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.selfPreserveInitLogged) {
+        g_aiState.selfPreserveInitLogged = true;
+        aiLog("[smart_ai] straggler-self-preserve enabled: fair-vis=true | interval=%d maxDist=%d hp<=%d%% cd=%d",
+              stragglerPreserveIntervalTicks(), stragglerPreserveMaxDist(),
+              stragglerPreserveHpPercent(), stragglerPreserveCooldownTicks());
+    }
+
+    int interval = stragglerPreserveIntervalTicks();
+    if (tactics->selfPreserveAttempted && tick >= tactics->lastSelfPreserveTick
+        && (int32_t) (tick - tactics->lastSelfPreserveTick) < interval) {
+        return tendancySpeedLeft;
+    }
+    tactics->selfPreserveAttempted = true;
+    tactics->lastSelfPreserveTick = tick;
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+
+    // Collect positions of our living conscious combat units and fairly visible hostile combat units.
+    struct UnitPos {
+        uint16_t tag = 0;
+        int x = 0;
+        int y = 0;
+    };
+    std::vector<UnitPos> ownCombat;
+    std::vector<UnitPos> visibleHostiles;
+
+    int ownGuard = 0;
+    for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
+         c && ownGuard < 512;
+         ++ownGuard) {
+        uint16_t nextTag = c->fC_playerNodeY;
+        if (c->creatureData && !isWorker(c) && c->f3C_health > 0
+            && (c->stateFlags & 0x00200001u) == 0 && c->cstate.currentStateId != 0xD8) {
+            ownCombat.push_back({c->f0_tagId, (int) (c->f16_pos.x >> 12), (int) (c->f16_pos.y >> 12)});
+        }
+        if (nextTag == 0 || nextTag == c->f0_tagId || nextTag >= 4096u || !dk2::sceneObjectsPresent[nextTag]) {
+            break;
+        }
+        c = (dk2::CCreature *) dk2::sceneObjects[nextTag];
+    }
+
+    int pGuard = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
+        int cGuard = 0;
+        for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(other->ownedCreature_first);
+             ec && cGuard < 512;
+             ++cGuard) {
+            uint16_t nextCTag = ec->fC_playerNodeY;
+            if (ec->creatureData && !isWorker(ec) && ec->f3C_health > 0
+                && (ec->stateFlags & 0x00200001u) == 0 && ec->cstate.currentStateId != 0xD8) {
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
+                    visibleHostiles.push_back({ec->f0_tagId, ex, ey});
+                }
+            }
+            if (nextCTag == 0 || nextCTag == ec->f0_tagId || nextCTag >= 4096u || !dk2::sceneObjectsPresent[nextCTag]) {
+                break;
+            }
+            ec = (dk2::CCreature *) dk2::sceneObjects[nextCTag];
+        }
+    }
+
+    struct PreserveCandidate {
+        dk2::CCreature *creature = nullptr;
+        int tx = 0;
+        int ty = 0;
+        int hpPct = 100;
+        int allies = 0;
+        int enemies = 0;
+        int priority = 0;
+        const char *reason = "";
+    };
+    std::vector<PreserveCandidate> candidates;
+
+    int maxDist = stragglerPreserveMaxDist();
+    int hpThreshold = stragglerPreserveHpPercent();
+    int cooldown = stragglerPreserveCooldownTicks();
+
+    ownGuard = 0;
+    for (dk2::CCreature *c = (dk2::CCreature *) getSceneObjectSafe(cp->cplayer->ownedCreature_first);
+         c && ownGuard < 512;
+         ++ownGuard) {
+        uint16_t nextTag = c->fC_playerNodeY;
+        uint32_t effPreserveCd = isWorker(c) ? std::max<uint32_t>((uint32_t) cooldown, 480u) : (uint32_t) cooldown;
+        if (c->creatureData && c->f3C_health > 0 && c->_belongsTo((int16_t) myTag)
+            && !cp->cplayer->hasThingInHand(c->f0_tagId)
+            && (c->stateFlags & 0x00200001u) == 0
+            && c->cstate.currentStateId != 0xD8
+            && !creatureIsRecovering(c)
+            && !isWoundedRecoveryActive(cp, c)
+            && !wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, effPreserveCd)) {
+            int tx = (int) (c->f16_pos.x >> 12);
+            int ty = (int) (c->f16_pos.y >> 12);
+            if (tx >= 0 && ty >= 0 && cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                uint16_t tileOwner = me ? (me->_playerIdFFF & 0x0FFFu) : 0;
+                if (tileOwner != myTag) {
+                    int distFromHeart = std::max(std::abs(tx - (int) heart->x), std::abs(ty - (int) heart->y));
+                    bool onEnemyTile = isHostileKeeperId(cp, tileOwner);
+                    bool inFriendlyCta = isInsideFriendlyCallToArms(cp, *tactics, tx, ty);
+
+                    int allies = 0;
+                    for (const UnitPos &up : ownCombat) {
+                        if (up.tag == c->f0_tagId) continue;
+                        if (std::max(std::abs(up.x - tx), std::abs(up.y - ty)) <= 5) ++allies;
+                    }
+                    int enemies = 0;
+                    for (const UnitPos &ep : visibleHostiles) {
+                        if (std::max(std::abs(ep.x - tx), std::abs(ep.y - ty)) <= 6) ++enemies;
+                    }
+
+                    int hpPct = creatureHealthPercent(c);
+                    bool worker = isWorker(c);
+                    bool friendlyCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
+                    const char *reason = nullptr;
+                    int prio = 0;
+
+                    // v16.0 Phase 1 + v26.0 Wave 4H-A (#71): Stop sabotaging our own CTA waves & imp-room-raid Imps!
+                    if (worker) {
+                        if (!inFriendlyCta && allies == 0 && enemies > 0
+                            && (onEnemyTile || distFromHeart > maxDist / 2 || hpPct <= hpThreshold)) {
+                            // v25.0 + Wave 4H-A (#71): Never immediately recall a healthy (>=80% HP) imp-room-raid
+                            // Imp (recorded in selfPreserveCooldowns for 180t) or peaceful border Imp!
+                            if (onEnemyTile && hpPct >= 80
+                                && wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, 240u)) {
+                                reason = nullptr;
+                            } else {
+                                reason = onEnemyTile ? "imp-enemy-tile" : "imp-isolated-threat";
+                                prio = 250 + (100 - hpPct) + enemies * 25 + (onEnemyTile ? 60 : 0);
+                            }
+                        }
+                    } else {
+                        // v27.0 Anti-Bait / Anti-Kite Self-Preserve + Audit Fix (4.2):
+                        // Never pull a healthy (>70% HP) frontline vanguard tank out of our OWN active CTA push
+                        // while the rest of the column is walking through a narrow doorway!
+                        bool severeBait = (!inFriendlyCta || hpPct <= 60)
+                                          && ((allies == 0 && ((onEnemyTile && enemies >= 2) || enemies >= 3))
+                                              || (allies == 1 && (enemies >= 4 || (onEnemyTile && enemies >= 3 && hpPct <= 75))));
+                        if (severeBait) {
+                            reason = "anti-bait-outnumbered";
+                            prio = 340 + (enemies - allies) * 45 + (100 - hpPct) * 2 + (int) c->level * 20;
+                        } else if (!inFriendlyCta && allies <= 1 && (distFromHeart > maxDist || onEnemyTile)) {
+                            // v18.5 + v26.0 Wave 4G (#53): Never bounce a healthy fighter back within 240t of a pro
+                            // combat-micro drop (kills 751x hidden proxy-drop <-> straggler-self-preserve ping-pongs!).
+                            if (hpPct > 40 && wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 240u)) {
+                                reason = nullptr;
+                            } else if (hpPct <= hpThreshold && (enemies > 0 || c->isInBattleFlag != 0 || onEnemyTile)) {
+                                reason = "wounded-detached";
+                                prio = 300 + (100 - hpPct) * 3 + (int) c->level * 20;
+                            } else if (!friendlyCtaActive && enemies > allies + 1) {
+                                reason = "outnumbered-detached";
+                                prio = 220 + (enemies - allies) * 40 + (int) c->level * 20;
+                            } else if (!friendlyCtaActive && onEnemyTile && allies == 0 && distFromHeart > maxDist) {
+                                reason = "deep-enemy-territory";
+                                prio = 180 + distFromHeart * 4 + (int) c->level * 15;
+                            }
+                        }
+                    }
+
+                    if (reason) {
+                        candidates.push_back({c, tx, ty, hpPct, allies, enemies, prio, reason});
+                    }
+                }
+            }
+        }
+        if (nextTag == 0 || nextTag == c->f0_tagId || nextTag >= 4096u || !dk2::sceneObjectsPresent[nextTag]) {
+            break;
+        }
+        c = (dk2::CCreature *) dk2::sceneObjects[nextTag];
+    }
+
+    if (candidates.empty()) return tendancySpeedLeft;
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PreserveCandidate &a, const PreserveCandidate &b) {
+                  return a.priority > b.priority;
+              });
+
+    int maxMoves = std::min(2, (int) tendancySpeedLeft);
+    int movesDone = 0;
+    for (const PreserveCandidate &cand : candidates) {
+        if (movesDone >= maxMoves || tendancySpeedLeft <= 0) break;
+
+        bool moved = false;
+        uint16_t destX = heart->x;
+        uint16_t destY = heart->y;
+        const char *destName = "Heart";
+
+        if (!isWorker(cand.creature)) {
+            // v27.0 Live-Spectator Fix: Purposeful Need-Based Rescue Destination!
+            // Never drop wounded/unhappy/specialist creatures aimlessly onto bare Heart floor:
+            //  - Angry -> Temple -> Lair -> Hatchery
+            //  - Wounded (< 85% HP) -> Lair / Hatchery / Temple (moveWoundedToRecovery)
+            //  - Healthy Warlock w/ pending research -> Library; healthy Crafter w/ queue -> Workshop
+            //  - Healthy w/ no specific need -> Lair / Hatchery / Heart!
+            auto trySmartDropRoom = [&](uint8_t rType, const char *rLbl) -> bool {
+                dk2::CRoom *rm = nullptr;
+                uint16_t rx = 0, ry = 0;
+                if (cp->cplayer->findRoomOfType((char) rType, &rm) != 0 && rm
+                    && !rm->destroyed && !rm->beingDeleted
+                    && findValidRoomDropTile(cp->world, myTag, cand.creature, rm, rx, ry)
+                    && safeMoveCreatureToTile(cp, cand.creature, rx, ry, "straggler-self-preserve")) {
+                    moved = true;
+                    destX = rx;
+                    destY = ry;
+                    destName = rLbl;
+                    return true;
+                }
+                return false;
+            };
+            if (cand.creature->cstate.anger.state >= 1) {
+                trySmartDropRoom(kRoomTemple, "Temple") || trySmartDropRoom(kRoomLair, "Lair") || trySmartDropRoom(kRoomHatchery, "Hatchery");
+            } else if (cand.hpPct < 85) {
+                WoundedMoveResult res;
+                if (moveWoundedToRecovery(cp, cand.creature, res) && res.moved) {
+                    moved = true;
+                    destX = res.tileX;
+                    destY = res.tileY;
+                    destName = res.usedRoom ? recoveryRoomName(res.roomType) : "Heart";
+                }
+            } else {
+                if ((isWarlockCreature(cand.creature) || isHeroWizard(cand.creature)) && playerHasPendingResearch(cp)) {
+                    trySmartDropRoom(kRoomLibrary, "Library");
+                } else if (isWorkshopSpecialist(cand.creature) && cp->cplayer->manufactures.numberOfUsedItems > 0) {
+                    trySmartDropRoom(kRoomWorkshop, "Workshop");
+                }
+                if (!moved) {
+                    trySmartDropRoom(kRoomLair, "Lair") || trySmartDropRoom(kRoomHatchery, "Hatchery");
+                }
+            }
+        }
+        if (!moved) {
+            if (findValidDropTileAroundPoint(cp->world, myTag, cand.creature,
+                                             heart->x, heart->y, 3, destX, destY)) {
+                moved = safeMoveCreatureToTile(cp, cand.creature, destX, destY, "straggler-self-preserve");
+            }
+        }
+
+        recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                          tactics->selfPreserveCooldownNext,
+                          cand.creature->f0_tagId, tick, moved);
+        if (moved) {
+            if (isWorker(cand.creature)) {
+                // v18.5/v25.0: Sync worker evacuation cooldown AND untag dangerous dig/gold tasks around
+                // the recall point so the Imp doesn't walk straight back into the same ambush 5s later!
+                rememberEvacAttempt(*tactics, cand.creature->f0_tagId, tick, true);
+                untagDigTasksNearPoint(cp, *tactics, cand.tx, cand.ty, 5, tick);
+            } else {
+                // v26.0 Wave 4G (#53): Mutual cooldown with proxy-drop so a recalled fighter isn't
+                // immediately thrown back onto the frontline!
+                recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                  tactics->combatMicroCooldownNext, cand.creature->f0_tagId, tick, true);
+            }
+            ++movesDone;
+            --tendancySpeedLeft;
+            aiLog("[smart_ai] straggler-self-preserve: player=%d tick=%u recalled %s tag=%d(lvl=%d hp=%d%%) "
+                  "from (%d,%d) -> (%u,%u %s) allies=%d enemies=%d reason=%s",
+                  (int) myTag, tick, isWorker(cand.creature) ? "imp" : "fighter",
+                  cand.creature->f0_tagId, (int) cand.creature->level, cand.hpPct,
+                  cand.tx, cand.ty, (unsigned) destX, (unsigned) destY, destName,
+                  cand.allies, cand.enemies, cand.reason);
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickLooseGoldPickup(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !smartLooseGoldPickup()) return tendancySpeedLeft;
+    if (!cp || !cp->cplayer || !cp->world || !isActiveComputerPlayer(cp->cplayer) || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (!g_aiState.looseGoldInitLogged) {
+        g_aiState.looseGoldInitLogged = true;
+        aiLog("[smart_ai] smart-loose-gold-pickup enabled: fair-vis=true fair-drop=true | interval=%d minGold=%d maxMoves=%d",
+              looseGoldIntervalTicks(), looseGoldMinAmount(), looseGoldMaxMoves());
+    }
+
+    RoomInventory lgInv;
+    collectRoomInventory(cp, lgInv);
+    bool noTreasuryYet = (lgInv.treasury.rooms == 0);
+    bool postSkirmish = isPostSkirmishWindowActive(tactics, tick);
+    bool hungryGold = patch::smart_ai::smartDigLogistics()
+                      && (cp->cplayer->money < 3000
+                          || tactics->activePattern == PlayerTactics::TacticalPattern::ResourcePush);
+    // v27.0 Live-Spectator Fix: When no Treasury exists yet, check every 30t (1.5s) and NEVER bail out at
+    // money >= 15,500g — always pick up loose floor gold and stack it onto the Dungeon Heart so Goblins/strays
+    // cannot steal it! (isGoldObjectAlreadyStored already prevents any re-pickup once stacked on Heart/Treasury!)
+    int interval = noTreasuryYet
+                   ? 30
+                   : ((postSkirmish || hungryGold) ? std::max(15, looseGoldIntervalTicks() / 2) : looseGoldIntervalTicks());
+    if (tactics->looseGoldAttempted && tick >= tactics->lastLooseGoldTick
+        && (int32_t) (tick - tactics->lastLooseGoldTick) < interval) {
+        return tendancySpeedLeft;
+    }
+    tactics->looseGoldAttempted = true;
+    tactics->lastLooseGoldTick = tick;
+
+    if (lgInv.treasury.rooms > 0 && lgInv.treasury.capacity > 0
+        && lgInv.treasury.used >= lgInv.treasury.capacity
+        && cp->cplayer->money >= 15500 + lgInv.treasury.slabs * 2500
+        && !(tactics->ticksToPayday > 0 && tactics->ticksToPayday <= 450)) {
+        return tendancySpeedLeft;
+    }
+
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    HotPoint hotPoints[16];
+    int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int minGold = looseGoldMinAmount();
+
+    struct LooseGoldCandidate {
+        dk2::CObject *obj = nullptr;
+        uint16_t tx = 0;
+        uint16_t ty = 0;
+        int goldHeld = 0;
+        bool onOwnTile = false;
+    };
+    std::vector<LooseGoldCandidate> candidates;
+    std::vector<uint16_t> seenObjTags;
+
+    auto scanPlayerObjects = [&](dk2::CPlayer *owner) {
+        if (!owner) return;
+        int16_t firstTag = owner->ownedObject_first;
+        if (firstTag <= 0) return;
+        uint16_t tag = (uint16_t) firstTag;
+        int guard = 0;
+        while (tag != 0 && tag < 4096u && guard < 2048) {
+            ++guard;
+            if (!dk2::sceneObjectsPresent[tag]) break;
+            dk2::CThing *thing = (dk2::CThing *) dk2::sceneObjects[tag];
+            if (!thing) break;
+            uint16_t nextTag = thing->fC_playerNodeY;
+
+            if (thing->fE_type == 2) {
+                bool dup = false;
+                for (uint16_t s : seenObjTags) {
+                    if (s == thing->f0_tagId) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    seenObjTags.push_back(thing->f0_tagId);
+                    dk2::CObject *obj = (dk2::CObject *) thing;
+                    if (obj->typeId >= 1 && obj->typeId <= 3
+                        && obj->typeObj != nullptr
+                        && (obj->typeObj->flags & 0x40) != 0
+                        && obj->unionData.l40_gold.goldHeld >= minGold
+                        && !obj->v_f74()
+                        && !cp->cplayer->hasThingInHand(obj->f0_tagId)
+                        && obj->gameTicksToDestination == 0
+                        && !wasTagOnCooldown(tactics->looseGoldCooldowns, 16, obj->f0_tagId, tick, 3600u)
+                        && !isGoldObjectAlreadyStored(cp->world, myTag, obj)) {
+                        int gx = (int) (obj->f16_pos.x >> 12);
+                        int gy = (int) (obj->f16_pos.y >> 12);
+                        if (gx >= 0 && gy >= 0
+                            && cp->world->v_testCoordsInBounds_509090((uint32_t) gx, (uint32_t) gy)
+                            && isGridCellVisible(visGrid, visW, visH, gx, gy)) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(gx, gy);
+                            bool onOwnTile = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
+                            if ((onOwnTile || isNearOwnTerritory(cp->world, myTag, gx, gy, 2))
+                                && (hotCount <= 0
+                                    || !isTileNearAnyHotPoint((uint16_t) gx, (uint16_t) gy, hotPoints, hotCount, 2))) {
+                                candidates.push_back({
+                                    obj, (uint16_t) gx, (uint16_t) gy,
+                                    obj->unionData.l40_gold.goldHeld, onOwnTile
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (nextTag == tag) break;
+            tag = nextTag;
+        }
+    };
+
+    scanPlayerObjects(cp->cplayer);
+    uint16_t neutralTag = dk2::g_neutralPlayerId;
+    if (neutralTag > 0 && neutralTag < 4096u && dk2::sceneObjectsPresent[neutralTag]) {
+        dk2::CPlayer *neutralPlayer = (dk2::CPlayer *) dk2::sceneObjects[neutralTag];
+        if (neutralPlayer && neutralPlayer != cp->cplayer) {
+            scanPlayerObjects(neutralPlayer);
+        }
+    }
+
+    if (candidates.empty()) return tendancySpeedLeft;
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const LooseGoldCandidate &a, const LooseGoldCandidate &b) {
+                  return a.goldHeld > b.goldHeld;
+              });
+
+    bool impsCollected = false;
+    std::vector<dk2::CCreature *> freeImps;
+    int maxMoves = std::min<int>(looseGoldMaxMoves() + ((postSkirmish || hungryGold) ? 1 : 0), (int) tendancySpeedLeft);
+    int movesDone = 0;
+
+    for (const LooseGoldCandidate &cand : candidates) {
+        if (movesDone >= maxMoves || tendancySpeedLeft <= 0) break;
+
+        uint16_t destX = 0;
+        uint16_t destY = 0;
+        const char *destName = "none";
+        if (!findLooseGoldDropTile(cp, cand.obj, destX, destY, destName)) {
+            continue;
+        }
+        // v19.9 + v27.0 Live-Spectator Fix: Only skip if dropping onto the EXACT same tile — NEVER skip gold
+        // lying 1-2 tiles OUTSIDE the Heart/Treasury edge! (isGoldObjectAlreadyStored already filters stored piles!)
+        if (cand.tx == destX && cand.ty == destY) {
+            recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                              tactics->looseGoldCooldownNext,
+                              cand.obj->f0_tagId, tick, true);
+            continue;
+        }
+
+        // Method 1: Safe Keeper Hand transfer for gold piles already on own floor/tiles.
+        if (cand.onOwnTile && cp->cplayer->thingsInHand_count == 0
+            && cand.obj->sub_49C160((int16_t) myTag)) {
+            bool moved = safeMoveGoldObjectToTile(cp, cand.obj, destX, destY);
+            recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                              tactics->looseGoldCooldownNext,
+                              cand.obj->f0_tagId, tick, moved);
+            if (moved) {
+                ++movesDone;
+                --tendancySpeedLeft;
+                recordFocusAction(*tactics, PlayerTactics::FocusKind::Economy, tick);
+                aiLog("[smart_ai] loose-gold-pickup: player=%d tick=%u obj=%u(gold=%d) "
+                      "at (%u,%u) -> (%u,%u %s) method=hand",
+                      (int) myTag, tick, (unsigned) cand.obj->f0_tagId, cand.goldHeld,
+                      (unsigned) cand.tx, (unsigned) cand.ty,
+                      (unsigned) destX, (unsigned) destY, destName);
+                continue;
+            }
+        }
+
+        // Method 2: Dispatch an idle Imp to haul adjacent/unclaimed loose gold cleanly.
+        bool impNear = false;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
+                && isNearTile(c, cand.tx, cand.ty, 2)) {
+                impNear = true;
+                break;
+            }
+        }
+        if (impNear) continue;
+
+        if (!impsCollected) {
+            impsCollected = true;
+            collectFreeIdleImps(cp, hotPoints, hotCount, freeImps);
+        }
+        if (freeImps.empty()) continue;
+
+        dk2::CCreature *bestImp = pickNearestIdleImp(
+            cp, *tactics, freeImps, tactics->looseGoldImpCooldowns, 8,
+            cand.tx, cand.ty, tick);
+        uint16_t dropX = 0;
+        uint16_t dropY = 0;
+        if (bestImp && findValidDropTileAroundPoint(cp->world, myTag, bestImp,
+                                                    cand.tx, cand.ty, 2, dropX, dropY)) {
+            // v20.0: Verify direct open path from Imp drop tile to loose gold (never drop Imps across a solid wall/lava!).
+            bool openToGold = !hasLiquidOrImpenetrableBarrier(cp->world, (int) dropX, (int) dropY, (int) cand.tx, (int) cand.ty);
+            if (openToGold) {
+                int steps = std::max(std::abs((int) cand.tx - (int) dropX), std::abs((int) cand.ty - (int) dropY));
+                for (int s = 1; s < steps; ++s) {
+                    int mx = (int) dropX + (((int) cand.tx - (int) dropX) * s) / steps;
+                    int my = (int) dropY + (((int) cand.ty - (int) dropY) * s) / steps;
+                    if (isSolidOrBlockedTile(cp->world, mx, my)) {
+                        openToGold = false;
+                        break;
+                    }
+                }
+            }
+            if (!openToGold) {
+                recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                                  tactics->looseGoldCooldownNext,
+                                  cand.obj->f0_tagId, tick, false);
+                continue;
+            }
+            bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "loose-gold-imp");
+            recordTagCooldown(tactics->looseGoldCooldowns, 16,
+                              tactics->looseGoldCooldownNext,
+                              cand.obj->f0_tagId, tick, moved);
+            recordImpOnRecentArray(tactics->looseGoldImpCooldowns, 8, bestImp->f0_tagId, tick, moved);
+            if (moved) {
+                ++movesDone;
+                --tendancySpeedLeft;
+                recordFocusAction(*tactics, PlayerTactics::FocusKind::Economy, tick);
+                aiLog("[smart_ai] loose-gold-pickup: player=%d tick=%u obj=%u(gold=%d) "
+                      "at (%u,%u) -> (%u,%u %s) method=imp imp=%d drop=%u,%u",
+                      (int) myTag, tick, (unsigned) cand.obj->f0_tagId, cand.goldHeld,
+                      (unsigned) cand.tx, (unsigned) cand.ty,
+                      (unsigned) destX, (unsigned) destY, destName,
+                      bestImp->f0_tagId, (unsigned) dropX, (unsigned) dropY);
+            }
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+
+// ============================================================================
+// v17.0b Pro PvP Combat Unit Micro (100% Strict-Fog, Open-Reachable & Fair Hand Rules)
+// Audited across 5 real matches:
+//   - Zero wall-drop loops (strict open-path reachability check to target enemy!)
+//   - Zero Library/Workshop/Firefly disruption
+//   - Fast independent defensive cadence (6 ticks) for pull-out (<=38% elite / <=28% std) & ranged kiting
+//   - Disciplined offensive sniper-drop (real melee tanks only) & frontline proxy-drop (420t CD, savedDist>=10)
+// ============================================================================
+char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    // v19.0 Unified Tactical Synergy: dynamic wave cadence synced to TempoBlitz & Control-Spell punish window!
+    const PlayerTactics::SynergyProfile &syn = tactics->synergy;
+    bool controlPunishWindow = (tactics->lastControlSpellTick != 0u && tick >= tactics->lastControlSpellTick
+                                && (tick - tactics->lastControlSpellTick) <= 90u);
+    uint32_t offCd = (syn.tempoBlitzWeight >= 65 || controlPunishWindow) ? 10u
+                     : ((tactics->archetype == PlayerTactics::KeeperArchetype::TempoAggressor || syn.tempoBlitzWeight >= 45) ? 14u : 20u);
+    bool defReady = (tactics->lastDefensiveMicroTick == 0u || tick < tactics->lastDefensiveMicroTick
+                     || (tick - tactics->lastDefensiveMicroTick) >= 6u);
+    bool offReady = (tactics->lastCombatMicroTick == 0u || tick < tactics->lastCombatMicroTick
+                     || (tick - tactics->lastCombatMicroTick) >= offCd);
+    if (!defReady && !offReady) return tendancySpeedLeft;
+
+    const bool ctaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
+    const bool inCombat = hasRealCombat(cp) || isSiegeCombatAlarmActive(cp);
+    if (!inCombat && !ctaActive) return tendancySpeedLeft;
+
+    // v27.0 Dual-Brain Blackboard O(1) fast-path: skip full enemy walks when visGrid sees 0 enemies!
+    const PlayerTactics::BeliefBlackboard &bbMic = refreshBeliefBlackboard(cp, *tactics);
+    if (bbMic.visibleEnemySnapCount == 0 && !tactics->situation.heartInDanger) {
+        return tendancySpeedLeft;
+    }
+
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    if (mapW < 6 || mapH < 6) return tendancySpeedLeft;
+
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    int heartX = heart ? (int) heart->x : (mapW / 2);
+    int heartY = heart ? (int) heart->y : (mapH / 2);
+
+    // 1. Gather strictly fair-visible living combat enemies via visGrid
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    struct EnemyInfo {
+        dk2::CCreature *c = nullptr;
+        int x = 0, y = 0;
+        int level = 1;
+        int hpPct = 100;
+        DropRole role = DropRole::Melee;
+        bool nearOwnLand = false;
+        bool onOwnTile = false;
+        bool isKeeperEnemy = false;
+    };
+    EnemyInfo enemies[32];
+    int enemyCount = 0;
+
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!other) break;
+        pTag = other->nextIdx;
+        if (other == cp->cplayer || other->status != 0) continue;
+        if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+        bool keeperOwner = (other->f0_tagId != dk2::g_goodPlayerId && other->f0_tagId != dk2::g_neutralPlayerId);
+        uint16_t cTag = other->ownedCreature_first;
+        for (int guard = 0; guard < 256 && cTag > 0 && enemyCount < 32; ++guard) {
+            dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(cTag);
+            if (!ec) break;
+            uint16_t nextTag = ec->fC_playerNodeY;
+            if (ec->f3C_health > 0 && ec->creatureData && !isWorker(ec)
+                && ec->cstate.currentStateId != 0xD8
+                && ec->cstate.currentStateId != 51
+                && ec->cstate.currentStateId != 52
+                && (ec->stateFlags & 0x00200001u) == 0) {
+                int ex = (int) (ec->f16_pos.x >> 12);
+                int ey = (int) (ec->f16_pos.y >> 12);
+                if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
+                    EnemyInfo &ei = enemies[enemyCount++];
+                    ei.c = ec;
+                    ei.x = ex;
+                    ei.y = ey;
+                    ei.level = std::clamp((int) ec->level, 1, 10);
+                    ei.hpPct = creatureHealthPercent(ec);
+                    ei.role = creatureDropRole(ec);
+                    ei.nearOwnLand = isNearOwnTerritory(cp->world, myTag, ex, ey, 3);
+                    dk2::MyMapElement *eme = cp->world->v_getMapElem(ex, ey);
+                    ei.onOwnTile = (eme && (eme->_playerIdFFF & 0x0FFFu) == myTag);
+                    ei.isKeeperEnemy = keeperOwner;
+                }
+            }
+            if (nextTag == cTag) break;
+            cTag = nextTag;
+        }
+    }
+
+    if (enemyCount == 0 && !ctaActive) return tendancySpeedLeft;
+
+    // Fast open-corridor line check: ensures drop tile & enemy are NOT separated by a solid wall!
+    auto hasDirectOpenPath = [&](int x0, int y0, int x1, int y1) -> bool {
+        if (hasLiquidOrImpenetrableBarrier(cp->world, x0, y0, x1, y1)) return false;
+        int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        if (steps <= 1) return true;
+        for (int s = 1; s < steps; ++s) {
+            int tx = x0 + ((x1 - x0) * s) / steps;
+            int ty = y0 + ((y1 - y0) * s) / steps;
+            if (isSolidOrBlockedTile(cp->world, tx, ty)) return false;
+        }
+        return true;
+    };
+
+    // Determine primary REACHABLE fight focal point
+    int fightX = heartX;
+    int fightY = heartY;
+    bool haveReachableFight = false;
+    if (enemyCount > 0) {
+        int bestIdx = -1;
+        int bestScore = INT32_MAX;
+        for (int i = 0; i < enemyCount; ++i) {
+            // Skip walled-off Heroes/neutrals that aren't reachable from our dungeon!
+            if (!enemies[i].isKeeperEnemy
+                && !isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) {
+                continue;
+            }
+            int dH = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
+            int sc = dH - (enemies[i].nearOwnLand ? 25 : 0) - (enemies[i].isKeeperEnemy ? 10 : 0);
+            if (sc < bestScore) {
+                bestScore = sc;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx >= 0) {
+            haveReachableFight = true;
+            int sumX = 0, sumY = 0, clusterCnt = 0;
+            for (int i = 0; i < enemyCount; ++i) {
+                if (std::max(std::abs(enemies[i].x - enemies[bestIdx].x),
+                             std::abs(enemies[i].y - enemies[bestIdx].y)) <= 6) {
+                    sumX += enemies[i].x;
+                    sumY += enemies[i].y;
+                    ++clusterCnt;
+                }
+            }
+            fightX = (clusterCnt > 0) ? (sumX / clusterCnt) : enemies[bestIdx].x;
+            fightY = (clusterCnt > 0) ? (sumY / clusterCnt) : enemies[bestIdx].y;
+            tactics->lastFightAnchorX = (int16_t) fightX;
+            tactics->lastFightAnchorY = (int16_t) fightY;
+            tactics->lastFightAnchorTick = tick;
+        }
+    }
+    if (!haveReachableFight && ctaActive) {
+        int cx = (int) (cp->callToArmsPos.x >> 12);
+        int cy = (int) (cp->callToArmsPos.y >> 12);
+        if (cx > 1 && cy > 1 && cx < mapW - 1 && cy < mapH - 1
+            && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) cx, (uint16_t) cy)) {
+            fightX = cx;
+            fightY = cy;
+            haveReachableFight = true;
+        }
+    }
+    if (!haveReachableFight && enemyCount == 0) return tendancySpeedLeft;
+
+    auto isValidOwnDropTile = [&](dk2::CCreature *c, int tx, int ty) -> bool {
+        if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) return false;
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) return false;
+        if (me->sub_454110()) return false;
+        if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) c, tx, ty)) return false;
+        if (cp->world->cmap.pNavigationSystem
+            && (cp->world->cmap.pNavigationSystem->map.mapBuf[
+                    ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
+            return false;
+        }
+        return true;
+    };
+
+    auto isCreaturePickableFairly = [&](dk2::CCreature *c) -> bool {
+        // v27.0 Anti-Bait / Fair Native Pickup Fix:
+        // In DK2, ANY Keeper (human or AI) can pick up their own creature on ANY tile on the map
+        // (own floor, neutral floor, water, bridge, or enemy corridor) EXCEPT inside an enemy room
+        // or enemy CombatPit — which c->_belongsTo(myTag) already enforces natively (CCreature.cpp:226-249)!
+        // Previously checking `_playerIdFFF == myTag` here blinded ALL 6-tick combat micro (pull-out,
+        // anti-Horny, backline kite) the instant a creature crossed a river onto enemy/neutral ground!
+        // Drops remain 100% strictly own-tile via isValidOwnDropTile() + checkPlayerAllowToDrop().
+        if (!c || !isLivingCombatCreature(c) || !c->_belongsTo(myTag)) return false;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) return false;
+        if ((c->stateFlags & 0x00200001u) != 0) return false;
+        if (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5
+            || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) return false;
+        if (isCreatureInCombatPit(c)) return false;
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+        return me != nullptr;
+    };
+
+    auto isBusyInEcoRoom = [&](const dk2::CCreature *c) -> bool {
+        if (!c) return false;
+        // v24.5: Never sniper-drop / proxy-drop a creature freshly moved by role-micro or dismissed into Entrance!
+        if (wasTagOnCooldown(tactics->roleMicroCooldowns, c->f0_tagId, tick, 120u)) return true;
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
+        dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+        if (!me) return false;
+        dk2::CRoom *rm = me->getRoom();
+        if (!rm || rm->destroyed) return false;
+        // v26.0 Wave 4D (#33): Unified researcher & Workshop crafter guards (no duplicate rules!).
+        if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) return true;
+        return false;
+    };
+
+    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false, bool openOnly = false) -> int {
+        int cnt = 0;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (meleeOnly && enemies[i].role != DropRole::Melee) continue;
+            if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) {
+                if (openOnly && !hasDirectOpenPath(tx, ty, enemies[i].x, enemies[i].y)) continue;
+                ++cnt;
+            }
+        }
+        return cnt;
+    };
+
+    auto minDistToEnemy = [&](int tx, int ty, bool openOnly = false) -> int {
+        int best = 999;
+        for (int i = 0; i < enemyCount; ++i) {
+            int d = std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty));
+            if (d < best) {
+                if (openOnly && d <= 6 && !hasDirectOpenPath(tx, ty, enemies[i].x, enemies[i].y)) continue;
+                best = d;
+            }
+        }
+        return best;
+    };
+
+    auto isTrueBacklinerType = [](int tid) -> bool {
+        return tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/ || tid == 8 /*Vampire*/
+               || tid == 23 /*DarkAngel*/ || tid == 4 /*Mistress*/
+               || tid == 34 /*Almeric*/ || tid == 36 /*Zenobia*/ || tid == 38 /*Dominique*/
+               || tid == 42 /*Kessler*/ || tid == 44 /*Zachariah*/ || tid == 45 /*Maiden*/
+               || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/;
+    };
+
+    struct AllyInfo {
+        dk2::CCreature *c = nullptr;
+        int x = 0, y = 0;
+        int level = 1;
+        int hpPct = 100;
+        DropRole role = DropRole::Melee;
+        bool pickable = false;
+        bool inRecovery = false;
+        bool busyEco = false;
+        bool isElite = false;
+        bool isScout = false;
+        bool isBackliner = false;
+    };
+    std::vector<AllyInfo> allies;
+    allies.reserve(32);
+
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+        if (!isLivingCombatCreature(c)) return true;
+        AllyInfo ai;
+        ai.c = c;
+        ai.x = (int) (c->f16_pos.x >> 12);
+        ai.y = (int) (c->f16_pos.y >> 12);
+        ai.level = std::clamp((int) c->level, 1, 10);
+        ai.hpPct = creatureHealthPercent(c);
+        int tid = c->typeId;
+        ai.isBackliner = isTrueBacklinerType(tid);
+        // Unify role so Lv1 Warlocks/DarkElves are ALWAYS treated as RangedOrMagic before first cast!
+        ai.role = ai.isBackliner ? DropRole::RangedOrMagic : creatureDropRole(c);
+        ai.pickable = isCreaturePickableFairly(c);
+        ai.inRecovery = creatureAlreadyInRecoveryRoom(c);
+        ai.busyEco = isBusyInEcoRoom(c);
+        ai.isScout = (tid == 12 /*Firefly*/);
+        ai.isElite = (ai.level >= 4 || tid == 4 /*Mistress*/ || tid == 5 /*Warlock*/
+                      || tid == 8 /*Vampire*/ || tid == 22 /*BlackKnight*/ || tid == 23 /*DarkAngel*/
+                      || (tid >= 34 && tid <= 45)  // v24.2 + v26.0: all DK2 1.7 Elites + Maiden of the Nest (45)!
+                      || isHeroBossCreature(c) || isHeroEliteTank(c)
+                      || isHeroWizard(c) || isHeroMonk(c)
+                      || tid == 17 /*Elf*/ || tid == 20 /*Fairy*/);
+        allies.push_back(ai);
+        return true;
+    });
+
+    if (allies.empty()) return tendancySpeedLeft;
+
+    auto countFriendlyTanksNear = [&](int tx, int ty, int chebR, dk2::CCreature *exclude) -> int {
+        int cnt = 0;
+        for (const AllyInfo &a : allies) {
+            if (a.c == exclude || a.role != DropRole::Melee || a.isScout || a.hpPct < 30) continue;
+            if (std::max(std::abs(a.x - tx), std::abs(a.y - ty)) <= chebR) ++cnt;
+        }
+        return cnt;
+    };
+
+    // v19.0 Trap-Killbox Micro Synergy: lightweight check for nearby friendly traps/doors (only when killbox weight >= 40).
+    struct FortCoord { int16_t x; int16_t y; };
+    FortCoord ownForts[32];
+    int ownFortCount = 0;
+    if (syn.trapKillboxWeight >= 40) {
+        uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
+        for (int g = 0; g < 64 && tTag > 0 && tTag < 4096 && ownFortCount < 32; ++g) {
+            dk2::CTrap *tr = (dk2::CTrap *) getSceneObjectSafe(tTag);
+            if (!tr) break;
+            if (tr->f3C_health > 0) {
+                ownForts[ownFortCount++] = {(int16_t) (tr->f16_pos.x >> 12), (int16_t) (tr->f16_pos.y >> 12)};
+            }
+            if (tr->fC_playerNodeY == tTag) break;
+            tTag = tr->fC_playerNodeY;
+        }
+        uint16_t dTag = (uint16_t) cp->cplayer->ownedDoor_first;
+        for (int g = 0; g < 64 && dTag > 0 && dTag < 4096 && ownFortCount < 32; ++g) {
+            dk2::CDoor *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+            if (!dr) break;
+            if (dr->f3C_health > 0) {
+                ownForts[ownFortCount++] = {(int16_t) (dr->f16_pos.x >> 12), (int16_t) (dr->f16_pos.y >> 12)};
+            }
+            if (dr->fC_playerNodeY == dTag) break;
+            dTag = dr->fC_playerNodeY;
+        }
+    }
+    auto countOwnFortsBehindLine = [&](int tx, int ty, int chebR) -> int {
+        if (ownFortCount <= 0) return 0;
+        int dTileHeart = std::max(std::abs(tx - heartX), std::abs(ty - heartY));
+        int cnt = 0;
+        for (int i = 0; i < ownFortCount; ++i) {
+            if (std::max(std::abs((int) ownForts[i].x - tx), std::abs((int) ownForts[i].y - ty)) <= chebR) {
+                int dFortHeart = std::max(std::abs((int) ownForts[i].x - heartX), std::abs((int) ownForts[i].y - heartY));
+                // Tile is AT or BEHIND our trap/door toward Heart (enemies must cross traps to reach it)
+                if (dTileHeart <= dFortHeart + 1) ++cnt;
+            }
+        }
+        return cnt;
+    };
+
+    // ------------------------------------------------------------------------
+    // DEFENSIVE MICRO (6-tick pro reaction! Never blocked by offensive drops!)
+    // MANEUVER 1: ANTI-SKELETON / ANTI-PRISONER / ANTI-HORNY VIP PULL-OUT
+    // ------------------------------------------------------------------------
+    if (defReady && enemyCount > 0) {
+        const AllyInfo *worstAlly = nullptr;
+        bool worstIsReaperEvac = false;
+        bool worstIsBaitEvac = false;
+        int worstScore = INT32_MIN;
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable || a.isScout) continue;
+            // v26.0 Wave 4F (#44) + Wave 4G (#50): Detect visible enemy Horned Reaper (typeId == 27 / hornedReaperTypeId)
+            // within <= 4 tiles of true high-value VIPs (Lv5+ or genuine elite types — NOT Lv1-4 Goblins/Trolls!)
+            // BEFORE upper filters, with 100u CD and separate action=reaper-evac telemetry!
+            uint8_t atid = a.c->typeId;
+            bool isTrueReaperVip = (a.level >= 5
+                                    || atid == 23 /*DarkAngel*/ || atid == 22 /*BlackKnight*/
+                                    || atid == 8 /*Vampire*/ || atid == 4 /*Mistress*/
+                                    || isBileDemonCreature(a.c)
+                                    || (atid >= 34 && atid <= 45)
+                                    || isHeroBossCreature(a.c) || isHeroWizard(a.c) || isHeroMonk(a.c));
+            bool reaperDanger = isTrueReaperVip
+                                && isVisibleEnemyReaperNear(cp, visGrid, visW, visH, a.x, a.y, 4);
+            bool baitedIntoAmbush = false;
+            if (!reaperDanger) {
+                if (a.inRecovery) continue;
+                // v27.0 Live-Spectator Fix: Dying defenders (<=22% HP, or <=28% for Lv4+/Elite/Backliner)
+                // on our own territory MUST ALWAYS be rescued into Lair/Hatchery — even near the Heart or when
+                // only 1-2 defenders remain! Letting a 10% HP fighter die on the next hit feeds free enemy kills!
+                bool criticalNearDeath = (a.hpPct <= 22 || ((a.level >= 4 || a.isElite || a.isBackliner) && a.hpPct <= 28));
+                // When Heart itself is under direct assault, keep healthy/mid-HP defenders (>22%) on duty,
+                // while still rescuing critically dying fighters so they heal instead of dying!
+                int dHeart = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
+                if (tactics->situation.heartInDanger && dHeart <= 7 && !criticalNearDeath) continue;
+                dk2::MyMapElement *ame = cp->world->v_getMapElem(a.x, a.y);
+                uint16_t allyTileOwner = ame ? (ame->_playerIdFFF & 0x0FFFu) : 0u;
+                bool allyOnOwnTile = (allyTileOwner == myTag);
+                bool allyOnEnemyTile = isHostileKeeperId(cp, allyTileOwner);
+                int localAllies = 0;
+                for (const AllyInfo &o : allies) {
+                    if (!o.inRecovery && !o.isScout && o.hpPct > 25
+                        && std::max(std::abs(o.x - a.x), std::abs(o.y - a.y)) <= 5) {
+                        ++localAllies;
+                    }
+                }
+                int localEnemies = countEnemiesWithin(a.x, a.y, 6, false, false);
+                // v27.0 Anti-1-Unit-Bait & Anti-Hand-Drop Ambush Protection:
+                // localAllies <= 2 already protects any 3+ fighter stack within r <= 5 from anti-bait-pull!
+                bool soloChaseOnEnemyDropFloor = (allyOnEnemyTile && !ctaActive && !tactics->situation.heartInDanger
+                                                  && localAllies == 1 && localEnemies >= 1);
+                bool pairChaseOnEnemyDropFloor = (allyOnEnemyTile && !ctaActive && !tactics->situation.heartInDanger
+                                                  && localAllies == 2 && (int) allies.size() >= 5 && localEnemies >= 2);
+                baitedIntoAmbush = soloChaseOnEnemyDropFloor || pairChaseOnEnemyDropFloor
+                                   || (!allyOnOwnTile && !tactics->situation.heartInDanger
+                                       && (!ctaActive || a.hpPct <= 60)
+                                       && localAllies <= 2
+                                       && ((localAllies == 1 && (localEnemies >= 3 || (allyOnEnemyTile && localEnemies >= 2)))
+                                           || (localAllies == 2 && (localEnemies >= 4 || (allyOnEnemyTile && localEnemies >= 3)))));
+                int minLocalAllies = (a.level >= 5 && (a.isElite || a.isBackliner)) ? 1 : (a.level >= 4 ? 2 : 3);
+                if (allyOnOwnTile && localAllies <= minLocalAllies && !criticalNearDeath) continue;
+                int cutoff = a.isElite ? 30 : (a.level >= 2 ? 24 : 18);
+                if (baitedIntoAmbush) {
+                    // 1v2+ on enemy ground or 1v3+ on neutral/river -> pull immediately at full HP!
+                    // 2v4+ or 2v3+ on enemy ground -> pull backliners at 100%, fighters at <= 85%/70%!
+                    if (localAllies <= 1) {
+                        cutoff = 100;
+                    } else if (a.isBackliner) {
+                        cutoff = 100;
+                    } else {
+                        cutoff = std::max(cutoff, (localEnemies >= 4) ? 85 : 70);
+                    }
+                }
+                if (a.level >= 5 && (a.isElite || a.isBackliner)) {
+                    cutoff = std::max(cutoff, 38);
+                }
+                // v19.0 Arcane Caster Preservation: pull back valuable backliners slightly earlier (<= 38%)
+                if (syn.casterPreserveWeight >= 55 && a.isBackliner && (a.isElite || a.level >= 3)) {
+                    cutoff = std::max(cutoff, 38);
+                }
+                // v19.5 BloodWarlord Veteran Preservation: protect Lv4+ veterans at <= 36% HP to snowball elites!
+                if (syn.veteranSnowballWeight >= 55 && a.level >= 4) {
+                    cutoff = std::max(cutoff, 36);
+                }
+                // v21.0 NecroLord Vampire Preservation (<= 40% HP so Vampires never lose a level) & CrimsonAssassin Mistress save!
+                if (syn.necroWeight >= 55 && a.c->typeId == 8 /*Vampire*/) {
+                    cutoff = std::max(cutoff, 40);
+                }
+                if (syn.assassinWeight >= 55 && (a.c->typeId == 4 /*Mistress*/ || a.level >= 4)) {
+                    cutoff = std::max(cutoff, 35);
+                }
+                // v22.3/v22.4/v22.6 Slow Bile Demon, Dark Angel & Converted Hero Virtuoso Hand-Saves!
+                if (isBileDemonCreature(a.c)) {
+                    cutoff = std::max(cutoff, (a.level >= 4) ? 38 : 32);
+                }
+                if (isDarkAngelCreature(a.c)) {
+                    cutoff = std::max(cutoff, 38);
+                }
+                if (isHeroMonk(a.c)) {
+                    cutoff = std::max(cutoff, 42);  // Army healer + anti-Undead specialist!
+                } else if (isHeroBossCreature(a.c) || isHeroWizard(a.c) || a.c->typeId == 20 /*Fairy*/) {
+                    cutoff = std::max(cutoff, 40);
+                } else if (a.c->typeId == 15 /*Giant*/) {
+                    cutoff = std::max(cutoff, 36);  // Slow Giant tank — never let him die waddling home!
+                } else if (a.c->typeId == 13 /*Knight*/ || a.c->typeId == 17 /*Elf*/) {
+                    cutoff = std::max(cutoff, 34);
+                }
+                if (a.hpPct > cutoff) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                // v26.0 Wave 4E (#36): Never ping-pong a creature already resting in an own Lair/Hatchery/Temple
+                // after pull-out when no enemy is in melee (r<=2) and it isn't actively in battle!
+                if (findWoundedRecovery(*tactics, a.c->f0_tagId, tick) != nullptr
+                    && a.c->isInBattleFlag == 0
+                    && countEnemiesWithin(a.x, a.y, 2, false, true) == 0) {
+                    dk2::MyMapElement *ame = cp->world->v_getMapElem(a.x, a.y);
+                    dk2::CRoom *arm = ame ? ame->getRoom() : nullptr;
+                    if (arm && !arm->destroyed && arm->playerId == myTag
+                        && (arm->typeId == kRoomLair || arm->typeId == kRoomHatchery || arm->typeId == kRoomTemple)) {
+                        continue;
+                    }
+                }
+                // v26.0 Wave 4C (#24) + v27.0 Pass #15: Use 90t CD for full-HP (>=95%) anti-bait-pull
+                // (cuts 18,878 full-HP ping-pongs in 3P/4P!), keeping 30t fast rescue for wounded baited units!
+                uint32_t pullMicroCd = baitedIntoAmbush
+                                       ? (a.hpPct >= 95 ? 90u : 30u)
+                                       : ((findWoundedRecovery(*tactics, a.c->f0_tagId, tick) != nullptr)
+                                          ? 120u
+                                          : ((a.level >= 4 || a.isElite) ? 40u : 240u));
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, pullMicroCd)) continue;
+                // On foreign/enemy ground or while actively in battle, check distance without straight-line wall
+                // clipping so corner-wall kiting cannot hide attackers!
+                bool useCornerSafeDist = (baitedIntoAmbush || !allyOnOwnTile || a.c->isInBattleFlag != 0);
+                if (minDistToEnemy(a.x, a.y, !useCornerSafeDist) > (useCornerSafeDist ? 6 : 5)) continue;
+                if (!criticalNearDeath && isThreatNearHeart(cp, (uint16_t) a.x, (uint16_t) a.y)) continue;
+            } else {
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 100u)) continue;
+            }
+
+            int sc = (reaperDanger ? 700 : 0) + (baitedIntoAmbush ? 360 : 0)
+                     + (a.isElite ? 450 : 140) + a.level * 60 + (45 - std::min(45, a.hpPct)) * 9;
+            if (sc > worstScore) {
+                worstScore = sc;
+                worstAlly = &a;
+                worstIsReaperEvac = reaperDanger;
+                worstIsBaitEvac = baitedIntoAmbush;
+            }
+        }
+        if (worstAlly) {
+            uint16_t destX = 0, destY = 0;
+            const char *destLabel = nullptr;
+            bool preferHatch = (worstAlly->hpPct >= 18 && cp->cplayer->mana < 40000);
+            // v26.0 Wave 4E (#36) + Wave 4F (#44): Scan ALL owned rooms of roomType (never drop into a
+            // frontline 2x2 Forward Proxy Hatchery!), reject any room within r<=8 of an enemy Horned Reaper,
+            // and strongly prefer r<=5 enemy-free + closest to own Heart (fallback to r<=3 if needed)!
+            auto tryRoom = [&](uint8_t roomType, const char *label) -> bool {
+                uint16_t bestRx = 0, bestRy = 0;
+                int bestRScore = INT32_MIN;
+                uint16_t rTagP = cp->cplayer->roomList;
+                for (int rg = 0; rg < 128 && isValidRoomTag(rTagP); ++rg) {
+                    dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTagP];
+                    uint16_t nextR = rm->playerRoomListNodeY;
+                    if (!rm->destroyed && !rm->beingDeleted && rm->playerId == myTag && rm->typeId == roomType) {
+                        uint16_t rx = 0, ry = 0;
+                        if (findValidRoomDropTile(cp->world, myTag, worstAlly->c, rm, rx, ry)) {
+                            if (countEnemiesWithin((int) rx, (int) ry, 3, false, true) == 0
+                                && !isVisibleEnemyReaperNear(cp, visGrid, visW, visH, (int) rx, (int) ry, 8)) {
+                                bool safeR5 = (countEnemiesWithin((int) rx, (int) ry, 5, false, true) == 0);
+                                int dH = std::abs((int) rx - heartX) + std::abs((int) ry - heartY);
+                                int sc = (safeR5 ? 500 : 0) + (rm->size >= 9 ? 120 : 0) - dH * 6;
+                                if (sc > bestRScore) {
+                                    bestRScore = sc;
+                                    bestRx = rx;
+                                    bestRy = ry;
+                                }
+                            }
+                        }
+                    }
+                    if (nextR == rTagP) break;
+                    rTagP = nextR;
+                }
+                if (bestRScore == INT32_MIN) return false;
+                destX = bestRx;
+                destY = bestRy;
+                destLabel = label;
+                return true;
+            };
+            // v27.0 Live-Spectator Fix: Purposeful Need-Based Pull-Out Destination!
+            //  - Angry -> Temple -> Lair -> Hatchery
+            //  - Wounded (< 80% HP) -> Lair/Hatchery -> Temple
+            //  - Healthy (>= 80% HP, e.g. anti-bait/reaper-evac) -> Library (Warlock) / Workshop (Crafter) -> Lair -> Hatchery -> Heart!
+            bool foundDest = false;
+            if (worstAlly->c->cstate.anger.state >= 1) {
+                foundDest = tryRoom(kRoomTemple, "Temple") || tryRoom(kRoomLair, "Lair") || tryRoom(kRoomHatchery, "Hatchery");
+            } else if (worstAlly->hpPct >= 80) {
+                if ((isWarlockCreature(worstAlly->c) || isHeroWizard(worstAlly->c)) && playerHasPendingResearch(cp)) {
+                    foundDest = tryRoom(kRoomLibrary, "Library");
+                } else if (isWorkshopSpecialist(worstAlly->c) && cp->cplayer->manufactures.numberOfUsedItems > 0) {
+                    foundDest = tryRoom(kRoomWorkshop, "Workshop");
+                }
+                if (!foundDest) {
+                    foundDest = tryRoom(kRoomLair, "Lair") || tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomTemple, "Temple");
+                }
+            } else {
+                foundDest = preferHatch
+                    ? (tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomLair, "Lair") || tryRoom(kRoomTemple, "Temple"))
+                    : (tryRoom(kRoomLair, "Lair") || tryRoom(kRoomHatchery, "Hatchery") || tryRoom(kRoomTemple, "Temple"));
+            }
+            if (!foundDest && (worstIsBaitEvac || worstIsReaperEvac)) {
+                if (findValidDropTileAroundPoint(cp->world, myTag, worstAlly->c,
+                                                 (uint16_t) heartX, (uint16_t) heartY, 4, destX, destY)) {
+                    destLabel = "Heart";
+                    foundDest = true;
+                }
+            }
+
+            if (foundDest && safeMoveCreatureToTile(cp, worstAlly->c, destX, destY, "pro-micro-pullout")) {
+                tactics->lastDefensiveMicroTick = tick;
+                ++tactics->combatMicroPullOuts;
+                recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                  tactics->combatMicroCooldownNext, worstAlly->c->f0_tagId, tick, true);
+                int grace = ((worstIsReaperEvac || worstIsBaitEvac) && worstAlly->hpPct >= 80)
+                            ? 90
+                            : std::max(210, woundedRecoveryGraceTicks());
+                rememberWoundedRecovery(*tactics, worstAlly->c->f0_tagId, tick, grace);
+                invalidateTickCaches(cp);
+                const char *actName = worstIsReaperEvac ? "reaper-evac"
+                                                        : (worstIsBaitEvac ? "anti-bait-pull" : "pull-out");
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%d lvl=%d hp=%d%% -> %s(%u,%u)",
+                      (int) myTag, tick, actName,
+                      (int) worstAlly->c->f0_tagId, (int) worstAlly->c->typeId,
+                      worstAlly->level, worstAlly->hpPct, destLabel, (unsigned) destX, (unsigned) destY);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+        // v27.0 Pro Imp Anti-Suicide Micro (6-tick reaction!):
+        // Rescue any endangered Imp (in battle OR HP <= 65% with visible enemy within r<=4) straight back to
+        // Dungeon Heart & untag deadly dig tiles — stops Imps walking into combat/AoE and bleeding down to 3 Imps!
+        if (!worstAlly && tendancySpeedLeft > 0) {
+            dk2::CCreature *endangeredImp = nullptr;
+            int worstImpScore = INT32_MIN;
+            int eImpX = 0, eImpY = 0, eImpHp = 100;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) return true;
+                if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                if ((ic->stateFlags & 0x00200001u) != 0 || ic->cstate.currentStateId == 0xD8
+                    || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52) return true;
+                int ix = (int) (ic->f16_pos.x >> 12);
+                int iy = (int) (ic->f16_pos.y >> 12);
+                if (std::max(std::abs(ix - heartX), std::abs(iy - heartY)) <= 5) return true;
+                int ihp = creatureHealthPercent(ic);
+                // Pass #15: Differentiated CD — 30t for wounded Imps (<=65% HP, saves Imps caught after frontline-imp-claim
+                // without 6-tick infinite loops!), 150t for healthy Imps!
+                uint32_t impSaveCd = (ihp <= 65) ? 30u : 150u;
+                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, impSaveCd)) return true;
+                if (ic->isInBattleFlag == 0 && ihp > 65) return true;
+                // P0 #2: 73.1% of imp-emergency-save spam was pulling 100% HP Imps safely covered by >=2 friendly fighters!
+                if (ihp >= 98 && countOwnCombatNearTile(cp, ix, iy, 3) >= 2) return true;
+                int enNear = countEnemiesWithin(ix, iy, 4, false, false);
+                if (enNear <= 0) return true;
+                int sc = (100 - ihp) * 6 + (ic->level >= 4 ? 220 : (int) ic->level * 30) + enNear * 40;
+                if (sc > worstImpScore) {
+                    worstImpScore = sc;
+                    endangeredImp = ic;
+                    eImpX = ix; eImpY = iy; eImpHp = ihp;
+                }
+                return true;
+            });
+            if (endangeredImp) {
+                uint16_t safeIX = 0, safeIY = 0;
+                if (findValidDropTileAroundPoint(cp->world, myTag, endangeredImp,
+                                                 (uint16_t) heartX, (uint16_t) heartY, 3, safeIX, safeIY)
+                    && safeMoveCreatureToTile(cp, endangeredImp, safeIX, safeIY, "imp-emergency-save")) {
+                    tactics->lastDefensiveMicroTick = tick;
+                    recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                                      tactics->selfPreserveCooldownNext, endangeredImp->f0_tagId, tick, true);
+                    // P0 #2: ALWAYS untag dig tasks & record digDangerZone on imp-emergency-save (regardless of HP)
+                    // so the saved Imp does not immediately sprint straight back into the exact same ambush!
+                    untagDigTasksNearPoint(cp, *tactics, eImpX, eImpY, 4, tick);
+                    recordDigDangerZone(*tactics, eImpX, eImpY, tick, 480u);
+                    invalidateTickCaches(cp);
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=imp-emergency-save tag=%d lvl=%d hp=%d%% from=(%d,%d) -> Heart(%u,%u)",
+                          (int) myTag, tick, (int) endangeredImp->f0_tagId, (int) endangeredImp->level,
+                          eImpHp, eImpX, eImpY, (unsigned) safeIX, (unsigned) safeIY);
+                    return (char) (tendancySpeedLeft - 1);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 1B (v26.0 Wave 4H-A #63): ANTI-TURNCOAT BACKLINER SAVE
+    // If an enemy cast Turncoat on one of our creatures (strictly ally->turncoatTimer != 0),
+    // immediately pull 1 neighboring pickable fragile backliner (r <= 2) to safety and record
+    // combatMicroCooldowns so proxy-drop does NOT toss it back to the traitor!
+    // ------------------------------------------------------------------------
+    if (defReady && tendancySpeedLeft > 0) {
+        const AllyInfo *turncoatVictim = nullptr;
+        int tcScore = INT32_MIN;
+        for (const AllyInfo &tc : allies) {
+            if (!tc.c || tc.c->turncoatTimer == 0) continue;
+            // Don't pull a mage to the Heart if the turncoated traitor is already right at the Heart!
+            if (std::max(std::abs(tc.x - heartX), std::abs(tc.y - heartY)) <= 4) continue;
+            for (const AllyInfo &a : allies) {
+                if (&a == &tc || !a.pickable || !a.isBackliner || a.isScout) continue;
+                if (a.c->turncoatTimer != 0) continue;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 120u)) continue;
+                if (std::max(std::abs(a.x - tc.x), std::abs(a.y - tc.y)) > 2) continue;
+                int sc = a.level * 60 + (a.isElite ? 200 : 0) + (100 - a.hpPct);
+                if (sc > tcScore) {
+                    tcScore = sc;
+                    turncoatVictim = &a;
+                }
+            }
+        }
+        if (turncoatVictim) {
+            uint16_t safeX = (uint16_t) heartX;
+            uint16_t safeY = (uint16_t) heartY;
+            const char *tcDestLbl = "Heart";
+            auto tryTcRoom = [&](uint8_t rType, const char *rLbl) -> bool {
+                dk2::CRoom *rm = nullptr;
+                uint16_t rx = 0, ry = 0;
+                if (cp->cplayer->findRoomOfType((char) rType, &rm) != 0 && rm
+                    && !rm->destroyed && !rm->beingDeleted
+                    && findValidRoomDropTile(cp->world, myTag, turncoatVictim->c, rm, rx, ry)
+                    && countEnemiesWithin((int) rx, (int) ry, 3, false, false) == 0) {
+                    safeX = rx;
+                    safeY = ry;
+                    tcDestLbl = rLbl;
+                    return true;
+                }
+                return false;
+            };
+            bool foundTcRoom = false;
+            if (turncoatVictim->hpPct < 80) {
+                foundTcRoom = tryTcRoom(kRoomLair, "Lair") || tryTcRoom(kRoomHatchery, "Hatchery");
+            } else {
+                if ((isWarlockCreature(turncoatVictim->c) || isHeroWizard(turncoatVictim->c)) && playerHasPendingResearch(cp)) {
+                    foundTcRoom = tryTcRoom(kRoomLibrary, "Library");
+                }
+                if (!foundTcRoom) {
+                    foundTcRoom = tryTcRoom(kRoomLair, "Lair") || tryTcRoom(kRoomHatchery, "Hatchery");
+                }
+            }
+            if (safeMoveCreatureToTile(cp, turncoatVictim->c, safeX, safeY, "anti-turncoat-save")) {
+                tactics->lastDefensiveMicroTick = tick;
+                ++tactics->combatMicroPullOuts;
+                recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                  tactics->combatMicroCooldownNext, turncoatVictim->c->f0_tagId, tick, true);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=anti-turncoat-save tag=%d type=%d lvl=%d hp=%d%% -> %s(%u,%u)",
+                      (int) myTag, tick, (int) turncoatVictim->c->f0_tagId, (int) turncoatVictim->c->typeId,
+                      turncoatVictim->level, turncoatVictim->hpPct, tcDestLbl, (unsigned) safeX, (unsigned) safeY);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 2: LIVE BACKLINE RANGED/MAGIC KITING BEHIND FRIENDLY TANKS
+    // v26.0 Wave 4H-B/C (#7 / #1): Dedicated wrap-safe >= 45t cooldown, skip hp <= 42% (let pull-out save
+    // immediately — kills 521 kite->pull ping-pongs!), and do NOT early-return before sniper/proxy-drop!
+    // ------------------------------------------------------------------------
+    bool kiteCadenceReady = (tactics->lastKiteBackTick == 0u || tick < tactics->lastKiteBackTick
+                             || (tick - tactics->lastKiteBackTick) >= 45u);
+    if (defReady && kiteCadenceReady && enemyCount > 0 && tendancySpeedLeft > 0) {
+        const AllyInfo *pinnedRanged = nullptr;
+        int bestKiteScore = INT32_MIN;
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable || a.inRecovery || a.isScout || !a.isBackliner) continue;
+            int tid = a.c->typeId;
+            if (a.hpPct <= 42) continue;
+            int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
+            // v19.0 Arcane Caster Preservation: kite proactively if melee closes to <= 2 tiles on a wounded caster
+            if (adjMelee <= 0 && !(syn.casterPreserveWeight >= 55 && a.hpPct < 75
+                                   && countEnemiesWithin(a.x, a.y, 2, true, true) > 0)) {
+                continue;
+            }
+            if (tid == 4 /*Mistress*/ && a.hpPct >= 68 && adjMelee < 2) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 160u)) continue;
+
+            int sc = a.level * 55 + std::max(1, adjMelee) * 130 + (100 - a.hpPct);
+            if (sc > bestKiteScore) {
+                bestKiteScore = sc;
+                pinnedRanged = &a;
+            }
+        }
+        if (pinnedRanged) {
+            int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
+            int toHeartX = heartX - fightX;
+            int toHeartY = heartY - fightY;
+            for (int dy = -5; dy <= 5; ++dy) {
+                for (int dx = -5; dx <= 5; ++dx) {
+                    int step = std::max(std::abs(dx), std::abs(dy));
+                    if (step < 2 || step > 5) continue;
+                    int tx = pinnedRanged->x + dx;
+                    int ty = pinnedRanged->y + dy;
+                    if (!isValidOwnDropTile(pinnedRanged->c, tx, ty)) continue;
+                    int dEn = minDistToEnemy(tx, ty, true);
+                    if (dEn < 2 || dEn > 5) continue;
+                    if (countEnemiesWithin(tx, ty, 1, false, true) > 0) continue;
+
+                    int sc = (dEn == 3 ? 220 : (dEn == 2 || dEn == 4 ? 160 : 80));
+                    int nearTanks = countFriendlyTanksNear(tx, ty, 3, pinnedRanged->c);
+                    sc += std::min(nearTanks, 3) * 80;
+                    if ((tx - fightX) * toHeartX + (ty - fightY) * toHeartY > 0) sc += 85;
+                    // v19.0 Trap-Killbox Anchor: kite back directly behind friendly Sentry/Freeze/Lightning traps!
+                    if (syn.trapKillboxWeight >= 40) {
+                        int forts = countOwnFortsBehindLine(tx, ty, 3);
+                        if (forts > 0) sc += std::min(forts, 2) * 115;
+                    }
+                    if (sc > bestTileScore) {
+                        bestTileScore = sc;
+                        bestX = tx;
+                        bestY = ty;
+                    }
+                }
+            }
+            if (bestX >= 0 && safeMoveCreatureToTile(cp, pinnedRanged->c,
+                                                     (uint16_t) bestX, (uint16_t) bestY, "pro-micro-kite")) {
+                tactics->lastDefensiveMicroTick = tick;
+                tactics->lastKiteBackTick = tick;
+                ++tactics->combatMicroKites;
+                recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                  tactics->combatMicroCooldownNext, pinnedRanged->c->f0_tagId, tick, true);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d",
+                      (int) myTag, tick, (int) pinnedRanged->c->f0_tagId, (int) pinnedRanged->c->typeId,
+                      pinnedRanged->level, pinnedRanged->hpPct, pinnedRanged->x, pinnedRanged->y,
+                      bestX, bestY, minDistToEnemy(bestX, bestY, true));
+                --tendancySpeedLeft;
+                if (tendancySpeedLeft <= 0) return 0;
+            }
+        }
+    }
+
+    // v26.0 Wave 4H-B (#74 — binary-verified against DKII-DX.exe 0x004918D7!):
+    // Standalone Combat Mistress Slap pass over allies (NOT right after dropThingFromHand, because
+    // sub_4918B0 explicitly returns 0 in state 0x4C / 76 drop-stun!). Strictly Mistress (4) / Dominique (38),
+    // strictly on own tile, hp >= 85%, isInBattleFlag == 0, speedChangeTimer == 0, currentStateId != 0x4C,
+    // with wrap-safe >= 45t lastWorkSlapTick cooldown so async GameAction(62) never spams every tick!
+    bool mistressSlapCdReady = (tactics->lastWorkSlapTick == 0u || tick < tactics->lastWorkSlapTick
+                                || (tick - tactics->lastWorkSlapTick) >= 45u);
+    if ((enemyCount > 0 || ctaActive) && mistressSlapCdReady && tendancySpeedLeft > 0) {
+        for (const AllyInfo &a : allies) {
+            dk2::CCreature *c = a.c;
+            if (!c || a.inRecovery || a.isScout) continue;
+            uint8_t tid = c->typeId;
+            if (tid != 4u /*Mistress*/ && tid != 38u /*Dominique*/) continue;
+            if (c->f3C_health <= 0 || c->isInBattleFlag != 0 || c->speedChangeTimer != 0) continue;
+            if (c->cstate.currentStateId == 0x4C || (c->stateFlags & 0x00200001u) != 0) continue;
+            if (a.hpPct < 85 || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+            if (c->lastSlapTick > 0 && (int) tick >= c->lastSlapTick && ((int) tick - c->lastSlapTick) < 240) continue;
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) a.x, (uint32_t) a.y)) continue;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(a.x, a.y);
+            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag) continue;
+            if (!c->sub_4918B0(myTag)) continue;
+            dk2::GameAction act{};
+            act.data1 = c->f0_tagId;
+            act.data2 = 0;
+            act.data3 = 0;
+            act.actionKind = 62;  // SlapCreature (0x3E)
+            act.playerTagId = myTag;
+            if (cp->world->callActionHandler(&act) != 0) {
+                tactics->lastWorkSlapTick = tick;
+                --tendancySpeedLeft;
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=combat-mistress-slap tag=%d type=%u lvl=%d hp=%d%%",
+                      (int) myTag, tick, (int) c->f0_tagId, (unsigned) tid, (int) c->level, a.hpPct);
+                if (tendancySpeedLeft <= 0) return 0;
+                break;  // max 1 mistress slap per tick
+            }
+        }
+    }
+
+    if (!offReady || !haveReachableFight || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 2B (v26.0 Wave 4H-B/C #78 / #1): PEEL DROP (BODYGUARD FOR MAGES)
+    // Dedicated >= 75t cooldown, valuable mages only (lv >= 3 || hp < 80%), quality tank filter,
+    // anti-suicide (localEn3 < localAl3 + 3), and NO early return when tendancySpeedLeft > 1!
+    // ------------------------------------------------------------------------
+    bool peelCadenceReady = (tactics->lastPeelDropTick == 0u || tick < tactics->lastPeelDropTick
+                             || (tick - tactics->lastPeelDropTick) >= 75u);
+    if (peelCadenceReady && enemyCount > 0 && tendancySpeedLeft > 0) {
+        const AllyInfo *threatenedMage = nullptr;
+        const EnemyInfo *assassinOnMage = nullptr;
+        int bestPeelScore = INT32_MIN;
+        for (const AllyInfo &m : allies) {
+            if (m.inRecovery || m.isScout) continue;
+            if (m.level < 3 && m.hpPct >= 80) continue;
+            uint8_t mtid = m.c->typeId;
+            if (mtid != 5u /*Warlock*/ && mtid != 6u /*DarkElf*/ && mtid != 16u /*Wizard*/
+                && mtid != 34u /*Almeric*/ && mtid != 36u /*Zenobia*/) continue;
+            if (countFriendlyTanksNear(m.x, m.y, 2, m.c) >= 2) continue;
+            for (int ei = 0; ei < enemyCount; ++ei) {
+                const EnemyInfo &e = enemies[ei];
+                if (!e.c) continue;
+                // Trap #1 safeguard: NEVER peel-drop a tank onto an invulnerable Horned Reaper!
+                if (isCreatureHornedReaper(cp->world, e.c)) continue;
+                bool isAssassin = (e.role == DropRole::Melee || e.c->typeId == 4u || e.c->typeId == 38u);
+                if (!isAssassin) continue;
+                if (std::max(std::abs(e.x - m.x), std::abs(e.y - m.y)) > 2) continue;
+                if (!hasDirectOpenPath(e.x, e.y, m.x, m.y)) continue;
+                int sc = m.level * 60 + e.level * 40 + (100 - m.hpPct);
+                if (sc > bestPeelScore) {
+                    bestPeelScore = sc;
+                    threatenedMage = &m;
+                    assassinOnMage = &e;
+                }
+            }
+        }
+        if (threatenedMage && assassinOnMage) {
+            const AllyInfo *bodyguard = nullptr;
+            int bgScore = INT32_MIN;
+            for (const AllyInfo &a : allies) {
+                if (!a.pickable || a.isScout || a.busyEco || a.inRecovery) continue;
+                if (a.role != DropRole::Melee || a.hpPct < 70 || a.c->isInBattleFlag != 0) continue;
+                if (assassinOnMage->level >= 3 && a.level < 2 && !a.isElite) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 240u)) continue;
+                if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                                     (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                     a.c->f0_tagId, tick, 300u)) continue;
+                int dToMage = std::max(std::abs(a.x - threatenedMage->x), std::abs(a.y - threatenedMage->y));
+                if (dToMage <= 3) continue;
+                int sc = a.level * 55 + a.hpPct + (a.isElite ? 120 : 0);
+                if (sc > bgScore) {
+                    bgScore = sc;
+                    bodyguard = &a;
+                }
+            }
+            if (bodyguard) {
+                uint16_t peelX = 0, peelY = 0;
+                if (findValidDropTileAroundPoint(cp->world, myTag, bodyguard->c,
+                                                 (uint16_t) threatenedMage->x, (uint16_t) threatenedMage->y,
+                                                 2, peelX, peelY)
+                    && isValidOwnDropTile(bodyguard->c, (int) peelX, (int) peelY)
+                    && hasDirectOpenPath((int) peelX, (int) peelY, threatenedMage->x, threatenedMage->y)
+                    && countEnemiesWithin((int) peelX, (int) peelY, 3, false, true)
+                       < countFriendlyTanksNear((int) peelX, (int) peelY, 3, bodyguard->c) + 3
+                    && safeMoveCreatureToTile(cp, bodyguard->c, peelX, peelY, "pro-micro-peel")) {
+                    tactics->lastCombatMicroTick = tick;
+                    tactics->lastPeelDropTick = tick;
+                    ++tactics->combatMicroDrops;
+                    recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                      tactics->combatMicroCooldownNext, bodyguard->c->f0_tagId, tick, true);
+                    invalidateTickCaches(cp);
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=peel-drop tag=%d type=%d lvl=%d hp=%d%% -> (%u,%u) guarding mage=%d vs assassin(type=%u lv%d)",
+                          (int) myTag, tick, (int) bodyguard->c->f0_tagId, (int) bodyguard->c->typeId,
+                          bodyguard->level, bodyguard->hpPct, (unsigned) peelX, (unsigned) peelY,
+                          (int) threatenedMage->c->f0_tagId, (unsigned) assassinOnMage->c->typeId, assassinOnMage->level);
+                    --tendancySpeedLeft;
+                    if (tendancySpeedLeft <= 0) return 0;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v27.0 GRANDMASTER MANEUVER: "HEART-TANK AMBUSH" ("Танкануть Сердцем")
+    // When outnumbered by a stronger advancing enemy force (enemyPwr >= 1.25x ownPwr)
+    // and our Dungeon Heart is healthy (>= 55% HP):
+    //   Phase A (enemy at dHeart = 11..26): HOLD outward sniper/proxy drops so we stop
+    //           bleeding 1-2 units in outer corridors and gather a full fist at base!
+    //   Phase B (enemy enters dHeart <= 10): DROP the full healthy fist right around our
+    //           fearless 10,000+ HP Dungeon Heart (Warlocks behind Heart, Melee flanking)
+    //           so Heart + spawning Imps + Heart Killbox soak aggro while we shred them!
+    // ------------------------------------------------------------------------
+    bool heartTankHoldBack = false;
+    if (enemyCount >= 3 && !ctaActive) {
+        dk2::CRoom *ownHeartRm = nullptr;
+        int heartHpPct = 0;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) != 0
+            && ownHeartRm && !ownHeartRm->destroyed && ownHeartRm->health > 0) {
+            // Audit Fix (4.3): Floor initialHeartHealth at stock DK2 Heart max HP (4000) so loading a save
+            // with an already-damaged Heart never falsely reports 100% HP!
+            int observedMaxH = std::max(ownHeartRm->health, 4000);
+            if (observedMaxH > tactics->initialHeartHealth) {
+                tactics->initialHeartHealth = observedMaxH;
+            }
+            if (tactics->initialHeartHealth > 0) {
+                heartHpPct = std::clamp((int) ((int64_t) ownHeartRm->health * 100 / tactics->initialHeartHealth), 0, 100);
+            }
+        }
+        if (heartHpPct >= 55) {
+            int visKeeperEnemyCnt = 0;
+            int visKeeperEnemyPwr = 0;
+            int minEnHeartDist = 999;
+            int enSumX = 0, enSumY = 0;
+            for (int i = 0; i < enemyCount; ++i) {
+                if (!enemies[i].isKeeperEnemy) continue;
+                int dH = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
+                if (dH <= 26) {
+                    ++visKeeperEnemyCnt;
+                    visKeeperEnemyPwr += creatureCombatScore(enemies[i].c);
+                    if (dH < minEnHeartDist) minEnHeartDist = dH;
+                    enSumX += enemies[i].x;
+                    enSumY += enemies[i].y;
+                }
+            }
+            int ownHealthyPwr = 0;
+            for (const AllyInfo &a : allies) {
+                if (!a.isScout && !a.inRecovery && a.hpPct >= 50) {
+                    ownHealthyPwr += creatureCombatScore(a.c);
+                }
+            }
+            bool outnumberedByPush = (visKeeperEnemyCnt >= 4 && ownHealthyPwr > 0
+                                      && visKeeperEnemyPwr * 100 >= ownHealthyPwr * 125);
+            // P1 #6: Don't spam heart-corner-cannon when our own army dominates >=1.8x (breaks 4P defensive stalemates!)
+            bool dominantOverPush = (ownHealthyPwr > 0 && ownHealthyPwr * 10 >= std::max(1, visKeeperEnemyPwr) * 18);
+            if (outnumberedByPush && minEnHeartDist > 10 && minEnHeartDist <= 26) {
+                heartTankHoldBack = true;  // Phase A: stop bleeding into outer halls — gather fist!
+            } else if (!dominantOverPush && visKeeperEnemyCnt >= 3 && minEnHeartDist <= 10 && tendancySpeedLeft > 0
+                       && (outnumberedByPush || visKeeperEnemyPwr * 100 >= std::max(1, ownHealthyPwr) * 110)) {
+                // Phase B: Enemy is AT our Heart!
+                // v27.0 GRANDMASTER "CORNER CANNON" ("Стрелковая пушка из угла в угол"):
+                // Stack ALL ranged/magic casters onto ONE exact safe back-corner tile behind the Heart so they
+                // stand up on the EXACT same tick and fire a synchronized one-shot burst volley (1 залп = 1 труп!).
+                // The moment any enemy closes within r<=2 of that corner, flip the entire cannon to the OPPOSITE
+                // safe corner behind the Heart! Melee tanks flank beside the Heart while Heart + Imps soak aggro.
+                int enCx = enSumX / std::max(1, visKeeperEnemyCnt);
+                int enCy = enSumY / std::max(1, visKeeperEnemyCnt);
+
+                // Pick a representative backliner to validate corner drop tiles
+                dk2::CCreature *sampleBack = nullptr;
+                for (const AllyInfo &a : allies) {
+                    if (a.pickable && a.isBackliner && !a.isScout && a.hpPct >= 55) { sampleBack = a.c; break; }
+                }
+                if (sampleBack) {
+                    bool curCornerValid = (tactics->heartCannonX > 2 && tactics->heartCannonY > 2
+                                           && std::max(std::abs((int) tactics->heartCannonX - heartX),
+                                                       std::abs((int) tactics->heartCannonY - heartY)) <= 5
+                                           && isValidOwnDropTile(sampleBack, (int) tactics->heartCannonX, (int) tactics->heartCannonY));
+                    int enOnCurCorner = curCornerValid
+                                        ? countEnemiesWithin((int) tactics->heartCannonX, (int) tactics->heartCannonY, 2, false, false)
+                                        : 99;
+                    bool wantFlipCorner = (!curCornerValid || enOnCurCorner > 0
+                                           || (tactics->lastHeartCannonFlipTick > 0u && tick >= tactics->lastHeartCannonFlipTick
+                                               && (tick - tactics->lastHeartCannonFlipTick) >= 160u
+                                               && countEnemiesWithin((int) tactics->heartCannonX, (int) tactics->heartCannonY, 3, false, false) > 0));
+                    if (wantFlipCorner) {
+                        int bestCX = -1, bestCY = -1, bestCSc = INT32_MIN;
+                        for (int dy = -5; dy <= 5; ++dy) {
+                            for (int dx = -5; dx <= 5; ++dx) {
+                                int cheb = std::max(std::abs(dx), std::abs(dy));
+                                if (cheb < 3 || cheb > 5) continue;
+                                int tx = heartX + dx, ty = heartY + dy;
+                                if (!isValidOwnDropTile(sampleBack, tx, ty)) continue;
+                                if (countEnemiesWithin(tx, ty, 2, false, false) > 0) continue;
+                                int enR3 = countEnemiesWithin(tx, ty, 3, false, false);
+                                int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
+                                bool isCorner = (std::abs(dx) >= 3 && std::abs(dy) >= 3);
+                                int dPrev = curCornerValid
+                                            ? std::max(std::abs(tx - (int) tactics->heartCannonX),
+                                                       std::abs(ty - (int) tactics->heartCannonY))
+                                            : 0;
+                                // Strongly reward opposite corner (>=5 tiles from threatened corner!) & max distance from enemy
+                                int sc = dToEn * 28 + (isCorner ? 120 : 0) - enR3 * 160
+                                         + (curCornerValid && dPrev >= 5 ? 220 : 0);
+                                if (sc > bestCSc) {
+                                    bestCSc = sc;
+                                    bestCX = tx;
+                                    bestCY = ty;
+                                }
+                            }
+                        }
+                        if (bestCX >= 0) {
+                            tactics->heartCannonX = (int16_t) bestCX;
+                            tactics->heartCannonY = (int16_t) bestCY;
+                            tactics->lastHeartCannonFlipTick = tick;
+                        } else {
+                            // Audit Fix (4.3): All corners overrun by enemies -> clear stale corner so Pass 1
+                            // does NOT keep dropping casters straight into an occupied enemy corner!
+                            tactics->heartCannonX = 0;
+                            tactics->heartCannonY = 0;
+                        }
+                    }
+                }
+
+                int dropsDone = 0;
+                int maxHeartDrops = std::min<int>(6, (int) tendancySpeedLeft);
+                // Pass 1: Synchronized 1-tile Corner Cannon for ALL pickable Backliners/Casters FIRST!
+                if (tactics->heartCannonX > 2 && tactics->heartCannonY > 2) {
+                    int cx = (int) tactics->heartCannonX;
+                    int cy = (int) tactics->heartCannonY;
+                    for (const AllyInfo &a : allies) {
+                        if (dropsDone >= maxHeartDrops || tendancySpeedLeft <= 0) break;
+                        if (!a.pickable || !a.isBackliner || a.isScout || a.inRecovery || a.hpPct < 55) continue;
+                        if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+                        int dToCorner = std::max(std::abs(a.x - cx), std::abs(a.y - cy));
+                        if (dToCorner <= 1) continue;  // Already stacked in active cannon corner!
+                        // Audit Fix (4.3): 95t/150t flip cooldown so casters stand up after DK2's ~1.5-2s post-drop
+                        // stun and actually fire full burst volleys instead of getting stun-locked!
+                        bool enemyOnCaster = (countEnemiesWithin(a.x, a.y, 2, false, false) > 0);
+                        uint32_t cannonCd = enemyOnCaster ? 95u : 150u;
+                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, cannonCd)) continue;
+                        if (!isValidOwnDropTile(a.c, cx, cy)) continue;
+                        if (safeMoveCreatureToTile(cp, a.c, (uint16_t) cx, (uint16_t) cy, "heart-corner-cannon")) {
+                            tactics->lastCombatMicroTick = tick;
+                            ++tactics->combatMicroDrops;
+                            recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                              tactics->combatMicroCooldownNext, a.c->f0_tagId, tick, true);
+                            invalidateTickCaches(cp);
+                            ++dropsDone;
+                            --tendancySpeedLeft;
+                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-corner-cannon tag=%d type=%d lvl=%d hp=%d%% -> corner(%d,%d) heartHp=%d%% enPwr=%d/own=%d",
+                                  (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
+                                  a.level, a.hpPct, cx, cy, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
+                        }
+                    }
+                }
+                // Pass 2: Pull remaining melee fighters to flank around the Heart
+                for (const AllyInfo &a : allies) {
+                    if (dropsDone >= maxHeartDrops || tendancySpeedLeft <= 0) break;
+                    if (!a.pickable || a.isBackliner || a.isScout || a.inRecovery || a.hpPct < 60) continue;
+                    if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+                    int dCurH = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
+                    if (dCurH <= 5) continue;  // Already fighting at the Heart!
+                    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 90u)) continue;
+                    int bestHX = -1, bestHY = -1, bestHSc = INT32_MIN;
+                    for (int dy = -5; dy <= 5; ++dy) {
+                        for (int dx = -5; dx <= 5; ++dx) {
+                            int cheb = std::max(std::abs(dx), std::abs(dy));
+                            if (cheb < 2 || cheb > 4) continue;
+                            int tx = heartX + dx, ty = heartY + dy;
+                            if (!isValidOwnDropTile(a.c, tx, ty)) continue;
+                            if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                            int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
+                            int sc = 120 - std::abs(dToEn - 3) * 18 - cheb * 6;
+                            if (sc > bestHSc) {
+                                bestHSc = sc;
+                                bestHX = tx;
+                                bestHY = ty;
+                            }
+                        }
+                    }
+                    if (bestHX >= 0 && safeMoveCreatureToTile(cp, a.c, (uint16_t) bestHX, (uint16_t) bestHY, "heart-tank-drop")) {
+                        tactics->lastCombatMicroTick = tick;
+                        ++tactics->combatMicroDrops;
+                        recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                          tactics->combatMicroCooldownNext, a.c->f0_tagId, tick, true);
+                        invalidateTickCaches(cp);
+                        ++dropsDone;
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-tank-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) heartHp=%d%% enPwr=%d/own=%d",
+                              (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
+                              a.level, a.hpPct, bestHX, bestHY, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
+                    }
+                }
+                if (dropsDone > 0) return tendancySpeedLeft;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 3: TANK SNIPER-DROP ONTO EXPOSED REACHABLE ENEMY BACKLINE / BREACH
+    // Strict open-path check prevents 100% of wall-drop loops against sealed Heroes!
+    // ------------------------------------------------------------------------
+    if (enemyCount > 0 && !heartTankHoldBack) {
+        int targetEnemyIdx = -1;
+        int bestTargetScore = INT32_MIN;
+        for (int i = 0; i < enemyCount; ++i) {
+            if (!enemies[i].nearOwnLand) continue;
+            // v26.0 Wave 4H-B (#6 P0): NEVER sniper-drop tanks onto an invulnerable Horned Reaper!
+            if (isCreatureHornedReaper(cp->world, enemies[i].c)) continue;
+            // Must be openly reachable from our dungeon (never behind a closed wall!)
+            if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) enemies[i].x, (uint16_t) enemies[i].y)) continue;
+            int ourTanksOn = countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr);
+            // v19.0/v19.5 Synergy modifiers: Anti-Caster focus, Inquisitor own-tile capture,
+            // Control-Spell punish burst, VIP Low-HP Execute Finisher, and Split-Front Home Breach Plug!
+            int synTgtBonus = 0;
+            if (syn.antiCasterFocus >= 50 && enemies[i].role == DropRole::RangedOrMagic) {
+                synTgtBonus += 140;
+            }
+            if (syn.captureModeActive && enemies[i].onOwnTile && enemies[i].hpPct <= 65) {
+                synTgtBonus += 135;
+            }
+            if (controlPunishWindow
+                && std::max(std::abs(enemies[i].x - (int) tactics->controlSpellX),
+                            std::abs(enemies[i].y - (int) tactics->controlSpellY)) <= 5) {
+                synTgtBonus += 160;
+            }
+            // VIP Low-HP Execute Finisher: jump fleeing Lv3+ enemy before rival Keeper pulls/heals it!
+            int execHpCap = (syn.assassinWeight >= 55) ? 45 : 38;
+            bool vipExecute = (enemies[i].level >= 3 && enemies[i].hpPct <= execHpCap && enemies[i].isKeeperEnemy);
+            if (vipExecute) {
+                synTgtBonus += 180 + (syn.assassinWeight >= 55 ? 120 : (syn.guerillaRaidWeight >= 55 || syn.veteranSnowballWeight >= 55 ? 60 : 0));
+            }
+            // Split-Front Home Breach Plug: if enemy is inside home perimeter while main fight is far away!
+            int dEnHeart = std::max(std::abs(enemies[i].x - heartX), std::abs(enemies[i].y - heartY));
+            int dFightHeart = std::max(std::abs(fightX - heartX), std::abs(fightY - heartY));
+            bool homeBreach = (dEnHeart <= 12 && dFightHeart >= 14 && ourTanksOn < 2);
+            if (homeBreach) {
+                synTgtBonus += 240;
+            }
+            if (enemies[i].role == DropRole::RangedOrMagic && ourTanksOn < 2) {
+                int sc = 360 + enemies[i].level * 45 - ourTanksOn * 120
+                         + (enemies[i].isKeeperEnemy ? 80 : 0) + synTgtBonus;
+                if (sc > bestTargetScore) {
+                    bestTargetScore = sc;
+                    targetEnemyIdx = i;
+                }
+            } else if ((vipExecute || homeBreach || (ourTanksOn == 0 && enemyCount >= 2)) && enemies[i].isKeeperEnemy) {
+                int sc = 160 + enemies[i].level * 30 + synTgtBonus;
+                if (sc > bestTargetScore) {
+                    bestTargetScore = sc;
+                    targetEnemyIdx = i;
+                }
+            }
+        }
+
+        if (targetEnemyIdx >= 0) {
+            const EnemyInfo &tgt = enemies[targetEnemyIdx];
+            const AllyInfo *bestTank = nullptr;
+            int bestTankScore = INT32_MIN;
+            for (const AllyInfo &a : allies) {
+                if (!a.pickable || a.isScout || a.busyEco || a.hpPct < 70) continue;
+                // v18.2/v21.3: Only true frontline fighters (or healthy Mistress >= 70% for CrimsonAssassin / >= 75% otherwise)
+                // qualify for sniper-drop; NEVER drop fragile Warlocks/DarkElves/Vampires into melee!
+                int mistressHpFloor = (syn.assassinWeight >= 55) ? 70 : 75;
+                bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= mistressHpFloor);
+                if (a.isBackliner && !healthyMistress) continue;
+                if (a.role != DropRole::Melee && !healthyMistress) continue;
+                // v27.0: Never waste sniper-drop hand actions tossing Lv1-2 Goblins(7) or Fireflies(12)!
+                if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+                // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
+                if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;
+                // v26.0 Wave 4H-B (#11): Respect roleMicroCooldowns (300u) in sniper-drop just like proxy-drop
+                // so freshly seated Workshop crafters aren't yanked back out into battle!
+                if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                                     (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                     a.c->f0_tagId, tick, 300u)) continue;
+                uint32_t sniperCd = (syn.assassinWeight >= 55) ? 240u : 360u;
+                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, sniperCd)) continue;
+                int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
+                int minSnipeDist = (syn.assassinWeight >= 55) ? 4 : 6;
+                if (dToTgt < minSnipeDist) continue;
+                if (countEnemiesWithin(a.x, a.y, 1, false, true) > 0) continue;
+
+                int sc = a.level * 60 + a.hpPct + (a.isElite ? 140 : 0)
+                         + (syn.assassinWeight >= 55 && healthyMistress ? 140 : 0)
+                         + (isBileDemonCreature(a.c) && a.level >= 4 && enemyCount >= 3
+                            && (syn.trapKillboxWeight >= 55 || syn.bastionWeight >= 55
+                                || syn.siegeWeight >= 55 || syn.pyroWeight >= 55) ? 150 : 0)
+                         + std::min(dToTgt, 18) * 5;
+                if (sc > bestTankScore) {
+                    bestTankScore = sc;
+                    bestTank = &a;
+                }
+            }
+            if (bestTank) {
+                int dropX = -1, dropY = -1, bestDropScore = INT32_MIN;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        int d = std::max(std::abs(dx), std::abs(dy));
+                        if (d < 1 || d > 2) continue;
+                        int tx = tgt.x + dx;
+                        int ty = tgt.y + dy;
+                        if (!isValidOwnDropTile(bestTank->c, tx, ty)) continue;
+                        // CRITICAL: verify direct open path from drop tile to target (no wall between them!)
+                        if (!hasDirectOpenPath(tx, ty, tgt.x, tgt.y)) continue;
+                        if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                        // v17.2 + v27.0 Anti-suicide / Anti-corner-ambush drop! Count ALL fairly visible enemies
+                        // within r<=4 (openOnly=false) so enemies hiding behind a 1-tile corner wall still cancel bait drops!
+                        int localEn4 = countEnemiesWithin(tx, ty, 4, false, false);
+                        int localAl3 = countFriendlyTanksNear(tx, ty, 3, bestTank->c);
+                        if (localEn4 >= localAl3 + 3) continue;
+                        int adjEn = countEnemiesWithin(tx, ty, 1, false, true);
+                        int sc = (d == 1 ? 180 : 140) - std::max(0, adjEn - 1) * 70;
+                        if (sc > bestDropScore) {
+                            bestDropScore = sc;
+                            dropX = tx;
+                            dropY = ty;
+                        }
+                    }
+                }
+                if (dropX >= 0 && safeMoveCreatureToTile(cp, bestTank->c,
+                                                         (uint16_t) dropX, (uint16_t) dropY, "pro-micro-sniper")) {
+                    tactics->lastCombatMicroTick = tick;
+                    ++tactics->combatMicroDrops;
+                    recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                      tactics->combatMicroCooldownNext, bestTank->c->f0_tagId, tick, true);
+                    invalidateTickCaches(cp);
+                    --tendancySpeedLeft;
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=sniper-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) vs enemy(%s lv%d at %d,%d)",
+                          (int) myTag, tick, (int) bestTank->c->f0_tagId, (int) bestTank->c->typeId,
+                          bestTank->level, bestTank->hpPct, dropX, dropY,
+                          dropRoleName(tgt.role), tgt.level, tgt.x, tgt.y);
+                    return tendancySpeedLeft;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 3B (v27.0): PRO IMP-DECOY ON ENEMY RANGED/CASTER CLUSTER
+    // Strictly gated to avoid Imp/mana bleeding: requires surplus Imps (>=9) & mana >= 45%
+    // (or heartInDanger with >=5 Imps), uses ONLY cheap Lv1-2 Imps (never Lv4 Teleport Imps!),
+    // 180t cooldown, and targets >=2 enemy casters with 0 friendly tanks on top of them!
+    // ------------------------------------------------------------------------
+    if (enemyCount >= 2 && !heartTankHoldBack && tendancySpeedLeft > 0
+        && (tactics->lastImpDecoyTick == 0u || tick < tactics->lastImpDecoyTick
+            || (tick - tactics->lastImpDecoyTick) >= 180u)) {
+        int curImpCntD = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+        int curManaPctD = (cp->cplayer->maxMana > 0)
+                          ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) : 0;
+        bool impDecoyAffordable = (curImpCntD >= 9 && curManaPctD >= 45)
+                                  || (tactics->situation.heartInDanger && curImpCntD >= 5);
+        if (impDecoyAffordable) {
+            int bestCasterIdx = -1;
+            int bestCasterCluster = 0;
+            for (int i = 0; i < enemyCount; ++i) {
+                if (!enemies[i].isKeeperEnemy || enemies[i].role != DropRole::RangedOrMagic) continue;
+                if (!enemies[i].nearOwnLand) continue;
+                if (isCreatureHornedReaper(cp->world, enemies[i].c)) continue;
+                if (countFriendlyTanksNear(enemies[i].x, enemies[i].y, 2, nullptr) > 0) continue;
+                // Must be actively threatening our army (at least 2 friendly fighters within r<=6)
+                int alliesInFire = 0;
+                for (const AllyInfo &a : allies) {
+                    if (!a.isScout && !a.inRecovery && std::max(std::abs(a.x - enemies[i].x), std::abs(a.y - enemies[i].y)) <= 6) {
+                        ++alliesInFire;
+                    }
+                }
+                if (alliesInFire < 2) continue;
+                int casterCluster = 0;
+                for (int j = 0; j < enemyCount; ++j) {
+                    if (enemies[j].role == DropRole::RangedOrMagic
+                        && std::max(std::abs(enemies[j].x - enemies[i].x), std::abs(enemies[j].y - enemies[i].y)) <= 2) {
+                        ++casterCluster;
+                    }
+                }
+                if (casterCluster >= 2 && casterCluster > bestCasterCluster) {
+                    bestCasterCluster = casterCluster;
+                    bestCasterIdx = i;
+                }
+            }
+            if (bestCasterIdx >= 0) {
+                const EnemyInfo &ctgt = enemies[bestCasterIdx];
+                // Pick ONLY a cheap Lv 1-2 healthy non-carrying Imp (never sacrifice Lv 3-4+ Teleport Imps!)
+                dk2::CCreature *decoyImp = nullptr;
+                int bestImpLvl = 99;
+                forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                    if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || ic->level > 2) return true;
+                    if (!ic->_belongsTo((int16_t) myTag) || cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                    if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) return true;
+                    if ((ic->stateFlags & 0x00200001u) != 0 || ic->cstate.currentStateId == 0xD8
+                        || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52) return true;
+                    if (creatureHealthPercent(ic) < 75) return true;
+                    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 120u)) return true;
+                    if ((int) ic->level < bestImpLvl) {
+                        bestImpLvl = (int) ic->level;
+                        decoyImp = ic;
+                    }
+                    return true;
+                });
+                if (decoyImp) {
+                    int dropX = -1, dropY = -1;
+                    for (int r = 0; r <= 1 && dropX < 0; ++r) {
+                        for (int dy = -r; dy <= r && dropX < 0; ++dy) {
+                            for (int dx = -r; dx <= r; ++dx) {
+                                int tx = ctgt.x + dx, ty = ctgt.y + dy;
+                                if (!isValidOwnDropTile(decoyImp, tx, ty)) continue;
+                                if (!hasDirectOpenPath(tx, ty, ctgt.x, ctgt.y)) continue;
+                                dropX = tx;
+                                dropY = ty;
+                                break;
+                            }
+                        }
+                    }
+                    if (dropX >= 0 && safeMoveCreatureToTile(cp, decoyImp, (uint16_t) dropX, (uint16_t) dropY, "imp-caster-decoy")) {
+                        tactics->lastImpDecoyTick = tick;
+                        tactics->lastCombatMicroTick = tick;
+                        // Audit Fix (4.1): Put decoy Imp on selfPreserveCooldowns so 6-tick imp-emergency-save
+                        // does NOT yank our intentional decoy straight back to the Heart 0.3s later!
+                        recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                                          tactics->selfPreserveCooldownNext, decoyImp->f0_tagId, tick, true);
+                        invalidateTickCaches(cp);
+                        --tendancySpeedLeft;
+                        aiLog("[smart_ai] combat-micro: player=%d tick=%u action=imp-caster-decoy tag=%d lvl=%d -> (%d,%d) distracting %d enemy casters (imps=%d mana=%d%%)",
+                              (int) myTag, tick, (int) decoyImp->f0_tagId, (int) decoyImp->level,
+                              dropX, dropY, bestCasterCluster, curImpCntD, curManaPctD);
+                        if (tendancySpeedLeft <= 0) return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANEUVER 4 & 5: DISCIPLINED FRONTLINE PROXY HAND-DROP & HEALED VETERAN RE-ENGAGE
+    // v17.0c: Fire ONLY when visible enemies are actually engaged (enemyCount > 0) OR during the
+    // initial 150-tick surge of a fresh CTA push (kills empty-CTA drop churn on closed/water maps!).
+    // ------------------------------------------------------------------------
+    bool freshCtaSurge = ctaActive && tactics->fairCtaStartTick >= 0
+                         && (int) tick >= tactics->fairCtaStartTick
+                         && ((int) tick - tactics->fairCtaStartTick) <= 150;
+    if (!heartTankHoldBack && ((enemyCount > 0 && (inCombat || ctaActive)) || freshCtaSurge)) {
+        struct StragCand {
+            const AllyInfo *ally = nullptr;
+            int score = INT32_MIN;
+        };
+        std::vector<StragCand> stragCands;
+        stragCands.reserve(16);
+        for (const AllyInfo &a : allies) {
+            if (!a.pickable || a.isScout || a.busyEco || a.inRecovery) continue;
+            // v18.3 cleanup: Zero ping-pong! Respect recent evacuation, role-micro (Library/Workshop),
+            // arena dispatch, and keep Warlocks researching until Heal is unlocked!
+            if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+            if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 300u)) continue;
+            if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 420u)) continue;
+            if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                                 (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                 a.c->f0_tagId, tick, 300u)) continue;
+            if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
+                                 (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
+                                 a.c->f0_tagId, tick, 180u)) continue;
+            if ((a.c->typeId == 5 /*Warlock*/ || a.c->typeId == 34 /*Almeric*/)
+                && isSpellPendingResearch(cp, kSpellHeal)) continue;
+            if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;
+
+            int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));
+            // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
+            // v25.0b + v26.0 (#19): Unified isProtectedResearcher() across all 4 call sites!
+            if (isProtectedResearcher(cp, a.c)) {
+                continue;
+            }
+            // v22.3/v22.6: Slow Bile Demons & Giants qualify for hand-drop even from dFight >= 9!
+            bool isBile = isBileDemonCreature(a.c);
+            bool isGiant = (a.c->typeId == 15);
+            int minProxyDist = (isBile || isGiant) ? 9 : 14;
+            // v27.0: Never waste proxy-drop hand actions on Goblins(7) or Fireflies(12)!
+            if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+            // v26.0 Wave 4G (#53): Never feed Lv 1 backliners (Warlocks/DarkElves) into frontline proxy-drop!
+            if (a.level < 2 && a.isBackliner && !tactics->situation.heartInDanger) continue;
+            if (a.hpPct < 75 || dFight < minProxyDist || (a.level < 2 && !a.isElite && !isBile && !isGiant)) continue;
+            int sc = (a.role == DropRole::Melee ? 190 : 150) + a.level * 50 + dFight * 4;
+            // v22.6 Converted Hero Virtuoso Drops: Bosses/Knights/Giants spearhead frontline, Monks heal behind!
+            if (isHeroBossCreature(a.c)) {
+                sc += 240;
+            } else if (isGiant) {
+                sc += 200;
+            } else if (a.c->typeId == 13 /*Knight*/) {
+                sc += 160;
+            } else if (isHeroMonk(a.c)) {
+                sc += 170;
+            } else if (isHeroWizard(a.c) || a.c->typeId == 17 /*Elf*/ || a.c->typeId == 20 /*Fairy*/
+                       || a.c->typeId == 45 /*Maiden*/) {
+                sc += 120;
+            }
+            // v22.3 Bile Demon Gas-Cloud Vanguard Drop: erase slow speed by dropping Lv4+ Bile Demons FIRST
+            // straight into frontline chokes / killboxes / enemy melee blobs!
+            if (isBile && (syn.trapKillboxWeight >= 55 || syn.bastionWeight >= 55
+                           || syn.siegeWeight >= 55 || syn.pyroWeight >= 55
+                           || syn.tycoonWeight >= 55 || syn.veteranSnowballWeight >= 55)) {
+                int frontTanks = countFriendlyTanksNear(fightX, fightY, 5, nullptr);
+                if (frontTanks < 3 || enemyCount >= 3) {
+                    sc += (a.level >= 4) ? 220 : 130;
+                }
+            }
+            // v19.0/v21.0 Wave-Sync Blitz & NecroLord Undead Vanguard:
+            // drop frontline tanks (or disposable Skeletons for NecroLord) FIRST, then ranged/Vampires behind!
+            if (isDarkAngelCreature(a.c)) {
+                sc += 180;
+            }
+            if (syn.necroWeight >= 55 && a.c->typeId == 9 /*Skeleton*/) {
+                sc += 110;
+            }
+            if (syn.tempoBlitzWeight >= 55 || syn.siegeWeight >= 55) {
+                int frontTanks = countFriendlyTanksNear(fightX, fightY, 5, nullptr);
+                if (frontTanks < 3 && a.role == DropRole::Melee) sc += 95;
+                else if (frontTanks >= 3 && a.role == DropRole::RangedOrMagic) sc += 75;
+            }
+            stragCands.push_back({&a, sc});
+        }
+
+        if (!stragCands.empty()) {
+            std::sort(stragCands.begin(), stragCands.end(),
+                      [](const StragCand &a, const StragCand &b) { return a.score > b.score; });
+            // v26.0 (#11 + Stage 1 #6 + Wave 4D Consolidation): Coordinated wave proxy-drop (2-3 units)
+            // with droppedX/Y[] anti-stacking AND unified O(1) cached isTileConnectedToHeart() (-40 lines,
+            // exact tol=0 & guaranteed Heart connectivity across bridges/doors!).
+            int waveCap = (enemyCount >= 8 && tendancySpeedLeft >= 3) ? 3
+                          : ((enemyCount >= 5 && tendancySpeedLeft >= 2) ? 2 : 1);
+            int droppedInWave = 0;
+            int droppedX[3] = {-1, -1, -1};
+            int droppedY[3] = {-1, -1, -1};
+            int bestPX = -1, bestPY = -1;
+
+            for (size_t ci = 0; ci < stragCands.size() && droppedInWave < waveCap && tendancySpeedLeft > 0; ++ci) {
+                const AllyInfo *straggler = stragCands[ci].ally;
+                int curDist = std::max(std::abs(straggler->x - fightX), std::abs(straggler->y - fightY));
+                int wantMinD = (straggler->role == DropRole::RangedOrMagic) ? 3 : 2;
+                int wantMaxD = (straggler->role == DropRole::RangedOrMagic) ? 9 : 8;
+                int candPX = -1, candPY = -1, bestPScore = INT32_MIN;
+
+                for (int dy = -wantMaxD; dy <= wantMaxD; ++dy) {
+                    for (int dx = -wantMaxD; dx <= wantMaxD; ++dx) {
+                        int d = std::max(std::abs(dx), std::abs(dy));
+                        if (d < wantMinD || d > wantMaxD) continue;
+                        if (curDist - d < 10) continue;  // must genuinely save >= 10 tiles!
+                        int tx = fightX + dx;
+                        int ty = fightY + dy;
+                        if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
+                        if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
+                        if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                        if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1, false, true) > 0) continue;
+                        // v17.2 Self-Play Audit Fix: Never proxy-drop a lone straggler into an outnumbered enemy killbox!
+                        int localEn3 = countEnemiesWithin(tx, ty, 3, false, true);
+                        int localWaveNear3 = 0;
+                        for (int wi = 0; wi < droppedInWave; ++wi) {
+                            if (std::max(std::abs(droppedX[wi] - tx), std::abs(droppedY[wi] - ty)) <= 3) {
+                                ++localWaveNear3;
+                            }
+                        }
+                        int localAl3 = countFriendlyTanksNear(tx, ty, 3, straggler->c) + localWaveNear3;
+                        if (localEn3 >= localAl3 + 3) continue;
+                        // O(1) cached Heart-connectivity check (exact tol=0, bridges passable, never drops into isolated pocket!)
+                        if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
+                        if (d <= 6 && !hasDirectOpenPath(tx, ty, fightX, fightY)) continue;
+
+                        // v18.3 + Stage 1 #6: Spread wave drops cleanly — forbid exact duplicate tile & include prior wave units!
+                        bool exactWaveDup = false;
+                        int crowdAllies = 0;
+                        for (int wi = 0; wi < droppedInWave; ++wi) {
+                            if (droppedX[wi] == tx && droppedY[wi] == ty) { exactWaveDup = true; break; }
+                            if (std::max(std::abs(droppedX[wi] - tx), std::abs(droppedY[wi] - ty)) <= 1) ++crowdAllies;
+                        }
+                        if (exactWaveDup) continue;
+                        for (const AllyInfo &o : allies) {
+                            if (std::max(std::abs(o.x - tx), std::abs(o.y - ty)) <= 1) ++crowdAllies;
+                        }
+                        if (crowdAllies >= 4) continue;
+                        int sc = (20 - d) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65 - crowdAllies * 35;
+                        // v19.0 Trap-Killbox Anchor & Control-Spell Punish Drop synergy
+                        if (syn.trapKillboxWeight >= 45 && ownFortCount > 0) {
+                            int forts = countOwnFortsBehindLine(tx, ty, 3);
+                            if (forts > 0) sc += std::min(forts, 2) * 85;
+                        }
+                        if (controlPunishWindow
+                            && std::max(std::abs(tx - (int) tactics->controlSpellX),
+                                        std::abs(ty - (int) tactics->controlSpellY)) <= 5) {
+                            sc += 110;
+                        }
+                        if (sc > bestPScore) {
+                            bestPScore = sc;
+                            candPX = tx;
+                            candPY = ty;
+                        }
+                    }
+                }
+
+                if (candPX >= 0 && safeMoveCreatureToTile(cp, straggler->c,
+                                                          (uint16_t) candPX, (uint16_t) candPY,
+                                                          "pro-micro-proxy")) {
+                    tactics->lastCombatMicroTick = tick;
+                    ++tactics->combatMicroDrops;
+                    recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                      tactics->combatMicroCooldownNext, straggler->c->f0_tagId, tick, true);
+                    invalidateTickCaches(cp);
+                    --tendancySpeedLeft;
+                    if (droppedInWave < 3) {
+                        droppedX[droppedInWave] = candPX;
+                        droppedY[droppedInWave] = candPY;
+                    }
+                    ++droppedInWave;
+                    bestPX = candPX;
+                    bestPY = candPY;
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=proxy-drop tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) savedDist=%d",
+                          (int) myTag, tick,
+                          (int) straggler->c->f0_tagId, (int) straggler->c->typeId,
+                          straggler->level, straggler->hpPct, straggler->x, straggler->y,
+                          candPX, candPY, curDist - std::max(std::abs(candPX - fightX), std::abs(candPY - fightY)));
+                }
+            }
+
+            if (droppedInWave > 0 && bestPX >= 0) {
+
+                // v18.1 "Shadow Tactician" (Biervampir signature!): Forward 2x2 Proxy Hatchery near frontline!
+                // When our forward staging tile is >= 20 tiles from Heart, gold >= 8,500 & area is safe,
+                // build a tiny 2x2 Hatchery (4 slabs) right at the front so pulled-out fighters heal in 3s!
+                int dProxyHeart = std::max(std::abs(bestPX - heartX), std::abs(bestPY - heartY));
+                int minProxyDist = (syn.assassinWeight >= 55) ? 16 : 20;
+                int minProxyGold = (syn.assassinWeight >= 55 || syn.tycoonWeight >= 55) ? 6500 : 8500;
+                if (dProxyHeart >= minProxyDist && cp->cplayer->money >= minProxyGold
+                    && tactics->proxyHatcheriesBuilt < 2
+                    && !tactics->situation.heartInDanger
+                    && (tactics->lastProxyHatcheryTick == 0u || tick < tactics->lastProxyHatcheryTick
+                        || (tick - tactics->lastProxyHatcheryTick) >= 1800u)
+                    && countEnemiesWithin(bestPX, bestPY, 3, false, true) == 0) {
+                    bool nearHatchExists = false;
+                    uint16_t rTag = cp->cplayer->roomList;
+                    for (int rg = 0; rg < 128 && isValidRoomTag(rTag); ++rg) {
+                        dk2::CRoom *rm = (dk2::CRoom *) getSceneObjectSafe(rTag);
+                        if (!rm) break;
+                        uint16_t nextR = rm->playerRoomListNodeY;
+                        if (!rm->destroyed && rm->typeId == kRoomHatchery) {
+                            int rx = (int) rm->centrePos.x;
+                            int ry = (int) rm->centrePos.y;
+                            if (std::max(std::abs(rx - bestPX), std::abs(ry - bestPY)) <= 14) {
+                                nearHatchExists = true;
+                                break;
+                            }
+                        }
+                        if (nextR == rTag) break;
+                        rTag = nextR;
+                    }
+                    if (!nearHatchExists) {
+                        int hx0 = -1, hy0 = -1;
+                        for (int oy = -2; oy <= 1 && hx0 < 0; ++oy) {
+                            for (int ox = -2; ox <= 1 && hx0 < 0; ++ox) {
+                                bool ok2x2 = true;
+                                for (int dy = 0; dy < 2 && ok2x2; ++dy) {
+                                    for (int dx = 0; dx < 2; ++dx) {
+                                        int tx = bestPX + ox + dx, ty = bestPY + oy + dy;
+                                        if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) { ok2x2 = false; break; }
+                                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                        if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag
+                                            || (me->_roomIdFFF & 0x0FFFu) != 0
+                                            || me->sub_454110()) {
+                                            ok2x2 = false;
+                                            break;
+                                        }
+                                        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                        if (!isTerrainWalkableFloor(td)) { ok2x2 = false; break; }
+                                    }
+                                }
+                                if (ok2x2) { hx0 = bestPX + ox; hy0 = bestPY + oy; }
+                            }
+                        }
+                        if (hx0 >= 0) {
+                            int built = 0;
+                            for (int dy = 0; dy < 2; ++dy) {
+                                for (int dx = 0; dx < 2; ++dx) {
+                                    if (cp->cplayer->fun_4C5B40((uint32_t) (hx0 + dx), (uint32_t) (hy0 + dy),
+                                                                kRoomHatchery, 0, 0)) {
+                                        ++built;
+                                    }
+                                }
+                            }
+                            if (built > 0) {
+                                tactics->lastProxyHatcheryTick = tick;
+                                ++tactics->proxyHatcheriesBuilt;
+                                invalidateTickCaches(cp);
+                                aiLog("[smart_ai] proxy-hatchery: player=%d tick=%u built forward 2x2 Hatchery (%d/4 slabs) at (%d,%d) distHeart=%d",
+                                      (int) myTag, tick, built, hx0, hy0, dProxyHeart);
+                            }
+                        }
+                    }
+                }
+                return tendancySpeedLeft;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v18.1 "Shadow Tactician": COMBAT IMP ROOM RAID (Biervampir video #2!)
+    // While armies clash, drop 1 spare healthy Imp (preferring Lv4 Teleport Imp!) right beside an
+    // undefended fair-visible enemy Portal / Lair / Treasury / Hatchery touching our territory!
+    // ------------------------------------------------------------------------
+    uint32_t impRaidCd = (syn.siegeWeight >= 55) ? 100u : ((syn.guerillaRaidWeight >= 55) ? 110u : 180u);
+    if (!isPeaceTruceActive(tick) && tendancySpeedLeft > 0 && enemyCount >= 1 && !tactics->situation.heartInDanger
+        && (tactics->lastImpRaidTick == 0u || tick < tactics->lastImpRaidTick
+            || (tick - tactics->lastImpRaidTick) >= impRaidCd)) {
+        int raidDropX = -1, raidDropY = -1;
+        uint8_t raidRoomType = 0;
+        int bestRaidScore = INT32_MIN;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other == cp->cplayer || other->status != 0) continue;
+            if (other->f0_tagId == dk2::g_goodPlayerId || other->f0_tagId == dk2::g_neutralPlayerId) continue;
+            if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
+            uint16_t rTag = other->roomList;
+            for (int rg = 0; rg < 64 && isValidRoomTag(rTag); ++rg) {
+                dk2::CRoom *rm = (dk2::CRoom *) getSceneObjectSafe(rTag);
+                if (!rm) break;
+                uint16_t nextR = rm->playerRoomListNodeY;
+                uint8_t rt = rm->typeId;
+                // v18.2 fix: CRoom_typeId_Entrance (3) is the real Portal CRoom ID (12 is TortureRoom!)
+                if (!rm->destroyed && (rt == CRoom_typeId_Entrance || rt == kRoomLair
+                                       || rt == kRoomTreasury || rt == kRoomHatchery || rt == kRoomTorture)) {
+                    int rx = (int) rm->centrePos.x;
+                    int ry = (int) rm->centrePos.y;
+                    if (isGridCellVisible(visGrid, visW, visH, rx, ry)
+                        && countEnemiesWithin(rx, ry, 3, false, true) == 0) {
+                        int baseVal = (rt == CRoom_typeId_Entrance) ? 450
+                                      : (rt == kRoomLair ? 320
+                                         : (rt == kRoomTreasury ? 270
+                                            : (rt == kRoomTorture ? 250 : 220)));
+                        // Skip if one of our Imps is already claiming right next to this room!
+                        bool impAlreadyOnRoom = false;
+                        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                            if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                            int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+                            if (std::max(std::abs(ix - rx), std::abs(iy - ry)) <= 4) {
+                                impAlreadyOnRoom = true;
+                                return false;
+                            }
+                            return true;
+                        });
+                        if (impAlreadyOnRoom) {
+                            if (nextR == rTag) break;
+                            rTag = nextR;
+                            continue;
+                        }
+                        // Look for our own valid drop tile within 3 tiles of this undefended enemy room!
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            for (int dx = -3; dx <= 3; ++dx) {
+                                int tx = rx + dx, ty = ry + dy;
+                                if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
+                                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                if (!isTerrainWalkableFloor(td)) continue;
+                                if (!hasDirectOpenPath(tx, ty, rx, ry)) continue;
+                                int sc = baseVal - (std::abs(dx) + std::abs(dy)) * 30;
+                                if (sc > bestRaidScore) {
+                                    bestRaidScore = sc;
+                                    raidDropX = tx;
+                                    raidDropY = ty;
+                                    raidRoomType = rt;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (nextR == rTag) break;
+                rTag = nextR;
+            }
+        }
+        if (raidDropX >= 0) {
+            int livingImps = 0;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                if (ic && isWorker(ic) && ic->f3C_health > 0) ++livingImps;
+                return true;
+            });
+            dk2::CCreature *raidImp = nullptr;
+            int bestImpScore = INT32_MIN;
+            if (livingImps >= 5) {
+                forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+                    if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+                    if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+                    if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
+                    if (!ic->fun_45A6D0(0) || ic->fun_48F350()) return true;
+                    if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 120u)) return true;
+                    if (creatureHealthPercent(ic) < 75) return true;
+                    int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+                    int dToRaid = std::max(std::abs(ix - raidDropX), std::abs(iy - raidDropY));
+                    if (dToRaid <= 4) return true;  // already right there
+                    dk2::MyMapElement *ime = cp->world->v_testCoordsInBounds_509090((uint32_t) ix, (uint32_t) iy)
+                                             ? cp->world->v_getMapElem(ix, iy) : nullptr;
+                    if (!ime || (ime->_playerIdFFF & 0x0FFFu) != myTag) return true;
+                    // Strongly prefer Lv4+ Teleport Imps!
+                    int sc = (ic->level >= 4 ? 300 : 0) + (int) ic->level * 40 + (ic->cstate.sub_478A20() == 5 ? 80 : 0);
+                    if (sc > bestImpScore) {
+                        bestImpScore = sc;
+                        raidImp = ic;
+                    }
+                    return true;
+                });
+            }
+            if (raidImp && isValidOwnDropTile(raidImp, raidDropX, raidDropY)
+                && safeMoveCreatureToTile(cp, raidImp, (uint16_t) raidDropX, (uint16_t) raidDropY, "imp-room-raid")) {
+                tactics->lastImpRaidTick = tick;
+                ++tactics->impRoomRaids;
+                // v26.0 Wave 4H-A (#71): Record dropped raid Imp in selfPreserveCooldowns so straggler-self-preserve
+                // does not immediately bounce it back as imp-enemy-tile before it claims the enemy room!
+                recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                                  tactics->selfPreserveCooldownNext, raidImp->f0_tagId, tick, true);
+                invalidateTickCaches(cp);
+                aiLog("[smart_ai] imp-room-raid: player=%d tick=%u dropped imp tag=%d(lv%d) -> (%d,%d) to claim enemy roomType=%u",
+                      (int) myTag, tick, (int) raidImp->f0_tagId, (int) raidImp->level,
+                      raidDropX, raidDropY, (unsigned) raidRoomType);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
+
+    return tendancySpeedLeft;
+}
+
+// ============================================================================
+// v19.5 "Grandmaster Mind": POST-SKIRMISH FRONTLINE IMP CLAIM PUSH
+// After winning a skirmish (recent fight anchor cleared with 0 visible enemies within R=6),
+// drop 1 spare healthy/Lv4 Imp onto our forward claimed border tile facing the cleared front
+// so territory & drop-zones creep forward toward the enemy base just like a human pro!
+// ============================================================================
+char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->situation.heartInDanger || tactics->lastFightAnchorTick == 0u) return tendancySpeedLeft;
+    if (tick < tactics->lastFightAnchorTick || (tick - tactics->lastFightAnchorTick) > 450u) {
+        return tendancySpeedLeft;
+    }
+    uint32_t claimCd = (tactics->synergy.siegeWeight >= 55) ? 150u
+                       : ((tactics->synergy.guerillaRaidWeight >= 55 || tactics->synergy.tempoBlitzWeight >= 55) ? 180u : 260u);
+    if (tactics->lastFrontlineClaimTick != 0u && tick >= tactics->lastFrontlineClaimTick
+        && (tick - tactics->lastFrontlineClaimTick) < claimCd) {
+        return tendancySpeedLeft;
+    }
+    // v27.0 Wave 2: Claim-Creep & Proxy-Drop Breach! During active PressAdvantage/CTA, allow advancing
+    // an Imp to claim 2-3 floor tiles in front of a breach ONLY when >=2 allied tanks cover the tile
+    // and the tile is NOT inside digDangerZones (strict Invariant #3 safety!).
+    bool claimCreepMode = ((cp->flags & MCPF_CallToArmsInUse) != 0
+                           || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage)
+                          && cp->cplayer->GetNumberOfCreaturesOfType(1u) >= 5;
+    if (hasRealCombatImpl(cp) && !claimCreepMode) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    if (visGrid.empty()) return tendancySpeedLeft;
+
+    int anchorX = (int) tactics->lastFightAnchorX;
+    int anchorY = (int) tactics->lastFightAnchorY;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    if (anchorX < 2 || anchorY < 2 || anchorX >= mapW - 2 || anchorY >= mapH - 2) return tendancySpeedLeft;
+
+    int visEnemyNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, anchorX, anchorY, 6);
+    if (visEnemyNear > 0) {
+        if (!claimCreepMode || countOwnCombatNearTile(cp, anchorX, anchorY, 4) < 2
+            || isTileInDigDangerZone(*tactics, anchorX, anchorY, tick, 3)) {
+            return tendancySpeedLeft;
+        }
+    }
+
+    // Find an own walkable border tile near anchor that touches unclaimed/enemy walkable floor!
+    int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
+    static const int kDir4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+    for (int dy = -6; dy <= 6; ++dy) {
+        for (int dx = -6; dx <= 6; ++dx) {
+            int tx = anchorX + dx, ty = anchorY + dy;
+            if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+            if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+            if (!isTerrainWalkableFloor(td)) continue;
+            // Audit Fix (#5): Re-verify digDangerZone & local enemy/ally cover at the ACTUAL drop tile (tx,ty),
+            // not just anchorX/Y up to 6 tiles away!
+            if (isTileInDigDangerZone(*tactics, tx, ty, tick, 3)) continue;
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, tx, ty, 4) > 0
+                && (!claimCreepMode || countOwnCombatNearTile(cp, tx, ty, 3) < 2)) {
+                continue;
+            }
+            int adjClaimable = 0;
+            for (int k = 0; k < 4; ++k) {
+                dk2::MyMapElement *nme = cp->world->v_getMapElem(tx + kDir4[k][0], ty + kDir4[k][1]);
+                if (!nme) continue;
+                uint16_t nOwner = nme->_playerIdFFF & 0x0FFFu;
+                if (nOwner == myTag) continue;
+                dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                if (isTerrainWalkableFloor(ntd) && !nme->sub_454110()) {
+                    adjClaimable += isHostileKeeperId(cp, nOwner) ? 2 : 1;
+                }
+            }
+            if (adjClaimable <= 0) continue;
+            int sc = adjClaimable * 80 - (std::abs(dx) + std::abs(dy)) * 20;
+            if (sc > bestTileScore) {
+                bestTileScore = sc;
+                bestX = tx;
+                bestY = ty;
+            }
+        }
+    }
+    if (bestX < 0) return tendancySpeedLeft;
+
+    // Skip if one of our Imps is already claiming right there
+    int totalImps = 0;
+    bool impNear = false;
+    dk2::CCreature *bestImp = nullptr;
+    int bestImpScore = INT32_MIN;
+    forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+        if (!ic || !isWorker(ic) || ic->f3C_health <= 0) return true;
+        ++totalImps;
+        int ix = (int) (ic->f16_pos.x >> 12), iy = (int) (ic->f16_pos.y >> 12);
+        int d = std::max(std::abs(ix - bestX), std::abs(iy - bestY));
+        if (d <= 4) { impNear = true; return true; }
+        if (cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
+        if ((ic->stateFlags & 0x00200001u) != 0) return true;
+        if (creatureHealthPercent(ic) < 75) return true;
+        if (wasRecentlyEvacuated(*tactics, ic->f0_tagId, tick)) return true;
+        if (d < 8) return true;
+        int sc = (ic->level >= 4 ? 260 : 0) + (int) ic->level * 30 + (ic->cstate.sub_478A20() == 5 ? 90 : 0);
+        if (sc > bestImpScore) {
+            bestImpScore = sc;
+            bestImp = ic;
+        }
+        return true;
+    });
+    if (impNear || totalImps < 4 || !bestImp) return tendancySpeedLeft;
+
+    if (safeMoveCreatureToTile(cp, bestImp, (uint16_t) bestX, (uint16_t) bestY, "frontline-imp-claim")) {
+        tactics->lastFrontlineClaimTick = tick;
+        ++tactics->frontlineClaimCount;
+        // Audit Fix (#5): Put claimed Imp on selfPreserveCooldowns so evacuateImps doesn't bounce it straight back!
+        recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                          tactics->selfPreserveCooldownNext, bestImp->f0_tagId, tick, true);
+        invalidateTickCaches(cp);
+        aiLog("[smart_ai] frontline-imp-claim: player=%d tick=%u dropped imp tag=%d(lv%d) -> (%d,%d) near cleared front (%d,%d) total=%d",
+              (int) myTag, tick, (int) bestImp->f0_tagId, (int) bestImp->level,
+              bestX, bestY, anchorX, anchorY, tactics->frontlineClaimCount);
+        return (char) (tendancySpeedLeft - 1);
+    }
+    return tendancySpeedLeft;
+}

@@ -289,6 +289,31 @@ void dk2::CEngine2DSprite::addMyD3D3VertexTriangle(int a2, SceneObject2E *a3) {
     float uLeft = f1C_curReduction->texUMul * leftNorm + f1C_curReduction->texUAdd;
     float vBottom = f1C_curReduction->texVMul * bottomNorm + f1C_curReduction->texVAdd;
     float vTop = f1C_curReduction->texVMul * topNorm + f1C_curReduction->texVAdd;
+    // v27.0 UI Atlas Bleeding Fix: When a 2D sprite (e.g. InGameDigit "+54"/"-0" mana rate digits)
+    // is packed inside a shared 256x256 texture atlas (texUMul < 1 or texVMul < 1), half-texel inset
+    // prevents LINEAR/ANISOTROPIC sampling across the cell boundary into adjacent opaque atlas sprites!
+    if (f1C_curReduction->texUMul > 0.0f && f1C_curReduction->texUMul < 0.999f) {
+        float du = (f1C_curReduction->surfWidth8 > 0)
+                   ? (f1C_curReduction->texUMul / (float) f1C_curReduction->surfWidth8)
+                   : (1.0f / 256.0f);
+        float minU = f1C_curReduction->texUAdd + 0.51f * du;
+        float maxU = f1C_curReduction->texUAdd + f1C_curReduction->texUMul - 0.51f * du;
+        if (minU < maxU) {
+            if (uLeft < minU) uLeft = minU;
+            if (uRight > maxU) uRight = maxU;
+        }
+    }
+    if (f1C_curReduction->texVMul > 0.0f && f1C_curReduction->texVMul < 0.999f) {
+        float dv = (f1C_curReduction->surfHeight8 > 0)
+                   ? (f1C_curReduction->texVMul / (float) f1C_curReduction->surfHeight8)
+                   : (1.0f / 256.0f);
+        float minV = f1C_curReduction->texVAdd + 0.51f * dv;
+        float maxV = f1C_curReduction->texVAdd + f1C_curReduction->texVMul - 0.51f * dv;
+        if (minV < maxV) {
+            if (vTop < minV) vTop = minV;
+            if (vBottom > maxV) vBottom = maxV;
+        }
+    }
 
     float posZ_div10 = this->fC_posZ * 0.1;
     pLeftTop->vec = Vec3f {(float) left, (float) top, posZ_div10 };

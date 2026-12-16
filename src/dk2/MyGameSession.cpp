@@ -10,6 +10,7 @@
 #include "dk2/MyFoundThingResult.h"
 #include "math/q12_utils.h"
 #include "patches/ai_sandbox.h"
+#include "patches/live_hud.h"
 #include "patches/flame_main.h"
 #include "patches/smart_ai.h"
 
@@ -221,6 +222,9 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                     this->pWorld->v_f28_saveToFile(v84);
                     ++this->f292;
                     this->saveTick288 += 30 * this->gameTicksPerSecond;
+                }
+                if (patch::live_hud::isSpectatorModeActive()) {
+                    patch::live_hud::filterSpectatorActions(this->pWorld, actions);
                 }
                 for (unsigned int i = 0; i < actions.actionArr_count; ++i) {
                     patch::smart_ai::noteHumanGameAction(this->pWorld, actions.actionArr[i]);

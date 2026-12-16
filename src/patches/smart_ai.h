@@ -539,6 +539,10 @@ namespace patch::smart_ai {
 
     char dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    bool isPrePaydayTrainingFreeze(dk2::MyComputerPlayer *cp);
+    char tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    bool getKeeperLiveBrief(uint16_t playerTagId, const char *&outArchetype,
+                            const char *&outGambit, const char *&outPhase, const char *&outTempo);
 
     bool unconsciousRescue();
     int unconsciousRescueIntervalTicks();
@@ -782,6 +786,7 @@ namespace patch::smart_ai {
     bool smartRoomGeometryFix();
     int roomGeometryIntervalTicks();
     char tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickParallelRoomBuilder(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     bool preventFriendlySlap();
     void logFriendlySlapBlocked(dk2::MyComputerPlayer *cp);

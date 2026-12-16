@@ -20,6 +20,7 @@
 #include "gog_patch.h"
 #include "patches/big_resolution_fix/expand_surf_idx_array.h"
 #include "patches/micro_patches.h"
+#include "patches/live_hud.h"
 #include "patches/smart_ai.h"
 #include "tools/bug_hunter.h"
 #include "patches/opengl/opengl_patch.h"
@@ -203,6 +204,11 @@ BOOL __cdecl dk2::CDefaultPlayerInterface_onMouseAction(
 #if __has_include(<dk2_research.h>)
     research::onMouseAction(a4_dplif);
 #endif
+    if (patch::live_hud::isSpectatorModeActive()) {
+        // Read-only Spectator Mode: allow GUI/minimap/Esc & free WASD/mouse-wheel/Q-E camera,
+        // but block 3D world left/right clicks so viewer can never dig, slap, pick up or cast!
+        return 1;
+    }
     if (a1_KeyCode_F0toF3 == 0xF0) {
         a4_dplif->handleLeftClick(a2_isPressed, &a4_dplif->_underHand);
     } else {
@@ -1048,7 +1054,7 @@ int dk2::CDefaultPlayerInterface::fun_4039A0(int a4) {
         this->f101 = 0;
         this->f105 = 1;
     }
-    if (pPlayer->status) {
+    if (pPlayer->status && !patch::live_hud::isSpectatorModeActive()) {
         if ((pPlayer->playerFlags & 0x400000) == 0) {
             this->f101 = 1;
             this->fFD = 1;

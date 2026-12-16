@@ -357,7 +357,13 @@ namespace patch::smart_ai::detail {
     extern flame_config::define_flame_option<bool> o_smart_choke_caster_doctrine;
     extern flame_config::define_flame_option<bool> o_smart_bridge_builder;
     extern flame_config::define_flame_option<bool> o_multiplayer;
+    extern flame_config::define_flame_option<int> o_peace_truce_ticks;
     extern flame_config::define_flame_option<std::string> o_log_file;
+
+    inline bool isPeaceTruceActive(uint32_t tick) {
+        int truceTicks = o_peace_truce_ticks.get();
+        return truceTicks > 0 && tick < (uint32_t) truceTicks;
+    }
 
     // ---- Shared constants & data structures ----
     constexpr int kRoomTreasury = CRoom_typeId_Treasury;   // 1
@@ -791,6 +797,7 @@ namespace patch::smart_ai::detail {
         uint32_t lastHornyRetryTick = 0;
         bool hornySkipLogged = false;
         uint32_t lastHornySkipLogTick = 0;
+        uint32_t lastSiegeDoorScanTick = 0;
         bool hornyUnavailableLogged = false;
 
         bool prisonTransferAttempted = false;
@@ -836,7 +843,6 @@ namespace patch::smart_ai::detail {
         RecentEvacAttempt rescueTargetCooldowns[16];
         uint32_t rescueTargetCooldownNext = 0;
         RecentImpMove rescueImpCooldowns[16];
-        uint32_t rescueImpCooldownNext = 0;
 
         bool resourceAttempted = false;
         uint32_t lastResourceTick = 0;
@@ -856,8 +862,6 @@ namespace patch::smart_ai::detail {
 
         bool roleMicroAttempted = false;
         uint32_t lastRoleMicroTick = 0;
-        bool roleMicroSkipLogged = false;
-        uint32_t lastRoleMicroSkipLogTick = 0;
         RecentEvacAttempt roleMicroCooldowns[32];
         uint32_t roleMicroCooldownNext = 0;
 
@@ -868,8 +872,6 @@ namespace patch::smart_ai::detail {
 
         bool manaTileAttempted = false;
         uint32_t lastManaTileTick = 0;
-        bool manaTileSkipLogged = false;
-        uint32_t lastManaTileSkipLogTick = 0;
         RecentImpMove manaTileImpCooldowns[16];
         uint32_t manaTileImpCooldownNext = 0;
 
@@ -895,6 +897,10 @@ namespace patch::smart_ai::detail {
             uint16_t discoveredRoomX = 0;
             uint16_t discoveredRoomY = 0;
             bool hasDiscoveredRoom = false;
+            // v27.0 Killer Instinct: Dedicated Enemy Dungeon Heart memory (never overwritten by Temple/Lair!)
+            uint16_t discoveredHeartX = 0;
+            uint16_t discoveredHeartY = 0;
+            bool hasDiscoveredHeart = false;
             // v12.4 strictly fair-vision observed enemy features
             int obsMelee = 0;
             int obsRanged = 0;
@@ -1195,6 +1201,21 @@ namespace patch::smart_ai::detail {
         bool lairExpandLogSet = false;
         bool lairExpandBlocked = false;
         bool libExpandBlocked = false;
+        bool pitExpandBlocked = false;
+        uint8_t parallelRoomType = 0;
+        uint8_t parallelRoomSide = 0;
+        int16_t parallelRoomX0 = 0;
+        int16_t parallelRoomY0 = 0;
+        uint32_t parallelRoomStartTick = 0;
+        uint32_t lastParallelBuildTick = 0;
+        int initialHeartHealth = 0;
+        int16_t heartCannonX = 0;
+        int16_t heartCannonY = 0;
+        uint32_t lastHeartCannonFlipTick = 0;
+        uint32_t lastImpDecoyTick = 0;
+        bool gemEconomyOnline = false;
+        int16_t gemSeamX = 0;
+        int16_t gemSeamY = 0;
         uint32_t lastLibDigImpTick = 0;
         uint8_t lastBrokenRoomSellType = 0;
         uint32_t lastBrokenRoomSellTick = 0;
@@ -1490,6 +1511,10 @@ namespace patch::smart_ai::detail {
         uint32_t lastTempleSacrificeTick = 0;
         int templeSacrificeCount = 0;
         uint32_t lastPortalDigTick = 0;
+        int16_t failedNeutralDigX[4] = {};
+        int16_t failedNeutralDigY[4] = {};
+        uint32_t failedNeutralDigUntil[4] = {};
+        int failedNeutralDigNext = 0;
         // v24.2 + v26.0 Elite Creature Pattern State (bits 0..8: Almeric, Knud, Bane, Furnace, Gervaise, Dominique, Kaleb, Zachariah, Bloz)
         uint16_t eliteAttractedMask = 0;
         uint8_t activeElitePattern = 0;      // 0=none, 1..5=5x5+4corners, 6=Dominique, 7=Kaleb, 8=Zachariah, 9=Bloz
@@ -1663,6 +1688,8 @@ namespace patch::smart_ai::detail {
         int lastDominantSynergy = -1;
         // v19.5 Pro Work-Slap Haste & Post-Skirmish Frontline Imp Claim state
         uint32_t lastWorkSlapTick = 0;
+        uint32_t lastImpRallyTick = 0;
+        uint32_t lastNearbyGoldMineTick = 0;
         int workSlapCount = 0;
         uint32_t lastFrontlineClaimTick = 0;
         int frontlineClaimCount = 0;
@@ -1694,6 +1721,133 @@ namespace patch::smart_ai::detail {
         bool cachedLibStatusValid = false;
         bool cachedHasFreeBookSlot = false;
         int cachedPendingResearch = 0;
+
+        // v27.0 Wave 1: CAD low-HP debounce + Pre-Payday Training unload throttle + BeliefBlackboard
+        uint32_t cadLowHpSinceTick = 0;
+        uint32_t lastPrePaydayUnloadTick = 0;
+
+        struct VisibleEnemySnap {
+            uint16_t tag = 0;
+            uint16_t ownerTag = 0;
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint8_t level = 0;
+            uint8_t hpPct = 100;
+            uint8_t typeId = 0;
+            uint8_t flags = 0;  // bit 0=worker, bit 1=reaper
+            int power = 0;
+        };
+
+        struct BeliefBlackboard {
+            uint32_t tick = 0;
+            bool dirtyUnits = true;
+            bool dirtyRooms = true;
+            bool dirtyVis = true;
+            int livingCombatCount = 0;
+            int ownCombatPower = 0;
+            int avgCombatLevelX10 = 10;
+            int visibleEnemyCount = 0;
+            int visibleEnemyPower = 0;
+            int nearestEnemyHeartDistSq = INT32_MAX;
+            uint16_t nearestEnemyX = 0;
+            uint16_t nearestEnemyY = 0;
+            int visibleEnemySnapCount = 0;
+            VisibleEnemySnap visibleEnemies[48];
+
+            void markDirty(bool units = true, bool rooms = true, bool vis = false) {
+                if (units) dirtyUnits = true;
+                if (rooms) dirtyRooms = true;
+                if (vis) dirtyVis = true;
+            }
+        } blackboard;
+
+        // v27.0 Wave 2: Coordinate-free Map Passport (0 POI coordinates! Strictly Skirmish preview traits)
+        struct MapPassport {
+            bool computed = false;
+            int mapW = 0;
+            int mapH = 0;
+            int playerCount = 2;
+            int lavaWaterRatioPct = 0;
+            int opennessPct = 0;
+            bool startsWithPortal = false;
+            bool isIslandMap = false;
+            bool isCrampedMap = false;
+        } passport;
+
+        // v27.0 Wave 2 + Audit Fixes (2.1-2.4): Fair 2x2-block integer Influence Maps
+        // Separate rawVuln (persistent 2100t memory) vs net vulnerability (rawVuln - 0.65*threat) so Pass 3 never erases memory!
+        struct InfluenceMaps {
+            static constexpr int kMaxDim = 64;
+            static constexpr int kMaxCells = kMaxDim * kMaxDim;
+            bool valid = false;
+            int gridW = 0;
+            int gridH = 0;
+            uint32_t lastUpdateTick = 0;
+            int16_t threat[kMaxCells] = {};
+            int16_t rawVuln[kMaxCells] = {};
+            int16_t vulnerability[kMaxCells] = {};
+            uint32_t lastThreatTick[kMaxCells] = {};
+            uint32_t lastSeenTick[kMaxCells] = {};
+            uint8_t memoryKind[kMaxCells] = {};  // bit0=unit threat (720t), bit1=struct defense (2100t), bit2=room vuln (2100t)
+            uint16_t bestFlankX = 0;
+            uint16_t bestFlankY = 0;
+            int bestFlankScore = 0;
+        } influence;
+
+        // v27.0 Wave 2: Unified Veto Hierarchy (Survival > Gambit > TempoMode > Archetype),
+        // 3-Phase Midgame Gambits + 1x Gambit-Pivot + Lanchester Anti-Stalemate + Breach Orchestrator
+        enum class TacticalPriority : uint8_t {
+            ArchetypeBias = 0,
+            TempoMode = 1,
+            GambitExecution = 2,
+            SurvivalSiege = 3
+        };
+        enum class TempoModeKind : uint8_t {
+            Balanced = 0,
+            StrangleMapControl = 1,
+            TimingPush = 2,
+            AsymmetricRisk = 3,
+            ExposedRear = 4
+        };
+        enum class GambitKind : uint8_t {
+            ElitePowerSpike = 0,
+            EarlyTempoSpike = 1,
+            FlankVectorShift = 2,
+            MagicFortressShift = 3
+        };
+        enum class GambitPhase : uint8_t {
+            Prep = 0,
+            Trigger = 1,
+            Execute = 2,
+            Completed = 3
+        };
+
+        TacticalPriority activePriority = TacticalPriority::ArchetypeBias;
+        TempoModeKind activeTempoMode = TempoModeKind::Balanced;
+        bool gambitInitialized = false;
+        GambitKind activeGambit = GambitKind::ElitePowerSpike;
+        GambitPhase activeGambitPhase = GambitPhase::Prep;
+        bool gambitPivoted = false;
+        uint32_t gambitPhaseStartTick = 0;
+        uint32_t lastMajorAttackTick = 0;
+        bool lanchesterHoldActive = false;
+        bool stalemateBreakActive = false;
+
+        // Feint & Pincer Breach state (strictly 1-CTA safe, requires army >= 15)
+        bool feintActive = false;
+        bool breachCtaDispatching = false;
+        uint32_t feintStartTick = 0;
+        uint32_t lastFeintTick = 0;
+        uint16_t feintFrontX = 0;
+        uint16_t feintFrontY = 0;
+        uint16_t feintFlankX = 0;
+        uint16_t feintFlankY = 0;
+
+        // Horny Spearhead Breach state (own-tile summon -> dynamic door-down/200t CTA launch)
+        bool hornySpearheadActive = false;
+        uint32_t hornySpearheadStartTick = 0;
+        uint16_t hornySpearheadX = 0;
+        uint16_t hornySpearheadY = 0;
     };
 
     struct HumanTelemetryState {
@@ -2183,6 +2337,118 @@ namespace patch::smart_ai::detail {
     void tickMacroMoodCare(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
     void flushPendingHumanRoom(uint32_t tick);
     void flushPendingHumanDig(uint32_t tick);
+
+    // ---- v27.0 Audit Fix (2.5): 100% VERIFIED directly from Data/editor/Creatures.kwd (DK2 v1.70) ----
+    constexpr uint8_t CCreature_typeId_Imp            = 1u;
+    constexpr uint8_t CCreature_typeId_PrinceTristran = 2u;
+    constexpr uint8_t CCreature_typeId_BileDemon      = 3u;
+    constexpr uint8_t CCreature_typeId_DarkMistress   = 4u;
+    constexpr uint8_t CCreature_typeId_Warlock        = 5u;
+    constexpr uint8_t CCreature_typeId_DarkElf        = 6u;
+    constexpr uint8_t CCreature_typeId_Goblin         = 7u;
+    constexpr uint8_t CCreature_typeId_Vampire        = 8u;
+    constexpr uint8_t CCreature_typeId_Skeleton       = 9u;
+    constexpr uint8_t CCreature_typeId_Troll          = 10u;
+    constexpr uint8_t CCreature_typeId_Salamander     = 11u;
+    constexpr uint8_t CCreature_typeId_Firefly        = 12u;
+    constexpr uint8_t CCreature_typeId_HeroKnight     = 13u;
+    constexpr uint8_t CCreature_typeId_Dwarf          = 14u;
+    constexpr uint8_t CCreature_typeId_Giant          = 15u;
+    constexpr uint8_t CCreature_typeId_Wizard         = 16u;
+    constexpr uint8_t CCreature_typeId_ElvenArcher    = 17u;
+    constexpr uint8_t CCreature_typeId_Thief          = 18u;
+    constexpr uint8_t CCreature_typeId_Monk           = 19u;
+    constexpr uint8_t CCreature_typeId_Fairy          = 20u;
+    constexpr uint8_t CCreature_typeId_KingReginald   = 21u;
+    constexpr uint8_t CCreature_typeId_BlackKnight    = 22u;
+    constexpr uint8_t CCreature_typeId_DarkAngel      = 23u;
+    constexpr uint8_t CCreature_typeId_Rogue          = 24u;
+    constexpr uint8_t CCreature_typeId_Guard          = 25u;
+    constexpr uint8_t CCreature_typeId_PrinceFelix    = 26u;
+    constexpr uint8_t CCreature_typeId_HornedReaper   = 27u;
+    constexpr uint8_t CCreature_typeId_StoneKnight    = 28u;
+    constexpr uint8_t CCreature_typeId_LordOfTheLand  = 29u;
+    constexpr uint8_t CCreature_typeId_RoyalGuard     = 30u;
+    constexpr uint8_t CCreature_typeId_PrinceBalder   = 31u;
+    constexpr uint8_t CCreature_typeId_EliteFirefly   = 32u;
+    constexpr uint8_t CCreature_typeId_EliteGoblin    = 33u;
+    constexpr uint8_t CCreature_typeId_EliteAlmeric   = 34u;  // Unique Warlock
+    constexpr uint8_t CCreature_typeId_EliteKnud      = 35u;  // Unique Troll
+    constexpr uint8_t CCreature_typeId_EliteZenobia   = 36u;  // Unique Dark Elf
+    constexpr uint8_t CCreature_typeId_EliteBane      = 37u;  // Unique Skeleton
+    constexpr uint8_t CCreature_typeId_EliteDominique = 38u;  // Unique Mistress
+    constexpr uint8_t CCreature_typeId_EliteFurnace   = 39u;  // Unique Salamander
+    constexpr uint8_t CCreature_typeId_EliteGervaise  = 40u;  // Unique Rogue
+    constexpr uint8_t CCreature_typeId_EliteBloz      = 41u;  // Unique Bile Demon
+    constexpr uint8_t CCreature_typeId_EliteKessler   = 42u;  // Unique Vampire
+    constexpr uint8_t CCreature_typeId_EliteKaleb     = 43u;  // Unique Black Knight
+    constexpr uint8_t CCreature_typeId_EliteZachariah = 44u;  // Unique Dark Angel
+    constexpr uint8_t CCreature_typeId_Maiden         = 45u;
+    constexpr uint8_t CCreature_typeId_Jack           = 46u;
+
+    bool isArenaCombatEmergency(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics);
+    const PlayerTactics::BeliefBlackboard &refreshBeliefBlackboard(dk2::MyComputerPlayer *cp,
+                                                                   PlayerTactics &tactics);
+
+    // ---- v27.0 Wave 2: Tactical Engine (MapPassport, InfluenceMaps, Gambits, TempoMode, Breaches) ----
+    const char *gambitName(PlayerTactics::GambitKind g);
+    const char *gambitPhaseName(PlayerTactics::GambitPhase p);
+    const char *tempoModeName(PlayerTactics::TempoModeKind m);
+    void computeMapPassport(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    void updateInfluenceMaps(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    int sampleInfluenceThreat(const PlayerTactics &tactics, int tileX, int tileY);
+    int sampleInfluenceVulnerability(const PlayerTactics &tactics, int tileX, int tileY);
+    bool findBestVulnerabilityFlankTarget(const PlayerTactics &tactics, int excludeX, int excludeY,
+                                          int minSep, uint16_t &outX, uint16_t &outY, int &outScore);
+    bool hasVisibleEnemyDoorOrTrapInBox(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
+                                        int visW, int visH, int cx, int cy, int radius, bool doorsOnly);
+    void updateWave2GambitAndTempo(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                   const PlayerEconomyStats &stats, const RoomInventory &inv, uint32_t tick);
+    void recordHornySpearheadSummon(PlayerTactics &tactics, uint16_t targetX, uint16_t targetY, uint32_t tick);
+
+    inline bool isRoomInActiveElitePattern(const PlayerTactics *tactics, uint16_t roomTag, uint8_t roomType) {
+        if (!tactics || tactics->activeElitePattern == 0u) return false;
+        if (tactics->eliteBaseRoomTag != 0u && tactics->eliteBaseRoomTag == roomTag) return true;
+        if (tactics->eliteCornerRoomType != 0u && tactics->eliteCornerRoomType == roomType) return true;
+        return false;
+    }
+
+    inline bool hasPlayerAttractedElite(const PlayerTactics *tactics, uint8_t patternIdx) {
+        if (!tactics || patternIdx == 0u || patternIdx > 9u) return false;
+        return (tactics->eliteAttractedMask & (uint16_t) (1u << (patternIdx - 1u))) != 0u;
+    }
+
+    inline int sellRoomSlabsSafe(dk2::MyComputerPlayer *cp, dk2::CRoom *room) {
+        if (!cp || !cp->cplayer || !cp->world || !room) return 0;
+        std::vector<dk2::Pos2ub> slabs;
+        slabs.reserve(32);
+        dk2::Pos2ub loc = room->firstSlab;
+        uint16_t roomTag = room->f0_tagId;
+        for (int guard = 0; guard < 128 && (loc.x != 0 || loc.y != 0); ++guard) {
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+            dk2::MyMapElement *mapElem = cp->world->v_getMapElem(loc.x, loc.y);
+            if (!mapElem) break;
+            dk2::Pos2ub nextLoc = mapElem->nextSlab;
+            if ((mapElem->_roomIdFFF & 0x0FFF) == roomTag) {
+                slabs.push_back(loc);
+            }
+            if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
+            loc = nextLoc;
+        }
+        int soldSlabs = 0;
+        for (const dk2::Pos2ub &slab : slabs) {
+            int sx = (int) slab.x;
+            int sy = (int) slab.y;
+            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) sx, (uint32_t) sy)) continue;
+            if (!cp->world->fun_5092B0(sx, sy, (int16_t) cp->cplayer->f0_tagId)) continue;
+            cp->world->rooms.sub_4F0840(sx, sy, sx, sy);
+            int ok = cp->cplayer->destroyRoom(sx, sy, 1);
+            cp->world->rooms.sub_4F09B0((uint32_t) sx, (uint32_t) sy, (uint32_t) sx, (uint32_t) sy);
+            if (ok) ++soldSlabs;
+        }
+        if (soldSlabs > 0) invalidateTickCaches(cp);
+        return soldSlabs;
+    }
 
 }  // namespace patch::smart_ai::detail
 

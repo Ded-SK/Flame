@@ -835,8 +835,9 @@ int dk2::MyComputerPlayer::tick() {
                 }
             } else if (!this->fun_4FAB10()) {
                 bool holdTrainForLib = patch::smart_ai::enabled()
-                                       && (patch::smart_ai::smartRoomPlanning() || patch::smart_ai::smartContextualStrategy())
-                                       && patch::smart_ai::shouldHoldGoldForLibrary(this);
+                                       && ((patch::smart_ai::smartRoomPlanning() || patch::smart_ai::smartContextualStrategy())
+                                           && patch::smart_ai::shouldHoldGoldForLibrary(this)
+                                           || patch::smart_ai::isPrePaydayTrainingFreeze(this));
                 if (!holdTrainForLib) {
                     tendancySpeedLeft = this->fun_4FF5C0_drop1_1(tendancySpeedLeft);
                 }

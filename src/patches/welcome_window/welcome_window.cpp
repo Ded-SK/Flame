@@ -531,6 +531,56 @@ struct WelcomeWindow {
         quickBoolCheckbox("Skip Intro Movies", "flame:skip-intro",
                           "Skip Bullfrog / EA intro videos straight to the Main Menu.");
 
+        dk2_ui::drawSectionHeader(titleFont(), "SMART AI & FLAME v27.0");
+        // Non-destructive 1-click presets: switches ONLY flame:ai:enabled without touching custom [flame.ai] settings!
+        bool aiOn = getOptBool("flame:ai:enabled");
+        ImGui::TextDisabled("Active Preset:");
+        ImGui::SameLine();
+        ImGui::TextColored(aiOn ? ImVec4(0.96f, 0.78f, 0.38f, 1.0f) : ImVec4(0.68f, 0.74f, 0.80f, 1.0f),
+                           "%s", aiOn ? "Smart AI v27 (100% Fair)" : "Pure Fix (Vanilla AI)");
+        if (ImGui::Button("Preset: Smart AI v27", ImVec2(170, 26))) {
+            auto it = _opt._options.find("flame:ai:enabled");
+            if (it != _opt._options.end() && it->second) {
+                it->second->value.bool_value = true;
+                _opt.update_changes();
+            }
+        }
+        Tooltip("Enables fair Ded_AI_v27 Skirmish/MP AI (keeps all your [flame.ai] settings).");
+        ImGui::SameLine();
+        if (ImGui::Button("Preset: Pure Fix", ImVec2(150, 26))) {
+            auto it = _opt._options.find("flame:ai:enabled");
+            if (it != _opt._options.end() && it->second) {
+                it->second->value.bool_value = false;
+                _opt.update_changes();
+            }
+        }
+        Tooltip("Disables Smart AI (Vanilla Keepers + all Flame engine fixes). Never resets your [flame.ai] config!");
+
+        // Tremor visual mode selector (smooth / off / vanilla)
+        auto itTremor = _opt._options.find("flame:tremor-effect-mode");
+        if (itTremor != _opt._options.end() && itTremor->second) {
+            static const char *kTremorModes[3] = {"smooth", "off", "vanilla"};
+            int tIdx = 0;
+            if (itTremor->second->value.str_value == "off") tIdx = 1;
+            else if (itTremor->second->value.str_value == "vanilla") tIdx = 2;
+            ImGui::SetNextItemWidth(175);
+            if (ImGui::Combo("Tremor Effect Mode", &tIdx, kTremorModes, 3)) {
+                itTremor->second->value.str_value = kTremorModes[tIdx];
+                _opt.update_changes();
+            }
+            ImGui::SameLine();
+            HelpMarker("smooth: pause-safe high-FPS seismic wave (recommended).\noff: no vertex distortion.\nvanilla: 1999 random jitter.");
+        }
+
+        quickBoolCheckbox("Veteran Map Knowledge (AI Briefing)", "flame:ai:fair-static-map-briefing",
+                          "ON by default: AI knows static neutral map layout (Portals, Gems, Mana Vaults, Neutral Rooms) just like a human sees on the Skirmish preview, while staying 100% blind to enemy fog-of-war. Uncheck for strict blind exploration.");
+        quickBoolCheckbox("No Fog of War (Player Only, SP)", "flame:player-no-fog-of-war",
+                          "Reveals the dungeon & minimap strictly for the human player in Single Player. Auto-disabled in Multiplayer; Smart AI stays 100% blind behind its own fair fog-of-war.");
+        quickBoolCheckbox("Spectator Mode (Watch AI vs AI, Free Camera)", "flame:spectator-mode",
+                          "Hands Player 1 to Ded_AI_v27 in SP Skirmish, reveals full map for you (AI stays 100% fair), unlocks free camera + F10 Keeper jump, opens Live HUD [F9], and blocks all interference clicks!");
+        quickBoolCheckbox("Show Live HUD on Start [F9]", "flame:live-hud",
+                          "Show the Obsidian & Forged Gold FLAME LIVE HUD automatically at match start (DirectDraw / D3D renderer; auto-hidden under OpenGL). Toggle anytime in-game with F9.");
+
         dk2_ui::drawSectionHeader(titleFont(), _altRes.isChanged() ? "ALTERNATIVE RESOURCES*" : "ALTERNATIVE RESOURCES");
         _altRes.render();
     }
@@ -544,7 +594,7 @@ struct WelcomeWindow {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5.0f);
-        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v25.0");
+        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v27.0");
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("Settings", ImGuiTabBarFlags_None)) {

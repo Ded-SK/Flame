@@ -141,16 +141,21 @@ namespace patch::smart_ai::detail {
         uint32_t seed = effectiveMatchSeed(cp);
         outSeed = seed;
         uint32_t tag = (uint32_t) cp->cplayer->f0_tagId;
-        uint32_t h = seed ^ (tag * 2654435761u);
-        h ^= (h >> 16);
-        h *= 0x85EBCA6Bu;
-        h ^= (h >> 13);
-        uint32_t idx = h % 12u;
+        // P1 #7: Guarantee 0% duplicate archetypes on the same map (2P/3P/4P) via coprime permutation!
+        // gcd(5, 12) == 1 -> slots 0, 1, 2, 3 always map to 4 strictly distinct archetypes, 100% MP-deterministic!
+        uint32_t baseH = seed ^ 0x9E3779B9u;
+        baseH ^= (baseH >> 16);
+        baseH *= 0x85EBCA6Bu;
+        baseH ^= (baseH >> 13);
+        uint32_t pNum = (uint32_t) cp->cplayer->playerNumber;
+        uint32_t pSlot = (pNum >= 3u && pNum <= 14u) ? (pNum - 3u) : (tag & 15u);
+        uint32_t idx = ((baseH % 12u) + (pSlot * 5u)) % 12u;
         bool isMp = (dk2::MyResources_instance.gameCfg.useFe_playMode == 3);
-        if (!isMp && !patch::ai_sandbox::enabled()) {
+        if (!isMp && !patch::ai_sandbox::enabled() && pSlot == 0u) {
             uint32_t slot = tag & 15u;
             if ((int8_t) idx == g_lastSpArchetype[slot]) {
-                idx = (idx + 1u + ((h >> 8) % 11u)) % 12u;
+                // Audit Fix (#5): +1 mod 12 yields offsets {1, 5, 10, 3} mod 12 -> strictly 0% duplicates in 2P/3P/4P SP!
+                idx = (idx + 1u) % 12u;
             }
             g_lastSpArchetype[slot] = (int8_t) idx;
         }
@@ -410,6 +415,103 @@ namespace patch::smart_ai::detail {
         t->cachedOpenGridValid = false;
         t->cachedHeartConnValid = false;
         t->cachedLibStatusValid = false;
+        t->blackboard.markDirty(true, true, false);
+    }
+
+    const PlayerTactics::BeliefBlackboard &refreshBeliefBlackboard(dk2::MyComputerPlayer *cp,
+                                                                   PlayerTactics &tactics) {
+        PlayerTactics::BeliefBlackboard &bb = tactics.blackboard;
+        if (!cp || !cp->cplayer || !cp->world) return bb;
+        uint32_t tick = cp->world->getGameTick();
+        if (bb.tick == tick && !bb.dirtyUnits && !bb.dirtyRooms && !bb.dirtyVis) {
+            return bb;
+        }
+
+        bb.tick = tick;
+        bb.dirtyUnits = false;
+        bb.dirtyRooms = false;
+        bb.dirtyVis = false;
+        bb.livingCombatCount = 0;
+        bb.ownCombatPower = 0;
+        int lvlSum = 0;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(c)) continue;
+            ++bb.livingCombatCount;
+            bb.ownCombatPower += std::max(50, defenceFor(c));
+            lvlSum += std::max(1, (int) c->level);
+        }
+        bb.avgCombatLevelX10 = (bb.livingCombatCount > 0) ? ((lvlSum * 10) / bb.livingCombatCount) : 10;
+
+        bb.visibleEnemyCount = 0;
+        bb.visibleEnemyPower = 0;
+        bb.nearestEnemyHeartDistSq = INT32_MAX;
+        bb.nearestEnemyX = 0;
+        bb.nearestEnemyY = 0;
+        bb.visibleEnemySnapCount = 0;
+
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int pGuard = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
+            dk2::CPlayer *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!pl) break;
+            pTag = pl->nextIdx;
+            if (pl->f0_tagId != myTag && pl->f0_tagId != dk2::g_neutralPlayerId
+                && cp->cplayer->fun_4BF390(pl->f0_tagId) != 0) {
+                for (dk2::CCreature *ec : safeOwnedCreatures(pl)) {
+                    if (!ec || !ec->creatureData || ec->f3C_health <= 0) continue;
+                    if ((ec->stateFlags & 0x00200001u) != 0 || ec->cstate.currentStateId == 0xD8) continue;
+                    int ex = (int) (ec->f16_pos.x >> 12);
+                    int ey = (int) (ec->f16_pos.y >> 12);
+                    if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
+                    bool worker = isWorker(ec);
+                    bool reaper = isCreatureHornedReaper(cp->world, ec);
+                    int pwr = worker ? 15 : std::max(50, defenceFor(ec));
+                    if (!worker) {
+                        ++bb.visibleEnemyCount;
+                        bb.visibleEnemyPower += pwr;
+                        if (heart) {
+                            int dx = ex - (int) heart->x;
+                            int dy = ey - (int) heart->y;
+                            int dSq = dx * dx + dy * dy;
+                            if (dSq < bb.nearestEnemyHeartDistSq) {
+                                bb.nearestEnemyHeartDistSq = dSq;
+                                bb.nearestEnemyX = (uint16_t) ex;
+                                bb.nearestEnemyY = (uint16_t) ey;
+                            }
+                        }
+                    }
+                    // Audit Fix (5): Combat fighters ALWAYS take priority over Imps in visibleEnemies[48]
+                    // so 20 enemy Imps in a 4P brawl can NEVER evict enemy Dark Angels / Black Knights!
+                    int writeIdx = -1;
+                    if (bb.visibleEnemySnapCount < 48) {
+                        writeIdx = bb.visibleEnemySnapCount++;
+                    } else if (!worker) {
+                        for (int ri = 0; ri < 48; ++ri) {
+                            if ((bb.visibleEnemies[ri].flags & 1u) != 0) {
+                                writeIdx = ri;
+                                break;
+                            }
+                        }
+                    }
+                    if (writeIdx >= 0) {
+                        PlayerTactics::VisibleEnemySnap &snap = bb.visibleEnemies[writeIdx];
+                        snap.tag = ec->f0_tagId;
+                        snap.ownerTag = pl->f0_tagId;
+                        snap.x = (uint16_t) ex;
+                        snap.y = (uint16_t) ey;
+                        snap.level = (uint8_t) std::clamp((int) ec->level, 1, 10);
+                        snap.hpPct = (uint8_t) std::clamp(creatureHealthPercent(ec), 0, 100);
+                        snap.typeId = ec->typeId;
+                        snap.flags = (uint8_t) ((worker ? 1u : 0u) | (reaper ? 2u : 0u));
+                        snap.power = pwr;
+                    }
+                }
+            }
+        }
+        return bb;
     }
 
     int computePaydayCushion(int totalWage, int ticksToPayday, int paydayProtectedBuffer,
@@ -665,7 +767,24 @@ namespace patch::smart_ai::detail {
     // oscillation!), requires netMana >= 120 (or >=75% hornyReq) & hard 500t timeout + 600t cooldown!
     bool isHornyManaBankingActive(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick) {
         if (!cp || !cp->cplayer || !tactics) return false;
-        if (!patch::smart_ai::summonHorny() || tick < 20000u) return false;
+        if (!patch::smart_ai::summonHorny()) return false;
+        // v27.0 Wave 1 + Audit Fix (5): Count ONLY living hostile Keepers (exclude Good Heroes & eliminated players!)
+        int livingHostileKeepers = 0;
+        if (cp->world) {
+            int pgH = 0;
+            for (uint16_t ptH = cp->world->playerList.allocatedList; ptH != 0 && pgH < 32; ++pgH) {
+                auto *op = (dk2::CPlayer *) getSceneObjectSafe(ptH);
+                if (!op) break;
+                ptH = op->nextIdx;
+                if (op->status == 0 && isHostileKeeperId(cp, op->f0_tagId)) {
+                    ++livingHostileKeepers;
+                }
+            }
+        }
+        const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
+        bool multiFrontDom = (livingHostileKeepers >= 2 && (bb.livingCombatCount >= 18 || bb.avgCombatLevelX10 >= 45));
+        uint32_t minHornyTick = multiFrontDom ? 14000u : 20000u;
+        if (tick < minHornyTick) return false;
         if (tactics->situation.heartInDanger) return false;
         if (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) != 3) return false;
         if (tactics->hornyBankCooldownUntilTick > tick) return false;
@@ -676,7 +795,8 @@ namespace patch::smart_ai::detail {
         }
         int hornyReq = std::max(100000, patch::smart_ai::summonHornyMinMana());
         if (cp->cplayer->maxMana < hornyReq) return false;
-        int bankLow = (int) ((int64_t) hornyReq * 60 / 100);
+        int bankLowPct = multiFrontDom ? 55 : 60;
+        int bankLow = (int) ((int64_t) hornyReq * bankLowPct / 100);
         int bankHigh = hornyReq + 4000;
         int mana = cp->cplayer->mana;
         if (mana < bankLow || mana >= bankHigh) {
@@ -757,11 +877,13 @@ namespace patch::smart_ai::detail {
         if (tid != 5 /*Warlock*/ && tid != 34 /*Almeric*/ && tid != 16 /*Wizard*/) return false;
         PlayerTactics *tactics = findTactics(cp);
         if (tactics && tactics->situation.heartInDanger) return false;
-        if (!isValidRoomTag(creature->roomId)) return false;
-        const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
-        if (!rm || rm->destroyed || rm->beingDeleted
-            || rm->typeId != kRoomLibrary || rm->playerId != cp->cplayer->f0_tagId) {
-            return false;
+        bool inOwnLibrary = false;
+        if (isValidRoomTag(creature->roomId)) {
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
+            if (rm && !rm->destroyed && !rm->beingDeleted
+                && rm->typeId == kRoomLibrary && rm->playerId == cp->cplayer->f0_tagId) {
+                inOwnLibrary = true;
+            }
         }
         // Per-tick cache for pendingResearch & hasFreeLibraryBookcaseSlot (eliminates O(C * Slabs * Objects)!)
         uint32_t tick = cp->world->getGameTick();
@@ -781,6 +903,73 @@ namespace patch::smart_ai::detail {
             }
         }
         if (pendingRes <= 0 || !hasBookSlot) return false;
+        // v27.0 Live-Spectator Pro Fix: Warlock Research + CombatPit Leveling Rotation!
+        // Lv 1-3 Warlocks research at snail speed compared to Lv 4+ Warlocks (2-3x faster!).
+        // When a usable CombatPit (size >= 12) exists AND (Heal is already researched OR we have >= 2 Warlocks),
+        // protect ONLY 1 highest-level Warlock in Library and let Lv 1-3 Warlocks level up to Lv 4 in CombatPit!
+        bool usablePitForWarlock = false;
+        {
+            uint16_t rtW = cp->cplayer->roomList;
+            for (int gw = 0; gw < 128 && isValidRoomTag(rtW); ++gw) {
+                const dk2::CRoom *rW = (const dk2::CRoom *) dk2::sceneObjects[rtW];
+                if (!rW) break;
+                if (!rW->destroyed && !rW->beingDeleted && rW->functional != 0
+                    && rW->typeId == CRoom_typeId_CombatPit && rW->size >= 12u) {
+                    usablePitForWarlock = true;
+                    break;
+                }
+                if (rW->playerRoomListNodeY == rtW) break;
+                rtW = rW->playerRoomListNodeY;
+            }
+        }
+        bool healStillPending = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 2);
+        int totalWarlocksNow = (int) cp->cplayer->GetNumberOfCreaturesOfType(5u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(34u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(16u);
+        if (usablePitForWarlock && (int) creature->level <= 3
+            && (!healStillPending || totalWarlocksNow >= 2)) {
+            // Protect ONLY the single highest-level Warlock (rank 0); release all other Lv 1-3 Warlocks to CombatPit!
+            int higherRank = 0;
+            uint16_t myTagW = cp->cplayer->f0_tagId;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
+                if (c->f24_playerId != (int16_t) myTagW || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+                uint8_t ct = c->typeId;
+                if (ct != 5 && ct != 34 && ct != 16) return true;
+                if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
+                    ++higherRank;
+                }
+                return higherRank < 1;
+            });
+            if (higherRank >= 1) {
+                return false;  // Release this Lv 1-3 Warlock so CombatPit levels it to Lv 4+!
+            }
+        }
+
+        // v27.0 Forensic Fix (#3): Also protect up to 2 off-room Warlocks (returning from eating/sleeping)
+        // when res < 8, !CTA, !inBattle, and activeResearchers < 2 so proxy-drop/sniper-drop stop stealing them!
+        if (!inOwnLibrary) {
+            if ((cp->flags & MCPF_CallToArmsInUse) != 0 || creature->isInBattleFlag != 0) return false;
+            if ((int) cp->cplayer->statictics.numberOfThingsResearched >= 8) return false;
+            if (countLivingCombatCreatures(cp) < 5) return false;
+            int activeRes = countActiveResearchers(cp->cplayer);
+            if (activeRes >= 2) return false;
+            // Ranked prefix among non-fighting casters so at most (2 - activeRes) off-room casters are held
+            int wantOffRoom = 2 - activeRes;
+            int offRank = 0;
+            uint16_t myTagOff = cp->cplayer->f0_tagId;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
+                if (c->f24_playerId != (int16_t) myTagOff || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+                uint8_t ct = c->typeId;
+                if (ct != 5 && ct != 34 && ct != 16) return true;
+                if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
+                    ++offRank;
+                }
+                return offRank < wantOffRoom;
+            });
+            return offRank < wantOffRoom;
+        }
 
         auto isSpellPending = [&](int spId) -> bool {
             return cp->cplayer->fun_4BAFA0(spId) == 2;
@@ -872,11 +1061,35 @@ namespace patch::smart_ai::detail {
         }
         PlayerTactics *tactics = findTactics(cp);
         if (tactics && tactics->situation.heartInDanger) return false;
-        if (!isValidRoomTag(creature->roomId)) return false;
-        const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
-        if (!rm || rm->destroyed || rm->beingDeleted
-            || rm->typeId != CRoom_typeId_Workshop || rm->playerId != cp->cplayer->f0_tagId) {
-            return false;
+        bool inOwnWorkshop = false;
+        if (isValidRoomTag(creature->roomId)) {
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
+            if (rm && !rm->destroyed && !rm->beingDeleted
+                && rm->typeId == CRoom_typeId_Workshop && rm->playerId == cp->cplayer->f0_tagId) {
+                inOwnWorkshop = true;
+            }
+        }
+        // v27.0 Forensic Fix (#3): Also protect 1 off-room Troll/BileDemon when mfgQueue >= 2, activeCrafters == 0,
+        // !CTA, !inBattle so proxy-drop/burst-wave-drop don't keep Workshop empty at q=5..7!
+        if (!inOwnWorkshop) {
+            if (queued < 2 || (cp->flags & MCPF_CallToArmsInUse) != 0 || creature->isInBattleFlag != 0) return false;
+            if (countLivingCombatCreatures(cp) < 5 || countActiveCrafters(cp->cplayer) >= 1) return false;
+            int myScoreOff = ((tid == 10 || tid == 35) ? 100 : 0) + (int) creature->level;
+            uint16_t myTagOff = cp->cplayer->f0_tagId;
+            bool beaten = false;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
+                if (c->f24_playerId != (int16_t) myTagOff || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+                uint8_t ct = c->typeId;
+                if (ct != 10 && ct != 35 && ct != 3 && ct != 41) return true;
+                int cs = ((ct == 10 || ct == 35) ? 100 : 0) + (int) c->level;
+                if (cs > myScoreOff || (cs == myScoreOff && c->f0_tagId < creature->f0_tagId)) {
+                    beaten = true;
+                    return false;
+                }
+                return true;
+            });
+            return !beaten;
         }
         int cap = std::min(2, queued);
         // Ranked prefix protection (rank < cap, prefer Trolls/Knud then higher level, tie-break f0_tagId):
@@ -1392,15 +1605,30 @@ namespace patch::smart_ai::detail {
         int minCreatures = patch::smart_ai::counterattackMinCreatures();
         int minArmyPercent = patch::smart_ai::counterattackMinArmyPercent();
         bool reserveHold = patch::smart_ai::reservePreserveActive(cp);
-        // v26.0 Wave 4H-C (#4 + micro-hysteresis): Separate start (>=72% HP + 90t reopen cooldown) vs
-        // hold (>=62% HP, <=1 loss) bands — stops 69%<->70% 3-tick start/abort flicker while preserving
-        // winning counterattacks regardless of stale recoveryUntilTick!
+        // v27.0 Wave 1: Fix 73.7% CAD proactive-recovery aborts!
+        //  1) Replace absolute `startLiving - 1` (which aborted 25-34 army 4P sieges on 2 cheap losses!)
+        //     with percentage floor (>= 82% of startLiving, min 1 loss tolerance).
+        //  2) Add 45-tick debounce on avgHpPct < 62 so frontline contact doesn't abort on tick 1
+        //     before Burst-Heal fires!
         bool cadReopenReady = (tactics.lastCadEndTick == 0u || tick < tactics.lastCadEndTick
                                || (tick - tactics.lastCadEndTick) >= 90u);
+        if (!tactics.counterattackActive || tactics.situation.avgHpPct >= 62) {
+            tactics.cadLowHpSinceTick = 0u;
+        } else if (tactics.cadLowHpSinceTick == 0u || tick < tactics.cadLowHpSinceTick) {
+            tactics.cadLowHpSinceTick = tick;
+        }
+        bool cadHpHealthy = (tactics.situation.avgHpPct >= 62)
+                            || (tactics.cadLowHpSinceTick != 0u
+                                && tick >= tactics.cadLowHpSinceTick
+                                && (tick - tactics.cadLowHpSinceTick) < 45u);
+        int minHoldLiving = (tactics.counterattackStartLiving > 0)
+                            ? std::min(tactics.counterattackStartLiving - 1,
+                                       (tactics.counterattackStartLiving * 82) / 100)
+                            : 0;
         bool healthyForCounter = tactics.counterattackActive
-                                 ? (tactics.situation.avgHpPct >= 62
+                                 ? (cadHpHealthy
                                     && tactics.counterattackStartLiving > 0
-                                    && living >= tactics.counterattackStartLiving - 1)
+                                    && living >= minHoldLiving)
                                  : (tactics.situation.avgHpPct >= 72 && cadReopenReady);
         bool proactiveRecover = patch::smart_ai::smartProactiveStrategy()
                                 && tactics.tempoState == PlayerTactics::TempoState::Recovering
@@ -2499,8 +2727,19 @@ patch::smart_ai::TickScope::TickScope(dk2::MyComputerPlayer *player) : cp(player
     evaluateDoctrinePlanner(cp, *tactics, tick,
                             haveCachedSituation ? &cachedStats : nullptr,
                             haveCachedSituation ? &cachedInv : nullptr);
+    if (haveCachedSituation) {
+        updateWave2GambitAndTempo(cp, *tactics, cachedStats, cachedInv, tick);
+    }
     evaluateOperationalPlan(cp, *tactics, tick,
                             haveCachedSituation ? &cachedStats : nullptr);
+    // Audit Fix (3.5): Wire canonical Wave 2 activePriority veto hierarchy into legacy OpPlan
+    // so active GambitExecution cleanly overrides passive Economy/Consolidate plans!
+    if (tactics->activePriority == PlayerTactics::TacticalPriority::SurvivalSiege) {
+        tactics->activeOpPlan = PlayerTactics::OpPlan::EmergencyDefense;
+    } else if (tactics->activePriority == PlayerTactics::TacticalPriority::GambitExecution
+               && tactics->activeOpPlan != PlayerTactics::OpPlan::EmergencyDefense) {
+        tactics->activeOpPlan = PlayerTactics::OpPlan::PressAdvantage;
+    }
     evaluateTacticalPattern(cp, *tactics, tick,
                             haveCachedSituation ? &cachedStats : nullptr,
                             haveCachedSituation ? &cachedInv : nullptr);
@@ -2516,7 +2755,13 @@ patch::smart_ai::TickScope::TickScope(dk2::MyComputerPlayer *player) : cp(player
     updateCounterattack(cp, *tactics, tick);
     evacuateImps(cp, *tactics, tick);
 
-    if (patch::smart_ai::counterattackAfterDefense() && tactics->counterattackActive
+    if (isPeaceTruceActive(tick)) {
+        savedFlags2 = cp->flags2;
+        savedBuildFlags = cp->buildFlags;
+        cp->flags2 |= MCPF2_NeverAttack;
+        cp->buildFlags |= MCPBF_IAOnlyAttackAttackers;
+        modifiedFlags = true;
+    } else if (patch::smart_ai::counterattackAfterDefense() && tactics->counterattackActive
         && (int32_t) (tick - tactics->counterattackEndTick) < 0) {
         savedFlags2 = cp->flags2;
         savedBuildFlags = cp->buildFlags;
@@ -2563,7 +2808,7 @@ int patch::smart_ai::TickScope::drillIdleArmy(int budget) {
     if (tactics->situation.heartInDanger) {
         return 0;
     }
-    if (smartMacroStrategy() && tactics->paydayTight) {
+    if ((smartMacroStrategy() && tactics->paydayTight) || patch::smart_ai::isPrePaydayTrainingFreeze(cp)) {
         RoomInventory preRooms;
         collectRoomInventory(cp, preRooms);
         bool canFreeArena = smartArenaTactics() && smartArenaFirstEconomy()

@@ -34,10 +34,13 @@
 #include <dk2/world/map/MyMapElement.h>
 #include <dk2/entities/CPlayer.h>
 #include <dk2/entities/CCreature.h>
+#include <dk2/entities/CDoor.h>
 #include <dk2/entities/CRoom.h>
 #include <dk2/entities/data/MyTerrainDataObj.h>
 #include <cstring>
 #include <cmath>
+
+extern flame_config::define_flame_option<std::string> o_tremor_effect_mode;
 
 namespace {
 
@@ -127,6 +130,257 @@ namespace {
         }
     }
 
+    //  7) v27.0 #9  CEffectElement::init @ 0x00446F48..0x00446FB6:
+    //     Protect all 3 dereferences on mid-effect save loads:
+    //       (a) pHeadWord (eax == NULL at 0x00446F65),
+    //       (b) curElem = sceneEffects[selfTag] (ecx == NULL at 0x00446F6E),
+    //       (c) prevHead = sceneEffects[headTag] (ecx == NULL at 0x00446F99).
+    //     When linking is skipped, do NOT set linked-on-map flag bit 0 at [esi+0x100], and zero ebx per 0x00446FBE.
+    static int __fastcall cEffectElement_446F48_linkSafe(uint16_t *pHeadWord, uint32_t selfTagRaw) {
+        if (!pHeadWord) return 0;
+        uint16_t selfTag = (uint16_t) (selfTagRaw & 0xFFFFu);
+        if (selfTag == 0u || selfTag >= 4096u) return 0;
+        auto **sceneEffectsTbl = reinterpret_cast<uint8_t **>(0x006D6458u);
+        uint8_t *curElem = sceneEffectsTbl[selfTag];
+        if (!curElem) return 0;
+
+        uint16_t oldWord = *pHeadWord;
+        uint16_t headTag = (uint16_t) (oldWord & 0x1FFFu);
+        // v27.0 Audit Fix (1.4 + P0 #1): Walk up to 64 links before prepending selfTag so we NEVER create
+        // a cycle of ANY length (1, 2, 3...) if unlink #13 skipped an existing node on the same tile!
+        if (headTag == selfTag) return 1;
+        {
+            uint16_t walk = headTag;
+            for (int step = 0; step < 64 && walk != 0u && walk < 4096u; ++step) {
+                if (walk == selfTag) return 1;
+                uint8_t *wElem = sceneEffectsTbl[walk];
+                if (!wElem) break;
+                uint16_t nxt = *reinterpret_cast<uint16_t *>(wElem + 6u);
+                if (nxt == walk) break;
+                walk = nxt;
+            }
+        }
+        *reinterpret_cast<uint16_t *>(curElem + 6u) = headTag;
+
+        if (headTag != 0u && headTag < 4096u) {
+            uint8_t *prevHead = sceneEffectsTbl[headTag];
+            if (prevHead) {
+                *reinterpret_cast<uint16_t *>(prevHead + 4u) = selfTag;
+            }
+        }
+        *pHeadWord = (uint16_t) ((oldWord & ~0x1FFFu) | (selfTag & 0x1FFFu));
+        return 1;
+    }
+
+    const uintptr_t kEff446Linked  = 0x00446FB6u;
+    const uintptr_t kEff446Skipped = 0x00446FC6u;
+    __declspec(naked) void cEffectElement_446F48_nullGuard() {
+        __asm {
+            mov ecx, eax
+            movzx edx, word ptr [esi + 0xF2]
+            call cEffectElement_446F48_linkSafe
+            test eax, eax
+            jz eff446_skip
+            jmp dword ptr [kEff446Linked]
+        eff446_skip:
+            xor ebx, ebx
+            jmp dword ptr [kEff446Skipped]
+        }
+    }
+
+    //  7b) v27.0 #9b CEffectElement::init sibling link block @ 0x00446E48..0x00446F10:
+    //      Exact twin of 0x00446F48 when effect is already linked (jumps to 0x00446FC6 with ebx=0).
+    //      Audit Fix (1.4): If re-link fails (eax==0), clear linked bit 0 at [esi+0x100] so the effect
+    //      does not stay falsely marked as linked on the map!
+    __declspec(naked) void cEffectElement_446E48_nullGuard() {
+        __asm {
+            mov ecx, eax
+            movzx edx, word ptr [esi + 0xF2]
+            call cEffectElement_446F48_linkSafe
+            test eax, eax
+            jnz eff446e_done
+            and dword ptr [esi + 0x100], 0xFFFFFFFE
+        eff446e_done:
+            xor ebx, ebx
+            jmp dword ptr [kEff446Skipped]
+        }
+    }
+
+    //  7d) v27.0 #13 CEffectElement::init unlink block @ 0x00446D19:
+    //      Guards both eax (pHeadWord from 0x4472D0) and ebp (curElem from sceneEffects) before unlink.
+    const uintptr_t kEff446DOk   = 0x00446D20u;
+    const uintptr_t kEff446DSkip = 0x00446D2Eu;
+    __declspec(naked) void cEffectElement_446D19_nullGuard() {
+        __asm {
+            test eax, eax
+            jz eff446d_skip
+            test ebp, ebp
+            jz eff446d_skip
+            mov cx, word ptr [eax]
+            mov dx, word ptr [ebp + 6]
+            jmp dword ptr [kEff446DOk]
+        eff446d_skip:
+            jmp dword ptr [kEff446DSkip]
+        }
+    }
+
+    //  7e) v27.0 #14 MyComputerPlayer::fun_4FC690 @ 0x004FC97F (reported live crash at 0x004FC981):
+    //      When currentRoomToBuild == 0 (or invalid roomId), v_getRoomDataObj returns NULL (eax==0)
+    //      and 0x004FC981 crashes reading [eax+0x43F]. Jump cleanly to epilogue 0x004FC95C on NULL!
+    const uintptr_t kRoom4FC9Ok   = 0x004FC988u;
+    const uintptr_t kRoom4FC9Exit = 0x004FC95Cu;
+    __declspec(naked) void myComputerPlayer_4FC97F_nullGuard() {
+        __asm {
+            xor edx, edx
+            test eax, eax
+            jz room4fc9_null
+            mov dx, word ptr [eax + 0x43F]
+            jmp dword ptr [kRoom4FC9Ok]
+        room4fc9_null:
+            jmp dword ptr [kRoom4FC9Exit]
+        }
+    }
+
+    //  7f) v27.0 #15/#16 MyMapElement::fun_4545C0 @ 0x004545C7 & 0x00454957 (from sandbox crash.log):
+    //      #15 (0x004545CE on Spiral): this (edi) out of map element buffer -> crash reading [edi+2].
+    //      #16 (0x0045495E on AI_DwarfMines): arr6DA4A8[terrainIdx] == NULL -> crash reading [eax+0x17B].
+    static int __fastcall myMapElement_isInBounds(const void *pElem) {
+        uintptr_t ptr = reinterpret_cast<uintptr_t>(pElem);
+        if (ptr < 0x10000u) return 0;
+        uintptr_t base = *reinterpret_cast<const uintptr_t *>(0x006DA49Cu);
+        uint32_t w = *reinterpret_cast<const uint32_t *>(0x006DA490u);
+        uint32_t h = *reinterpret_cast<const uint32_t *>(0x006DA494u);
+        if (!base || w == 0u || h == 0u || w > 512u || h > 512u) return 0;
+        uintptr_t byteSize = (uintptr_t) w * (uintptr_t) h * 16u;
+        return (ptr >= base && (ptr - base) + 16u <= byteSize) ? 1 : 0;
+    }
+
+    const uintptr_t kMap4545COk   = 0x004545D2u;
+    const uintptr_t kMap4545CExit = 0x00454ABFu;
+    __declspec(naked) void myMapElement_4545C7_boundsGuard() {
+        __asm {
+            mov edi, ecx
+            call myMapElement_isInBounds
+            mov ecx, 0x1000
+            test eax, eax
+            jz map4545c_oob
+            mov ax, word ptr [edi + 2]
+            jmp dword ptr [kMap4545COk]
+        map4545c_oob:
+            mov dword ptr [esp + 0x14], ecx
+            jmp dword ptr [kMap4545CExit]
+        }
+    }
+
+    const uintptr_t kMap4549Ok   = 0x00454964u;
+    const uintptr_t kMap4549Exit = 0x00454ABFu;
+    __declspec(naked) void myMapElement_454957_nullTerrainGuard() {
+        __asm {
+            cmp eax, 64
+            jae map4549_null
+            mov eax, dword ptr [eax*4 + 0x006DA4A8]
+            test eax, eax
+            jz map4549_null
+            mov eax, dword ptr [eax + 0x17B]
+            jmp dword ptr [kMap4549Ok]
+        map4549_null:
+            jmp dword ptr [kMap4549Exit]
+        }
+    }
+
+    //  7g) v27.0 #17 CState @ 0x0047B5F2 -> 0x0047B5FD (caught twice in R2: Jibbits1_3P & Patrol_4P):
+    //      Stock DKII-DX.exe loads edx = sceneObjects[creature->roomId] without checking ecx < 4096 or edx != NULL,
+    //      crashing at 0x0047B5FD comparing [edx + 0x1D] when room was destroyed/sold (addr = 0x1D).
+    const uintptr_t kSt47B5Ok   = 0x0047B5F9u;
+    const uintptr_t kSt47B5Skip = 0x0047B61Cu;
+    __declspec(naked) void cState_47B5F2_nullRoomGuard() {
+        __asm {
+            cmp ecx, 4096
+            jae st47b5_null
+            mov edx, dword ptr [ecx*4 + 0x006EE540]
+            test edx, edx
+            jz st47b5_null
+            jmp dword ptr [kSt47B5Ok]
+        st47b5_null:
+            jmp dword ptr [kSt47B5Skip]
+        }
+    }
+
+    //  7c) v27.0 #12 CWorld::sub_5090C0 @ 0x005090C0 (bounds guard for out-of-bounds particle/effect pos):
+    //      Stock DKII-DX.exe indexes [mapGrid + (y>>12)*w + (x>>12)] without checking 0<=x<w, 0<=y<h.
+    static int __fastcall cWorld_5090C0_safe(uint8_t *pWorld, int32_t *posXY) {
+        if (!pWorld || !posXY) return 0;
+        uint8_t *grid = *reinterpret_cast<uint8_t **>(pWorld + 0x9F2u);
+        if (!grid) return 0;
+        grid += 4u;
+        int32_t w = *reinterpret_cast<int32_t *>(grid + 4u);
+        int32_t h = *reinterpret_cast<int32_t *>(grid + 8u);
+        uint8_t *buf = *reinterpret_cast<uint8_t **>(grid + 12u);
+        if (!buf || w <= 0 || h <= 0) return 0;
+        int32_t tx = posXY[0] >> 12;
+        int32_t ty = posXY[1] >> 12;
+        if (tx < 0 || ty < 0 || tx >= w || ty >= h) return 0;
+        return (int) ((buf[ty * w + tx] >> 3) & 1u);
+    }
+
+    __declspec(naked) void cWorld_5090C0_boundsGuard() {
+        __asm {
+            mov edx, dword ptr [esp + 4]
+            call cWorld_5090C0_safe
+            ret 4
+        }
+    }
+
+    //  8) v27.0 #10 Player_TaskStack::getTaskByListHeadIdx @ 0x00507E40 (65 B, __thiscall, ret 8):
+    //     Stock DKII-DX.exe v1.7 Imp AI (0x00469B51 & 4 other callers) calls with this == NULL on eliminated
+    //     players, crashing at 0x00507E4A reading [0 + 1*2 + 0x4678] = 0x467A (caught on M39_Onslaught_3P).
+    //     Also bounds-checks listIdx < 17 (17 slots 0x4656..0x4676) and zeroes outTask (36 B) on failure.
+    const uintptr_t kTask507EOk = 0x00507E4Au;
+    __declspec(naked) void playerTaskStack_507E40_nullGuard() {
+        __asm {
+            mov edx, dword ptr [esp + 4]
+            and edx, 0xFF
+            test ecx, ecx
+            jz task507e_fail
+            cmp edx, 17
+            jae task507e_fail
+            cmp dword ptr [esp + 8], 0
+            jz task507e_fail
+            jmp dword ptr [kTask507EOk]
+        task507e_fail:
+            mov eax, dword ptr [esp + 8]
+            test eax, eax
+            jz task507e_ret0
+            push edi
+            mov edi, eax
+            xor eax, eax
+            mov ecx, 9
+            cld
+            rep stosd
+            pop edi
+        task507e_ret0:
+            xor eax, eax
+            ret 8
+        }
+    }
+
+    //  9) v27.0 #11 Player_TaskStack::fun_507BB0 @ 0x00507BBB:
+    //     Sibling stock DKII-DX.exe v1.7 Imp AI crash on eliminated player (this == NULL -> [0 + 0x4650],
+    //     caught on M39_Onslaught_3P @ t=51,973 right after 0x00507E40 fix let it pass t=18,717!).
+    const uintptr_t kTask507BNext = 0x00507BC2u;
+    const uintptr_t kTask507BNull = 0x00507E2Fu;
+    __declspec(naked) void playerTaskStack_507BB0_nullGuard() {
+        __asm {
+            test esi, esi
+            jz task507b_null
+            cmp word ptr [esi + 0x4650], bx
+            jmp dword ptr [kTask507BNext]
+        task507b_null:
+            mov dword ptr [esp + 0x10], ebx
+            jmp dword ptr [kTask507BNull]
+        }
+    }
+
     // Flame gameplay bug fixes (all byte-verified against stock DKII-DX.exe v1.7):
     //  7) #76  CTrap::sub_4A9350 @ 0x004A9380: ignore unconscious (0x200000) or Imp-dragged ([+0x3C7]!=0) bodies
     //  8) #24  CState::addAnger  @ 0x00478B8E: do not accrue anger against own Keeper while imprisoned by an enemy
@@ -194,6 +448,50 @@ namespace {
         }
     }
 
+    // 10) v27.0 Wave 3: 60-240 FPS-safe & Pause-safe CBridge::sub_441250 camera shake @ 0x00441250!
+    //     Stock DKII-DX.exe decrements [this+0x132B] and applies random jitter on EVERY render frame
+    //     (running 7x too fast at 144 FPS and vibrating while paused). We decrement strictly once per
+    //     gameTick advance and apply smooth coherent shake from (gameTick + tickPercent256 / 256.0f).
+    static void __fastcall cBridge_441250_shakeSafe(uint8_t *pBridge, int32_t *outCamXY) {
+        if (!pBridge || !outCamXY) return;
+        int32_t &shakeLeft = *reinterpret_cast<int32_t *>(pBridge + 0x132Bu);
+        if (shakeLeft <= 0) return;
+
+        int32_t gameTick = *reinterpret_cast<int32_t *>(pBridge + 0x2629u);
+        uint32_t tickFrac = *reinterpret_cast<uint32_t *>(pBridge + 0x262Du);
+
+        static uint8_t *s_lastBridge = nullptr;
+        static int32_t s_lastShakeTick = -1;
+        if (pBridge != s_lastBridge || gameTick < s_lastShakeTick) {
+            s_lastBridge = pBridge;
+            s_lastShakeTick = gameTick;
+        } else if (gameTick != s_lastShakeTick) {
+            int32_t delta = (gameTick > s_lastShakeTick && (gameTick - s_lastShakeTick) <= 8)
+                            ? (gameTick - s_lastShakeTick) : 1;
+            shakeLeft = (shakeLeft > delta) ? (shakeLeft - delta) : 0;
+            s_lastShakeTick = gameTick;
+        }
+        if (shakeLeft <= 0) return;
+
+        // Respect flame:tremor-effect-mode = "off" (still decrements shakeLeft cleanly above)
+        if (o_tremor_effect_mode.get() == "off") return;
+
+        float t = (float) (gameTick % 4096) + (float) (tickFrac & 0xFFu) / 256.0f;
+        float env = (shakeLeft < 8) ? ((float) shakeLeft / 8.0f) : 1.0f;
+        int32_t dx = (int32_t) (std::sin(t * 2.7f) * 85.0f * env);
+        int32_t dy = (int32_t) (std::cos(t * 3.1f + 0.8f) * 85.0f * env);
+        outCamXY[0] += dx;
+        outCamXY[1] += dy;
+    }
+
+    __declspec(naked) void cBridge_441250_fpsSafeCameraShake() {
+        __asm {
+            mov edx, dword ptr [esp + 4]
+            call cBridge_441250_shakeSafe
+            ret 4
+        }
+    }
+
     bool patchNByteJmp(uintptr_t addr, const uint8_t *expected, size_t len, void *target) {
         if (len < 5u) return false;
         auto *dst = reinterpret_cast<uint8_t *>(addr);
@@ -220,6 +518,17 @@ namespace {
         static const uint8_t kExpMap454[7]  = {0x8B, 0x04, 0x85, 0x40, 0xE5, 0x6E, 0x00};
         static const uint8_t kExpRoom4E7[7] = {0xF6, 0x80, 0x3E, 0x04, 0x00, 0x00, 0x10};
         static const uint8_t kExpCrea4D0[6] = {0x8A, 0x8A, 0xFC, 0x10, 0x00, 0x00};
+        static const uint8_t kExpEff446[7]  = {0x66, 0x8B, 0x8E, 0xF2, 0x00, 0x00, 0x00};
+        static const uint8_t kExpEff446E[7] = {0x66, 0x8B, 0x8E, 0xF2, 0x00, 0x00, 0x00};
+        static const uint8_t kExpEff446D[7] = {0x66, 0x8B, 0x08, 0x66, 0x8B, 0x55, 0x06};
+        static const uint8_t kExpRoom4FC9[9] = {0x33, 0xD2, 0x66, 0x8B, 0x90, 0x3F, 0x04, 0x00, 0x00};
+        static const uint8_t kExpMap4545C[11] = {0x8B, 0xF9, 0xB9, 0x00, 0x10, 0x00, 0x00, 0x66, 0x8B, 0x47, 0x02};
+        static const uint8_t kExpMap4549[13]  = {0x8B, 0x04, 0x85, 0xA8, 0xA4, 0x6D, 0x00, 0x8B, 0x80, 0x7B, 0x01, 0x00, 0x00};
+        static const uint8_t kExpSt47B5[7]    = {0x8B, 0x14, 0x8D, 0x40, 0xE5, 0x6E, 0x00};
+        static const uint8_t kExpW5090[6]   = {0x8B, 0x81, 0xF2, 0x09, 0x00, 0x00};
+        static const uint8_t kExpTask507[10] = {0x8B, 0x54, 0x24, 0x04, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00};
+        static const uint8_t kExpTask507B[7] = {0x66, 0x39, 0x9E, 0x50, 0x46, 0x00, 0x00};
+        static const uint8_t kExpCam4412[6]  = {0x8B, 0x81, 0x2B, 0x13, 0x00, 0x00};
         static const uint8_t kExpTrap76[8]  = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x54, 0x24, 0x0C};
         static const uint8_t kExpAnger24[7] = {0xF6, 0x81, 0x8A, 0x06, 0x00, 0x00, 0x04};
         static const uint8_t kExpPay11[9]   = {0xE8, 0xB5, 0xA6, 0xFC, 0xFF, 0x85, 0xC0, 0x75, 0x2A};
@@ -229,11 +538,24 @@ namespace {
         bool okMap454  = patchNByteJmp(0x0045407Bu, kExpMap454,  sizeof(kExpMap454),  (void *) &myMapElement_454040_nullGuard);
         bool okRoom4E7 = patchNByteJmp(0x004E7CDCu, kExpRoom4E7, sizeof(kExpRoom4E7), (void *) &cRoom_4E7CD0_nullGuard);
         bool okCrea4D0 = patchNByteJmp(0x004D0EA2u, kExpCrea4D0, sizeof(kExpCrea4D0), (void *) &cCreature_4D0E60_nullGuard);
+        bool okEff446  = patchNByteJmp(0x00446F48u, kExpEff446,  sizeof(kExpEff446),  (void *) &cEffectElement_446F48_nullGuard);
+        bool okEff446E = patchNByteJmp(0x00446E48u, kExpEff446E, sizeof(kExpEff446E), (void *) &cEffectElement_446E48_nullGuard);
+        bool okEff446D = patchNByteJmp(0x00446D19u, kExpEff446D, sizeof(kExpEff446D), (void *) &cEffectElement_446D19_nullGuard);
+        bool okRoom4FC = patchNByteJmp(0x004FC97Fu, kExpRoom4FC9, sizeof(kExpRoom4FC9), (void *) &myComputerPlayer_4FC97F_nullGuard);
+        bool okMap4545 = patchNByteJmp(0x004545C7u, kExpMap4545C, sizeof(kExpMap4545C), (void *) &myMapElement_4545C7_boundsGuard);
+        bool okMap4549 = patchNByteJmp(0x00454957u, kExpMap4549,  sizeof(kExpMap4549),  (void *) &myMapElement_454957_nullTerrainGuard);
+        bool okSt47B5  = patchNByteJmp(0x0047B5F2u, kExpSt47B5,   sizeof(kExpSt47B5),   (void *) &cState_47B5F2_nullRoomGuard);
+        bool okW5090   = patchNByteJmp(0x005090C0u, kExpW5090,   sizeof(kExpW5090),   (void *) &cWorld_5090C0_boundsGuard);
+        bool okTask507 = patchNByteJmp(0x00507E40u, kExpTask507, sizeof(kExpTask507), (void *) &playerTaskStack_507E40_nullGuard);
+        bool okTask507B = patchNByteJmp(0x00507BBBu, kExpTask507B, sizeof(kExpTask507B), (void *) &playerTaskStack_507BB0_nullGuard);
+        bool okCam4412 = patchNByteJmp(0x00441250u, kExpCam4412, sizeof(kExpCam4412), (void *) &cBridge_441250_fpsSafeCameraShake);
         bool okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
         bool okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
         bool okPay11   = patchNByteJmp(0x004BE206u, kExpPay11,   sizeof(kExpPay11),   (void *) &cPlayer_4BE206_paydayCtaFix);
-        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d | fixes: trap76=%d anger24=%d pay11=%d",
+        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
                         (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0,
+                        (int) okEff446, (int) okEff446E, (int) okEff446D, (int) okRoom4FC, (int) okMap4545, (int) okMap4549, (int) okSt47B5,
+                        (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
                         (int) okTrap76, (int) okAnger24, (int) okPay11);
     }
 
@@ -362,6 +684,7 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
         int32_t lastX = 0;
         int32_t lastY = 0;
         uint16_t stillTicks = 0;
+        uint16_t hornyPrisonTicks = 0;
         uint16_t lastPlayerId = 0;
         uint8_t lastTypeId = 0;
         uint32_t lastSeenTick = 0;
@@ -417,14 +740,19 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
                 && c->cstate.currentStateId != 0xD8
                 && c->cstate.currentStateId != 0x4C) {
                 StuckTrack &tr = s_track[c->f0_tagId];
+                // Audit Fix (1.3): Update tag-recycle & stillTicks BEFORE horny-prison-recall so recycled tags reset cleanly!
                 if (tr.lastSeenTick == 0u || (tick - tr.lastSeenTick) > 60u
-                    || tr.lastTypeId != c->typeId || tr.lastPlayerId != pId
-                    || std::abs(c->f16_pos.x - tr.lastX) > 256
-                    || std::abs(c->f16_pos.y - tr.lastY) > 256) {
+                    || tr.lastTypeId != c->typeId || tr.lastPlayerId != pId) {
                     tr.lastX = c->f16_pos.x;
                     tr.lastY = c->f16_pos.y;
                     tr.lastTypeId = c->typeId;
                     tr.lastPlayerId = pId;
+                    tr.stillTicks = 0u;
+                    tr.hornyPrisonTicks = 0u;
+                } else if (std::abs(c->f16_pos.x - tr.lastX) > 256
+                           || std::abs(c->f16_pos.y - tr.lastY) > 256) {
+                    tr.lastX = c->f16_pos.x;
+                    tr.lastY = c->f16_pos.y;
                     tr.stillTicks = 0u;
                 } else {
                     tr.stillTicks = (uint16_t) std::min<uint32_t>(10000u, (uint32_t) tr.stillTicks + dt);
@@ -435,6 +763,109 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
                 int ty = (int) (c->f16_pos.y >> 12);
                 dk2::MyMapElement *curMe = (tx >= 1 && ty >= 1 && tx < mapW - 1 && ty < mapH - 1)
                                            ? world->v_getMapElem(tx, ty) : nullptr;
+
+                // v27.0 Symmetric Anti-Exploit Fix + Audit Fix (1.3) (100% fair for BOTH Human & AI):
+                // Only recall a Horned Reaper if he is TRULY walled/caged inside an enemy Prison (typeId == 11, NOT 9!)
+                // AND NOT fighting AND actually stuck (stillTicks >= 40t or surrounded with no walkable non-prison exit)
+                // for >= 80t (~4 sec). Walking/fighting inside an open enemy Prison NEVER triggers recall!
+                bool isReaper = (c->typeId == 27u
+                                 || (world->hornedReaperTypeId > 0 && c->typeId == (uint8_t) world->hornedReaperTypeId));
+                if (isReaper && !patch::original_compatible::enable
+                    && c->isInBattleFlag == 0
+                    && c->cstate.currentStateId != 0xF2 && c->cstate.currentStateId != 0xF1) {
+                    bool inEnemyPrison = false;
+                    auto checkRoomIsEnemyPrison = [&](uint16_t rTag) -> bool {
+                        if (rTag == 0u || rTag >= 4096u || !dk2::sceneObjectsPresent[rTag]) return false;
+                        auto *rm = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+                        return rm && !rm->destroyed && !rm->beingDeleted
+                               && rm->typeId == 11 /*CRoom_typeId_Prison*/
+                               && rm->playerId != pId
+                               && pl->fun_4BF390(rm->playerId) != 0;
+                    };
+                    if (checkRoomIsEnemyPrison((uint16_t) c->roomId)) {
+                        inEnemyPrison = true;
+                    } else if (curMe && checkRoomIsEnemyPrison((uint16_t) (curMe->_roomIdFFF & 0x0FFFu))) {
+                        inEnemyPrison = true;
+                    }
+                    if (inEnemyPrison) {
+                        // Audit Fix (2.4): Whole-room BFS (up to 48 tiles) to check if the enemy Prison has ANY
+                        // walkable exit to a non-prison tile without a locked enemy door!
+                        // - Sealed/walled cage (!hasOpenExit): recall after 80t even if Horny paces inside the 3x3 cage!
+                        // - Open Prison (hasOpenExit): NEVER recall while moving/fighting; only if truly stuck >= 120t!
+                        auto hasLockedDoorAt = [&](int x, int y) -> bool {
+                            int pGuardD = 0;
+                            for (uint16_t dpTag = world->playerList.allocatedList;
+                                 dpTag != 0u && dpTag < 4096u && pGuardD < 32; ++pGuardD) {
+                                if (!dk2::sceneObjectsPresent[dpTag]) break;
+                                auto *dpl = (dk2::CPlayer *) dk2::sceneObjects[dpTag];
+                                if (!dpl) break;
+                                dpTag = dpl->nextIdx;
+                                if (dpl->f0_tagId == pId) continue;
+                                uint16_t dTag = (uint16_t) dpl->ownedDoor_first;
+                                for (int dg = 0; dg < 128 && dTag > 0u && dTag < 4096u; ++dg) {
+                                    if (!dk2::sceneObjectsPresent[dTag]) break;
+                                    auto *dr = (dk2::CDoor *) dk2::sceneObjects[dTag];
+                                    if (!dr) break;
+                                    uint16_t nextD = dr->fC_playerNodeY;
+                                    if (dr->blueprint == 0 && dr->f3C_health > 0 && dr->doorLock != 0
+                                        && (int) (dr->f16_pos.x >> 12) == x && (int) (dr->f16_pos.y >> 12) == y) {
+                                        return true;
+                                    }
+                                    if (nextD == dTag) break;
+                                    dTag = nextD;
+                                }
+                            }
+                            return false;
+                        };
+                        bool hasOpenExit = false;
+                        int qx[48], qy[48];
+                        int qh = 0, qt = 0;
+                        qx[qt] = tx; qy[qt] = ty; ++qt;
+                        static const int kDx4[4] = {1, -1, 0, 0};
+                        static const int kDy4[4] = {0, 0, 1, -1};
+                        while (qh < qt && !hasOpenExit) {
+                            int cx = qx[qh], cy = qy[qh]; ++qh;
+                            for (int d = 0; d < 4; ++d) {
+                                int nx = cx + kDx4[d], ny = cy + kDy4[d];
+                                if (!isWalkableSafeTile(nx, ny)) continue;
+                                if (hasLockedDoorAt(nx, ny)) continue;
+                                dk2::MyMapElement *nme = world->v_getMapElem(nx, ny);
+                                if (!nme) continue;
+                                if (!checkRoomIsEnemyPrison((uint16_t) (nme->_roomIdFFF & 0x0FFFu))) {
+                                    hasOpenExit = true;
+                                    break;
+                                }
+                                if (qt < 48) {
+                                    bool seen = false;
+                                    for (int k = 0; k < qt; ++k) {
+                                        if (qx[k] == nx && qy[k] == ny) { seen = true; break; }
+                                    }
+                                    if (!seen) { qx[qt] = nx; qy[qt] = ny; ++qt; }
+                                }
+                            }
+                        }
+                        if (!hasOpenExit) {
+                            tr.hornyPrisonTicks = (uint16_t) std::min<uint32_t>(60000u, (uint32_t) tr.hornyPrisonTicks + dt);
+                            if (tr.hornyPrisonTicks >= 80u) {
+                                tr.hornyPrisonTicks = 0u;
+                                c->cstate.setCurrentState_476D30(0xF2, nullptr);
+                                patch::log::dbg("[engine_fixes] horny-prison-recall: player=%u tick=%u tag=%u walled/locked inside enemy Prison -> recalled (0xF2)",
+                                                (unsigned) pId, tick, (unsigned) c->f0_tagId);
+                            }
+                        } else if (tr.stillTicks >= 120u) {
+                            tr.hornyPrisonTicks = 0u;
+                            c->cstate.setCurrentState_476D30(0xF2, nullptr);
+                            patch::log::dbg("[engine_fixes] horny-prison-recall: player=%u tick=%u tag=%u stuck(still=%u) in open enemy Prison -> recalled (0xF2)",
+                                            (unsigned) pId, tick, (unsigned) c->f0_tagId, (unsigned) tr.stillTicks);
+                        } else {
+                            tr.hornyPrisonTicks = 0u;
+                        }
+                    } else {
+                        tr.hornyPrisonTicks = 0u;
+                    }
+                } else {
+                    tr.hornyPrisonTicks = 0u;
+                }
 
                 // Fix Flame #66: Imps freeze permanently when 2+ Imps grab the same wounded/unconscious rescue task.
                 if (c->typeId == 1u && c->isInBattleFlag == 0 && tr.stillTicks >= 60u) {

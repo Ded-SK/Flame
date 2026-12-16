@@ -700,10 +700,11 @@ namespace patch::smart_ai::detail {
     );
     flame_config::define_flame_option<bool> o_fair_static_map_briefing(
         "flame:ai:fair-static-map-briefing", flame_config::OG_Config,
-        "Allow one-time static map POI hints (portals, neutral rooms, mana vaults, gold hints)\n"
-        "for scouting and pathfinding without reading live enemy state.\n"
-        "Disabled by default for strict Fog of War\n",
-        false
+        "Allow one-time static neutral map preview hints (portals, neutral rooms, mana vaults, gold/gem clusters)\n"
+        "matching what a human player sees on the Skirmish map preview before match start.\n"
+        "Zero enemy positions, zero live enemy rooms/armies — live fog-of-war (visGrid) remains 100% fair.\n"
+        "Enabled by default; set to false for strict blind-map exploration.\n",
+        true
     );
     flame_config::define_flame_option<bool> o_smart_scouting(
         "flame:ai:smart-scouting", flame_config::OG_Config,
@@ -1270,6 +1271,11 @@ namespace patch::smart_ai::detail {
         "Allow the smart AI overlay in multiplayer games\n"
         "May change the AI behavior in a way other clients do not expect\n",
         false
+    );
+    flame_config::define_flame_option<int> o_peace_truce_ticks(
+        "flame:ai:peace-truce-ticks", flame_config::OG_Config,
+        "Optional macro-observation truce: Keepers avoid digging/attacking into hostile Keepers for N ticks (18000 = 15 min, 0 = off)\n",
+        0
     );
     flame_config::define_flame_option<std::string> o_log_file(
         "flame:ai:log-file", flame_config::OG_Config,

@@ -25,6 +25,7 @@
 #include "patches/replace_mouse_dinput_to_user32.h"
 #include "patches/protocol_dump.h"
 #include "patches/smart_ai.h"
+#include "patches/live_hud.h"
 #include "dk2/engine/game_engine.h"
 #include "patches/opengl/opengl_patch.h"
 
@@ -147,6 +148,7 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
     }
     if (!gameCfg.useFe2d_unk1 && !gameCfg.useFe3d) {
         patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0);
+        patch::live_hud::onMatchStart(this->gameSession.pWorld);
     }
     if (!gameCfg.useFe2d_unk1) {
         CWorld* cworld = this->gameSession.pWorld;

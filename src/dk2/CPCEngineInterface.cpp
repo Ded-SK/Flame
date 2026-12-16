@@ -422,7 +422,8 @@ dk2::NewObj571B3B *dk2::CPCEngineInterface::fun_5A3310(int tileX, int tileY) {
     float dur = std::max(1.0f, (float) tremor->duration);
     float tNorm = std::clamp(elapsed / dur, 0.0f, 1.0f);
     float timeFade = (1.0f - 0.55f * tNorm) * std::min(1.0f, (1.0f - tNorm) * 4.0f);
-    float tSec = (float) (getTimeMs() % 600000u) * 0.001f;
+    // v27.0 Wave 3: Pause-safe & GameSpeed-synced seismic clock (60-240 FPS independent, freezes on Pause/Esc!)
+    float tSec = ((float) (this->gameTick % 12000) + (float) this->tickPercent256 / 256.0f) * 0.05f;
 
     for (int i = 0; i < 2; ++i) {
         for (int j = 0; j < 2; ++j) {

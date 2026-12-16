@@ -851,6 +851,63 @@ namespace patch::smart_ai::detail {
                     if (!isSolidOrBlockedTile(cp->world, x - axisX * step, y - axisY * step)) ++bwd;
                     else break;
                 }
+                // v27.0 Live-Spectator Fix: Strictly reject:
+                //  (a) dead-end alcoves & closed internal room pockets (Portal/Hatchery/Lair/Library),
+                //  (b) internal base loop corridors where Side A still reaches Side B around the room (<=28 steps),
+                //  (c) back-of-base corridors strictly behind Dungeon Heart away from map center with 0 foreign contact!
+                if (width < 4) {
+                    if (fwd == 0 || bwd == 0) continue;
+                    if ((x <= 4 || x >= w - 5 || y <= 4 || y >= h - 5) && (fwd <= 1 || bwd <= 1)) continue;
+                    int sxA = x + axisX, syA = y + axisY;
+                    int sxB = x - axisX, syB = y - axisY;
+                    auto checkSide = [&](int sx, int sy, int otherX, int otherY, bool &outTouchesForeign, bool &outLoopsToOther) -> bool {
+                        outTouchesForeign = false;
+                        outLoopsToOther = false;
+                        bool touchesOwnHeart = false;
+                        if (isSolidOrBlockedTile(cp->world, sx, sy)) return false;
+                        int qx[64], qy[64];
+                        int qh = 0, qt = 0;
+                        qx[qt] = sx; qy[qt] = sy; ++qt;
+                        static const int kSD[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+                        while (qh < qt && qt < 56) {
+                            int cx = qx[qh], cy = qy[qh]; ++qh;
+                            if (cx == otherX && cy == otherY) {
+                                outLoopsToOther = true;
+                                return false;  // Internal base loop — door blocks NOTHING!
+                            }
+                            if (std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y)) <= 3) {
+                                touchesOwnHeart = true;
+                            }
+                            dk2::MyMapElement *cme = cp->world->v_getMapElem(cx, cy);
+                            if (cme && (cme->_playerIdFFF & 0x0FFFu) != myTag) {
+                                outTouchesForeign = true;
+                            }
+                            for (int d = 0; d < 4 && qt < 56; ++d) {
+                                int nx = cx + kSD[d][0], ny = cy + kSD[d][1];
+                                if (nx == x && ny == y) continue;  // Do not cross back through the door tile
+                                if (nx < 2 || ny < 2 || nx >= w - 2 || ny >= h - 2) continue;
+                                if (isSolidOrBlockedTile(cp->world, nx, ny)) continue;
+                                bool seen = false;
+                                for (int k = 0; k < qt; ++k) {
+                                    if (qx[k] == nx && qy[k] == ny) { seen = true; break; }
+                                }
+                                if (!seen) { qx[qt] = nx; qy[qt] = ny; ++qt; }
+                            }
+                        }
+                        // Audit Fix (4.5): Compact early/mid bases (<48 tiles behind the main entrance) contain our own
+                        // Dungeon Heart — NEVER reject our own main entrance doorway!
+                        return outTouchesForeign || touchesOwnHeart || (qt >= 36);
+                    };
+                    bool fA = false, loopA = false, fB = false, loopB = false;
+                    bool okA = checkSide(sxA, syA, sxB, syB, fA, loopA);
+                    if (!okA || loopA) continue;
+                    bool okB = checkSide(sxB, syB, sxA, syA, fB, loopB);
+                    if (!okB || loopB) continue;
+                    // Reject back-of-base doorways strictly behind Dungeon Heart (away from map center) unless touching foreign floor!
+                    int64_t dotCenter = (int64_t) (x - (int) heart->x) * (w / 2 - (int) heart->x)
+                                        + (int64_t) (y - (int) heart->y) * (h / 2 - (int) heart->y);
+                    if (dotCenter < -16 && !fA && !fB) continue;
+                }
                 uint8_t corridorRun = (uint8_t) std::min(255, 1 + fwd + bwd);
 
                 bool facingEnemy = false;
@@ -883,14 +940,17 @@ namespace patch::smart_ai::detail {
                 }
 
                 uint8_t role = 0;  // FlankPath
-                // v26.0 Wave 4H-C (#6): Narrow MainHeartApproach to dist <= 14 so genuine outer flank
-                // corridors keep role = 0 (FlankPath) instead of all collapsing into MainHeartApproach!
+                // v27.0 Wave 1: Outer non-frontline corridors (dist >= 10, !facingEnemy, !nearCritRoom) keep
+                // role = 0 (FlankPath) even when width == 1, fixing 2/1,167 FlankPath starvation!
                 if (facingEnemy && dist <= 14) {
                     role = 1;  // MainHeartApproach
                     score += 120;
                 } else if (nearCritRoom && width < 4) {
                     role = 2;  // CriticalRoomGuard
                     score += 90;
+                } else if (dist >= 10 && !facingEnemy && !nearCritRoom) {
+                    role = 0;  // FlankPath
+                    score += 45;
                 } else if (width == 1 && corridorRun >= 3) {
                     role = 3;  // NarrowBottleneck
                     score += 60;
@@ -1571,6 +1631,159 @@ namespace patch::smart_ai::detail {
 
         int curMoney = cp->cplayer->money;
         int curMined = std::max(0, cp->cplayer->statictics.goldMined);
+
+        // v27.0 Live-Spectator Fix + Audit Fix (3.4/5): Imp-Scaled Proactive Nearby Visible Gold Mining!
+        // Uses lastNearbyGoldMineTick (no fragile tick%60 dependency) and strictly validates/resets gemEconomyOnline
+        // based on OWN claimed floor adjacency (never neutral floor across lava/water or lost seams!).
+        int nearGoldImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+        int targetNearGoldTasks = std::clamp(nearGoldImps, 4, 12);
+        bool nearGoldDue = (tactics.lastNearbyGoldMineTick == 0u || tick < tactics.lastNearbyGoldMineTick
+                            || (tick - tactics.lastNearbyGoldMineTick) >= 60u);
+        if (nearGoldDue && !tactics.situation.heartInDanger
+            && cp->cplayer->taskStack->numberOfFreeTasks > 24u) {
+            tactics.lastNearbyGoldMineTick = tick;
+            RoomInventory goldInv;
+            collectRoomInventory(cp, goldInv);
+            int vaultGoldCap = goldInv.treasury.slabs * 3000 + 16000;
+            bool needMoreGoldTasks = ((int) cp->cplayer->taskStack->numberInTaskList[2] < targetNearGoldTasks
+                                      && curMoney < std::min(vaultGoldCap - 2000, 36000));
+            if (needMoreGoldTasks || tactics.gemEconomyOnline) {
+                dk2::Pos2us *gHeart = cp->cplayer->getDungeonHeartPosition();
+                int mw = cp->world->v_getCMapWidth_508FA0();
+                int mh = cp->world->v_getCMapHeight_508FB0();
+                if (gHeart && mw > 4 && mh > 4 && mw <= 512 && mh <= 512) {
+                    int visW = 0, visH = 0;
+                    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 2, 3, visW, visH);
+                    uint16_t myTag = cp->cplayer->f0_tagId;
+                    struct NearGold {
+                        int x, y;
+                        int stepX, stepY; // optional 1-tile earth bridge to gold
+                        int distSq;
+                    };
+                    NearGold cands[32];
+                    int candN = 0;
+                    bool foundOwnAccessibleGem = false;
+                    static const int kD4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+                    int minX = std::max(1, (int) gHeart->x - 22);
+                    int maxX = std::min(mw - 2, (int) gHeart->x + 22);
+                    int minY = std::max(1, (int) gHeart->y - 22);
+                    int maxY = std::min(mh - 2, (int) gHeart->y + 22);
+                    for (int gy = minY; gy <= maxY; ++gy) {
+                        for (int gx = minX; gx <= maxX; ++gx) {
+                            dk2::MyMapElement *me = cp->world->v_getMapElem(gx, gy);
+                            if (!me || (me->arr6DA4A8_idx != kTerrainGold && me->arr6DA4A8_idx != kTerrainGems)) continue;
+                            if (!isGridCellVisible(visGrid, visW, visH, gx, gy) && !isTileExplored(tactics, gx, gy)) continue;
+                            if (isTileInDigDangerZone(tactics, gx, gy, tick, 5)) continue;
+                            // Check direct adjacency to OWN/neutral walkable floor OR 1 diggable earth tile from OWN floor!
+                            bool directOwnAdj = false;
+                            bool directNeutralAdj = false;
+                            int bridgeX = -1, bridgeY = -1;
+                            for (int d = 0; d < 4; ++d) {
+                                int nx = gx + kD4[d][0], ny = gy + kD4[d][1];
+                                if (nx < 1 || ny < 1 || nx >= mw - 1 || ny >= mh - 1) continue;
+                                dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                                if (!nme) continue;
+                                dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                                if (isTerrainWalkableFloor(ntd)) {
+                                    uint16_t nOwn = (uint16_t) (nme->_playerIdFFF & 0x0FFFu);
+                                    if (nOwn == myTag) { directOwnAdj = true; break; }
+                                    if (nOwn == 0u) directNeutralAdj = true;
+                                }
+                                if (bridgeX < 0 && nme->arr6DA4A8_idx == 2 /*Earth*/
+                                    && isTileDiggableForPlayer(cp->world, myTag, nx, ny, mw, mh, false)) {
+                                    for (int d2 = 0; d2 < 4; ++d2) {
+                                        int fx = nx + kD4[d2][0], fy = ny + kD4[d2][1];
+                                        if (fx < 1 || fy < 1 || fx >= mw - 1 || fy >= mh - 1) continue;
+                                        dk2::MyMapElement *fme = cp->world->v_getMapElem(fx, fy);
+                                        if (!fme || (fme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                                        dk2::MyTerrainDataObj *ftd = cp->world->v_f70_508DD0_getTerrainDataObj(fme->arr6DA4A8_idx);
+                                        if (isTerrainWalkableFloor(ftd)) {
+                                            bridgeX = nx;
+                                            bridgeY = ny;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (me->arr6DA4A8_idx == kTerrainGems && (directOwnAdj || bridgeX >= 0)) {
+                                foundOwnAccessibleGem = true;
+                                tactics.gemSeamX = (int16_t) gx;
+                                tactics.gemSeamY = (int16_t) gy;
+                            }
+                            if (!needMoreGoldTasks) continue;
+                            if (hasTileDigTask(cp->cplayer, gx, gy)) continue;
+                            bool directAdj = directOwnAdj || directNeutralAdj;
+                            if (!directAdj && bridgeX < 0) continue;
+                            int dSq = (gx - (int) gHeart->x) * (gx - (int) gHeart->x)
+                                      + (gy - (int) gHeart->y) * (gy - (int) gHeart->y)
+                                      + (directAdj ? 0 : 100);
+                            if (candN < 32) {
+                                cands[candN++] = {gx, gy, directAdj ? -1 : bridgeX, directAdj ? -1 : bridgeY, dSq};
+                            }
+                        }
+                    }
+                    // Audit Fix (2.3): If gemEconomyOnline was enabled by tickForwardTreasury on a distant gem seam
+                    // (r > 22), verify our remembered (gemSeamX, gemSeamY) still has own floor adjacency before turning OFF!
+                    if (!foundOwnAccessibleGem && tactics.gemEconomyOnline
+                        && tactics.gemSeamX > 1 && tactics.gemSeamY > 1
+                        && tactics.gemSeamX < mw - 1 && tactics.gemSeamY < mh - 1) {
+                        dk2::MyMapElement *gmeS = cp->world->v_getMapElem((int) tactics.gemSeamX, (int) tactics.gemSeamY);
+                        if (gmeS && gmeS->arr6DA4A8_idx == kTerrainGems) {
+                            for (int dy = -1; dy <= 1 && !foundOwnAccessibleGem; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    if (dx == 0 && dy == 0) continue;
+                                    dk2::MyMapElement *nmeS = cp->world->v_getMapElem((int) tactics.gemSeamX + dx, (int) tactics.gemSeamY + dy);
+                                    if (nmeS && (nmeS->_playerIdFFF & 0x0FFFu) == myTag) {
+                                        dk2::MyTerrainDataObj *tdS = cp->world->v_f70_508DD0_getTerrainDataObj(nmeS->arr6DA4A8_idx);
+                                        if (isTerrainWalkableFloor(tdS)) {
+                                            foundOwnAccessibleGem = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (foundOwnAccessibleGem && !tactics.gemEconomyOnline) {
+                        tactics.gemEconomyOnline = true;
+                        aiLog("[smart_ai] gem-boom: player=%d tick=%u detected OWN accessible Gem seam (%d,%d) -> Gem-Boom mode ON",
+                              (int) myTag, tick, (int) tactics.gemSeamX, (int) tactics.gemSeamY);
+                    } else if (!foundOwnAccessibleGem && tactics.gemEconomyOnline) {
+                        tactics.gemEconomyOnline = false;
+                        tactics.gemSeamX = 0;
+                        tactics.gemSeamY = 0;
+                        aiLog("[smart_ai] gem-boom: player=%d tick=%u lost own accessible Gem seam -> Gem-Boom mode OFF",
+                              (int) myTag, tick);
+                    }
+                    if (candN > 0) {
+                        std::sort(cands, cands + candN,
+                                  [](const NearGold &a, const NearGold &b) { return a.distSq < b.distSq; });
+                        int taggedGold = 0;
+                        int wantTags = std::max(1, targetNearGoldTasks - (int) cp->cplayer->taskStack->numberInTaskList[2]);
+                        for (int ci = 0; ci < candN && taggedGold < wantTags; ++ci) {
+                            if (cp->cplayer->taskStack->numberOfFreeTasks <= 20u) break;
+                            if (cands[ci].stepX >= 0 && !hasTileDigTask(cp->cplayer, cands[ci].stepX, cands[ci].stepY)) {
+                                uint32_t bp = ((uint32_t) (uint16_t) cands[ci].stepY << 16) | (uint16_t) cands[ci].stepX;
+                                dk2::GameAction ba{};
+                                ba.data1 = bp; ba.data2 = bp; ba.actionKind = 40; ba.playerTagId = myTag;
+                                cp->world->callActionHandler(&ba);
+                            }
+                            uint32_t gp = ((uint32_t) (uint16_t) cands[ci].y << 16) | (uint16_t) cands[ci].x;
+                            dk2::GameAction ga{};
+                            ga.data1 = gp; ga.data2 = gp; ga.actionKind = 40; ga.playerTagId = myTag;
+                            if (cp->world->callActionHandler(&ga) != 0) {
+                                ++taggedGold;
+                            }
+                        }
+                        if (taggedGold > 0) {
+                            aiLog("[smart_ai] nearby-gold-mine: player=%d tick=%u tagged %d visible gold tile(s) near Heart(%u,%u) first=(%d,%d) gold=%d/%d",
+                                  (int) myTag, tick, taggedGold, (unsigned) gHeart->x, (unsigned) gHeart->y,
+                                  cands[0].x, cands[0].y, curMoney, vaultGoldCap);
+                        }
+                    }
+                }
+            }
+        }
         // v22.7/v22.8/v23.3: Close the 1,500g..6,800g opening gold-stall dead-zone (tick <= 4800),
         // track TRUE goldMined, NEVER trigger during first 30s (tick < 600) or at >=6,000g treasury,
         // and NEVER wipe live taskList[2] mining jobs unless imps are truly stalled!
@@ -1981,8 +2194,52 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
     ScoutCandidate candidates[6];
     int candCount = 0;
 
+    // Count owned Portals & current gold/goldTasks so smart-scouting doesn't carve spaghetti tunnels
+    // across the center when rich (>= 12k) or toward enemy Portals when we already own 2 Portals!
+    int ownedPortalsScout = 0;
+    {
+        uint16_t rtS = cp->cplayer->roomList;
+        for (int gs = 0; gs < 128 && isValidRoomTag(rtS); ++gs) {
+            dk2::CRoom *rmS = (dk2::CRoom *) dk2::sceneObjects[rtS];
+            if (!rmS) break;
+            if (!rmS->destroyed && !rmS->beingDeleted && rmS->typeId == CRoom_typeId_Entrance) ++ownedPortalsScout;
+            if (rmS->playerRoomListNodeY == rtS) break;
+            rtS = rmS->playerRoomListNodeY;
+        }
+    }
+    bool truceActiveScout = isPeaceTruceActive(tick);
+    uint16_t activeGoldTasksScout = cp->cplayer->taskStack ? cp->cplayer->taskStack->numberInTaskList[2] : 0u;
+    bool richEnoughNoGoldScout = (cp->cplayer->money >= 12000 || activeGoldTasksScout >= 3u);
+
     for (PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
         if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
+        // Skip GoldHint spaghetti digging when already rich (>= 12k) or actively mining >= 3 gold tiles!
+        if (poi.kind == 4u && richEnoughNoGoldScout) continue;
+        // Skip digging across the map for extra Portals once we already own >= 2 Portals!
+        if (poi.kind == 1u && ownedPortalsScout >= 2) continue;
+        // During peace truce, skip POIs on another Keeper's half so we never squiggle along the midline!
+        if (truceActiveScout) {
+            int dOwnSq = ((int) poi.x - (int) heart->x) * ((int) poi.x - (int) heart->x)
+                         + ((int) poi.y - (int) heart->y) * ((int) poi.y - (int) heart->y);
+            bool enemyHalfPoi = false;
+            int pgT = 0;
+            for (uint16_t pTagT = cp->world->playerList.allocatedList; pTagT != 0 && pgT < 32; ++pgT) {
+                dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(pTagT);
+                if (!op) break;
+                pTagT = op->nextIdx;
+                if (op->f0_tagId == cp->cplayer->f0_tagId || !isHostileKeeperId(cp, op->f0_tagId)) continue;
+                if (op->f0_tagId == dk2::g_goodPlayerId || op->f0_tagId == dk2::g_neutralPlayerId) continue;
+                dk2::Pos2us *eh = op->getDungeonHeartPosition();
+                if (!eh || (eh->x == 0 && eh->y == 0)) continue;
+                int dEnSq = ((int) poi.x - (int) eh->x) * ((int) poi.x - (int) eh->x)
+                            + ((int) poi.y - (int) eh->y) * ((int) poi.y - (int) eh->y);
+                if (dOwnSq + 80 >= dEnSq) {
+                    enemyHalfPoi = true;
+                    break;
+                }
+            }
+            if (enemyHalfPoi) continue;
+        }
         int weight = (poi.kind == 1) ? 4000 : (poi.kind == 3) ? 3000 : (poi.kind == 2) ? 2000 : 1000;
         int dx = (int) poi.x - (int) heart->x;
         int dy = (int) poi.y - (int) heart->y;
@@ -2037,7 +2294,10 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                 candidates[candCount].sectorIdx = fogTargets[fi].sectorIdx;
                 ++candCount;
             }
-        } else {
+        } else if (!fairStaticMapBriefing()) {
+            // Only fall back to blind radial "Sector" earth-digging when map briefing is OFF!
+            // With Veteran Map Knowledge (fairStaticMapBriefing == true), every static Portal, Gold/Gem seam,
+            // Mana Vault and Neutral Room is already in briefingPois — no useless random dirt corridors!
             static const int kSec[8][2] = {
                 {1, 0}, {1, 1}, {0, 1}, {-1, 1},
                 {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
@@ -2716,12 +2976,14 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         protectedReserve = computePaydayCushion(stats.totalWage, stats.ticksToPayday,
                                                 protectedReserve, 0, false, true);
     }
-    // v26.0 Wave 4H-C (#12 DarkInquisitor): Once Prison + >= 2 basic doors exist without TortureRoom,
-    // protect 13,500g so secondary traps & softFlankFortBudget never delay DarkInquisitor's signature TortureRoom!
+    // v27.0 Wave 1: DarkInquisitor must build CombatPit (or Training) & core >=6 army BEFORE freezing 13,500g
+    // for TortureRoom (fixes avgLv 1.31 / 20% WR on DarkInquisitor in 50-match v26.0 baseline!).
     RoomInventory fortInv;
     collectRoomInventory(cp, fortInv);
     bool inquisitorTortureHold = (tactics->archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
                                   && fortInv.prison.rooms > 0 && fortInv.torture.rooms == 0
+                                  && (fortInv.combatPit.rooms > 0 || fortInv.training.rooms > 0)
+                                  && stats.combatCount >= 6
                                   && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
                                   && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
                                   && stats.doorCount >= 2 && cp->cplayer->money < 14000);
@@ -2819,6 +3081,16 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
                     int score = (int) ddata->health / 3 + cost / 12;
                     score += (cpTile.role == 1) ? 180 : (cpTile.role == 2) ? 140 : (cpTile.role == 3) ? 80 : 20;
+                    // v27.0 Wave 2 Heart Killbox: Prioritize Magic (4) / Steel (2) Door on MainHeartApproach
+                    // within dist <= 10 of Heart so every Keeper seals the mandatory Heart killbox!
+                    if (cpTile.role == 1 && (dt == 4 || dt == 2)) {
+                        dk2::Pos2us *kbHeart = cp->cplayer->getDungeonHeartPosition();
+                        if (kbHeart) {
+                            int hd = std::max(std::abs((int) cpTile.x - (int) kbHeart->x),
+                                              std::abs((int) cpTile.y - (int) kbHeart->y));
+                            if (hd <= 10) score += (stats.doorCount < 2) ? 240 : 140;
+                        }
+                    }
                     // v26.0 Wave 4H-B (#67): Reserve ~25-30% fortification quota for FlankPath (0) /
                     // NarrowBottleneck (3) once MainHeartApproach has >= 2 doors so flank tunnels stay sealed!
                     if (stats.doorCount >= 2 && (cpTile.role == 0 || cpTile.role == 3)) {
@@ -2931,14 +3203,28 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     // 2B. Place defensive Trap on or adjacent to prioritized chokepoint/door
     //     (with v13.5 smart-trap-chains + v15.6 Wide Open Fire-Zone Sentry/Lightning Batteries
     //      & anti-spam Fear Trap spacing!).
+    //     v27.0 Audit Fix (3.1): Require Library + working 4x4 CombatPit (>=16 slabs) — NEVER block traps &
+    //     Heart Killbox permanently just because TortureRoom isn't built or CombatPit is 4x4 against a wall!
+    RoomInventory trapInv;
+    collectRoomInventory(cp, trapInv);
+    bool coreRoomsReadyForTraps = (trapInv.library.rooms > 0
+                                   && (trapInv.combatPit.slabs >= 16
+                                       || isRoomBuildDisabled(cp, CRoom_typeId_CombatPit)
+                                       || cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) != 3));
+    bool urgentThreatForTraps = (countSeenEnemyContacts(*tactics) > 0 && hasRealCombatImpl(cp));
+    bool allowTrapsNow = coreRoomsReadyForTraps || urgentThreatForTraps || (cp->cplayer->money >= 18000);
     int effectiveMaxTraps = chokepointMaxTraps();
-    if (smartTrapChains() && smartBreachDetection()
-        && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
-        effectiveMaxTraps = std::min(16, effectiveMaxTraps + 4);
-    }
-    if (smartTrapChains() && spendableGold >= 6000
-        && (tactics->wideBreachCount > 0 || stats.dungeonArea >= 200)) {
-        effectiveMaxTraps = std::min(20, effectiveMaxTraps + 4);
+    if (!allowTrapsNow) {
+        effectiveMaxTraps = 0;
+    } else {
+        if (smartTrapChains() && smartBreachDetection()
+            && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
+            effectiveMaxTraps = std::min(16, effectiveMaxTraps + 4);
+        }
+        if (smartTrapChains() && spendableGold >= 6000
+            && (tactics->wideBreachCount > 0 || stats.dungeonArea >= 200)) {
+            effectiveMaxTraps = std::min(20, effectiveMaxTraps + 4);
+        }
     }
     if (stats.trapCount < effectiveMaxTraps) {
         int trapTypesCount = cp->world->v_getAvailableTrapsCount();
@@ -2992,6 +3278,10 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
 
             auto evalTrapTile = [&](int tx, int ty, uint8_t role, int corridorRun, bool isCenterTile, int extraBonus) {
                 if (tx < 1 || ty < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) return;
+                // v27.0 Live-Spectator Fix: NEVER place a trap on top of ANY room slab (Hatchery, TortureRoom,
+                // Lair, Library, etc.) — traps belong strictly on claimed corridor/hallway floor!
+                dk2::MyMapElement *tme = cp->world->v_getMapElem(tx, ty);
+                if (!tme || (tme->_roomIdFFF & 0x0FFFu) != 0) return;
                 if (!isFortTileSafe(tx, ty)) return;
                 if (hasDoorNear(tx, ty, 0)) return;
                 if (trapChains) {
@@ -3216,6 +3506,54 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     for (int dx = -1; dx <= 1; ++dx) {
                         evalTrapTile((int) cpTile.x + dx, (int) cpTile.y + dy,
                                      cpTile.role, (int) cpTile.corridorRun, (dx == 0 && dy == 0), 0);
+                    }
+                }
+            }
+            // v27.0 Anti-Veteran Heart Killbox: Guarantee a dense inner battery (Freeze/Lightning/Sentry)
+            // directly around the Dungeon Heart perimeter (r=3..6) BEFORE scattering traps into outer corridors!
+            // Stops human Tremor + Breach-Drop from landing on an undefended open Heart chamber!
+            dk2::Pos2us *kbHeartTrap = cp->cplayer->getDungeonHeartPosition();
+            if (kbHeartTrap) {
+                int heartTrapsNow = countTrapsNear((int) kbHeartTrap->x, (int) kbHeartTrap->y, 7);
+                if (heartTrapsNow < 4) {
+                    int kbBonus = (heartTrapsNow < 2) ? 260 : 190;
+                    for (int dy = -5; dy <= 5; ++dy) {
+                        for (int dx = -5; dx <= 5; ++dx) {
+                            int cheb = std::max(std::abs(dx), std::abs(dy));
+                            if (cheb < 3 || cheb > 5) continue;
+                            // Ring corners & mid-entrances around the 5x5 Heart room
+                            if (std::abs(dx) != cheb && std::abs(dy) != cheb) continue;
+                            if ((dx + dy) % 2 != 0 && std::abs(dx) != 0 && std::abs(dy) != 0) continue;
+                            evalTrapTile((int) kbHeartTrap->x + dx, (int) kbHeartTrap->y + dy,
+                                         1u, 1, false, kbBonus);
+                        }
+                    }
+                }
+            }
+
+            // v27.0 Live-Spectator Pro Play: Center / Frontline Open-Space Fire Support!
+            // When Workshop is online and a big center battleground is claimed (lastFightAnchor within 1800t),
+            // place up to 3 Sentry (3) / Lightning (6) turrets right on our claimed frontline open space!
+            if (trapInv.workshop.rooms > 0 && spendableGold >= 4000
+                && tactics->lastFightAnchorTick > 0u && tick >= tactics->lastFightAnchorTick
+                && (tick - tactics->lastFightAnchorTick) <= 1800u
+                && tactics->lastFightAnchorX > 2 && tactics->lastFightAnchorY > 2) {
+                int fx = (int) tactics->lastFightAnchorX;
+                int fy = (int) tactics->lastFightAnchorY;
+                int frontTrapsNow = countTrapsNear(fx, fy, 7);
+                if (frontTrapsNow < 3) {
+                    int frontBonus = (frontTrapsNow == 0) ? 230 : 175;
+                    for (int dy = -5; dy <= 5; ++dy) {
+                        for (int dx = -5; dx <= 5; ++dx) {
+                            int cheb = std::max(std::abs(dx), std::abs(dy));
+                            if (cheb < 2 || cheb > 5) continue;
+                            if ((dx + dy) % 2 != 0) continue;
+                            int tx = fx + dx, ty = fy + dy;
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
+                            dk2::MyMapElement *fme = cp->world->v_getMapElem(tx, ty);
+                            if (!fme || (fme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                            evalTrapTile(tx, ty, 4u /*OpenFireZone: Sentry+Lightning*/, 1, false, frontBonus);
+                        }
                     }
                 }
             }
@@ -3924,11 +4262,11 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         int tieOrder = 0;
         char (*fn)(dk2::MyComputerPlayer *, char) = nullptr;
     };
-    BusEntry entries[14];
+    BusEntry entries[16];
     int count = 0;
 
     auto add = [&](int urgency, char (*fn)(dk2::MyComputerPlayer *, char)) {
-        if (urgency > 0 && count < 14) {
+        if (urgency > 0 && count < 16) {
             entries[count].urgency = urgency;
             entries[count].tieOrder = count;
             entries[count].fn = fn;
@@ -3953,13 +4291,28 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         add(u, &tickSmartResourceManagement);
     }
 
-    // 3. RoleMicro: understaffed Library (860) / idle Workshop (860) > Temple mana recovery (810) > routine micro (660)
+    // 3. RoleMicro (Research/Workshop/Temple): understaffed Library (860) / idle Workshop (860) > Temple (810) > routine (660)
     if (smartRoleMicro()) {
         bool understaffedLib = (inv.library.rooms > 0 && sit.pendingResearchCount > 0
                                 && countActiveResearchers(cp->cplayer) < 2);
         bool emptyWksp = (inv.workshop.rooms > 0 && sit.manufactureQueue > 0 && sit.activeManufacturers == 0);
         int u = (understaffedLib || emptyWksp) ? 860 : ((inv.temple.rooms > 0 && manaPct < 45) ? 810 : 660);
         add(u, &tickSmartRoleMicro);
+    }
+
+    // 3b. v27.0 Equal-Priority Frequent Training & Max-Size Same-Role Packs:
+    //     Check every 20t (1s) when CombatPit has free space & waiting fighters so full packs fill rapidly!
+    if (smartArenaTactics() && !combatNow
+        && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
+        && (!tactics->drillAttempted || tick < tactics->lastDrillTick
+            || (int32_t) (tick - tactics->lastDrillTick) >= 20)) {
+        bool pitHasFreeSlot = (inv.combatPit.rooms > 0 && inv.combatPit.slabs >= 12
+                               && inv.combatPit.used < inv.combatPit.capacity);
+        bool trainHasFreeSlot = (inv.training.rooms > 0 && inv.training.used < inv.training.capacity
+                                 && money >= goldTrainingMinGold());
+        bool hasWaitingArmy = (sit.combatCount > (inv.combatPit.used + inv.training.used + 1));
+        int tu = ((pitHasFreeSlot || trainHasFreeSlot) && hasWaitingArmy) ? 855 : 660;
+        add(tu, &dispatchSmartArenaTraining);
     }
 
     // 4. ChokepointDefense: wide breaches / unfortified chokes (820) > routine traps (720)
@@ -4006,6 +4359,26 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         }
     }
 
+    // 5c. v27.0 Coordinated Parallel Pre-Dig & Room Builder:
+    //     Phase 1 (completing an already-dug rear room) runs even during distant combat (only pauses on heartInDanger!).
+    if (smartRoomPlanning() && !tactics->situation.heartInDanger
+        && (tactics->lastParallelBuildTick == 0u || tick < tactics->lastParallelBuildTick
+            || (tick - tactics->lastParallelBuildTick) >= 45u)) {
+        int impCntP = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+        int activeDigP = cp->cplayer->taskStack
+                         ? ((int) cp->cplayer->taskStack->numberInTaskList[1] + (int) cp->cplayer->taskStack->numberInTaskList[2])
+                         : 0;
+        bool urgentTortureNow = (inv.prison.used >= 1 && inv.torture.rooms == 0 && money >= 10000
+                                 && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
+                                 && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
+        if (tactics->parallelRoomType != 0u
+            || urgentTortureNow
+            || (!combatNow && ((money >= 4000 && impCntP >= 5 && activeDigP < impCntP)
+                               || (money >= 18000 && getTask(cp) >= 1 && getTask(cp) <= 3)))) {
+            add(tactics->parallelRoomType != 0u ? 800 : 770, &tickParallelRoomBuilder);
+        }
+    }
+
     // 6. BridgeBuilder: water/lava expansion & gold bridges (760)
     if (smartBridgeBuilder() && tick >= 900u
         && (tactics->lastBridgeBuildTick == 0u || tick < tactics->lastBridgeBuildTick
@@ -4026,30 +4399,47 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 9. OffensiveCloser: flanking breach toward fortified enemy base (700)
-    if (smartOffensiveCloser() && tick >= 3600u
+    if (smartOffensiveCloser() && !isPeaceTruceActive(tick) && tick >= 3600u
         && (tactics->lastFlankDigTick == 0u || tick < tactics->lastFlankDigTick
             || (tick - tactics->lastFlankDigTick) >= 360u)) {
-        int u = (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 730 : 700;
+        int u = (tactics->stalemateBreakActive
+                 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 745 : 700;
         add(u, &tickSmartOffensiveCloser);
     }
 
-    // 10. ManaTileFocus: capture nearby neutral mana vaults (680 when mana hungry, else 540)
-    if (manaTileFocus()) {
-        add((manaPct < 55 || sit.netManaPerSec < 350) ? 680 : 540, &tickManaTileFocus);
+    // 9b. v27.0 Wave 2 Breach Orchestrator (Feint & Pincer + Horny Spearhead!)
+    if (!isPeaceTruceActive(tick) && tick >= 4800u && (tactics->feintActive || tactics->hornySpearheadActive
+                          || tactics->stalemateBreakActive
+                          || tactics->activeGambit == PlayerTactics::GambitKind::FlankVectorShift
+                          || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear)) {
+        int bu = (tactics->feintActive || tactics->hornySpearheadActive) ? 875 : 750;
+        add(bu, &tickSmartBreachOrchestrator);
     }
 
-    // 11. RosterCulling: trim weak fillers once army nears cap (560)
+    // 10. ManaTileFocus: capture nearby neutral mana vaults (740 in StrangleMapControl, 680 hungry, else 540)
+    if (manaTileFocus()) {
+        int mu = (tactics->activeTempoMode == PlayerTactics::TempoModeKind::StrangleMapControl) ? 740
+                 : ((manaPct < 55 || sit.netManaPerSec < 350) ? 680 : 540);
+        add(mu, &tickManaTileFocus);
+    }
+
+    // 11. RosterCulling: immediately kick arriving Goblins(7)/Fireflies(12) even at army=1 (660),
+    //     or trim surplus midgame fillers once army >= 6 (560).
     if (smartRosterCulling()) {
-        int maxCap = std::max(12, (int) cp->cplayer->maxCreatures);
-        if (!sit.valid || sit.combatCount >= std::max(12, maxCap - 6)) {
-            add(560, &tickSmartRosterCulling);
+        bool hasInstantTrash = smartEarlyRosterSculpt()
+                               && (cp->cplayer->GetNumberOfCreaturesOfType(7u) > 0u
+                                   || cp->cplayer->GetNumberOfCreaturesOfType(12u) > 0u);
+        if (hasInstantTrash || !sit.valid || sit.combatCount >= 6) {
+            add(hasInstantTrash ? 660 : 560, &tickSmartRosterCulling);
         }
     }
 
-    // 12. LooseGoldPickup: emergency when broke (690), otherwise low-priority cleanup (380)
-    //     so it never starves Graveyard, Bridges, ForwardTreasury, Closer or Scouting.
+    // 12. LooseGoldPickup: high priority when broke OR when stacking gold onto Heart without a Treasury (690),
+    //     otherwise low-priority cleanup (380) so it never starves Graveyard, Bridges, Closer or Scouting.
     if (smartLooseGoldPickup()) {
-        add((money < 2500) ? 690 : 380, &tickLooseGoldPickup);
+        dk2::CRoom *trChk = nullptr;
+        bool needHeartStack = (cp->cplayer->findRoomOfType(CRoom_typeId_Treasury, &trChk) == 0);
+        add((money < 2500 || needHeartStack) ? 690 : 380, &tickLooseGoldPickup);
     }
 
     // Sort descending by urgency (stable via tieOrder)

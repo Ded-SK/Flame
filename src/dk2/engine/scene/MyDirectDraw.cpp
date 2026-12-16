@@ -681,11 +681,11 @@ void __cdecl dk2::MyDirectDraw_prepareTexture(int flags) {
         static_assert((RenderState_bumpMapLuminance | RenderState_linearFiltering | RenderState_zEnable | RenderState_useLightSplat | RenderState_zWriteEnable) == 0x105C0);
         if ((enabledFlags & RenderState_linearFiltering) != 0) {
             for (int j = 0; j < MyDirectDraw_instance_triangles.texturesCount; ++j) {
-//                dev->SetTextureStageState(j, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
-//                dev->SetTextureStageState(j, D3DTSS_MINFILTER, D3DTFG_LINEAR);
-
-                dev->SetTextureStageState(j, D3DTSS_MAGFILTER, D3DTFG_ANISOTROPIC);
-                dev->SetTextureStageState(j, D3DTSS_MINFILTER, D3DTFG_FLATCUBIC);
+                // v27.0 Wave 3: Fix invalid D3DTFG_FLATCUBIC(4) on D3DTSS_MINFILTER & invalid D3DTFG_ANISOTROPIC
+                // on D3DTSS_MAGFILTER! Clean D3DTFG_LINEAR / D3DTFN_LINEAR is valid in native D3D6/7,
+                // avoids FakeDevice3.cpp:560 D3DTSS_MAXANISOTROPY assert, and lets FakeDevice3 upgrade to AF!
+                dev->SetTextureStageState(j, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+                dev->SetTextureStageState(j, D3DTSS_MINFILTER, D3DTFN_LINEAR);
             }
         }
         if (((enabledFlags & (RenderState_bumpMapSimple | RenderState_bumpMapLuminance)) != 0)) {
