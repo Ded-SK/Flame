@@ -310,6 +310,255 @@ namespace {
         fnDisableFog(&world->cmap);
     }
 
+    bool g_asyncF9Down = false;
+    bool g_asyncF10Down = false;
+
+    void pollHudHotkeys() {
+        HWND fg = GetForegroundWindow();
+        if (!fg) {
+            g_asyncF9Down = false;
+            g_asyncF10Down = false;
+            return;
+        }
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != GetCurrentProcessId()) {
+            g_asyncF9Down = false;
+            g_asyncF10Down = false;
+            return;
+        }
+        bool f9Now = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        if (f9Now && !g_asyncF9Down) toggleHud();
+        g_asyncF9Down = f9Now;
+
+        bool f10Now = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        if (f10Now && !g_asyncF10Down) cycleSpectatorFocus();
+        g_asyncF10Down = f10Now;
+    }
+
+    void paintHudPanel(
+        HDC hdc, int x0, int y0, int panelW, int panelH,
+        bool spectatorMode, uint32_t tick, const std::vector<KeeperRow> &rows
+    ) {
+        int x1 = x0 + panelW;
+        int y1 = y0 + panelH;
+
+        // Cached static GDI brushes/pens (0 per-frame GDI allocations!)
+        static HBRUSH bgBrush  = CreateSolidBrush(RGB(14, 10, 8));
+        static HBRUSH hdrBrush = CreateSolidBrush(RGB(30, 18, 12));
+        static HBRUSH focBrush = CreateSolidBrush(RGB(24, 16, 11));
+        static HPEN outerGold  = CreatePen(PS_SOLID, 2, RGB(204, 154, 74));
+        static HPEN innerGold  = CreatePen(PS_SOLID, 1, RGB(126, 90, 40));
+
+        RECT rcPanel{x0, y0, x1, y1};
+        RECT rcHdr{x0 + 2, y0 + 2, x1 - 2, y0 + 26};
+        FillRect(hdc, &rcPanel, bgBrush);
+        FillRect(hdc, &rcHdr, hdrBrush);
+
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        HGDIOBJ oldPen = SelectObject(hdc, outerGold);
+        Rectangle(hdc, x0, y0, x1, y1);
+        SelectObject(hdc, innerGold);
+        Rectangle(hdc, x0 + 3, y0 + 3, x1 - 3, y1 - 3);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ oldFont = SelectObject(hdc, getHudFont(true, 13));
+        SetTextColor(hdc, RGB(246, 206, 122));
+
+        // Exact 20Hz simulation clock: immune to 60-240 FPS drift, freezes on Pause/Esc, accurate when HUD hidden!
+        uint32_t elapsedSec = tick / 20u;
+        uint32_t elapsedMin = elapsedSec / 60u;
+        uint32_t elapsedRemSec = elapsedSec % 60u;
+
+        char hdrBuf[160];
+        if (spectatorMode) {
+            std::snprintf(hdrBuf, sizeof(hdrBuf), "SPECTATOR [F9|F10]  %02u:%02u (t=%u)  |  %d FPS",
+                          elapsedMin, elapsedRemSec, tick, g_fpsCached);
+        } else {
+            std::snprintf(hdrBuf, sizeof(hdrBuf), "FLAME HUD [F9]  %02u:%02u (t=%u)  |  %d FPS",
+                          elapsedMin, elapsedRemSec, tick, g_fpsCached);
+        }
+        TextOutA(hdc, x0 + 10, y0 + 7, hdrBuf, (int) std::strlen(hdrBuf));
+
+        SelectObject(hdc, getHudFont(false, 12));
+        char line[192];
+
+        if (!spectatorMode) {
+            const KeeperRow *me = nullptr;
+            for (const auto &r : rows) {
+                if (r.isLocal) { me = &r; break; }
+            }
+            if (me) {
+                int manaPct = (int) ((int64_t) me->mana * 100 / me->maxMana);
+                int curY = y0 + 34;
+
+                SetTextColor(hdc, RGB(246, 206, 122));
+                std::snprintf(line, sizeof(line), "Gold: %-7d   Wage: %-6d", me->gold, me->wage);
+                TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
+                curY += 19;
+
+                SetTextColor(hdc, RGB(122, 198, 246));
+                std::snprintf(line, sizeof(line), "Mana: %d/%d (%d%%)  Net: %+d/s",
+                              me->mana, me->maxMana, manaPct, me->netMana);
+                TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
+                curY += 19;
+
+                SetTextColor(hdc, RGB(236, 220, 194));
+                std::snprintf(line, sizeof(line), "Army: %-3d (avgLv %.1f)   Imps: %-2d",
+                              me->army, me->avgLvX10 / 10.0, me->imps);
+                TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
+                curY += 19;
+
+                SetTextColor(hdc, RGB(166, 224, 152));
+                std::snprintf(line, sizeof(line), "Tech: %-2d   Rooms: %-2d   Kills: %-4d",
+                              me->researched, me->rooms, me->kills);
+                TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
+                curY += 19;
+
+                SetTextColor(hdc, RGB(168, 146, 118));
+                std::snprintf(line, sizeof(line), "Tick: %u   (%02u:%02u @20Hz)",
+                              tick, (tick / 1200u), (tick / 20u) % 60u);
+                TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
+            }
+        } else {
+            int focusIdx = g_spectatorFocusIdx % (int) rows.size();
+            int curY = y0 + 32;
+            SetTextColor(hdc, RGB(180, 154, 114));
+            const char *colHdr = "  CLR  Gold    Mana%(Net)  Army Imp  AvgLv Tech D/T  Kills";
+            TextOutA(hdc, x0 + 8, curY, colHdr, (int) std::strlen(colHdr));
+            curY += 18;
+
+            for (int i = 0; i < (int) rows.size(); ++i) {
+                const KeeperRow &r = rows[i];
+                int colorSlot = (r.playerNum >= 3 && r.playerNum <= 6) ? (r.playerNum - 3) : i;
+                int manaPct = (int) ((int64_t) r.mana * 100 / r.maxMana);
+                SetTextColor(hdc, keeperColorRgb(colorSlot, r.alive));
+                std::snprintf(line, sizeof(line), "%c %s  %-7d %3d%%(%+4d)  %-4d %-3d  %4.1f  %-4d %d/%-2d %-4d %s",
+                              (i == focusIdx) ? '>' : ' ',
+                              keeperColorLabel(colorSlot), r.gold, manaPct, r.netMana,
+                              r.army, r.imps, r.avgLvX10 / 10.0, r.researched,
+                              r.doors, r.traps, r.kills, r.alive ? "" : "KO");
+                TextOutA(hdc, x0 + 8, curY, line, (int) std::strlen(line));
+                curY += 20;
+            }
+
+            // Focused Keeper live detail panel (Archetype + Gambit/Phase + Tempo + exact Mana/Wage + Creatures!)
+            curY += 4;
+            RECT rcFoc{x0 + 6, curY, x1 - 6, y1 - 6};
+            FillRect(hdc, &rcFoc, focBrush);
+            const KeeperRow &fr = rows[focusIdx];
+            int focColorSlot = (fr.playerNum >= 3 && fr.playerNum <= 6) ? (fr.playerNum - 3) : focusIdx;
+            const char *archNm = "Keeper";
+            const char *gambNm = "-";
+            const char *phasNm = "-";
+            const char *tempNm = "-";
+            bool hasBrief = patch::smart_ai::getKeeperLiveBrief((uint16_t) fr.tag, archNm, gambNm, phasNm, tempNm);
+
+            SetTextColor(hdc, RGB(246, 206, 122));
+            if (hasBrief) {
+                std::snprintf(line, sizeof(line), "[F10] %s [%s]  %s(%s) | %s",
+                              keeperColorLabel(focColorSlot), archNm, gambNm, phasNm, tempNm);
+            } else {
+                std::snprintf(line, sizeof(line), "[F10] %s (Human/Vanilla)  Rooms=%d",
+                              keeperColorLabel(focColorSlot), fr.rooms);
+            }
+            TextOutA(hdc, x0 + 10, curY + 4, line, (int) std::min<size_t>(std::strlen(line), 72u));
+
+            SetTextColor(hdc, RGB(144, 208, 246));
+            std::snprintf(line, sizeof(line), "Gold=%d  Wage=%d  Mana=%d/%d  Rooms=%d",
+                          fr.gold, fr.wage, fr.mana, fr.maxMana, fr.rooms);
+            TextOutA(hdc, x0 + 10, curY + 22, line, (int) std::min<size_t>(std::strlen(line), 72u));
+
+            SetTextColor(hdc, RGB(214, 204, 184));
+            std::string roster = "Units: " + buildRosterSummary(fr);
+            TextOutA(hdc, x0 + 10, curY + 40, roster.c_str(), (int) std::min<size_t>(roster.size(), 72u));
+        }
+
+        SelectObject(hdc, oldFont);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+    }
+
+    // Software DIB -> DirectDraw Lock fallback if GetDC fails on any GPU/wrapper
+    bool blitHudViaLock(
+        LPDIRECTDRAWSURFACE ddSurf, int x0, int y0, int panelW, int panelH,
+        bool spectatorMode, uint32_t tick, const std::vector<KeeperRow> &rows
+    ) {
+        static HDC s_memDc = nullptr;
+        static HBITMAP s_dib = nullptr;
+        static uint32_t *s_bits = nullptr;
+        static int s_dibW = 0;
+        static int s_dibH = 0;
+
+        if (!s_memDc) {
+            s_memDc = CreateCompatibleDC(nullptr);
+            if (!s_memDc) return false;
+        }
+        if (!s_dib || s_dibW < panelW || s_dibH < panelH) {
+            if (s_dib) {
+                DeleteObject(s_dib);
+                s_dib = nullptr;
+                s_bits = nullptr;
+            }
+            int allocW = std::max(panelW, 520);
+            int allocH = std::max(panelH, 260);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = allocW;
+            bmi.bmiHeader.biHeight = -allocH;  // top-down 32-bit BGRX
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void *bits = nullptr;
+            s_dib = CreateDIBSection(s_memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (!s_dib || !bits) return false;
+            SelectObject(s_memDc, s_dib);
+            s_bits = (uint32_t *) bits;
+            s_dibW = allocW;
+            s_dibH = allocH;
+        }
+
+        paintHudPanel(s_memDc, 0, 0, panelW, panelH, spectatorMode, tick, rows);
+        GdiFlush();
+
+        DDSURFACEDESC ddsd{};
+        ddsd.dwSize = sizeof(ddsd);
+        RECT rc{x0, y0, x0 + panelW, y0 + panelH};
+        if (FAILED(ddSurf->Lock(&rc, &ddsd, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr)) || !ddsd.lpSurface) {
+            return false;
+        }
+
+        const int bpp = (int) ddsd.ddpfPixelFormat.dwRGBBitCount;
+        const int pitch = (int) ddsd.lPitch;
+        uint8_t *dstBase = (uint8_t *) ddsd.lpSurface;
+
+        if (bpp == 32) {
+            for (int y = 0; y < panelH; ++y) {
+                std::memcpy(dstBase + y * pitch, s_bits + y * s_dibW, (size_t) panelW * 4u);
+            }
+        } else if (bpp == 16) {
+            bool is565 = (ddsd.ddpfPixelFormat.dwGBitMask == 0x07E0u);
+            for (int y = 0; y < panelH; ++y) {
+                const uint32_t *srcRow = s_bits + y * s_dibW;
+                uint16_t *dstRow = (uint16_t *) (dstBase + y * pitch);
+                for (int x = 0; x < panelW; ++x) {
+                    uint32_t px = srcRow[x];
+                    uint32_t r = (px >> 16) & 0xFFu;
+                    uint32_t g = (px >> 8) & 0xFFu;
+                    uint32_t b = px & 0xFFu;
+                    if (is565) {
+                        dstRow[x] = (uint16_t) (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                    } else {
+                        dstRow[x] = (uint16_t) (((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+                    }
+                }
+            }
+        }
+
+        ddSurf->Unlock(nullptr);
+        return (bpp == 32 || bpp == 16);
+    }
+
 }  // namespace
 
     void patch::live_hud::onMatchStart(dk2::CWorld *world) {
@@ -395,6 +644,7 @@ void patch::live_hud::window_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lPa
 
 void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
     ensureHudInit();
+    pollHudHotkeys();
     DWORD nowMs = GetTickCount();
     ++g_fpsFrames;
     if (g_fpsLastMs == 0u) {
@@ -461,156 +711,42 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
     if (!offScreenSurf || !offScreenSurf->dd_surf.dd_surface) return;
     if (patch::opengl_patch::enabled) return;
 
-    HDC hdc = nullptr;
-    if (FAILED(offScreenSurf->dd_surf.dd_surface->GetDC(&hdc)) || !hdc) return;
-
-    int surfW = std::max(640, offScreenSurf->surf.size.w);
-    RECT clipRc{};
-    if (GetClipBox(hdc, &clipRc) != ERROR && (clipRc.right - clipRc.left) >= 640) {
-        surfW = std::min(surfW, (int) (clipRc.right - clipRc.left));
+    int surfW = offScreenSurf->surf.size.w;
+    int surfH = offScreenSurf->surf.size.h;
+    if (surfW < 640 || surfH < 480) {
+        DDSURFACEDESC sd{};
+        sd.dwSize = sizeof(sd);
+        if (SUCCEEDED(offScreenSurf->dd_surf.dd_surface->GetSurfaceDesc(&sd))) {
+            if ((int) sd.dwWidth >= 640) surfW = (int) sd.dwWidth;
+            if ((int) sd.dwHeight >= 480) surfH = (int) sd.dwHeight;
+        }
     }
+    surfW = std::max(640, surfW);
+    surfH = std::max(480, surfH);
+    uint32_t tick = world->getGameTick();
+
+    HDC hdc = nullptr;
+    if (SUCCEEDED(offScreenSurf->dd_surf.dd_surface->GetDC(&hdc)) && hdc) {
+        RECT clipRc{};
+        if (GetClipBox(hdc, &clipRc) != ERROR && (clipRc.right - clipRc.left) >= 640) {
+            surfW = std::min(surfW, (int) (clipRc.right - clipRc.left));
+        }
+        int panelW = spectatorMode ? std::min(510, surfW - 24) : 320;
+        int panelH = spectatorMode ? (58 + (int) rows.size() * 20 + 72) : 138;
+        int x0 = std::max(10, surfW - panelW - 14);
+        int y0 = 12;
+        if (y0 + panelH <= surfH) {
+            paintHudPanel(hdc, x0, y0, panelW, panelH, spectatorMode, tick, rows);
+        }
+        offScreenSurf->dd_surf.dd_surface->ReleaseDC(hdc);
+        return;
+    }
+
     int panelW = spectatorMode ? std::min(510, surfW - 24) : 320;
     int panelH = spectatorMode ? (58 + (int) rows.size() * 20 + 72) : 138;
     int x0 = std::max(10, surfW - panelW - 14);
     int y0 = 12;
-    int x1 = x0 + panelW;
-    int y1 = y0 + panelH;
-
-    // Cached static GDI brushes/pens (0 per-frame GDI allocations!)
-    static HBRUSH bgBrush  = CreateSolidBrush(RGB(14, 10, 8));
-    static HBRUSH hdrBrush = CreateSolidBrush(RGB(30, 18, 12));
-    static HBRUSH focBrush = CreateSolidBrush(RGB(24, 16, 11));
-    static HPEN outerGold  = CreatePen(PS_SOLID, 2, RGB(204, 154, 74));
-    static HPEN innerGold  = CreatePen(PS_SOLID, 1, RGB(126, 90, 40));
-
-    RECT rcPanel{x0, y0, x1, y1};
-    RECT rcHdr{x0 + 2, y0 + 2, x1 - 2, y0 + 26};
-    FillRect(hdc, &rcPanel, bgBrush);
-    FillRect(hdc, &rcHdr, hdrBrush);
-
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    HGDIOBJ oldPen = SelectObject(hdc, outerGold);
-    Rectangle(hdc, x0, y0, x1, y1);
-    SelectObject(hdc, innerGold);
-    Rectangle(hdc, x0 + 3, y0 + 3, x1 - 3, y1 - 3);
-
-    SetBkMode(hdc, TRANSPARENT);
-    HGDIOBJ oldFont = SelectObject(hdc, getHudFont(true, 13));
-    SetTextColor(hdc, RGB(246, 206, 122));
-
-    // Exact 20Hz simulation clock: immune to 60-240 FPS drift, freezes on Pause/Esc, accurate when HUD hidden!
-    uint32_t tick = world->getGameTick();
-    uint32_t elapsedSec = tick / 20u;
-    uint32_t elapsedMin = elapsedSec / 60u;
-    uint32_t elapsedRemSec = elapsedSec % 60u;
-
-    char hdrBuf[160];
-    if (spectatorMode) {
-        std::snprintf(hdrBuf, sizeof(hdrBuf), "SPECTATOR [F9|F10]  %02u:%02u (t=%u)  |  %d FPS",
-                      elapsedMin, elapsedRemSec, tick, g_fpsCached);
-    } else {
-        std::snprintf(hdrBuf, sizeof(hdrBuf), "FLAME HUD [F9]  %02u:%02u (t=%u)  |  %d FPS",
-                      elapsedMin, elapsedRemSec, tick, g_fpsCached);
+    if (x0 + panelW <= surfW && y0 + panelH <= surfH) {
+        blitHudViaLock(offScreenSurf->dd_surf.dd_surface, x0, y0, panelW, panelH, spectatorMode, tick, rows);
     }
-    TextOutA(hdc, x0 + 10, y0 + 7, hdrBuf, (int) std::strlen(hdrBuf));
-
-    SelectObject(hdc, getHudFont(false, 12));
-    char line[192];
-
-    if (!spectatorMode) {
-        const KeeperRow *me = nullptr;
-        for (const auto &r : rows) {
-            if (r.isLocal) { me = &r; break; }
-        }
-        if (me) {
-            int manaPct = (int) ((int64_t) me->mana * 100 / me->maxMana);
-            int curY = y0 + 34;
-
-            SetTextColor(hdc, RGB(246, 206, 122));
-            std::snprintf(line, sizeof(line), "Gold: %-7d   Wage: %-6d", me->gold, me->wage);
-            TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
-            curY += 19;
-
-            SetTextColor(hdc, RGB(122, 198, 246));
-            std::snprintf(line, sizeof(line), "Mana: %d/%d (%d%%)  Net: %+d/s",
-                          me->mana, me->maxMana, manaPct, me->netMana);
-            TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
-            curY += 19;
-
-            SetTextColor(hdc, RGB(236, 220, 194));
-            std::snprintf(line, sizeof(line), "Army: %-3d (avgLv %.1f)   Imps: %-2d",
-                          me->army, me->avgLvX10 / 10.0, me->imps);
-            TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
-            curY += 19;
-
-            SetTextColor(hdc, RGB(166, 224, 152));
-            std::snprintf(line, sizeof(line), "Tech: %-2d   Rooms: %-2d   Kills: %-4d",
-                          me->researched, me->rooms, me->kills);
-            TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
-            curY += 19;
-
-            SetTextColor(hdc, RGB(168, 146, 118));
-            std::snprintf(line, sizeof(line), "Tick: %u   (%02u:%02u @20Hz)",
-                          tick, (tick / 1200u), (tick / 20u) % 60u);
-            TextOutA(hdc, x0 + 12, curY, line, (int) std::strlen(line));
-        }
-    } else {
-        int focusIdx = g_spectatorFocusIdx % (int) rows.size();
-        int curY = y0 + 32;
-        SetTextColor(hdc, RGB(180, 154, 114));
-        const char *colHdr = "  CLR  Gold    Mana%(Net)  Army Imp  AvgLv Tech D/T  Kills";
-        TextOutA(hdc, x0 + 8, curY, colHdr, (int) std::strlen(colHdr));
-        curY += 18;
-
-        for (int i = 0; i < (int) rows.size(); ++i) {
-            const KeeperRow &r = rows[i];
-            int colorSlot = (r.playerNum >= 3 && r.playerNum <= 6) ? (r.playerNum - 3) : i;
-            int manaPct = (int) ((int64_t) r.mana * 100 / r.maxMana);
-            SetTextColor(hdc, keeperColorRgb(colorSlot, r.alive));
-            std::snprintf(line, sizeof(line), "%c %s  %-7d %3d%%(%+4d)  %-4d %-3d  %4.1f  %-4d %d/%-2d %-4d %s",
-                          (i == focusIdx) ? '>' : ' ',
-                          keeperColorLabel(colorSlot), r.gold, manaPct, r.netMana,
-                          r.army, r.imps, r.avgLvX10 / 10.0, r.researched,
-                          r.doors, r.traps, r.kills, r.alive ? "" : "KO");
-            TextOutA(hdc, x0 + 8, curY, line, (int) std::strlen(line));
-            curY += 20;
-        }
-
-        // Focused Keeper live detail panel (Archetype + Gambit/Phase + Tempo + exact Mana/Wage + Creatures!)
-        curY += 4;
-        RECT rcFoc{x0 + 6, curY, x1 - 6, y1 - 6};
-        FillRect(hdc, &rcFoc, focBrush);
-        const KeeperRow &fr = rows[focusIdx];
-        int focColorSlot = (fr.playerNum >= 3 && fr.playerNum <= 6) ? (fr.playerNum - 3) : focusIdx;
-        const char *archNm = "Keeper";
-        const char *gambNm = "-";
-        const char *phasNm = "-";
-        const char *tempNm = "-";
-        bool hasBrief = patch::smart_ai::getKeeperLiveBrief((uint16_t) fr.tag, archNm, gambNm, phasNm, tempNm);
-
-        SetTextColor(hdc, RGB(246, 206, 122));
-        if (hasBrief) {
-            std::snprintf(line, sizeof(line), "[F10] %s [%s]  %s(%s) | %s",
-                          keeperColorLabel(focColorSlot), archNm, gambNm, phasNm, tempNm);
-        } else {
-            std::snprintf(line, sizeof(line), "[F10] %s (Human/Vanilla)  Rooms=%d",
-                          keeperColorLabel(focColorSlot), fr.rooms);
-        }
-        TextOutA(hdc, x0 + 10, curY + 4, line, (int) std::min<size_t>(std::strlen(line), 72u));
-
-        SetTextColor(hdc, RGB(144, 208, 246));
-        std::snprintf(line, sizeof(line), "Gold=%d  Wage=%d  Mana=%d/%d  Rooms=%d",
-                      fr.gold, fr.wage, fr.mana, fr.maxMana, fr.rooms);
-        TextOutA(hdc, x0 + 10, curY + 22, line, (int) std::min<size_t>(std::strlen(line), 72u));
-
-        SetTextColor(hdc, RGB(214, 204, 184));
-        std::string roster = "Units: " + buildRosterSummary(fr);
-        TextOutA(hdc, x0 + 10, curY + 40, roster.c_str(), (int) std::min<size_t>(roster.size(), 72u));
-    }
-
-    SelectObject(hdc, oldFont);
-    SelectObject(hdc, oldPen);
-    SelectObject(hdc, oldBrush);
-
-    offScreenSurf->dd_surf.dd_surface->ReleaseDC(hdc);
 }

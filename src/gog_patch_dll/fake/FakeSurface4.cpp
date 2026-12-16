@@ -164,9 +164,9 @@ HRESULT FakeSurface4::GetColorKey(DWORD, LPDDCOLORKEY) {
     return DDERR_GENERIC;
 }
 
-HRESULT FakeSurface4::GetDC(HDC *) {
-    gog_unused_function_called("FakeSurface4::GetDC");
-    return DDERR_GENERIC;
+HRESULT FakeSurface4::GetDC(HDC *pHdc) {
+    if (!this->f8_orig_surf || !pHdc) return DDERR_GENERIC;
+    return this->f8_orig_surf->GetDC(pHdc);
 }
 
 HRESULT FakeSurface4::GetFlipStatus(DWORD) {
@@ -213,9 +213,11 @@ HRESULT FakeSurface4::Lock(LPRECT pRect, LPDDSURFACEDESC2 surf, DWORD a4, HANDLE
     return hr;
 }
 
-HRESULT FakeSurface4::ReleaseDC(HDC) {
-    gog_unused_function_called("FakeSurface4::ReleaseDC");
-    return DDERR_GENERIC;
+HRESULT FakeSurface4::ReleaseDC(HDC hdc) {
+    if (!this->f8_orig_surf) return DDERR_GENERIC;
+    HRESULT hr = this->f8_orig_surf->ReleaseDC(hdc);
+    if (SUCCEEDED(hr) && this->fC_isModSurf && !this->f10_lockCounter) Fake_Redraw();
+    return hr;
 }
 
 HRESULT FakeSurface4::Restore(void) {

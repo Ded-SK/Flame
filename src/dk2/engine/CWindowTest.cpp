@@ -331,7 +331,10 @@ void dk2::MyWindow::prepareScreen() {
 
     int needBlt = MyWindow_instance.isNeedBlt();
 
-    patch::live_hud::render(this->c_window_test.pCurOffScreenSurf);
+    MyDdSurfaceEx *hudSurf = this->isWindowed
+        ? this->c_window_test.pCurOffScreenSurf
+        : g_pCurOffScreen;
+    patch::live_hud::render(hudSurf);
 
     if (this->isWindowed) {
         this->c_window_test.copyToWindowSurf();
