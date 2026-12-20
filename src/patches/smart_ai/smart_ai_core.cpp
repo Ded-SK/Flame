@@ -103,6 +103,9 @@ namespace patch::smart_ai::detail {
                       (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
             }
             clearAllAiState(currentMap);
+            if (currentMap.empty() || currentMap == L"FrontEnd3DLevel") {
+                endMatchLogFile();
+            }
         }
 
         g_aiState.lastWorldPtr = curWorld;
@@ -394,11 +397,58 @@ namespace patch::smart_ai::detail {
     bool roomHasFreeSpot(const dk2::CRoom *room) {
         if (!room) return false;
         if (room->beingDeleted || room->destroyed) return false;
-        // Temple/Casino use totalCapacity == 0 as "no explicit capacity limit".
-        if (room->totalCapacity == 0) return true;
+        // v28.0 Phase F8 (#28): Reject broken 3x3-requiring rooms (functional == 0), while keeping
+        // compact Lair/Treasury/Hatchery (< 9 slabs) valid even if functional == 0!
+        if (isRoomRequiring3x3Core((int) room->typeId) && room->functional == 0) return false;
+        // Only Temple/Casino use totalCapacity == 0 as "no explicit capacity limit".
+        if (room->totalCapacity == 0) {
+            return room->typeId == CRoom_typeId_Temple || room->typeId == CRoom_typeId_Casino;
+        }
         // Prison uses 0xFFFF sentinel in DK2; bound against effective tile capacity.
         int cap = effectiveRoomCapacity(room);
-        return (int) room->usedCreatureCapacity < cap;
+        int used = (int) room->usedCreatureCapacity;
+        if (room->typeId == kRoomLair || room->typeId == CRoom_typeId_Treasury) {
+            used = std::max(used, std::max((int) room->usedCapacity, (int) room->usedObjectCapacity));
+        } else if (room->typeId == CRoom_typeId_Graveyard) {
+            used = std::max(used, std::max((int) room->usedCapacity, (int) room->usedDeadBodyCapacity));
+        }
+        return used < cap;
+    }
+
+    dk2::CRoom *findBestSafeOwnRoom(dk2::MyComputerPlayer *cp, int roomType, bool preferFreeSpot,
+                                    bool allowFullFallback, const HotPoint *hotPoints, int hotCount,
+                                    uint32_t tick, uint16_t excludeRoomTag) {
+        if (!cp || !cp->cplayer || !cp->world) return nullptr;
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        dk2::CRoom *bestFree = nullptr;
+        int bestFreeDistSq = INT32_MAX;
+        dk2::CRoom *bestAny = nullptr;
+        int bestAnyDistSq = INT32_MAX;
+        bool need3x3 = isRoomRequiring3x3Core(roomType);
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *rm) {
+            if (!rm || rm->destroyed || rm->beingDeleted) return;
+            if ((int) rm->typeId != roomType) return;
+            if (excludeRoomTag != 0u && rm->f0_tagId == excludeRoomTag) return;
+            if (need3x3 && rm->functional == 0) return;
+            if (hotPoints && !isRoomSafeForNonCombat(cp, rm, hotPoints, hotCount, tick)) return;
+            int dSq = heart ? ((int) rm->centrePos.x - (int) heart->x) * ((int) rm->centrePos.x - (int) heart->x)
+                              + ((int) rm->centrePos.y - (int) heart->y) * ((int) rm->centrePos.y - (int) heart->y)
+                            : 0;
+            bool hasFree = roomHasFreeSpot(rm);
+            if (hasFree && dSq < bestFreeDistSq) {
+                bestFreeDistSq = dSq;
+                bestFree = rm;
+            }
+            if (dSq < bestAnyDistSq) {
+                bestAnyDistSq = dSq;
+                bestAny = rm;
+            }
+        });
+        if (preferFreeSpot) {
+            if (bestFree) return bestFree;
+            return allowFullFallback ? bestAny : nullptr;
+        }
+        return bestAny ? bestAny : bestFree;
     }
 
     bool isRoomRequiring3x3Core(int roomType);
@@ -415,6 +465,7 @@ namespace patch::smart_ai::detail {
         t->cachedOpenGridValid = false;
         t->cachedHeartConnValid = false;
         t->cachedLibStatusValid = false;
+        for (int wi = 0; wi < 4; ++wi) t->localWalkCache[wi].valid = false;
         t->blackboard.markDirty(true, true, false);
     }
 
@@ -783,7 +834,8 @@ namespace patch::smart_ai::detail {
         }
         const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
         bool multiFrontDom = (livingHostileKeepers >= 2 && (bb.livingCombatCount >= 18 || bb.avgCombatLevelX10 >= 45));
-        uint32_t minHornyTick = multiFrontDom ? 14000u : 20000u;
+        // v28.0 Phase F9 (#47): Earlier Horny Mana-Banking (10k in 3P/4P, 12k in 1v1) to break stalemates!
+        uint32_t minHornyTick = multiFrontDom ? 10000u : 12000u;
         if (tick < minHornyTick) return false;
         if (tactics->situation.heartInDanger) return false;
         if (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) != 3) return false;
@@ -824,9 +876,11 @@ namespace patch::smart_ai::detail {
         return true;
     }
 
-    // v26.0 Wave 4H-B (#6 / #78): Single canonical Horned Reaper detector (typeId == 27 / hornedReaperTypeId).
+    // v26.0 Wave 4H-B + v28.0 Phase E (E3): Canonical Horned Reaper detector with strict AND 0x4000 check
+    // so custom mods converting Horny into a normal mortal creature don't misclassify it (and campaign bosses aren't caught)!
     bool isCreatureHornedReaper(const dk2::CWorld *world, const dk2::CCreature *c) {
-        if (!c) return false;
+        if (!c || !c->creatureData) return false;
+        if ((c->creatureData->flags & 0x4000u) == 0u) return false;
         uint8_t tid = c->typeId;
         if (tid == 27u) return true;
         if (world && world->hornedReaperTypeId > 0 && tid == (uint8_t) world->hornedReaperTypeId) {
@@ -1138,9 +1192,7 @@ namespace patch::smart_ai::detail {
             pTag = other->nextIdx;
             if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
             for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
-                if (ec && ec->f3C_health > 0
-                    && (ec->typeId == 27 /*CCreature_typeId_Reaper*/
-                        || (reaperTid != 0u && ec->typeId == reaperTid))) {
+                if (ec && ec->f3C_health > 0 && isCreatureHornedReaper(cp->world, ec)) {
                     int rx = (int) (ec->f16_pos.x >> 12);
                     int ry = (int) (ec->f16_pos.y >> 12);
                     if (isGridCellVisible(visGrid, visW, visH, rx, ry)
@@ -1776,6 +1828,8 @@ namespace patch::smart_ai::detail {
             tactics.digDangerUntagged += cleared;
             aiLog("[smart_ai] imp-danger-untag: player=%d tick=%u cleared %d dig/gold task(s) near (%d,%d) r=%d (total=%d)",
                   (int) myTag, tick, cleared, cx, cy, radius, tactics.digDangerUntagged);
+            // v28.0 Phase F11 (#63): Immediately clean any corridor tail orphaned by untagging entrance tile(s)!
+            pruneOrphanedDigTasks(cp, tactics, tick, false);
         }
         return cleared;
     }
@@ -1874,6 +1928,29 @@ namespace patch::smart_ai::detail {
                 }
             }
 
+            // v28.0 Phase F3: NEVER yank an Imp that is actively dragging an unconscious ally/prisoner
+            // or was just dropped by unconscious-rescue within the last 90t (unless critically wounded <= 45% HP)!
+            if (creature->draggingId != 0 && creatureHealthPercent(creature) > 45) {
+                continue;
+            }
+            {
+                bool onRescueMission = false;
+                for (const RecentImpMove &rm : tactics.rescueImpCooldowns) {
+                    if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                        onRescueMission = true;
+                        break;
+                    }
+                }
+                if (!onRescueMission) {
+                    for (const RecentImpMove &rm : tactics.prisonerImpCooldowns) {
+                        if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                            onRescueMission = true;
+                            break;
+                        }
+                    }
+                }
+                if (onRescueMission && creatureHealthPercent(creature) > 50) continue;
+            }
             ++workersNear;
 
             bool atHeart = workerX == (int) heart->x && workerY == (int) heart->y;
@@ -1956,9 +2033,10 @@ void patch::smart_ai::reset() {
               (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
     }
     clearAllAiState(std::wstring());
+    endMatchLogFile();
 }
 
-void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave) {
+void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const char *savePath) {
     std::wstring currentMap;
     if (dk2::MyResources_instance.gameCfg.levelName) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
@@ -1966,10 +2044,39 @@ void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave) {
     clearAllAiState(currentMap);
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
+    beginMatchLogFile(currentMap, isLoadedSave, savePath);
     int playMode = (int) dk2::MyResources_instance.gameCfg.useFe_playMode;
-    aiLog("[smart_ai] match-start: map=%ls playMode=%d loadedSave=%d entropy=%u (worldSeed=%u)",
-          currentMap.c_str(), playMode, (int) isLoadedSave,
+    aiLog("[smart_ai] match-start: version=Ded_AI_v28.0 (%s %s) map=%ls playMode=%d loadedSave=%d save=%s tick=%u entropy=%u (worldSeed=%u)",
+          __DATE__, __TIME__, currentMap.c_str(), playMode, (int) isLoadedSave,
+          (savePath && savePath[0]) ? savePath : "-",
+          world ? world->getGameTick() : 0u,
           g_aiState.matchEntropy, world ? world->gameSeed : 0u);
+    flushAiLogs();
+}
+
+void patch::smart_ai::onSaveGame(dk2::CWorld *world, const char *savePath) {
+    std::wstring currentMap = g_aiState.mapName;
+    if (currentMap.empty() && dk2::MyResources_instance.gameCfg.levelName) {
+        currentMap = dk2::MyResources_instance.gameCfg.levelName;
+    }
+    uint32_t tick = world ? world->getGameTick() : 0u;
+    noteMatchLogSaved(savePath, currentMap, tick);
+}
+
+void patch::smart_ai::onLoadGame(dk2::CWorld *world, const char *savePath) {
+    std::wstring currentMap;
+    if (dk2::MyResources_instance.gameCfg.levelName) {
+        currentMap = dk2::MyResources_instance.gameCfg.levelName;
+    }
+    clearAllAiState(currentMap);
+    g_aiState.lastWorldPtr = world;
+    g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
+    beginMatchLogFile(currentMap, true, savePath);
+    aiLog("[smart_ai] === GAME LOADED (in-game): version=Ded_AI_v28.0 (%s %s) save=%s map=%ls tick=%u ===",
+          __DATE__, __TIME__,
+          (savePath && savePath[0]) ? savePath : "-",
+          currentMap.c_str(),
+          world ? world->getGameTick() : 0u);
     flushAiLogs();
 }
 
@@ -2245,10 +2352,12 @@ void patch::smart_ai::logRoomBuildBlocked(dk2::MyComputerPlayer *cp, int roomTyp
     if (tactics) {
         ++tactics->casinoBlockCount;
         blocked = tactics->casinoBlockCount;
-        bool shouldLog = !tactics->casinoBlockLogged
-                         || tick < tactics->lastCasinoBlockLogTick
-                         || (int32_t) (tick - tactics->lastCasinoBlockLogTick) >= 300;
-        if (!shouldLog) return;
+        // v28.0 Phase F9 (#51): Log room-block ONCE per (player, baseType) instead of every 300t (cuts ~7,800 spam lines!)
+        if (baseType >= 0 && baseType < 32) {
+            uint32_t bit = (1u << (uint32_t) baseType);
+            if ((tactics->roomBlockLoggedMask & bit) != 0u) return;
+            tactics->roomBlockLoggedMask |= bit;
+        }
         tactics->casinoBlockLogged = true;
         tactics->lastCasinoBlockLogTick = tick;
     }
@@ -2388,10 +2497,11 @@ bool patch::smart_ai::isWoundedRecoveryActive(dk2::MyComputerPlayer *cp,
     uint32_t tick = cp->world ? cp->world->getGameTick() : 0;
     WoundedRecovery *rec = findWoundedRecovery(*tactics, creature->f0_tagId, tick);
     if (!rec) return false;
-    // v18.5: Release healed units back into battle early once HP >= 88% (after a 40t settle buffer)
-    // instead of benching 100%-HP Heal-spell recipients for 300-538 ticks!
-    if (tick >= rec->startTick && (tick - rec->startTick) >= 40u
-        && creatureHealthPercent(creature) >= 88) {
+    // v18.5 + v28.0 Phase F5 + F9 (#45): Release healed units at >=82% HP after 30t settle ONLY once
+    // they are no longer actively looking for food (job 13 = FindFood) so hungry fighters finish eating!
+    if (tick >= rec->startTick && (tick - rec->startTick) >= 30u
+        && creatureHealthPercent(creature) >= 82
+        && const_cast<dk2::CCreature *>(creature)->cstate.fun_478050() != 13) {
         rec->used = false;
         return false;
     }
@@ -2441,6 +2551,50 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
         return true;
     }
     return false;
+}
+
+void patch::smart_ai::noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature) {
+    if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return;
+    uint32_t tick = cp->world->getGameTick();
+    // v28.0 Phase F8 (#30): Protect freshly dropped defenders from immediate straggler-self-preserve bounce-back!
+    recordTagCooldown(tactics->selfPreserveCooldowns, 32,
+                      tactics->selfPreserveCooldownNext, creature->f0_tagId, tick, true);
+}
+
+bool patch::smart_ai::isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
+    if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    uint32_t tick = cp->world->getGameTick();
+    return wasRecentlyEvacuated(*tactics, creature->f0_tagId, tick)
+           || isWoundedRecoveryActive(cp, creature);
+}
+
+int patch::smart_ai::getDungeonHeartHpPercent(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->cplayer) return 100;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    dk2::CRoom *ownHeartRm = nullptr;
+    if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) != 0
+        && ownHeartRm && !ownHeartRm->destroyed && ownHeartRm->health > 0) {
+        int observedMaxH = std::max(ownHeartRm->health, 4000);
+        if (tactics && observedMaxH > tactics->initialHeartHealth) {
+            tactics->initialHeartHealth = observedMaxH;
+        }
+        int denom = (tactics && tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : observedMaxH;
+        return std::clamp((int) ((int64_t) ownHeartRm->health * 100 / denom), 0, 100);
+    }
+    return 0;
+}
+
+bool patch::smart_ai::isVisibleEnemyReaperNearTile(dk2::MyComputerPlayer *cp, int tx, int ty, int radius) {
+    if (!enabled() || !cp || !cp->world || !cp->cplayer) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    return isVisibleEnemyReaperNear(cp, visGrid, visW, visH, tx, ty, radius);
 }
 
 bool patch::smart_ai::reservePreserveActive(dk2::MyComputerPlayer *cp) {
@@ -2699,6 +2853,8 @@ patch::smart_ai::TickScope::TickScope(dk2::MyComputerPlayer *player) : cp(player
 
     releaseStuckHandThings(cp);
     runStaticMapBriefing(cp, *tactics);
+    uint32_t tickPre = cp->world ? cp->world->getGameTick() : 0u;
+    tickBriefingFlankPlanner(cp, *tactics, tickPre);
     updateFairVisibilityAndMemory(cp);
     tickFairImprisonPolicy(cp);
 
@@ -2923,12 +3079,21 @@ int patch::smart_ai::creatureCombatScore(const dk2::CCreature *creature) {
 patch::smart_ai::DropRole patch::smart_ai::creatureDropRole(const dk2::CCreature *creature) {
     if (!creature) return DropRole::Melee;
     int tid = (int) creature->typeId;
+    // v28.0 Phase A (A4) + F11 (#59): Dark Mistress (4)/Dominique (38) and Maiden (45) have NO ranged
+    // attack until Lv 4 — treat Lv 1-3 (with attackRangeSquared == 0 for Maiden) as Melee!
+    if (tid == 4 /*DarkMistress*/ || tid == 38 /*Dominique*/) {
+        return (creature->level >= 4) ? DropRole::RangedOrMagic : DropRole::Melee;
+    }
+    if (tid == 45 /*Maiden*/) {
+        return (creature->level >= 4 || creature->fight.attackRangeSquared > 0)
+               ? DropRole::RangedOrMagic : DropRole::Melee;
+    }
     // v23.2/v24.2 + v26.0 Wave 4H-A (#66): Explicit innate Ranged/Magic (including Monk 19 backline healer!)
-    if (tid == 4 /*DarkMistress*/ || tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/
+    if (tid == 5 /*Warlock*/ || tid == 6 /*DarkElf*/
         || tid == 8 /*Vampire*/ || tid == 16 /*Wizard*/ || tid == 17 /*Elf*/
         || tid == 19 /*Monk*/ || tid == 20 /*Fairy*/ || tid == 23 /*DarkAngel*/
-        || tid == 34 /*Almeric*/ || tid == 36 /*Zenobia*/ || tid == 38 /*Dominique*/
-        || tid == 42 /*Kessler*/ || tid == 44 /*Zachariah*/ || tid == 45 /*Maiden*/) {
+        || tid == 34 /*Almeric*/ || tid == 36 /*Zenobia*/
+        || tid == 42 /*Kessler*/ || tid == 44 /*Zachariah*/) {
         return DropRole::RangedOrMagic;
     }
     // v26.0 Wave 4H-A (#66 P0 CORE FIX): Innate Melee tanks/fighters ALWAYS stay DropRole::Melee even after
@@ -3065,10 +3230,11 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
         visGridPtr = &getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
     }
 
-    // Gather strictly fair-visible enemy positions near the threat (radius <= 5).
+    // Gather strictly fair-visible enemy positions near the threat (radius <= 6), flagging Horned Reapers!
     struct Pos2 {
         int x = 0;
         int y = 0;
+        bool isReaper = false;
     };
     Pos2 enemies[24];
     int enemyCount = 0;
@@ -3091,9 +3257,10 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
                     && !isWorker(ec)) {
                     int ex = (int) (ec->f16_pos.x >> 12);
                     int ey = (int) (ec->f16_pos.y >> 12);
-                    if (std::max(std::abs(ex - (int) baseX), std::abs(ey - (int) baseY)) <= 5
+                    if (std::max(std::abs(ex - (int) baseX), std::abs(ey - (int) baseY)) <= 6
                         && isGridCellVisible(*visGridPtr, visW, visH, ex, ey)) {
-                        enemies[enemyCount++] = {ex, ey};
+                        bool isRpr = isCreatureHornedReaper(cp->world, ec);
+                        enemies[enemyCount++] = {ex, ey, isRpr};
                         enemySumX += ex;
                         enemySumY += ey;
                     }
@@ -3147,16 +3314,28 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
         uint16_t y = 0;
         int score = INT32_MIN;
     };
-    ScoredTile cands[49];
+    ScoredTile cands[121];
     int candCount = 0;
 
-    int scanR = (role == DropRole::RangedOrMagic) ? 3 : (smartWaveDefense() ? 3 : 2);
+    // v28.0 Phase F9 (#49a): Expand RangedOrMagic scanR 3 -> 5 (with cands[121]!) so casters drop safely
+    // at dEn=3..5 behind melee instead of dEn=1..2 -> instant kite-back ping-pong!
+    int scanR = (role == DropRole::RangedOrMagic) ? 5 : (smartWaveDefense() ? 3 : 2);
     int toHeartX = heartX - threatX;
     int toHeartY = heartY - threatY;
     int allyVecX = (allyNearCount > 0) ? (allySumX / allyNearCount - threatX) : 0;
     int allyVecY = (allyNearCount > 0) ? (allySumY / allyNearCount - threatY) : 0;
     bool waveRallyStage = smartWaveDefense() && enemyCount >= 4 && allyNearCount < 2
                           && !isThreatNearHeart(cp, baseX, baseY);
+    // v28.0 Phase A (A1) + F11 (#59): Reject drop tiles in adjacent parallel tunnels separated by walls,
+    // allowing up to 12 walk steps for RangedOrMagic on scanR=5 (around room corners) so casters don't fallback!
+    int maxDropWalk = (role == DropRole::RangedOrMagic) ? 12 : 10;
+    const uint8_t *tactWalkGrid = tactics ? computeLocalWalkDist(cp, *tactics, threatX, threatY, maxDropWalk) : nullptr;
+    bool anyWalkReachable = false;
+    if (tactWalkGrid) {
+        for (int i = 0; i < 25 * 25; ++i) {
+            if (tactWalkGrid[i] <= (uint8_t) maxDropWalk) { anyWalkReachable = true; break; }
+        }
+    }
 
     for (int dy = -scanR; dy <= scanR; ++dy) {
         for (int dx = -scanR; dx <= scanR; ++dx) {
@@ -3175,22 +3354,36 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
                         ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
                 continue;
             }
+            uint8_t wd = sampleLocalWalkDist(tactWalkGrid, threatX, threatY, tx, ty);
+            if (anyWalkReachable && wd > (uint8_t) maxDropWalk) continue;
 
             int onEnemy = enemyCountAtDist(tx, ty, 0);
             int adjEnemy = enemyCountAtDist(tx, ty, 1);
             int distFromThreat = std::max(std::abs(tx - threatX), std::abs(ty - threatY));
 
-            int score = 0;
+            int score = (wd <= (uint8_t) maxDropWalk) ? (-(int) wd * 20) : 0;
+            // v28.0 Phase F11 (#55): Strongly penalize tiles near a visible invulnerable Horned Reaper!
+            int reaperAvoidR = (role == DropRole::RangedOrMagic) ? 4 : 3;
+            for (int ri = 0; ri < enemyCount; ++ri) {
+                if (enemies[ri].isReaper
+                    && std::max(std::abs(enemies[ri].x - tx), std::abs(enemies[ri].y - ty)) <= reaperAvoidR) {
+                    score -= 2500;
+                    break;
+                }
+            }
             // Core rule: NEVER drop directly on top of an enemy-occupied tile (free get-up stun damage).
             if (onEnemy > 0) {
                 score -= 900 * onEnemy;
             }
             if (role == DropRole::RangedOrMagic) {
-                // Ranged/Magic: stand 2-3 tiles back/aside behind melee and toward Heart.
-                if (adjEnemy > 0) score -= 260 * adjEnemy;
-                if (distFromThreat == 2 || distFromThreat == 3) score += 160;
-                else if (distFromThreat == 1) score -= 80;
-                else if (distFromThreat == 0) score -= 400;
+                // v28.0 Phase F9 (#49a): Strongly prefer safe backline tiles (dEn=3..5, adjEnemy==0) so
+                // threat drop never dumps casters in melee range -> 2,253x kite-back ping-pongs!
+                if (adjEnemy > 0) score -= 1500 * adjEnemy;
+                if (distFromThreat == 3 || distFromThreat == 4) score += 180;
+                else if (distFromThreat == 5) score += 120;
+                else if (distFromThreat == 2) score += 90;
+                else if (distFromThreat == 1) score -= 120;
+                else if (distFromThreat == 0) score -= 500;
                 int relX = tx - threatX;
                 int relY = ty - threatY;
                 if (relX * toHeartX + relY * toHeartY > 0) score += 90;
@@ -3228,7 +3421,7 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
                 }
             }
 
-            if (candCount < 49) {
+            if (candCount < 121) {
                 cands[candCount++] = {(uint16_t) tx, (uint16_t) ty, score};
             }
         }
@@ -3250,6 +3443,146 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
     return outCount;
 }
 
+const uint8_t *patch::smart_ai::detail::computeLocalWalkDist(
+    dk2::MyComputerPlayer *cp, PlayerTactics &tactics, int originX, int originY, int maxSteps
+) {
+    if (!cp || !cp->world || !cp->cplayer) return nullptr;
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    if (mapW <= 4 || mapH <= 4 || originX < 0 || originY < 0 || originX >= mapW || originY >= mapH) {
+        return nullptr;
+    }
+    int clampedSteps = std::clamp(maxSteps, 1, 12);
+    uint32_t tick = cp->world->getGameTick();
+    for (int wi = 0; wi < 4; ++wi) {
+        const auto &slot = tactics.localWalkCache[wi];
+        if (slot.valid && slot.tick == tick
+            && (int) slot.originX == originX
+            && (int) slot.originY == originY
+            && (int) slot.maxSteps >= clampedSteps) {
+            return slot.dist;
+        }
+    }
+
+    auto &slot = tactics.localWalkCache[tactics.localWalkCacheNext & 3u];
+    tactics.localWalkCacheNext = (uint8_t) ((tactics.localWalkCacheNext + 1u) & 3u);
+    uint8_t *dist = slot.dist;
+    std::memset(dist, 255, 25 * 25);
+    slot.valid = true;
+    slot.tick = tick;
+    slot.originX = (uint16_t) originX;
+    slot.originY = (uint16_t) originY;
+    slot.maxSteps = (uint8_t) clampedSteps;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    uint16_t neutralTag = dk2::g_neutralPlayerId;
+
+    // Pre-mark locked doors & live-visible hostile doors inside the 25x25 window (O(doors), zero Fog-of-War X-ray!)
+    uint8_t doorBlocked[25 * 25] = {};
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+        if (!pl) break;
+        pTag = pl->nextIdx;
+        uint16_t dTag = pl->ownedDoor_first;
+        for (int g = 0; g < 128 && dTag > 0; ++g) {
+            auto *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+            if (!dr) break;
+            uint16_t nextD = dr->fC_playerNodeY;
+            if (dr->blueprint == 0 && dr->f3C_health > 0) {
+                int drX = (int) (dr->f16_pos.x >> 12);
+                int drY = (int) (dr->f16_pos.y >> 12);
+                int dx = drX - originX + 12;
+                int dy = drY - originY + 12;
+                if (dx >= 0 && dy >= 0 && dx < 25 && dy < 25) {
+                    bool hostileDoor = (dr->f24_playerId != myTag && dr->f24_playerId != neutralTag);
+                    // v28.0 Phase D (D2): NEVER peek at enemy doors / doorLock through Fog of War!
+                    if (hostileDoor && !isGridCellVisible(visGrid, visW, visH, drX, drY)) {
+                        if (nextD == dTag) break;
+                        dTag = nextD;
+                        continue;
+                    }
+                    if (hostileDoor || dr->doorLock != 0) {
+                        doorBlocked[dy * 25 + dx] = 1u;
+                    }
+                }
+            }
+            if (nextD == dTag) break;
+            dTag = nextD;
+        }
+    }
+
+    auto isWalkableCell = [&](int wx, int wy) -> bool {
+        if (wx < 1 || wy < 1 || wx >= mapW - 1 || wy >= mapH - 1) return false;
+        int lx = wx - originX + 12;
+        int ly = wy - originY + 12;
+        if (lx < 0 || ly < 0 || lx >= 25 || ly >= 25) return false;
+        if (doorBlocked[ly * 25 + lx]) return false;
+        // Strictly obey live Fog of War ALWAYS (even when briefing=true!) — never X-ray newly dug enemy tunnels!
+        if (!isTileExplored(tactics, wx, wy) && !isGridCellVisible(visGrid, visW, visH, wx, wy)) {
+            return false;
+        }
+        dk2::MyMapElement *me = cp->world->v_getMapElem(wx, wy);
+        if (!me) return false;
+        dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+        if (isTerrainWalkableFloor(td)) return true;
+        uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+        if (isValidRoomTag(rTag)) {
+            const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+            if (br && !br->destroyed && !br->beingDeleted
+                && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    int q[25 * 25];
+    int qHead = 0, qTail = 0;
+    static const int kDx[4] = {1, -1, 0, 0};
+    static const int kDy[4] = {0, 0, 1, -1};
+
+    if (isWalkableCell(originX, originY)) {
+        dist[12 * 25 + 12] = 0u;
+        q[qTail++] = 12 * 25 + 12;
+    } else {
+        // Origin may sit on a Heart pedestal, wall, lava, or locked door: seed from walkable 4-neighbors!
+        for (int d = 0; d < 4; ++d) {
+            int nx = originX + kDx[d];
+            int ny = originY + kDy[d];
+            if (isWalkableCell(nx, ny)) {
+                int idx = (12 + kDy[d]) * 25 + (12 + kDx[d]);
+                if (dist[idx] == 255u) {
+                    dist[idx] = 1u;
+                    q[qTail++] = idx;
+                }
+            }
+        }
+    }
+
+    while (qHead < qTail) {
+        int cur = q[qHead++];
+        uint8_t cd = dist[cur];
+        if ((int) cd >= clampedSteps) continue;
+        int lx = cur % 25;
+        int ly = cur / 25;
+        int wx = originX + (lx - 12);
+        int wy = originY + (ly - 12);
+        for (int d = 0; d < 4; ++d) {
+            int nlx = lx + kDx[d];
+            int nly = ly + kDy[d];
+            if (nlx < 0 || nly < 0 || nlx >= 25 || nly >= 25) continue;
+            int nidx = nly * 25 + nlx;
+            if (dist[nidx] != 255u) continue;
+            if (!isWalkableCell(wx + kDx[d], wy + kDy[d])) continue;
+            dist[nidx] = (uint8_t) (cd + 1u);
+            q[qTail++] = nidx;
+        }
+    }
+    return dist;
+}
+
 bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
                                                  const dk2::CCreature *creature,
                                                  uint16_t threatX, uint16_t threatY,
@@ -3259,8 +3592,19 @@ bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
     uint16_t myTag = cp->cplayer->f0_tagId;
     int mapW = cp->world->v_getCMapWidth_508FA0();
     int mapH = cp->world->v_getCMapHeight_508FB0();
-    int bestDistSq = INT32_MAX;
-    bool found = false;
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    const uint8_t *walkGrid = tactics
+                              ? computeLocalWalkDist(cp, *tactics, (int) threatX, (int) threatY,
+                                                     std::min(12, maxRadius + 4))
+                              : nullptr;
+
+    uint8_t bestWalk = 255u;
+    int bestWalkDistSq = INT32_MAX;
+    uint16_t walkX = 0, walkY = 0;
+
+    int bestFallbackDistSq = INT32_MAX;
+    bool foundFallback = false;
+    uint16_t fbX = 0, fbY = 0;
 
     for (int r = 1; r <= maxRadius; ++r) {
         for (int dy = -r; dy <= r; ++dy) {
@@ -3280,17 +3624,80 @@ bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
                 }
                 if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) creature, tx, ty)) continue;
                 int dSq = dx * dx + dy * dy;
-                if (dSq < bestDistSq) {
-                    bestDistSq = dSq;
-                    outX = (uint16_t) tx;
-                    outY = (uint16_t) ty;
-                    found = true;
+                uint8_t wd = sampleLocalWalkDist(walkGrid, (int) threatX, (int) threatY, tx, ty);
+                if (wd <= 12u) {
+                    if (wd < bestWalk || (wd == bestWalk && dSq < bestWalkDistSq)) {
+                        bestWalk = wd;
+                        bestWalkDistSq = dSq;
+                        walkX = (uint16_t) tx;
+                        walkY = (uint16_t) ty;
+                    }
+                }
+                if (dSq < bestFallbackDistSq) {
+                    bestFallbackDistSq = dSq;
+                    fbX = (uint16_t) tx;
+                    fbY = (uint16_t) ty;
+                    foundFallback = true;
                 }
             }
         }
-        if (found) break;
+        // Early stop once we have a same-corridor walkable tile with short path!
+        if (bestWalk <= (uint8_t) (r + 2)) break;
     }
-    return found;
+    if (bestWalk <= 12u) {
+        outX = walkX;
+        outY = walkY;
+        return true;
+    }
+    if (foundFallback) {
+        // v28.0 Phase F1 (#9): Never dump Melee troops onto a lava/water shore facing an unreachable enemy
+        // across liquid (bestWalk == 255) unless Heart is threatened or creature is a lava-walking Salamander(11/39)!
+        // For Ranged/Magic, allow shore drop ONLY at close range (<=6) when enemy ranged/bridge threat is live or near Heart.
+        dk2::Pos2us *ownHeart = cp->cplayer->getDungeonHeartPosition();
+        bool nearHeart = (ownHeart
+                          && std::max(std::abs((int) threatX - (int) ownHeart->x),
+                                      std::abs((int) threatY - (int) ownHeart->y)) <= 12);
+        bool isSalamander = (creature->typeId == 11u || creature->typeId == 39u);
+        if (!nearHeart && !isSalamander) {
+            if (creatureDropRole(creature) == DropRole::Melee) {
+                return false;
+            }
+            if (bestFallbackDistSq > 6 * 6) {
+                return false;
+            }
+            bool allowRangedShore = false;
+            if (tactics) {
+                int rVisW = 0, rVisH = 0;
+                const std::vector<uint8_t> &rVisGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, rVisW, rVisH);
+                if (countFairEnemyRangedNearTile(cp, rVisGrid, rVisW, rVisH, (int) threatX, (int) threatY, 4) > 0) {
+                    allowRangedShore = true;
+                } else {
+                    for (int by = -3; by <= 3 && !allowRangedShore; ++by) {
+                        for (int bx = -3; bx <= 3; ++bx) {
+                            int ux = (int) threatX + bx, uy = (int) threatY + by;
+                            if (ux < 1 || uy < 1 || ux >= mapW - 1 || uy >= mapH - 1) continue;
+                            if (!isGridCellVisible(rVisGrid, rVisW, rVisH, ux, uy)) continue;
+                            dk2::MyMapElement *bme = cp->world->v_getMapElem(ux, uy);
+                            uint16_t brTag = bme ? (uint16_t) (bme->_roomIdFFF & 0x0FFFu) : 0u;
+                            if (brTag != 0u && isValidRoomTag(brTag)) {
+                                const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[brTag];
+                                if (br && !br->destroyed && br->playerId != myTag
+                                    && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                                    allowRangedShore = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!allowRangedShore) return false;
+        }
+        outX = fbX;
+        outY = fbY;
+        return true;
+    }
+    return false;
 }
 
 void patch::smart_ai::logRoleDrop(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
@@ -3404,23 +3811,26 @@ bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCre
 
     dk2::CRoom *recoveryRoom = nullptr;
     int recoveryRoomType = 0;
+    // v28.0 Phase F8 (#27): Select SAFE functional Lair/Temple via findBestSafeOwnRoom (allowing full safe Lair
+    // so a wounded veteran who already owns a bed still heals at home!) and resolve drop tile STRICTLY via
+    // findValidRoomDropTile (dry Temple rim, NEVER sacrificial pool centrePos!).
+    HotPoint hotPoints[16];
+    int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
+    uint16_t recDropX = 0, recDropY = 0;
     const int roomTypes[] = {kRoomLair, kRoomTemple};
     for (int roomType : roomTypes) {
-        dk2::CRoom *room = nullptr;
-        if (cp->cplayer->findRoomOfType((char) roomType, &room) == 0 || !room) continue;
-        if (room->beingDeleted || room->destroyed) continue;
-        if (!roomHasFreeSpot(room)) {
-            aiLog("[smart_ai] wounded evacuation: player=%d tick=%u %s room type %d is full "
-                  "(used=%u capacity=%u), trying the next recovery room",
-                  (int) cp->cplayer->f0_tagId, tick, recoveryRoomName(roomType), roomType,
-                  (unsigned int) room->usedCreatureCapacity,
-                  (unsigned int) room->totalCapacity);
-            continue;
+        bool allowFull = (roomType == kRoomLair);
+        dk2::CRoom *room = findBestSafeOwnRoom(cp, roomType, true, allowFull, hotPoints, hotCount, tick,
+                                               creature->roomId);
+        if (!room) continue;
+        uint16_t dx = 0, dy = 0;
+        if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, creature, room, dx, dy)) {
+            recoveryRoom = room;
+            recoveryRoomType = roomType;
+            recDropX = dx;
+            recDropY = dy;
+            break;
         }
-        if (creature->roomId == room->f0_tagId) continue;  // already there
-        recoveryRoom = room;
-        recoveryRoomType = roomType;
-        break;
     }
 
     // Resolve the destination before touching the creature so a missing
@@ -3443,8 +3853,8 @@ bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCre
 
     if (recoveryRoom) {
         result.roomType = recoveryRoomType;
-        result.tileX = recoveryRoom->centrePos.x;
-        result.tileY = recoveryRoom->centrePos.y;
+        result.tileX = recDropX;
+        result.tileY = recDropY;
         if (result.tileX || result.tileY) {
             result.moved = dropCreatureAt(cp, creature, result.tileX, result.tileY);
             result.usedRoom = result.moved;
@@ -3661,24 +4071,28 @@ void patch::smart_ai::logRetreatChoice(dk2::MyComputerPlayer *cp, const dk2::CCr
 void patch::smart_ai::logRetreatNone(dk2::MyComputerPlayer *cp, uint16_t threatX,
                                      uint16_t threatY, int radius, int inRadius) {
     if (!cp || !cp->world) return;
-    int tick = cp->world->getGameTick();
-    RetreatNoneKey &last = g_aiState.lastRetreatNone;
-    if (last.cp == cp && last.x == threatX && last.y == threatY
-        && tick >= last.tick && tick - last.tick < 600) {
-        return;
-    }
-    last.cp = cp;
-    last.x = threatX;
-    last.y = threatY;
-    last.tick = tick;
-
     int task = getCurrentEventTask(cp);
+    int threatLvl = (int) cp->respondToAttack[task]._threatLevel;
+    // v28.0 Phase F9 (#51) + F11 (#61): Skip spam log on neutral/negative threatLevel <= -1000 with 0 inRadius,
+    // and throttle per-player to 1800t on any threatLvl < 0 (600t otherwise)!
+    if (threatLvl <= -1000 && inRadius == 0) return;
+    uint32_t tick = cp->world->getGameTick();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    uint32_t throttleTicks = (threatLvl < 0) ? 1800u : 600u;
+    if (tactics) {
+        if (tactics->lastRetreatNoneLogTick != 0u && tick >= tactics->lastRetreatNoneLogTick
+            && (tick - tactics->lastRetreatNoneLogTick) < throttleTicks) {
+            return;
+        }
+        tactics->lastRetreatNoneLogTick = tick;
+    }
+
     aiLog(
-        "[smart_ai] no evacuable creature player=%d tick=%d within retreat radius %d for threat %d,%d "
+        "[smart_ai] no evacuable creature player=%d tick=%u within retreat radius %d for threat %d,%d "
         "(inRadius=%d, threatLevel=%d, countOnlyOnSuccess=%d)",
         (cp && cp->cplayer) ? (int) cp->cplayer->f0_tagId : 0,
         tick, radius, threatX, threatY, inRadius,
-        (int) cp->respondToAttack[task]._threatLevel,
+        threatLvl,
         (int) countOnlyOnSuccess()
     );
 }

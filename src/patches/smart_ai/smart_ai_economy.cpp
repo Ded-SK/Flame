@@ -98,6 +98,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     if (tactics->situation.heartInDanger) {
         return tendancySpeedLeft;
     }
+    // v28.0 Phase F6: Never drop fighters into CombatPit/Training during active direct confrontation or CTA!
+    // Fighters level up in battle too and are needed on the frontline!
+    if (hasRealCombatImpl(cp) || (cp->flags & MCPF_CallToArmsInUse) != 0 || tactics->fairCtaActive) {
+        return tendancySpeedLeft;
+    }
 
     const char *paidBlockReason = nullptr;
     if (smartMacroStrategy() && tactics->paydayTight) {
@@ -299,36 +304,41 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
         if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
-                             c->f0_tagId, tick, 180u)) {
+                             c->f0_tagId, tick, 90u)) {
             continue;
         }
         int hp = creatureHealthPercent(c);
         int lvl = (int) c->level;
         bool isSkel = forbidSkels && isSkeletonCreature(c);
         bool isWarlock = isWarlockCreature(c);
-        // v26.0 Wave 4B (#19): Unified isProtectedResearcher() — protects needed Library researchers while
-        // freeing Almeric & surplus Warlocks to power-level in CombatPit once core spells (Heal+Bolt+Inferno) are unlocked!
+        // v28.0 Phase E (E4): Core spells check = Heal + Thunderbolt (don't block Warlock leveling until final Inferno!).
         bool fullCoreSpellsNow = (cp->cplayer->fun_4BAFA0(kSpellHeal) != 2
-                                  && cp->cplayer->fun_4BAFA0(kSpellThunderbolt) != 2
-                                  && cp->cplayer->fun_4BAFA0(kSpellInferno) != 2);
+                                  && cp->cplayer->fun_4BAFA0(kSpellThunderbolt) != 2);
+        bool isBilePre = isBileDemonCreature(c);
+        int totalCraftersNow = (int) cp->cplayer->GetNumberOfCreaturesOfType(10u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(35u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(3u)
+                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(41u);
+        bool allowBileLv4Train = (isBilePre && lvl < 4 && totalCraftersNow >= 2);
         if (isProtectedResearcher(cp, c)
-            || isProtectedWorkshopCrafter(cp, c)
+            || (!allowBileLv4Train && isProtectedWorkshopCrafter(cp, c))
             || (!fullCoreSpellsNow && reserveWarlocksForLib && creatureHasJob(c, kJobResearch))) {
             continue;
         }
-        bool isEarlyFiller = (c->typeId == 7 || c->typeId == 33 || c->typeId == 12 || c->typeId == 32);
+        // v28.0 Phase E (E4): Exclude unique Elites (32/33) from early filler filter — only normal Goblin(7)/Firefly(12)!
+        bool isEarlyFiller = (c->typeId == 7 || c->typeId == 12);
         if (skipFillersInPit && isEarlyFiller) {
             continue;
         }
         bool isMistress = isMistressCreature(c);
-        bool isBile = isBileDemonCreature(c);
+        bool isBile = isBilePre;
         bool isVamp = isVampireCreature(c);
         bool isDarkAngel = isDarkAngelCreature(c);
-        // v22.3: Never pull a Bile Demon out of an active Workshop queue, and let an unhappy Mistress
-        // finish calming down inside her TortureRoom (while pulling happy idle Mistresses into CombatPit!).
+        // v22.3 + v28.0 Phase E: Protect sole Workshop Bile Demon, while allowing 1 Bile Demon Lv 1-3 to level
+        // to Lv 4 (Gas Cloud!) in CombatPit when >= 2 crafters exist; keep unhappy Mistresses calming in TortureRoom.
         if (isValidRoomTag(c->roomId)) {
             const dk2::CRoom *curRm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (curRm && isBile && curRm->typeId == CRoom_typeId_Workshop
+            if (curRm && isBile && !allowBileLv4Train && curRm->typeId == CRoom_typeId_Workshop
                 && cp->cplayer->manufactures.numberOfUsedItems > 0) {
                 continue;
             }
@@ -337,9 +347,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 continue;
             }
         }
-        // v17.1/v22.6 + v26.0 + v27.0 Wave 1 + Live-Spectator Warlock Leveling Rotation:
-        // Keep 1 Warlock researching while releasing Lv 1-3 Warlocks to power-level to Lv 4 in a usable CombatPit
-        // (Lv 4+ Warlocks research 2-3x faster, then return to Library!).
+        // v17.1/v22.6 + v26.0 + v27.0 + v28.0 Phase F11 (#58): Keep 1 Warlock researching while releasing
+        // Lv 1-3 Warlocks to power-level to Lv 4 in CombatPit; NEVER put Lv 4+ Warlocks/Wizards back into
+        // CombatPit while research is still pending (kills 400x arena-dispatch <-> warlocks-lv4-to-lib ping-pong!).
+        if ((isWarlock || isHeroWizard(c)) && pendingRes && lvl >= 4) {
+            continue;
+        }
         bool allowWarlockLv4Rush = (pitCount > 0 && lvl <= 3
                                     && (countActiveResearchers(cp->cplayer) >= 1 || !isSpellPendingResearch(cp, kSpellHeal)));
         if ((isWarlock || isHeroWizard(c)) && pendingRes && !allowWarlockLv4Rush
@@ -362,10 +375,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                     || (tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon
                                         && cp->cplayer->money >= 16000));
         bool forPit = false;
-        // v22.4 Undead Pit Safety + v27.0 Gem-Boom Split:
-        // On Gem maps (infinite gold!), send ALL Lv1-3 novices straight to TrainingRoom (zero HP/mana loss!)
-        // while reserving 5x5 CombatPit exclusively for Lv4 -> Lv8-10 veteran power-leveling!
-        if (isSkel || (isVamp && lvl < 4) || gemBoomTrainLv13) {
+        // v28.0 Phase E (E4): Combat Pit is 5x faster than Training Room (123s vs 615s for Lv1->4)!
+        // Removed gemBoomTrainLv13 forced detour — only Skeletons & Lv1-3 Vampires go straight to Training,
+        // while surplus Lv1-3 overflow into Training ONLY when Combat Pit is already full (deadGoldOverflow below!).
+        if (isSkel || (isVamp && lvl < 4)) {
             if (prePaydayFreeze || lvl >= trainCap || trainingCount == 0 || hp <= 50) continue;
             forPit = false;
         } else {
@@ -414,6 +427,18 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
 
         int score = (forPit ? 1000 : 0) + lvl * 50 + hp;
+        // v28.0 Phase F3: Spectators idling on the CombatPit rim clearly have nothing better to do ->
+        // prioritize tossing them straight into the Pit to spar with matching-role fighters!
+        if (forPit && isValidRoomTag(c->roomId)) {
+            const dk2::CRoom *spRm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (spRm && spRm->typeId == kRoomCombatPit && (c->stateFlags & 0x00008000u) == 0u && c->isInBattleFlag == 0) {
+                score += 280;
+            }
+            // v28.0 Phase F4: Calm Dark Mistress idling on her Torture rack -> pull straight into CombatPit!
+            if (isMistress && spRm && spRm->typeId == CRoom_typeId_TortureRoom && c->cstate.anger.state == 0) {
+                score += 180;
+            }
+        }
         if (warlockSyn && isWarlock) {
             if (forPit && lvl < 4) score += 350;
             else if (pendingRes && lvl >= 4) score -= 250;
@@ -530,16 +555,22 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             tryTrainTeleportImp();
         }
         if (candidates.empty()) {
-            // v27.0 Live-Spectator Fix: Even when 0 candidates wait outside, check if a lone creature
-            // wandered into / got stuck alone in a CombatPit (totalInPit == 1) and pull it straight out
-            // (throttled cleanly to 90t so we don't spam-yank while a partner is walking in!).
+            // v27.0 + v28.0 Phase F11 (#58): Require >= 150t alone in pit (pitSoloSinceTick[pi]) before
+            // pulling a solo creature out so we don't yank fighters whose partner stepped out briefly to eat!
             bool soloEvacOffCd = (tactics->lastArenaRotateTick == 0u || tick < tactics->lastArenaRotateTick
                                   || (tick - tactics->lastArenaRotateTick) >= 90u);
-            for (int pi = 0; soloEvacOffCd && pi < pitCount && tendancySpeedLeft > 0; ++pi) {
+            for (int pi = 0; pi < pitCount && tendancySpeedLeft > 0; ++pi) {
                 dk2::CRoom *pit = combatPits[pi];
                 int mCnt = 0, rCnt = 0, pMin = 99, pMax = 0;
                 inspectRoomRoles(cp, pit, mCnt, rCnt, &pMin, &pMax);
                 if (mCnt + rCnt == 1) {
+                    if (pi < 4) {
+                        if (tactics->pitSoloSinceTick[pi] == 0u || tick < tactics->pitSoloSinceTick[pi]) {
+                            tactics->pitSoloSinceTick[pi] = tick;
+                        }
+                        if ((tick - tactics->pitSoloSinceTick[pi]) < 150u) continue;
+                    }
+                    if (!soloEvacOffCd) continue;
                     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                         if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
@@ -562,6 +593,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         }
                         if (dn && safeMoveCreatureToTile(cp, c, dx, dy, "arena-solo-evac")) {
                             tactics->lastArenaRotateTick = tick;
+                            if (pi < 4) tactics->pitSoloSinceTick[pi] = 0u;
                             recordTagCooldown(tactics->arenaRotateCooldowns, 12,
                                               tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);
                             --tendancySpeedLeft;
@@ -571,6 +603,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         }
                         break;
                     }
+                } else if (pi < 4) {
+                    tactics->pitSoloSinceTick[pi] = 0u;
                 }
             }
             tryTrainTeleportImp();
@@ -615,6 +649,18 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 int pitMaxLvl = 0;
                 inspectRoomRoles(cp, pit, meleeCnt, rangedCnt, &pitMinLvl, &pitMaxLvl);
                 int totalInPit = meleeCnt + rangedCnt;
+                // v28.0 Phase F11 (#58): Track per-pit solo duration (up to 4 pits) with wrap guard!
+                bool soloGraceElapsed = true;
+                if (totalInPit == 1) {
+                    if (pi < 4) {
+                        if (tactics->pitSoloSinceTick[pi] == 0u || tick < tactics->pitSoloSinceTick[pi]) {
+                            tactics->pitSoloSinceTick[pi] = tick;
+                        }
+                        soloGraceElapsed = ((tick - tactics->pitSoloSinceTick[pi]) >= 150u);
+                    }
+                } else if (pi < 4) {
+                    tactics->pitSoloSinceTick[pi] = 0u;
+                }
                 // Strictly check SAME-ROLE waiting partner when separateRoles is ON!
                 // Previously counting Melee knights as "partners" for a solo Warlock left the lone Warlock
                 // stuck inside the CombatPit forever blocking all Melee fighters!
@@ -633,20 +679,39 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         break;
                     }
                 }
-                // 1) Whenever ANY single creature sits alone in CombatPit with NO eligible sparring partner, pull it out!
+                // 1) Whenever ANY single creature sits alone in CombatPit >= 150t with NO eligible sparring partner, pull it out!
                 // 2) Clean Role-Batch Turn Rotation (ZERO mixing!): on a 1-pit base, when Melee has reached Lv4+
                 //    (or trained for >= 360t) while >= 2 Ranged/Warlocks (incl. >= 1 Lv1-3 novice) wait outside,
                 //    rotate the Melee batch out so Warlocks/Ranged train together! Once Warlocks reach Lv4+, return to Library!
-                bool soloAloneInPit = (totalInPit == 1 && !hasPartnerWaiting);
+                bool soloAloneInPit = (totalInPit == 1 && !hasPartnerWaiting && soloGraceElapsed);
                 bool soloRoleBlocker = (pitCount == 1 && pit->size < 16 && separateRoles && totalInPit == 1
                                         && meleeCnt == 1 && rangedCnt == 0
                                         && waitingRangedAll >= 2 && waitingMeleeNovices == 0);
                 bool batchSwapElapsed = (tactics->lastArenaRotateTick == 0u && tick >= 1800u)
                                         || (tactics->lastArenaRotateTick != 0u && tick >= tactics->lastArenaRotateTick
-                                            && (tick - tactics->lastArenaRotateTick) >= 360u);
+                                            && (tick - tactics->lastArenaRotateTick) >= (pitMinLvl >= 4 ? 240u : 360u));
+                // v28.0 Phase F7 + F8 (#36): Pairwise O(N^2) check over ALL waiting ranged candidates (so
+                // DarkAngel Lv7 at [0] never hides a compatible Warlock Lv1 + Warlock Lv2 pair at [1]+[2]!).
+                bool hasCompatibleRangedPair = false;
+                if (waitingRangedAll >= 2 && waitingRangedNovices >= 1) {
+                    dk2::CCreature *waitR[16] = {};
+                    int nWaitR = 0;
+                    for (const TraineeCandidate &rc : candidates) {
+                        if (!rc.preferPit || rc.role != DropRole::RangedOrMagic) continue;
+                        if (nWaitR < 16) waitR[nWaitR++] = rc.creature;
+                    }
+                    for (int a = 0; a < nWaitR && !hasCompatibleRangedPair; ++a) {
+                        for (int b = a + 1; b < nWaitR; ++b) {
+                            if (areCombatPitBuddiesCompatible(waitR[a]->typeId, (int) waitR[a]->level,
+                                                              waitR[b]->typeId, (int) waitR[b]->level, true)) {
+                                hasCompatibleRangedPair = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 bool swapMeleeForWarlocks = (pitCount == 1 && separateRoles && meleeCnt > 0 && rangedCnt == 0
-                                             && waitingRangedAll >= 2 && waitingRangedNovices >= 1
-                                             && (pitMinLvl >= 4 || batchSwapElapsed));
+                                             && hasCompatibleRangedPair && batchSwapElapsed);
                 bool graduateWarlocksToLib = (pitCount == 1 && separateRoles && rangedCnt > 0 && meleeCnt == 0
                                               && pitMinLvl >= 4
                                               && (playerHasPendingResearch(cp) || waitingMeleeNovices >= 2));
@@ -674,10 +739,23 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                             }
                         }
                         if (!destName) {
-                            dk2::CRoom *lair = nullptr;
-                            if (cp->cplayer->findRoomOfType(kRoomLair, &lair) != 0 && lair
-                                && !lair->destroyed
-                                && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, c, lair, destX, destY)) {
+                            // v28.0 Phase F7: Prefer a Lair with free bed capacity before falling back to a full Lair!
+                            dk2::CRoom *freeLair = nullptr;
+                            dk2::CRoom *anyLair = nullptr;
+                            uint16_t lrTag = cp->cplayer->roomList;
+                            for (int lg = 0; lg < 128 && isValidRoomTag(lrTag); ++lg) {
+                                dk2::CRoom *lr = (dk2::CRoom *) dk2::sceneObjects[lrTag];
+                                uint16_t nextLr = lr->playerRoomListNodeY;
+                                if (!lr->destroyed && !lr->beingDeleted && lr->playerId == cp->cplayer->f0_tagId
+                                    && lr->typeId == kRoomLair) {
+                                    if (!anyLair) anyLair = lr;
+                                    if (!freeLair && roomHasFreeSpot(lr)) freeLair = lr;
+                                }
+                                if (nextLr == lrTag) break;
+                                lrTag = nextLr;
+                            }
+                            dk2::CRoom *pickLair = freeLair ? freeLair : anyLair;
+                            if (pickLair && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, c, pickLair, destX, destY)) {
                                 destName = "Lair";
                             }
                         }
@@ -713,6 +791,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         }
                     }
                     if (rotatedNow > 0) {
+                        if (pi < 4) tactics->pitSoloSinceTick[pi] = 0u;
                         // Only advance lastArenaRotateTick once the whole batch is cleared so multi-unit
                         // swaps finish cleanly on the next tick if tendancySpeedLeft ran out!
                         if (rotatedNow >= totalInPit) {
@@ -824,39 +903,68 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 int pitMinLvl = 99;
                 int pitMaxLvl = 0;
                 inspectRoomRoles(cp, pit, meleeCnt, rangedCnt, &pitMinLvl, &pitMaxLvl);
+                // v28.0 Phase F1 (#10) Combat Pit Buddy System: unified areCombatPitBuddiesCompatible() at BOTH
+                // non-empty and empty pit sites! Allow up to 2.8x for Lv<=4 or when Heal+mana>=45% (unblocks
+                // BlackKnight Lv2 + Mistress/Salamander!), keeping strict <= 2.2x against Lv5+ veteran oneshots!
+                bool hasPitHeal45 = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                     && cp->cplayer->maxMana > 0
+                                     && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 45);
+                bool buddyPowerMatch = true;
+                if (meleeCnt + rangedCnt > 0) {
+                    for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                        if (!pc || pc->roomId != pit->f0_tagId || !isLivingCombatCreature(pc)) continue;
+                        if ((pc->stateFlags & 0x00008000u) == 0u && pc->isInBattleFlag == 0) continue;  // skip rim spectators!
+                        bool allow28x = (std::max(cand.level, (int) pc->level) <= 4) || hasPitHeal45;
+                        if (!areCombatPitBuddiesCompatible(cand.creature->typeId, cand.level,
+                                                           pc->typeId, (int) pc->level, allow28x)) {
+                            buddyPowerMatch = false;
+                            break;
+                        }
+                    }
+                }
                 bool levelMatch = (meleeCnt + rangedCnt == 0)
-                                  || (std::abs(cand.level - pitMaxLvl) <= 5 && std::abs(cand.level - pitMinLvl) <= 5);
+                                  || (buddyPowerMatch && std::abs(cand.level - pitMaxLvl) <= 5 && std::abs(cand.level - pitMinLvl) <= 5);
                 if (meleeCnt == 0 && rangedCnt == 0) {
                     if (!emptyPit) emptyPit = pit;
                 } else if (cand.role == DropRole::Melee && rangedCnt == 0) {
                     if (levelMatch && !sameRolePit) sameRolePit = pit;
-                    else if (!arenaFirstEco && !looseRolePit) looseRolePit = pit;
+                    else if (!arenaFirstEco && buddyPowerMatch && !looseRolePit) looseRolePit = pit;
                 } else if (cand.role == DropRole::RangedOrMagic && meleeCnt == 0) {
                     if (levelMatch && !sameRolePit) sameRolePit = pit;
-                    else if (!arenaFirstEco && !looseRolePit) looseRolePit = pit;
+                    else if (!arenaFirstEco && buddyPowerMatch && !looseRolePit) looseRolePit = pit;
                 }
             }
             if (!sameRolePit && looseRolePit && (!arenaFirstEco || cand.level >= 4)) {
                 sameRolePit = looseRolePit;
             }
             if (separateRoles) {
-                // v27.0 Live-Spectator Rule: STRICTLY NEVER mix Melee and Ranged/Magic in the same CombatPit!
-                // AND NEVER drop a solo fighter into an EMPTY CombatPit unless >= 1 other eligible same-role
-                // sparring partner exists in candidates (prevents dropping 1 lone Warlock to sit alone forever!).
+                // v27.0 + v28.0 Phase F1 (#10): STRICTLY NEVER mix Melee and Ranged/Magic in the same CombatPit,
+                // AND require >= 1 same-role Buddy via unified areCombatPitBuddiesCompatible()!
                 if (sameRolePit) {
                     chosenRoom = sameRolePit;
                 } else if (emptyPit) {
+                    bool hasPitHeal45E = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                          && cp->cplayer->maxMana > 0
+                                          && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 45);
                     int sameRolePeers = 0;
+                    bool passedSelf = false;
                     for (const TraineeCandidate &peer : candidates) {
-                        if (peer.creature == cand.creature || !peer.preferPit) continue;
+                        if (peer.creature == cand.creature) { passedSelf = true; continue; }
+                        if (!passedSelf || !peer.preferPit) continue;
                         if (peer.role != cand.role) continue;
-                        if (std::abs(peer.level - cand.level) > 5) continue;
+                        bool allow28xE = (std::max(cand.level, peer.level) <= 4) || hasPitHeal45E;
+                        if (!areCombatPitBuddiesCompatible(cand.creature->typeId, cand.level,
+                                                           peer.creature->typeId, peer.level, allow28xE)) continue;
                         if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, peer.creature->f0_tagId, tick, 150u)) {
                             continue;
                         }
                         ++sameRolePeers;
                     }
-                    if (sameRolePeers >= 1) {
+                    // v28.0 Phase F9 (#49d): Avoid dropping a lone fighter into an empty Pit without budget for
+                    // the 2nd partner (only enforce >=2 budget when cp->tendancySpeed >= 3 so speed==2 never deadlocks!).
+                    bool canPairThisTick = (cp->tendancySpeed < 3)
+                                           || (tendancySpeedLeft >= 2 && (movesLimit - movesDone) >= 2);
+                    if (sameRolePeers >= 1 && canPairThisTick) {
                         chosenRoom = emptyPit;
                     }
                 }
@@ -1236,14 +1344,15 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     int lowHpThreshold = arenaLowHpPercent();
     bool arenaRotCare = smartArenaRotation();
     int evacCutoff = arenaRotCare ? std::max(25, lowHpThreshold) : lowHpThreshold;
-    // v15.0 + v27.0 Live-Spectator Pro Pit Healing: Whenever mana allows (>= 30%/45%/70%), proactively Heal
-    // sparring fighters inside CombatPit at <= 55%/65%/72% HP so both fighters stay alive and snowball to Lv 6-8!
-    int proactiveHealCutoff = (careManaPct >= 70)
-                              ? std::max(evacCutoff, 72)
-                              : ((careManaPct >= 45)
-                                 ? std::max(evacCutoff, 65)
+    // v28.0 Phase E1 + Phase F1 (#10): Balanced proactive CombatPit heal thresholds (65% at >=70% mana,
+    // 50% at >=45%, 40% at >=30% or during Horny banking) for continuous 5x5 sparring without mana drain!
+    bool hornyBankNow = isHornyManaBankingActive(cp, tactics, tick);
+    int proactiveHealCutoff = (!hornyBankNow && careManaPct >= 70)
+                              ? std::max(evacCutoff, 65)
+                              : ((!hornyBankNow && careManaPct >= 45)
+                                 ? std::max(evacCutoff, 50)
                                  : ((careManaPct >= 30)
-                                    ? std::max(evacCutoff, 55)
+                                    ? std::max(evacCutoff, 40)
                                     : (arenaRotCare
                                        ? std::max(evacCutoff, 35)
                                        : (smartArenaFirstEconomy() ? std::max(lowHpThreshold, 40) : lowHpThreshold))));
@@ -1387,18 +1496,20 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         return tendancySpeedLeft;
     }
 
+    HotPoint acHotPoints[16];
+    int acHotCount = collectHotPoints(cp, acHotPoints, (int) (sizeof(acHotPoints) / sizeof(acHotPoints[0])));
     uint16_t destX = 0;
     uint16_t destY = 0;
     const char *destLabel = nullptr;
     const int recoveryTypes[] = {kRoomLair, kRoomTemple};
     for (int roomType : recoveryTypes) {
-        dk2::CRoom *recRoom = nullptr;
-        if (cp->cplayer->findRoomOfType((char) roomType, &recRoom) != 0 && recRoom
-            && !recRoom->destroyed && !recRoom->beingDeleted && roomHasFreeSpot(recRoom)) {
-            if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestVictim, recRoom, destX, destY)) {
-                destLabel = recoveryRoomName(roomType);
-                break;
-            }
+        // v28.0 Phase E (E1) + F8 (#27): Pick SAFE functional Lair/Temple via findBestSafeOwnRoom (allowing
+        // full safe Lair so our creature still returns to its own bed, never dropping into attacked rooms!).
+        bool allowFull = (roomType == kRoomLair);
+        dk2::CRoom *recRoom = findBestSafeOwnRoom(cp, roomType, true, allowFull, acHotPoints, acHotCount, tick);
+        if (recRoom && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestVictim, recRoom, destX, destY)) {
+            destLabel = recoveryRoomName(roomType);
+            break;
         }
     }
     if (!destLabel) {
@@ -1462,8 +1573,9 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
     }
 
     bool postSkirmish = isPostSkirmishWindowActive(tactics, tick);
-    int interval = postSkirmish ? std::max(15, unconsciousRescueIntervalTicks() / 2)
-                                : unconsciousRescueIntervalTicks();
+    // v28.0 Phase F6: Fast 10t reaction interval for 0xD8 rescue (0 cost when no 0xD8 allies exist!)
+    int interval = std::min(10, postSkirmish ? std::max(8, unconsciousRescueIntervalTicks() / 3)
+                                             : unconsciousRescueIntervalTicks());
     if (tactics->rescueAttempted && tick >= tactics->lastRescueTick
         && (int32_t) (tick - tactics->lastRescueTick) < interval) {
         return tendancySpeedLeft;
@@ -1501,9 +1613,18 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
         visGridPtr = &getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
     }
     int totalLivingImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
-    // v27.0 Smart Covered Unconscious Rescue: Protect the last 1-2 Imps (<3), but NEVER disable rescuing
-    // unconscious allies lying on our OWN claimed floor when 0 enemies stand on top (r<=2) and allies cover!
-    bool impPoolHealthy = (totalLivingImps >= 3);
+    int lv4TeleportImps = 0;
+    for (dk2::CCreature *icT : safeOwnedCreatures(cp->cplayer)) {
+        if (icT && isWorker(icT) && icT->f3C_health > 0 && icT->level >= 4
+            && icT->carryingId == 0 && icT->draggingId == 0 && icT->isInBattleFlag == 0
+            && !cp->cplayer->hasThingInHand(icT->f0_tagId)
+            && (icT->stateFlags & 0x00200001u) == 0 && icT->cstate.currentStateId != 0xD8) {
+            ++lv4TeleportImps;
+        }
+    }
+    // v28.0 Phase F3: Protect only the very last Imp (<2) — never let a losing side with 2-4 Imps abandon
+    // its own Lv3-8 unconscious fighters lying on its own floor!
+    bool impPoolHealthy = (totalLivingImps >= 2);
 
     struct UnconsciousTarget {
         dk2::CCreature *creature = nullptr;
@@ -1518,7 +1639,7 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
     std::vector<UnconsciousTarget> targets;
     std::vector<dk2::CCreature *> freeImps;
 
-    int rescueCd = unconsciousRescueCooldownTicks();
+    int rescueCd = std::min(75, unconsciousRescueCooldownTicks());
     uint16_t myTag = cp->cplayer->f0_tagId;
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!c->creatureData) continue;
@@ -1554,35 +1675,63 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
 
         uint16_t tx = (uint16_t) (c->f16_pos.x >> 12);
         uint16_t ty = (uint16_t) (c->f16_pos.y >> 12);
+        bool onOwnTile = false;
+        if (cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
+            dk2::MyMapElement *me = cp->world->v_getMapElem((int) tx, (int) ty);
+            onOwnTile = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
+        }
+        // v28.0 Phase F3: Realistic human-pro 0xD8 rescue risk model!
+        // Losing a 1,500-mana Imp to save a Lv3-8 Warlock/BlackKnight/Mistress/BileDemon on OUR OWN FLOOR is
+        // hugely profitable! Never require alliesCovering >= enemiesNear + 1 on own floor (that always fails when losing!).
+        //  - Always rescue immediately on cleared own floor (enemiesNear == 0 && enRanged6 == 0).
+        //  - On own floor during active fight: rescue whenever NO enemy stands right on top (r<=1 for Lv4+ teleport
+        //    Imps, r<=2 for normal Imps) AND (lv4TeleportImps > 0 || valuableAlly || alliesCovering + 2 >= effThreat)!
+        bool inDigDanger = isTileInDigDangerZone(*tactics, (int) tx, (int) ty, tick, 4);
+        if ((inDigDanger || !visGridPtr) && !visGridPtr) {
+            visGridPtr = &getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+        }
         bool nearHot = (hotCount > 0 && isTileNearAnyHotPoint(tx, ty, hotPoints, hotCount, 3));
-        int enemiesNear = 0;
+        int enemiesNear = visGridPtr
+                          ? countFairEnemyCombatNearTile(cp, *visGridPtr, visW, visH, (int) tx, (int) ty, 5)
+                          : 0;
         int alliesCovering = 0;
-        if (nearHot) {
-            if (!combatRescueAllowed || !impPoolHealthy || !visGridPtr) {
-                continue;
-            }
-            // Risk assessment: NEVER drop an Imp onto enemies (r<=2), allow rescue on own floor when
-            // covered by allies (allies >= enemies + 1) or enemiesNear == 0!
-            int enemiesOnTop = countFairEnemyCombatNearTile(cp, *visGridPtr, visW, visH, (int) tx, (int) ty, 2);
-            enemiesNear = countFairEnemyCombatNearTile(cp, *visGridPtr, visW, visH, (int) tx, (int) ty, 4);
-            if (enemiesOnTop > 0) {
-                continue;
-            }
-            bool onOwnTile = false;
-            if (cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
-                dk2::MyMapElement *me = cp->world->v_getMapElem((int) tx, (int) ty);
-                onOwnTile = (me && (me->_playerIdFFF & 0x0FFFu) == myTag);
-            }
-            for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
-                if (!isLivingCombatCreature(ally) || ally == c) continue;
-                if (ally->cstate.currentStateId == 0xD8 || creatureHealthPercent(ally) < 35) continue;
-                if (isNearTile(ally, tx, ty, 4)) ++alliesCovering;
-            }
-            if (!onOwnTile && (enemiesNear > 0 || alliesCovering == 0)) {
-                continue;
-            }
-            if (enemiesNear > 0 && alliesCovering < enemiesNear + 1) {
-                continue;
+        int enRanged6 = visGridPtr ? countFairEnemyRangedNearTile(cp, *visGridPtr, visW, visH, (int) tx, (int) ty, 6) : 0;
+        bool valuableAlly = ((int) c->level >= 3 || c->typeId == 22u || c->typeId == 5u || c->typeId == 4u
+                             || c->typeId == 3u || c->typeId == 8u || c->typeId == 23u || c->typeId >= 32u);
+        if (inDigDanger || nearHot || enemiesNear > 0 || enRanged6 >= 2) {
+            if (onOwnTile && enemiesNear == 0 && enRanged6 == 0) {
+                // Cleared own floor: ALWAYS rescue peacefully regardless of stale digDangerZone / hotPoint!
+            } else {
+                if (!combatRescueAllowed || !impPoolHealthy || !visGridPtr) {
+                    continue;
+                }
+                for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
+                    if (!isLivingCombatCreature(ally) || ally == c) continue;
+                    if (ally->cstate.currentStateId == 0xD8 || creatureHealthPercent(ally) < 35) continue;
+                    if (isNearTile(ally, tx, ty, 5)) ++alliesCovering;
+                }
+                // v28.0 Phase F5 + F8 (#34): Lv4+ Teleport Imps can snatch from own floor (r=0), while Lv1-3
+                // non-teleport Imps require enOnTopRad >= 1 and effThreat <= alliesCovering (stops Imp wipeout!).
+                int onTopRadius = (onOwnTile && lv4TeleportImps > 0) ? 0 : (onOwnTile ? 1 : 2);
+                int enemiesOnTop = countFairEnemyCombatNearTile(cp, *visGridPtr, visW, visH, (int) tx, (int) ty, onTopRadius);
+                if (enemiesOnTop > 0) {
+                    continue;
+                }
+                int effThreat = std::max(enemiesNear, enRanged6);
+                if (!onOwnTile) {
+                    if (inDigDanger || (effThreat > 0 && alliesCovering < effThreat + 1)) {
+                        continue;
+                    }
+                } else {
+                    if (lv4TeleportImps == 0 && effThreat > alliesCovering) {
+                        continue;
+                    }
+                    // v28.0 Phase F10: Even Lv4+ Teleport Imps should not dive into a 5+ enemy meatgrinder
+                    // just for a disposable Lv1-2 non-valuable body!
+                    if (!valuableAlly && effThreat >= 5 && effThreat > alliesCovering + 2) {
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1629,17 +1778,21 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
         int bestImpScore = INT32_MIN;
         for (dk2::CCreature *imp : freeImps) {
             if (!imp || imp->f3C_health <= 0 || cp->cplayer->hasThingInHand(imp->f0_tagId)) continue;
-            if (creatureHealthPercent(imp) < 70) continue;
-            if (wasRecentlyImpMoved(*tactics, imp->f0_tagId, tick, 120)) continue;
+            // v28.0 Phase F8 (#34): Match imp-emergency-save shield (>50% HP) so rescued Imps don't immediately bounce back!
+            int minRescueImpHp = (imp->level >= 4) ? 55 : 65;
+            if (creatureHealthPercent(imp) < minRescueImpHp) continue;
+            // v28.0 Phase F3: Short 30t (not 120t!) move cooldown so healthy Imps just evacuated to Heart
+            // are IMMEDIATELY available to grab unconscious allies before they bleed out!
+            if (wasRecentlyImpMoved(*tactics, imp->f0_tagId, tick, 30)) continue;
             int impRecent = 0;
             for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
-                if (rm.used && rm.tag == imp->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 120u) {
+                if (rm.used && rm.tag == imp->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
                     impRecent = 1;
                     break;
                 }
             }
             if (impRecent) continue;
-            if (hotCount > 0 && isNearAnyHotPoint(imp, hotPoints, hotCount, 3)) continue;
+            if (hotCount > 0 && isNearAnyHotPoint(imp, hotPoints, hotCount, 2)) continue;
 
             // v27.0 Pro Imp Rescue: Strongly prioritize Lv 4+ Teleport Imps (instant teleport to Lair, ~0% death risk!)
             int dSq = distanceToThreatSq(imp, tgt.tileX, tgt.tileY);
@@ -1671,15 +1824,9 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
                           (int) (sizeof(tactics->rescueTargetCooldowns) / sizeof(tactics->rescueTargetCooldowns[0])),
                           tactics->rescueTargetCooldownNext,
                           tgt.creature->f0_tagId, tick, moved);
-        for (RecentImpMove &slot : tactics->rescueImpCooldowns) {
-            if (!slot.used || slot.tag == bestImp->f0_tagId) {
-                slot.tag = bestImp->f0_tagId;
-                slot.tick = tick;
-                slot.success = moved;
-                slot.used = true;
-                break;
-            }
-        }
+        // v28.0 Phase F10: Use evicting recordImpOnRecentArray (16 slots!) so late-game Imps (>16 rescues)
+        // are NEVER silently dropped from the 90t imp-emergency-save shield!
+        recordImpOnRecentArray(tactics->rescueImpCooldowns, 16, bestImp->f0_tagId, tick, moved);
         if (moved) {
             ++movesDone;
             --tendancySpeedLeft;
@@ -1800,7 +1947,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
             minFloor = std::max(minFloor, 8);
         }
         if (impManaDiscipline() && underCombatStress && !highManaSafeImpScale) {
-            int combatFloorCap = (emManaPct >= 15 && !recentImpLossNow && !heartInDanger) ? 6 : 4;
+            // v28.0 Phase F9 (#42): Allow combat floor up to 6 Imps whenever mana >= 20,000 && !heartInDanger!
+            int combatFloorCap = (cp->cplayer->mana >= 16000 && !heartInDanger) ? 6 : 4;
             minFloor = std::min(minFloor, combatFloorCap);
         }
         int emImpTarget = std::min(minFloor, (int) cp->maximumImps);
@@ -1898,8 +2046,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                                      || (cgCurManaPct >= 50 && curGold < 2000)
                                      || exhaustedGoldRelief));
         if (tendancySpeedLeft > 0 && ((emGoldBelow > 0 && curGold < emGoldBelow) || manaOverflowDump) && !heartInDanger) {
-            int emGoldCd = emergencyCreateGoldCooldownTicks();
-            int peaceGoldCd = createGoldCooldownTicks();
+            // v28.0 Phase F7: Fast 45t CreateGold pump during budget crash (gold < 4500 & mana >= 45k)
+            // so Treasury refills before payday instead of waiting 240-360t at 0g!
+            bool urgentCashPump = (!fighting && curGold < 4500 && cgCurMana >= 45000);
+            int emGoldCd = urgentCashPump ? 45 : emergencyCreateGoldCooldownTicks();
+            int peaceGoldCd = urgentCashPump ? 45 : createGoldCooldownTicks();
             bool emOffCooldown = !tactics->emergencyCreateGoldAttempted
                                  || tick < tactics->lastEmergencyCreateGoldTick
                                  || (int32_t) (tick - tactics->lastEmergencyCreateGoldTick) >= emGoldCd;
@@ -2261,9 +2412,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                         if (dx * dx + dy * dy >= 24 * 24) {
                             bool keepRoom = false;
                             if (rm->typeId == CRoom_typeId_Treasury) {
+                                int visWT = 0, visHT = 0;
+                                const std::vector<uint8_t> &visT = getFairVisibilityGrid(cp, *tactics, 3, 5, visWT, visHT);
                                 for (int yy = std::max(1, cy - 6); yy <= std::min(mapH - 2, cy + 6) && !keepRoom; ++yy) {
                                     for (int xx = std::max(1, cx - 6); xx <= std::min(mapW - 2, cx + 6); ++xx) {
-                                        if (!isTileExplored(*tactics, xx, yy)) continue;
+                                        if (!isGridCellVisible(visT, visWT, visHT, xx, yy)) continue;
                                         dk2::MyMapElement *me = cp->world->v_getMapElem(xx, yy);
                                         if (me && (me->arr6DA4A8_idx == kTerrainGold || me->arr6DA4A8_idx == kTerrainGems)) {
                                             keepRoom = true;
@@ -2454,14 +2607,22 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                             && manaPct >= 55 && gold < 6000;
     bool endgameSurplusGold = smartEndgameEconomy() && manaPct >= 70 && !heartInDanger
                               && gold < std::max(goldBelow, 12000);
-    // v22.5 Zero-Waste Mana Overflow Engine: never sit capped at 90-100% mana wasting regen while
-    // needing gold (< 38k) for CombatPit, Temple, Graveyard, TortureRoom or Workshop traps!
-    bool manaOverflowDump = (manaPct >= 90 && gold < 38000 && !tactics->situation.heartInDanger);
+    // v28.0 Phase F5: Peacetime Idle-Mana CreateGold Converter ("Heart Gold Stash")!
+    // Even if Treasury is full, Create Gold drops gold piles cleanly onto r=2..3 floor tiles around the Heart
+    // so excess mana never wastes at cap and Imps refill Treasury the instant gold is spent or Payday hits!
+    RoomInventory cgInv;
+    collectRoomInventory(cp, cgInv);
+    int cgVaultCap = cgInv.treasury.slabs * 3000 + 16000;
+    bool vaultFullNow = (gold + 1500 >= cgVaultCap);
+    bool peaceBuildGoldTopUp = (!hasRealCombatImpl(cp) && !heartInDanger
+                                && manaPct >= (vaultFullNow ? 88 : 60) && gold < 32000);
+    bool manaOverflowDump = (manaPct >= (vaultFullNow ? 90 : 82) && gold < 48000 && !tactics->situation.heartInDanger);
     bool needGold = (highMana && goldBelow > 0 && (gold < goldBelow || (manaPct >= 90 && gold < goldBelow * 2)))
                     || (proactiveCashTopUp && gold < tactics->proactiveGoldBuffer + 1000)
                     || (urgentGoldTopUp && gold < goldBelow)
                     || resourcePushGold
                     || endgameSurplusGold
+                    || peaceBuildGoldTopUp
                     || manaOverflowDump;
     // P1 #6: Do NOT burn mana on Create Gold while banking for Summon Horny or breaking a 4P stalemate!
     bool saveManaForHorny = isHornyManaBankingActive(cp, tactics, tick)
@@ -2471,27 +2632,27 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
     if (saveManaForHorny && manaPct < 95) {
         needGold = false;
     }
-    if (smartSpellValue() && needGold && !manaOverflowDump) {
+    if (smartSpellValue() && needGold && !manaOverflowDump && !peaceBuildGoldTopUp) {
         dk2::CRoom *treasuryCheck = nullptr;
         bool hasTreasury = (cp->cplayer->findRoomOfType(CRoom_typeId_Treasury, &treasuryCheck) != 0);
         if (!hasTreasury || (!endgameSurplusGold && gold >= 4000 && tactics->goldNetPer300Ticks >= 2000 && manaPct < 90)) {
             needGold = false;
         }
     }
-    if (manaOverflowDump) {
-        dk2::CRoom *treasuryCheck = nullptr;
-        bool hasTreasury = (cp->cplayer->findRoomOfType(CRoom_typeId_Treasury, &treasuryCheck) != 0);
-        if (!hasTreasury && gold >= 14500) {
-            needGold = false;  // don't overflow the 16k Heart cap without a Treasury
-        }
-    }
     bool hornyReadyNow = summonHorny() && (cp->cplayer->fun_4BAFA0(kSpellSummonHorny) == 3)
                          && (anyEnemySeen || tactics->situation.recentAttackCount > 0);
-    // v22.9: Never let manaOverflowDump bypass Horny reserve when Horny is unlocked & enemies are active!
+    int cgEstNow = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
     bool peaceRichManaBankruptcy = (gold < 4500 && mana >= 55000)
                                    || (manaPct >= 95 && gold < 15000)
-                                   || (manaOverflowDump && !hornyReadyNow);
-    int effCreateGoldCd = manaOverflowDump ? std::min(createGoldCd, 90) : createGoldCd;
+                                   || (manaOverflowDump && (!hornyReadyNow || (mana - cgEstNow) >= summonHornyMinMana()))
+                                   || (peaceBuildGoldTopUp && (!hornyReadyNow || (mana - cgEstNow) >= summonHornyMinMana())
+                                       && (int) ((int64_t) std::max(0, mana - cgEstNow) * 100 / std::max(1, maxMana)) >= 50);
+    bool fastBankruptcyPump = (!hasRealCombatImpl(cp) && gold < 4500 && mana >= 45000);
+    int effCreateGoldCd = vaultFullNow
+                          ? std::max(180, createGoldCd)
+                          : (fastBankruptcyPump ? 45
+                             : (manaOverflowDump ? std::min(createGoldCd, 90)
+                                : (peaceBuildGoldTopUp ? std::min(createGoldCd, 150) : createGoldCd)));
     if (needGold && createGoldMinManaPercent() > 0 && !peaceRichManaBankruptcy) {
         int minPct = createGoldMinManaPercent();
         int estCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateGold);
@@ -2571,5 +2732,189 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
     }
 
     return tendancySpeedLeft;
+}
+
+// ============================================================================
+// v28.0 Phase A (A6): Honest Low-APM Post-CTA Hand-Redistribute
+// Runs for 90t after cancelCallToArmsClean() at human-pace (1-2 units every 4t)
+// strictly on leftover action budget (never preempting Heal/Bolt/Horny!).
+// Enforces all CombatPit role-separation, Skeleton/Vampire, and Training Lv<4 invariants!
+// ============================================================================
+namespace patch::smart_ai {
+static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tendancySpeedLeft, bool heartOnly) {
+    if (!enabled() || !smartRoleMicro() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    if ((cp->flags & MCPF_CallToArmsInUse) != 0) return tendancySpeedLeft;
+
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->postCtaRedistributeUntilTick == 0u || tick >= tactics->postCtaRedistributeUntilTick
+        || (tactics->postCtaRedistributeUntilTick - tick) > 1000u) {
+        tactics->postCtaRedistributeUntilTick = 0u;
+        return tendancySpeedLeft;
+    }
+    dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+    if (!heart) return tendancySpeedLeft;
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    bool heartUrgent = (tactics->postCtaWasHeartDanger || tactics->situation.heartInDanger);
+    // v28.0 Phase D2 (D2.2): From careBudget (heartOnly=true), run ONLY on genuine Heart danger so
+    // peaceful Library/Workshop redistribution NEVER steals careBudget=1 from unconsciousRescue/prisonerHaul/doors!
+    if (heartOnly && !heartUrgent) return tendancySpeedLeft;
+    if (!heartUrgent && hasRealCombatImpl(cp)) return tendancySpeedLeft;
+
+    // Honest human-pace APM: max 1-2 units every 4 ticks (0.2s)
+    if (tactics->lastPostCtaRedistTick != 0u && tick >= tactics->lastPostCtaRedistTick
+        && (tick - tactics->lastPostCtaRedistTick) < 4u) {
+        return tendancySpeedLeft;
+    }
+    tactics->lastPostCtaRedistTick = tick;
+
+    dk2::CRoom *anySafeLair = nullptr, *freeHatch = nullptr, *freeLib = nullptr;
+    dk2::CRoom *freeWksp = nullptr, *freePit = nullptr, *freeTrain = nullptr;
+    bool pendingRes = playerHasPendingResearch(cp);
+    bool pendingMfg = (cp->cplayer->manufactures.numberOfUsedItems > 0);
+    bool canPaidTrain = (cp->cplayer->money >= goldTrainingMinGold() && !isPrePaydayTrainingFreeze(cp));
+
+    if (!heartUrgent) {
+        HotPoint hotPoints[16];
+        int hotCount = collectHotPoints(cp, hotPoints, 16);
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *rm) {
+            if (!rm || rm->functional == 0) return;
+            // v28.0 Phase D (D4): Verify every destination room is safe (isRoomSafeForNonCombat) AND
+            // allow returning wounded/existing veterans into a FULL Lair where their beds already sit!
+            if (!isRoomSafeForNonCombat(cp, rm, hotPoints, hotCount, tick)) return;
+            if (rm->typeId == CRoom_typeId_unk_2) {
+                if (!anySafeLair || (!roomHasFreeSpot(anySafeLair) && roomHasFreeSpot(rm))) anySafeLair = rm;
+                return;
+            }
+            if (rm->typeId == CRoom_typeId_Hatchery) {
+                if (!freeHatch && rm->size >= 9u) freeHatch = rm;
+                return;
+            }
+            if (!roomHasFreeSpot(rm)) return;
+            if (rm->typeId == CRoom_typeId_Library && !freeLib) freeLib = rm;
+            else if (rm->typeId == CRoom_typeId_Workshop && !freeWksp) freeWksp = rm;
+            else if (rm->typeId == CRoom_typeId_CombatPit && rm->size >= 12u && !freePit) freePit = rm;
+            else if (rm->typeId == CRoom_typeId_unk_7 && rm->size >= 9u && !freeTrain) freeTrain = rm;
+        });
+    }
+
+    int maxMoves = std::min<int>(2, (int) tendancySpeedLeft);
+    int moved = 0;
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+        if (moved >= maxMoves || tendancySpeedLeft <= 0) break;
+        if (!c || !isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+        if (c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+        if ((c->creatureData->flags & 0x4000) != 0) continue;  // never Horny/special
+        if ((c->stateFlags & 0x00208001u) != 0) continue;
+        if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xD8
+            || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
+            || c->cstate.currentStateId == 193) continue;
+        if (c->typeId == 7u || c->typeId == 12u) continue;  // never hand-recall trash fillers
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        int dHeart = std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y));
+        if (dHeart <= 14) continue;  // already home!
+        if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                             (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                             c->f0_tagId, tick, 60u)) continue;
+
+        int hpPct = creatureHealthPercent(c);
+        uint16_t dropX = 0, dropY = 0;
+        const char *destName = nullptr;
+        bool isPitDrop = false;
+
+        if (heartUrgent) {
+            if (hpPct < 50) continue;
+            if (findNearestSafeOwnDropTile(cp, c, heart->x, heart->y, 5, dropX, dropY)
+                || findValidDropTileAroundPoint(cp->world, myTag, c, heart->x, heart->y, 4, dropX, dropY)) {
+                destName = "HeartDefense";
+            }
+        } else {
+            dk2::CRoom *dest = nullptr;
+            bool isHungry = (c->cstate.fun_478050() == 13 && !isSkeletonCreature(c) && !isVampireCreature(c));
+            if (hpPct < 75) {
+                dest = anySafeLair ? anySafeLair : freeHatch;
+                destName = anySafeLair ? "Lair(heal)" : "Hatchery(heal)";
+            } else if (isHungry && freeHatch) {
+                dest = freeHatch;
+                destName = "Hatchery(feed)";
+            } else if (freeLib && pendingRes && (isWarlockCreature(c) || isHeroWizard(c))) {
+                dest = freeLib;
+                destName = "Library";
+            } else if (freeWksp && pendingMfg && isWorkshopSpecialist(c)) {
+                dest = freeWksp;
+                destName = "Workshop";
+            } else {
+                // v28.0 Phase D (D4): No 75..79% HP dead zone — healthy fighters >= 80% enter CombatPit,
+                // 75..79% fall smoothly into Training (lv < 4) or safe Lair/Hatchery!
+                bool canPit = (hpPct >= 80 && freePit && !isSkeletonCreature(c)
+                               && (!isVampireCreature(c) || c->level >= 4)
+                               && c->level < arenaMaxLevel());
+                if (canPit && arenaSeparateRoles()) {
+                    int mCnt = 0, rCnt = 0;
+                    inspectRoomRoles(cp, freePit, mCnt, rCnt, nullptr, nullptr);
+                    DropRole cr = creatureDropRole(c);
+                    if ((cr == DropRole::Melee && (rCnt > 0 || mCnt == 0))
+                        || (cr == DropRole::RangedOrMagic && (mCnt > 0 || rCnt == 0))) {
+                        canPit = false;
+                    }
+                }
+                if (canPit) {
+                    dest = freePit;
+                    destName = "CombatPit";
+                    isPitDrop = true;
+                } else if (freeTrain && canPaidTrain && c->level < 4) {
+                    dest = freeTrain;
+                    destName = "Training";
+                } else if (anySafeLair) {
+                    dest = anySafeLair;
+                    destName = "Lair";
+                } else if (freeHatch) {
+                    dest = freeHatch;
+                    destName = "Hatchery";
+                }
+            }
+            if (dest && findValidRoomDropTile(cp->world, myTag, c, dest, dropX, dropY)) {
+                // dropX/dropY ready
+            } else {
+                destName = nullptr;
+            }
+        }
+
+        if (destName && dropX > 0 && dropY > 0
+            && safeMoveCreatureToTile(cp, c, dropX, dropY, "post-cta-redist")) {
+            recordTagCooldown(tactics->roleMicroCooldowns,
+                              (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                              tactics->roleMicroCooldownNext, c->f0_tagId, tick, true);
+            if (isPitDrop) {
+                recordTagCooldown(tactics->arenaRotateCooldowns,
+                                  (int) (sizeof(tactics->arenaRotateCooldowns) / sizeof(tactics->arenaRotateCooldowns[0])),
+                                  tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);
+            }
+            ++moved;
+            ++tactics->postCtaRedistMoves;
+            --tendancySpeedLeft;
+            if (tactics->postCtaRedistMoves <= 10 || (tactics->postCtaRedistMoves % 15) == 0) {
+                aiLog("[smart_ai] post-cta-redist: player=%d tick=%u tag=%d(type=%u lv=%d hp=%d%%) (%d,%d) -> %s(%u,%u) (total=%d)",
+                      (int) myTag, tick, (int) c->f0_tagId, (unsigned) c->typeId, (int) c->level, hpPct,
+                      cx, cy, destName, (unsigned) dropX, (unsigned) dropY, tactics->postCtaRedistMoves);
+            }
+        }
+    }
+    return tendancySpeedLeft;
+}
+}  // namespace patch::smart_ai
+
+char patch::smart_ai::tickPostCtaHandRedistribute(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    return runPostCtaHandRedistributeImpl(cp, tendancySpeedLeft, false);
+}
+
+char patch::smart_ai::tickPostCtaHeartEmergencyRecall(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    return runPostCtaHandRedistributeImpl(cp, tendancySpeedLeft, true);
 }
 

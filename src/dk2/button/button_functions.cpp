@@ -1148,7 +1148,7 @@ uint8_t *__cdecl dk2::MyMbStringList_idx1091_getMbString(uint32_t strId) {
         static uint8_t s_dedAiMb[64] = {};
         static bool s_dedAiReady = false;
         if (!s_dedAiReady) {
-            wchar_t wname[] = L"Ded_AI_v27";
+            wchar_t wname[] = L"Ded_AI_v28";
             if (UniToMb_convert(wname, s_dedAiMb, (int) sizeof(s_dedAiMb)) && s_dedAiMb[0] != 0) {
                 s_dedAiReady = true;
             }

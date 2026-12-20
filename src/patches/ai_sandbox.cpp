@@ -141,11 +141,17 @@ namespace {
     }
 
     bool hasLivingHeart(dk2::CPlayer *p) {
-        if (!p || p->status != 0) return false;
+        if (!p) return false;
+        // v28.0 Phase F9 (#50d): Check live DungeonHeart room FIRST regardless of victory status
+        // (fixes onSessionStopped falsely marking the winning Keeper alive=false on 4P KOs!).
         dk2::CRoom *heart = nullptr;
         if (p->findRoomOfType(CRoom_typeId_DungeonHeart, &heart) != 0 && heart) {
-            return !heart->destroyed && !heart->beingDeleted && heart->health > 0;
+            if (!heart->destroyed && !heart->beingDeleted && heart->health > 0) {
+                return true;
+            }
+            return false;
         }
+        if (p->status == 1 || p->status == 3) return false;
         return p->getDungeonHeartPosition() != nullptr;
     }
 
@@ -341,10 +347,23 @@ namespace {
         int winnerSlot = -1;
         uint16_t winnerTag = 0;
         std::string winnerMode = "none";
-        int bestScore = INT32_MIN;
+        const KeeperSnapshot *bestSnap = nullptr;
         for (const KeeperSnapshot &s : snaps) {
-            if (s.score > bestScore) {
-                bestScore = s.score;
+            bool better = (!bestSnap);
+            if (bestSnap) {
+                // v28.0 Phase F9 (#50d): Strict tuple priority: alive -> has rooms -> longest survivor -> score!
+                if (s.alive != bestSnap->alive) {
+                    better = s.alive;
+                } else if ((s.rooms > 0) != (bestSnap->rooms > 0)) {
+                    better = (s.rooms > 0);
+                } else if (s.elimTick != bestSnap->elimTick) {
+                    better = (s.elimTick > bestSnap->elimTick);
+                } else {
+                    better = (s.score > bestSnap->score);
+                }
+            }
+            if (better) {
+                bestSnap = &s;
                 winnerSlot = s.slotIdx;
                 winnerTag = s.tagId;
                 winnerMode = s.vanilla ? "vanilla" : "smart";

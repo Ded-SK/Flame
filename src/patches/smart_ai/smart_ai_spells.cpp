@@ -460,7 +460,22 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             if (pc && pc->f3C_health > 0 && pc->creatureData && !isWorker(pc)
                 && pc->turncoatTimer == 0 && pc->chickenTimer == 0
                 && pc->beingDragged == 0 && (pc->stateFlags & 0x00200001u) == 0) {
-                possessedIntruders[possessedIntruderCount++] = pc;
+                // v28.0 Phase F8 (#39): Fog-safe proximity gate — ignore enemy Possession deep in fog so
+                // human Possession at their own base never forces all AI Keepers to rebuild visGrid every tick!
+                int px = (int) (pc->f16_pos.x >> 12);
+                int py = (int) (pc->f16_pos.y >> 12);
+                bool nearOurVision = isNearOwnTerritory(cp->world, cp->cplayer->f0_tagId, px, py, 6);
+                if (!nearOurVision) {
+                    for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
+                        if (ac && ac->f3C_health > 0 && isNearTile(ac, (uint16_t) px, (uint16_t) py, 6)) {
+                            nearOurVision = true;
+                            break;
+                        }
+                    }
+                }
+                if (nearOurVision) {
+                    possessedIntruders[possessedIntruderCount++] = pc;
+                }
             }
         }
     }
@@ -490,10 +505,11 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         // v26.0 (#9/#10 + Wave 4H-A #57/#63): Human-tempo Burst-Heal (10t when mana>=20%, 15t when >=10%) &
         // Double-Thunderbolt VIP focus-burst at sinceSpell>=11 (strictly 1t AFTER Burst-Heal!), disabled while
         // Horny Mana-Banking is active, with >=38% mana gate (relaxed to >=25% for Possessed/HeartDanger)!
-        int fastHealMinGap = (curManaPct >= 20) ? 10 : 15;
+        // v28.0 Phase F9 (#47): Stop Burst-Heal mana drain below 20% mana (allow 10% ONLY during heartInDanger!)
+        int fastHealMinGap = (curManaPct >= 25) ? 10 : 15;
         bool allowFastHeal = smartHealFirstEconomy()
                              && sinceSpell >= fastHealMinGap
-                             && curManaPct >= 10
+                             && (curManaPct >= 20 || (tactics->situation.heartInDanger && curManaPct >= 10))
                              && cp->cplayer->fun_4BAFA0(kSpellHeal) == 3;
         bool allowFastBolt = smartHealFirstEconomy()
                              && !hornyManaBank
@@ -612,15 +628,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         healThreshold = std::max(healThreshold, highOrRecov ? 65 : 55);
     }
     if (healThreshold > 0) {
-        // v27.0 Forensic Fix (#4): On gold-exhausted maps (4P stalemates like M41/M45) when mana < 35%
-        // and Heart is safe, stop burning 5k/cast Heal on Lv1-3 fodder unless critical (<=28% HP) so mana
-        // can actually reach 100k for Summon Horny or 30k for Tremor!
+        // v27.0 + v28.0 Phase F9 (#47) + F11 (#57): Universal Thrifty Heal discipline (<30% OR <35k mana
+        // OR hornyManaBank), plus separate heartInDanger <15k safeguard so Lv1-2 fodder never drains last mana!
         int healManaPct = (cp->cplayer->maxMana > 0)
                           ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana)
                           : 0;
-        bool exhaustedThriftyHeal = (!tactics->situation.heartInDanger
-                                     && healManaPct < 35
-                                     && isMapGoldExhausted(cp, *tactics, tick));
+        bool thriftyHeal = (!tactics->situation.heartInDanger
+                            && (healManaPct < 30 || cp->cplayer->mana < 35000 || hornyManaBank
+                                || (healManaPct < 35 && isMapGoldExhausted(cp, *tactics, tick))));
         for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
             if (ally->f3C_health <= 0 || !ally->creatureData) continue;
             if (isWorker(ally)) continue;  // Strictly never waste Heal mana on Imps
@@ -638,7 +653,23 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                               || ally->typeId == CCreature_typeId_DarkAngel
                               || ally->typeId == CCreature_typeId_Vampire
                               || ally->typeId >= 32u);
-            if (exhaustedThriftyHeal && !isVipHeal && ally->level < 4 && hp > 28) continue;
+            if (thriftyHeal) {
+                if (hornyManaBank) {
+                    if ((!isVipHeal && ally->level < 4) || hp > 35) continue;
+                } else if (isVipHeal) {
+                    // v28.0 Phase F10/F11: Under low mana, even Lv1-2 VIPs (BlackKnight/Vampire/Elite) only get
+                    // healed when actually endangered (<= 35% HP), saving mana for Horny & Imps!
+                    if (ally->level <= 2 && hp > 35) continue;
+                } else {
+                    if (ally->level <= 2) continue;
+                    if (ally->level == 3 && hp > 25) continue;
+                }
+            } else if (tactics->situation.heartInDanger && cp->cplayer->mana < 15000
+                       && !isVipHeal && ally->level <= 2) {
+                // v28.0 Phase F11 (#57a): Separate branch (outside thriftyHeal!) so Heart siege never burns
+                // the last <15k mana on Lv1-2 non-elite fodder!
+                continue;
+            }
 
             bool nearFight = false;
             if (anchorCount > 0) {
@@ -868,19 +899,33 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         return tendancySpeedLeft;
     }
     if (emergencyHealOnly) {
-        // v26.0 Wave 4H-B (#1 / Trap #2): Synchronize Lv1 low-mana & hornyManaBank filter identically with
-        // kSpellHeal so a skipped Lv1 Goblin never sets hasCriticalFastHeal=true and clears enemyCandidates!
+        // v26.0 Wave 4H-B (#1 / Trap #2) + v28.0 Phase F11 (#57a): Mirror thriftyHeal & heartInDanger <15k
+        // filter identically with kSpellHeal so skipped fodder never sets hasCriticalFastHeal=true!
         int fastManaPct = (cp->cplayer->maxMana > 0)
                           ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
                           : 100;
+        bool fastThrifty = (!tactics->situation.heartInDanger
+                            && (fastManaPct < 30 || cp->cplayer->mana < 35000 || hornyManaBank));
         bool hasCriticalFastHeal = false;
         for (const SpellCandidate &hc : healCandidates) {
-            if (fastManaPct < 35 && hc.level <= 1 && !tactics->situation.heartInDanger) {
-                uint8_t htid = hc.creature ? hc.creature->typeId : 0u;
-                if (!((htid >= 34u && htid <= 45u) || htid == 22u || htid == 23u)) continue;
+            uint8_t htid = hc.creature ? hc.creature->typeId : 0u;
+            bool hcVip = (htid == CCreature_typeId_BlackKnight || htid == CCreature_typeId_DarkAngel
+                          || htid == CCreature_typeId_Vampire || htid >= 32u);
+            if (fastThrifty) {
+                if (hornyManaBank) {
+                    if ((!hcVip && hc.level < 4) || hc.hpPercent > 35) continue;
+                } else if (hcVip) {
+                    if (hc.level <= 2 && hc.hpPercent > 35) continue;
+                } else {
+                    if (hc.level <= 2) continue;
+                    if (hc.level == 3 && hc.hpPercent > 25) continue;
+                }
+            } else if (tactics->situation.heartInDanger && cp->cplayer->mana < 15000
+                       && !hcVip && hc.level <= 2) {
+                continue;
             }
             if (hornyManaBank) {
-                if (hc.hpPercent <= 45) { hasCriticalFastHeal = true; break; }
+                if (hc.hpPercent <= 35) { hasCriticalFastHeal = true; break; }
             } else if (hc.hpPercent <= 45 || (hc.level >= 4 && hc.hpPercent <= 55)) {
                 hasCriticalFastHeal = true;
                 break;
@@ -1084,6 +1129,25 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 "save-ally");
         }
 
+        // v28.0 Phase F2 (#17): In SmartHeroFarming CaptureMode (ownHealthy && !heartInDanger && Prison has space),
+        // hold lethal spell finishers (<20% HP) on valuable Good Heroes so Imprison knocks them into 0xD8 for Prison!
+        RoomInventory spPrisInv;
+        collectRoomInventory(cp, spPrisInv);
+        bool wantHeroPrisonCapture = (!tactics->situation.heartInDanger
+                                      && tactics->situation.avgHpPct >= 60
+                                      && spPrisInv.prison.rooms > 0
+                                      && spPrisInv.prison.used < spPrisInv.prison.capacity
+                                      && evaluateHeroFarmState(cp, *tactics).captureMode);
+        auto shouldSpareHeroForPrison = [&](const SpellCandidate &c) -> bool {
+            if (!wantHeroPrisonCapture || c.isPossessed || !c.creature) return false;
+            if (c.creature->f24_playerId != (int16_t) dk2::g_goodPlayerId) return false;
+            if (c.hpPercent >= 20) return false;
+            uint8_t tid = c.creature->typeId;
+            return (tid == 19u || tid == 16u || tid == 13u || tid == 15u || tid == 20u
+                    || tid == 28u || tid == 30u || isHeroBossCreature(c.creature)
+                    || ((tid == 17u || tid == 25u) && c.level >= 3));
+        };
+
         if (emergencyHealOnly && fastVipBoltAllowed && !hornyManaBank && !hasCriticalAllyHeal && !enemyCandidates.empty()) {
             // v26.0 (#10 + #25 + Wave 4H-A #57): Double-Thunderbolt VIP focus-burst at sinceSpell>=11
             // (1t AFTER Burst-Heal!), requires mana>=38% (except Possessed/HeartDanger), disabled during Horny bank!
@@ -1097,6 +1161,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     if (!possessedIntruder && (c.level < 4 || c.hpPercent <= 5 || c.hpPercent > 58 || isWorker(c.creature))) {
                         return INT32_MIN;
                     }
+                    if (shouldSpareHeroForPrison(c)) return INT32_MIN;
                     return c.combatScore + c.level * 55 + (possessedIntruder ? 400 : 160) - manaPen;
                 },
                 "vip-double-bolt");
@@ -1170,6 +1235,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     kSpellInferno, effInfernoReserve, enemyCandidates,
                     [&](const SpellCandidate &c, int manaPen) -> int {
                         if (!(c.nearbyEnemies >= 2 || (c.level >= 5 && c.allyCluster == 0))) return INT32_MIN;
+                        // v28.0 Phase F2 (#17): Only spare a <20% HP valuable Hero from Inferno in tiny <=2 groups
+                        // (NEVER block Inferno against a 3-6 enemy crowd!).
+                        if (c.nearbyEnemies <= 2 && shouldSpareHeroForPrison(c)) return INT32_MIN;
                         if (minorSkirmishManaSave && enemyCtaCount == 0 && c.nearbyEnemies < 3) return INT32_MIN;
                         int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 1) : c.nearbyEnemies;
                         if (c.allyCluster > maxAllies) return INT32_MIN;
@@ -1359,8 +1427,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     if (hornyManaBank && !possessedIntruder) {
                         return INT32_MIN;
                     }
-                    // v25.0b: Never waste 4,000 mana on Thunderbolt against a 0-3% HP dying target!
+                    // v25.0b + v28.0 Phase F2 (#17): Never waste Thunderbolt on a 0-3% dying target OR lethal-kill
+                    // a <20% HP valuable Hero in CaptureMode (let Imprison knock them into 0xD8 for Prison!).
                     if (c.hpPercent <= 3 && !possessedIntruder) {
+                        return INT32_MIN;
+                    }
+                    if (shouldSpareHeroForPrison(c)) {
                         return INT32_MIN;
                     }
                     // v26.0 Wave 4H-A (#75): Lava Knockback Thunderbolt (+350 instant-kill bonus for Lv4+ non-lava-immune

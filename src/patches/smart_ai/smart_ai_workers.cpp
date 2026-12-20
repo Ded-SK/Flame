@@ -336,6 +336,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 if (warlockSyn && isWarlockCreature(c) && (int) c->level >= 4) {
                     score += 300;
                 }
+                // v28.0 Phase E (E3): Prioritize Warlocks over Lv 1-2 Maidens in Library so Maidens train in CombatPit!
+                if (isWarlockCreature(c)) score += 180;
+                if (c->typeId == 45u /*Maiden*/ && c->level <= 2) score -= 160;
                 if (!bestResearcher || score > bestScore) {
                     bestResearcher = c;
                     bestScore = score;
@@ -563,6 +566,45 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         }
     }
 
+    // v28.0 Phase B (B5): Staff free Guard Post with an idle Dark Elf (type=6) for long fog-of-war vision & sniper fire!
+    if (movesDone < maxMoves && tendancySpeedLeft > 0 && !hasRealCombatImpl(cp)) {
+        dk2::CRoom *freeGuard = nullptr;
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *r) {
+            if (!freeGuard && r && r->typeId == CRoom_typeId_GuardPost && r->functional != 0 && roomHasFreeSpot(r)) {
+                freeGuard = r;
+            }
+        });
+        if (freeGuard) {
+            dk2::CCreature *bestElf = nullptr;
+            int bestElfSc = INT32_MIN;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!isCommonEligible(c, creatureCd)) return true;
+                if (c->typeId != 6u /*DarkElf*/) return true;
+                if (creatureHealthPercent(c) < 75) return true;
+                if (isValidRoomTag(c->roomId)) {
+                    const dk2::CRoom *curRm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                    if (curRm && (curRm->typeId == CRoom_typeId_GuardPost || curRm->typeId == kRoomCombatPit
+                                  || curRm->typeId == kRoomTraining)) return true;
+                }
+                int sc = (c->cstate.sub_478A20() == 5 ? 300 : 0) + (int) c->level * 25;
+                if (sc > bestElfSc) { bestElfSc = sc; bestElf = c; }
+                return true;
+            });
+            uint16_t gx = 0, gy = 0;
+            if (bestElf && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, bestElf, freeGuard, gx, gy)
+                && safeMoveCreatureToTile(cp, bestElf, gx, gy, "role-micro-guard-elf")) {
+                recordTagCooldown(tactics->roleMicroCooldowns,
+                                  (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                  tactics->roleMicroCooldownNext, bestElf->f0_tagId, tick, true);
+                ++movesDone;
+                --tendancySpeedLeft;
+                aiLog("[smart_ai] role-micro: guard-elf player=%d tick=%u tag=%d lvl=%d -> GuardPost(%u,%u)",
+                      (int) cp->cplayer->f0_tagId, tick, (int) bestElf->f0_tagId, (int) bestElf->level,
+                      (unsigned) gx, (unsigned) gy);
+            }
+        }
+    }
+
     return tendancySpeedLeft;
 }
 
@@ -580,7 +622,9 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         aiLog("[smart_ai] smart-roster-culling enabled: peacetime Portal sculpting of weak lvl 1-2 fillers at cap");
     }
 
-    if ((cp->flags & MCPF_CallToArmsInUse) != 0) return tendancySpeedLeft;
+    // v28.0 Phase F1 (#5): Allow instant trash dismissal (Goblin 7 / Firefly 12 Lv<=3, strictly non-battle)
+    // even while distant Call to Arms is active — while keeping Temple sacrifices & general culling strictly !ctaActive!
+    bool ctaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0);
     if (tactics->situation.heartInDanger) return tendancySpeedLeft;
     bool earlySculpt = smartEarlyRosterSculpt();
     int maxCullTotal = earlySculpt ? 64 : 20;
@@ -594,12 +638,20 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     // 1) 2x Salamander(11) -> Dark Mistress!   2) 2x Rogue(24) -> Salamander!
     // 3) 2x Dark Elf(6)    -> Troll (when Workshop has 0 crafters)!
     // 4) 1x Guard(25) + 1x Dark Mistress(4) -> Black Knight (when >= 2 Mistresses)!
-    if (tendancySpeedLeft >= 1 && inv.temple.rooms > 0
+    // v28.0 Phase F8 (#39): Require tendancySpeedLeft >= 2 (drops 2 creatures!), find functional Temple >= 9
+    // across ALL owned Temples (not single findRoomOfType!), never sacrifice Salamanders on Lava maps,
+    // and increment pendingPortalDismissals by +1 (net -1 portal slot: 2 sacrificed -> 1 summoned)!
+    if (!ctaActive && tendancySpeedLeft >= 2 && inv.temple.rooms > 0
         && (tactics->lastTempleSacrificeTick == 0u || tick < tactics->lastTempleSacrificeTick
             || (tick - tactics->lastTempleSacrificeTick) >= 360u)) {
         dk2::CRoom *temple = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &temple) != 0 && temple
-            && !temple->destroyed && !temple->beingDeleted && temple->functional != 0 && temple->size >= 9u) {
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *tr) {
+            if (tr && !tr->destroyed && !tr->beingDeleted && tr->typeId == CRoom_typeId_Temple
+                && tr->functional != 0 && tr->size >= 9u) {
+                if (!temple || tr->size > temple->size) temple = tr;
+            }
+        });
+        if (temple) {
             uint16_t myTagS = cp->cplayer->f0_tagId;
             int totalCombatS = 0;
             dk2::CCreature *sals[2] = {}, *rogs[2] = {}, *delfs[2] = {}, *trolls[2] = {};
@@ -635,7 +687,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
             }
             int wantMeleePctSac = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
                                   : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25);
-            bool allowSalSac = (!tactics || tactics->archetype != PlayerTactics::KeeperArchetype::PyroDespot)
+            bool allowSalSac = (!tactics || (tactics->archetype != PlayerTactics::KeeperArchetype::PyroDespot
+                                             && !tactics->passport.hasLava))
                                && (sacMeleeCnt * 100 >= std::max(1, totalCombatS) * wantMeleePctSac);
             if (totalCombatS >= 6) {
                 if (guardHero && extraMistress && nMist >= 2) {
@@ -679,7 +732,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                     if (ok2) recordTagCooldown(tactics->roleMicroCooldowns, tactics->roleMicroCooldownNext, sacB->f0_tagId, tick, true);
                     tactics->lastTempleSacrificeTick = tick;
                     ++tactics->templeSacrificeCount;
-                    tactics->pendingPortalDismissals += ok2 ? 2 : 1;
+                    tactics->pendingPortalDismissals += 1;
                     tactics->pendingPortalDismissalUntilTick = tick + 240u;
                     tendancySpeedLeft = (char) std::max(0, (int) tendancySpeedLeft - (ok2 ? 2 : 1));
                     aiLog("[smart_ai] temple-sacrifice: player=%d tick=%u recipe=%s tags=(%d,%d) -> TemplePool(%u,%u) ok2=%d (total=%d)",
@@ -698,7 +751,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     // Hatchery chickens, Portal slots, or Payday wages! (Paused only if Heart is in danger or active battle with <3 real fighters.)
     bool instantTrashMode = (earlySculpt && fillerCountNow >= 1 && !tactics->situation.heartInDanger);
     uint32_t cullCdTicks = instantTrashMode
-                           ? 40u
+                           ? 20u
                            : ((earlySculpt && eliteTechOnline) ? 180u : (earlySculpt ? 240u : 360u));
     if (tactics->rosterCullCount >= maxCullTotal) return tendancySpeedLeft;
     if (tactics->lastRosterCullTick != 0u && tick >= tactics->lastRosterCullTick
@@ -720,35 +773,52 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
     }
 
     int livingCombat = 0;
+    int portalUsed = 0;
     int meleeCount = 0;
     int fireflyCount = 0;
     int goblinCount = 0;
     int crafterCount = 0;
+    int trollCount = 0;
+    int bileCount = 0;
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c)) continue;
         ++livingCombat;
+        // v28.0 Phase E (E4): Skeletons(9), Vampires(8) & Converted Heroes do NOT occupy Portal cap slots
+        // (Elites 32..44 DO arrive via Portal & occupy a Portal slot, so keep them counted in portalUsed!).
+        if (c->typeId != 9u && c->typeId != 8u && !isConvertedHeroFighter(c)) {
+            ++portalUsed;
+        }
         if (creatureDropRole(c) == DropRole::Melee) ++meleeCount;
         if (c->typeId == 12 || c->typeId == 32) ++fireflyCount;
         if (c->typeId == 7 || c->typeId == 33) ++goblinCount;
-        if (c->typeId == 10 || c->typeId == 35 || c->typeId == 3 || c->typeId == 41) ++crafterCount;
+        if (c->typeId == 10 || c->typeId == 35) { ++crafterCount; ++trollCount; }
+        if (c->typeId == 3 || c->typeId == 41) { ++crafterCount; ++bileCount; }
     }
 
     int nonFillerCombat = std::max(0, livingCombat - fireflyCount - goblinCount);
-    // Audit Fix (3.5): Don't strip our dungeon down to 0-2 fighters before Library exists or during an early fight!
-    if (instantTrashMode && nonFillerCombat < 3 && (inv.library.rooms == 0 || hasRealCombatImpl(cp))) {
+    // v28.0 Phase B (B1): Keep mandatory gate that >= 1 tech room attracting non-trash creatures exists
+    // (Library || Workshop || Training || Torture || GuardPost) so we NEVER enter a spawn-Goblin->kick loop!
+    dk2::CRoom *gpChk = nullptr;
+    bool hasGuardPost = (cp->cplayer->findRoomOfType(CRoom_typeId_GuardPost, &gpChk) != 0 && gpChk && !gpChk->destroyed);
+    bool hasNonTrashTechRoom = (inv.library.rooms > 0 || inv.workshop.rooms > 0 || inv.training.rooms > 0
+                                || inv.torture.rooms > 0 || hasGuardPost);
+    if (instantTrashMode && (!hasNonTrashTechRoom || (nonFillerCombat < 3 && hasRealCombatImpl(cp)))) {
         instantTrashMode = false;
         if (!techReadyForGeneralCull) return tendancySpeedLeft;
     }
+    if (ctaActive && !instantTrashMode) {
+        return tendancySpeedLeft;
+    }
 
-    // v15.0/v22.5/v24.0/v27.0 Pro Roster Sculpting:
+    // v15.0/v22.5/v24.0/v27.0 + v28.0 Phase E (E2): Dark Angel requires a full 5x5 Temple (25 slabs, NOT 15!).
     bool readyForDarkAngel = (cp->cplayer->GetNumberOfCreaturesOfType(23u) == 0);
     if (readyForDarkAngel) {
         dk2::CRoom *tChk = nullptr;
         readyForDarkAngel = (cp->cplayer->findRoomOfType(CRoom_typeId_Temple, &tChk) != 0
-                             && tChk && !tChk->destroyed && tChk->size >= 15u);
+                             && tChk && !tChk->destroyed && tChk->size >= 25u);
     }
     bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 1);
-    bool needElitePortalSlot = (tactics && tactics->activeElitePattern != 0u && livingCombat >= maxCap);
+    bool needElitePortalSlot = (tactics && tactics->activeElitePattern != 0u && portalUsed >= maxCap);
     int minArmyToCull = instantTrashMode
                         ? 1
                         : (needElitePortalSlot
@@ -758,7 +828,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                               : (readyForDarkAngel
                                  ? std::max(10, maxCap - 3)
                                  : (earlySculpt ? std::max(11, maxCap - 4) : std::max(14, maxCap - 1)))));
-    if (livingCombat < minArmyToCull) {
+    if ((instantTrashMode ? livingCombat : portalUsed) < minArmyToCull) {
         return tendancySpeedLeft;
     }
 
@@ -798,8 +868,11 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         }
         if (shouldSkipRecentlyMicroMoved(cp, c)) continue;  // v24.5: never yank freshly combat-micro'd units!
         uint8_t tid = c->typeId;
+        if (ctaActive && (tid != 7u && tid != 12u)) continue;  // Under CTA, dismiss strictly Goblin(7)/Firefly(12)!
         bool isWeakFiller = (tid == 12 || tid == 32 || tid == 7 || tid == 33);
-        int maxCullLevel = ((earlySculpt && isWeakFiller && livingCombat >= maxCap && eliteTechOnline)
+        // v28.0 Phase B (B1): Always allow kicking normal Goblins(7)/Fireflies(12) up to Lv 3!
+        int maxCullLevel = ((tid == 7 || tid == 12)
+                            || (earlySculpt && isWeakFiller && livingCombat >= maxCap && eliteTechOnline)
                             || (needElitePortalSlot && (isWeakFiller || tid == 10)))
                            ? 3
                            : 2;
@@ -819,29 +892,19 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         } else if (!techReadyForGeneralCull) {
             continue;  // Before Library+Pit are ready, ONLY dismiss Goblins & Fireflies!
         } else if (tid == 10 || tid == 35) {
-            // Troll: preserve crafters for Workshop (keep >= 3 when Workshop exists/is ready);
-            // only cull surplus lvl 1-2 Trolls beyond that floor.
-            bool workshopActiveOrReady = (inv.workshop.rooms > 0
-                                          || cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) == 3);
-            int minCraftersToKeep = workshopActiveOrReady ? 4 : 3;
-            if (crafterCount >= minCraftersToKeep) score = 650 - (int) c->level * 120;
+            // v28.0 Phase B (B2): Safe Troll quota — keep 2 when bile < 2, keep 1 when bile == 2 (backup while
+            // Bile Demons fight on CTA!), and only dismiss to 0 when bile >= 3 AND manufacture queue is empty!
+            int minTrollsToKeep = (bileCount < 2) ? 2
+                                  : ((bileCount == 2 || cp->cplayer->manufactures.numberOfUsedItems > 0) ? 1 : 0);
+            if (trollCount > minTrollsToKeep) score = 650 - (int) c->level * 120;
         } else if (tid == 11 || tid == 39) {
-            // Salamander: cull surplus melee at full cap, or earlier under Choke Caster Doctrine
-            // when map geometry is choke-heavy or opponent fields mage-heavy stacks.
-            bool chokeCasterActive = false;
-            if (smartChokeCasterDoctrine() && inv.library.rooms > 0 && inv.combatPit.rooms > 0) {
-                int obsM = 0, obsMag = 0;
-                for (int ei = 0; ei < 16; ++ei) {
-                    if (tactics->enemyMemory[ei].seen) {
-                        obsM += tactics->enemyMemory[ei].obsMelee;
-                        obsMag += tactics->enemyMemory[ei].obsMagic + tactics->enemyMemory[ei].obsRanged;
-                    }
-                }
-                chokeCasterActive = (tactics->chokepoints.size() >= 8u)
-                                    || (obsMag >= 6 && obsMag >= obsM * 2);
+            // v28.0 Phase B (B3) + F11 (#66): NEVER dismiss Salamanders on any lava/liquid map (hasLava || >=6%);
+            // on completely dry maps only cull Lv1-2 surplus at full cap when an Elite Portal slot is needed & meleeCount >= 8!
+            if (tactics && tactics->passport.computed
+                && (tactics->passport.hasLava || tactics->passport.lavaWaterRatioPct >= 6)) {
+                continue;
             }
-            if ((livingCombat >= maxCap && meleeCount >= 5)
-                || (chokeCasterActive && livingCombat >= 12 && meleeCount >= 3 && c->level <= 2)) {
+            if (livingCombat >= maxCap && needElitePortalSlot && meleeCount >= 8 && c->level <= 2) {
                 score = 550 - (int) c->level * 120;
             }
         }
@@ -1220,6 +1283,11 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
         // Slapping non-Imp creatures drains their happiness and causes anger spirals; Imps never get angry!
         // (Dark Mistresses are still slapped in combat-micro because Mistresses canonically enjoy slaps.)
         if (worker) {
+            // v28.0 Phase F8 (#40): Never slap freshly saved/evacuated or rescuing Imps back toward low HP!
+            if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, c->f0_tagId, tick, 90u)) return true;
+            for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
+                if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) return true;
+            }
             // v19.8: Require >= 85% HP on Imps so a single work-slap (~20% HP on Lv1) never drops below 65%.
             if (hpPct < 85) return true;
             if (activeImpTasks <= 0 && tick >= 3600u) return true;
@@ -1392,14 +1460,7 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
         if (!isWorker(c) || c->f3C_health <= 0) return true;
         if (!c->_belongsTo(cp->cplayer->f0_tagId)) return true;
         if (cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
-        if (c->carryingId != 0 || c->draggingId != 0 || c->isInBattleFlag != 0) return true;
-        if ((c->stateFlags & 0x00200001u) != 0) return true;
-        if (c->cstate.currentStateId == 51
-            || c->cstate.currentStateId == 52
-            || c->cstate.currentStateId == 193
-            || c->cstate.currentStateId == 0xD8) {
-            return true;
-        }
+        if (isImpOnProtectedTask(*tactics, c, tick)) return true;
         if (wasRecentlyImpMoved(*tactics, c->f0_tagId, tick, 300)) return true;
         bool onCooldown = false;
         for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
@@ -1552,6 +1613,20 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
                     if (!isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, false)) continue;
                     if (hasTileDigTask(cp->cplayer, tx, ty)) continue;
                     if (isProtectedChokeWall(tactics, tx, ty)) continue;
+                    // v28.0 Phase F11 (#63): Never tag isolated diagonal corners boxed off from own floor/tagged chain!
+                    if (ci >= 5) {
+                        bool orthoConn = false;
+                        for (int od = 0; od < 4; ++od) {
+                            int ox = tx + kDirs[od][0], oy = ty + kDirs[od][1];
+                            if (hasTileDigTask(cp->cplayer, ox, oy)) { orthoConn = true; break; }
+                            dk2::MyMapElement *ome = cp->world->v_getMapElem(ox, oy);
+                            if (ome && (ome->_playerIdFFF & 0x0FFFu) == myTag
+                                && isImpWalkableFloorOrBridge(cp->world, ome)) {
+                                orthoConn = true; break;
+                            }
+                        }
+                        if (!orthoConn) continue;
+                    }
                     uint32_t packed = ((uint32_t) (uint16_t) ty << 16) | (uint16_t) tx;
                     dk2::GameAction act{};
                     act.data1 = packed;

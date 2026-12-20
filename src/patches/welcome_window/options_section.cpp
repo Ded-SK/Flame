@@ -373,6 +373,7 @@ void OptionsSection::reset_to_keeper_defaults() {
         "flame:ai:mana-expansion-focus",
         "flame:ai:mana-tile-focus",
         "flame:ai:match-analytics-summary",
+        "flame:ai:match-logs",
         "flame:ai:post-skirmish-recovery",
         "flame:ai:prevent-friendly-slap",
         "flame:ai:prison-torture-pipeline",

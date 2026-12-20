@@ -136,8 +136,17 @@ namespace dk2 {
             std::vector<CCreature *> attempted;
             bool heartUnderAttack = patch::smart_ai::enabled()
                                     && patch::smart_ai::isThreatNearHeart(cp, threatTileX, threatTileY);
+            int heartHpPctDef = heartUnderAttack ? patch::smart_ai::getDungeonHeartHpPercent(cp) : 100;
             bool criticalDefense = patch::smart_ai::enabled()
                                    && (patch::smart_ai::isSiegeCombatAlarmActive(cp) || heartUnderAttack);
+            // v28.0 Phase F9 (#49b): Narrow recoveryResortCreature strictly to near-Heart base defense
+            // (heartUnderAttack or <=16 tiles from Heart, NOT global siegeAlarmActive at 26 tiles!).
+            dk2::Pos2us *heartPtrDef = (cp && cp->cplayer) ? cp->cplayer->getDungeonHeartPosition() : nullptr;
+            int dThreatHeartSq = heartPtrDef
+                ? (((int) threatTileX - (int) heartPtrDef->x) * ((int) threatTileX - (int) heartPtrDef->x)
+                   + ((int) threatTileY - (int) heartPtrDef->y) * ((int) threatTileY - (int) heartPtrDef->y))
+                : INT32_MAX;
+            bool nearHeartBaseDefense = heartUnderAttack || (heartPtrDef && dThreatHeartSq <= 16 * 16);
             // v26.0 Wave 4H-A (#72): Expand defender pickup radius from 20 -> 36 during critical base/Heart
             // defense so healthy defenders across the dungeon aren't rejected as tooFar!
             if (criticalDefense && threatMaxDistance > 0 && threatMaxDistance < 36) {
@@ -189,21 +198,33 @@ namespace dk2 {
                         }
                         continue;
                     }
+                    // v28.0 Phase F8 (#30): Check shouldSkipRecentlyMicroMoved ABOVE shouldHoldWoundedRecovery so
+                    // fresh anti-bait-pull / pro-micro / Library researchers NEVER leak into recoveryResortCreature!
+                    if (!heartUnderAttack && patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
+                        continue;
+                    }
+                    // v28.0 Phase F11 (#54): Even during heartUnderAttack (while Heart HP >= 35%), hold freshly
+                    // pulled-out <=35% HP veterans in lastResortCreature so pull-out -> threat stops throwing
+                    // 19-25% HP casters straight back to die unless zero healthier defenders exist!
+                    if (heartUnderAttack && heartHpPctDef >= 35
+                        && patch::smart_ai::creatureHealthPercent(i_creature) <= 35
+                        && patch::smart_ai::isRecentlyPulledOutWounded(cp, i_creature)) {
+                        ++scan.recoveryHeld;
+                        if (distanceSq < lastResortDistanceSq) {
+                            lastResortDistanceSq = distanceSq;
+                            lastResortCreature = i_creature;
+                        }
+                        continue;
+                    }
                     if (!heartUnderAttack && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
                         ++scan.recoveryHeld;
-                        // v23.4: Never yank severely wounded (<=60% HP) elites out of Lair recovery
-                        // onto a distant skirmish via recoveryResortCreature (343x suicide drops!).
-                        if (patch::smart_ai::creatureHealthPercent(i_creature) > 60
+                        // v23.4 + F8 (#30): Only collect recoveryResortCreature during critical base/Heart defense
+                        // (never bounce anti-bait-pulled fighters back onto distant skirmishes!).
+                        if (nearHeartBaseDefense && patch::smart_ai::creatureHealthPercent(i_creature) > 65
                             && distanceSq < recoveryResortDistanceSq) {
                             recoveryResortDistanceSq = distanceSq;
                             recoveryResortCreature = i_creature;
                         }
-                        continue;
-                    }
-                    // v18.5/v23.2: Respect fresh straggler-self-preserve / pro combat-micro moves AND
-                    // pre-Heal Library researchers — NEVER stick them into lastResortCreature while
-                    // !heartUnderAttack, or distant skirmishes yank our sole Warlock out of Library!
-                    if (!heartUnderAttack && patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
                         continue;
                     }
                     bool garrisonSkip = !heartUnderAttack
@@ -294,10 +315,10 @@ namespace dk2 {
                     bestDistanceSq = lastResortDistanceSq;
                     lastResort = i_creature != nullptr;
                 }
-                if (!i_creature) {
+                if (!i_creature && nearHeartBaseDefense) {
                     i_creature = recoveryResortCreature;
                     bestDistanceSq = recoveryResortDistanceSq;
-                    recoveryFallback = true;
+                    recoveryFallback = (i_creature != nullptr);
                 }
                 patch::smart_ai::logReserveHold(cp, scan);
                 if (i_creature) {
@@ -390,6 +411,13 @@ namespace dk2 {
                         }
                     }
 
+                    // v28.0 Phase F11 (#55): Never drop lone defenders directly onto a visible invulnerable
+                    // Horned Reaper outside Heart defense (kills 242x threat -> reaper-evac ping-pongs!).
+                    if (patch::smart_ai::enabled() && !heartUnderAttack
+                        && patch::smart_ai::isVisibleEnemyReaperNearTile(cp, (int) roleDropX, (int) roleDropY, 2)) {
+                        break;
+                    }
+
                     uint16_t origCreatureX = (uint16_t) (i_creature->f16_pos.x >> 12);
                     uint16_t origCreatureY = (uint16_t) (i_creature->f16_pos.y >> 12);
                     cp->cplayer->fun_4BFBD0(i_creature);
@@ -438,6 +466,9 @@ namespace dk2 {
                 //        i_creature->f16_pos.y >> 12
                 // );
                 if (!countOnlyOnSuccess || moved) {
+                    if (moved) {
+                        patch::smart_ai::noteDefenderDropped(cp, i_creature);
+                    }
                     int threatBefore = mrta->_threatLevel;
                     mrta->_threatLevel -= getDefenceLevel(i_creature);
                     if (countOnlyOnSuccess) {
@@ -736,6 +767,30 @@ int dk2::MyComputerPlayer::tick() {
                     spellBudget = (char) patch::smart_ai::trySummonHorny(this, spellBudget);
                 }
                 char careBudget = 1;
+                // v28.0 Phase F3/F5: Guarantee dedicated rescue + prisoner-haul + low-imp combat refill BEFORE
+                // tickProCombatUnitMicro eats careBudget=1 -> 0! (All O(1)/interval-gated no-ops when idle.)
+                if (patch::smart_ai::unconsciousRescue()) {
+                    char rescueSlot = 1;
+                    (void) patch::smart_ai::tickUnconsciousRescue(this, rescueSlot);
+                }
+                if (patch::smart_ai::smartPrisonerHaul()) {
+                    char haulSlot = 1;
+                    (void) patch::smart_ai::tickSmartPrisonerHaul(this, haulSlot);
+                }
+                if (patch::smart_ai::dynamicImpControl() && this->cplayer) {
+                    uint32_t curImpCntD = this->cplayer->GetNumberOfCreaturesOfType(1u);
+                    if ((curImpCntD < 5u && this->cplayer->mana >= 12000)
+                        || (curImpCntD < 6u && this->cplayer->mana >= 16000)) {
+                        char impSlot = 1;
+                        (void) patch::smart_ai::tickDynamicImpControl(this, impSlot);
+                    }
+                }
+                // v28.0 Phase F9 (#48): Active Breach Phase-2 / Horny Spearhead follow-through in defense combat branch
+                // (O(1) no-op when !feintActive && !hornySpearheadActive; never starts a new Phase-1 here!).
+                {
+                    char breachSlotD = 1;
+                    (void) patch::smart_ai::tickActiveBreachFollowThrough(this, breachSlotD);
+                }
                 if (careBudget > 0 && (patch::smart_ai::hasRealCombat(this)
                                        || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
                     careBudget = (char) patch::smart_ai::tickProCombatUnitMicro(this, careBudget);
@@ -743,11 +798,8 @@ int dk2::MyComputerPlayer::tick() {
                 if (careBudget > 0 && patch::smart_ai::smartArenaTactics()) {
                     careBudget = (char) patch::smart_ai::tickArenaCare(this, careBudget);
                 }
-                if (careBudget > 0 && patch::smart_ai::unconsciousRescue()) {
-                    careBudget = (char) patch::smart_ai::tickUnconsciousRescue(this, careBudget);
-                }
-                if (careBudget > 0 && patch::smart_ai::smartPrisonerHaul()) {
-                    careBudget = (char) patch::smart_ai::tickSmartPrisonerHaul(this, careBudget);
+                if (careBudget > 0 && patch::smart_ai::smartRoleMicro()) {
+                    careBudget = (char) patch::smart_ai::tickPostCtaHeartEmergencyRecall(this, careBudget);
                 }
                 if (careBudget > 0 && patch::smart_ai::smartChokepointDefense()) {
                     careBudget = (char) patch::smart_ai::tickFortificationAlerts(this, careBudget);
@@ -758,6 +810,9 @@ int dk2::MyComputerPlayer::tick() {
                 if (careBudget > 0 && patch::smart_ai::smartEndgameEconomy()
                     && patch::smart_ai::smartResourceManagement()) {
                     careBudget = (char) patch::smart_ai::tickSmartResourceManagement(this, careBudget);
+                }
+                if (careBudget > 0 && patch::smart_ai::smartRoomPlanning()) {
+                    careBudget = (char) patch::smart_ai::tickRearBuildDuringDistantCombat(this, careBudget);
                 }
             } else {
                 char siegeBudget = 1;
@@ -791,6 +846,11 @@ int dk2::MyComputerPlayer::tick() {
     if (tendancySpeedLeft) {
         bool fairCta = patch::smart_ai::enabled() && patch::smart_ai::fairCallToArms();
         if (fairCta) {
+            // v28.0 Phase F9 (#48): Active Breach Phase-2 / Horny Spearhead follow-through before CTA start!
+            {
+                char breachSlotO = 1;
+                (void) patch::smart_ai::tickActiveBreachFollowThrough(this, breachSlotO);
+            }
             if (this->playersAttackedFlags || (this->flags & MCPF_CallToArmsInUse) != 0) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFairCallToArmsStart(
                         this, (char) tendancySpeedLeft);
@@ -916,6 +976,24 @@ int dk2::MyComputerPlayer::tick() {
             if (tendancySpeedLeft && patch::smart_ai::enabled()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartBridgeTrap(
                         this, (char) tendancySpeedLeft);
+            }
+            // v28.0 Phase F6: Guarantee 0xD8 rescue + prisoner-haul + low-imp combat refill in OFFENSIVE
+            // combat too (BEFORE tickProCombatUnitMicro eats tendancySpeedLeft -> 0)!
+            if (patch::smart_ai::enabled() && patch::smart_ai::unconsciousRescue()) {
+                char rescueSlotO = 1;
+                (void) patch::smart_ai::tickUnconsciousRescue(this, rescueSlotO);
+            }
+            if (patch::smart_ai::enabled() && patch::smart_ai::smartPrisonerHaul()) {
+                char haulSlotO = 1;
+                (void) patch::smart_ai::tickSmartPrisonerHaul(this, haulSlotO);
+            }
+            if (patch::smart_ai::enabled() && patch::smart_ai::dynamicImpControl() && this->cplayer) {
+                uint32_t curImpCntO = this->cplayer->GetNumberOfCreaturesOfType(1u);
+                if ((curImpCntO < 5u && this->cplayer->mana >= 12000)
+                    || (curImpCntO < 6u && this->cplayer->mana >= 16000)) {
+                    char impSlotO = 1;
+                    (void) patch::smart_ai::tickDynamicImpControl(this, impSlotO);
+                }
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled()
                 && (patch::smart_ai::hasRealCombat(this)
@@ -1061,7 +1139,7 @@ int dk2::MyComputerPlayer::tick() {
                 if (getTask(this) == 0 && (this->flagsFFFF & 2) != 0) {
                     CPlayer *v28 = this->cplayer;
                     if (v28->money < (unsigned int) this->tendancyMoney && !v28->taskStack->numberInTaskList[2]) {
-                        this->fun_4FD590();
+                        patch::smart_ai::callVanillaGoldDigIfAllowed(this);
                     }
                 }
                 break;
@@ -1096,7 +1174,7 @@ int dk2::MyComputerPlayer::tick() {
                 if ((this->flagsFFFF & 2) != 0) {
                     CPlayer *v29 = this->cplayer;
                     if (v29->money < (unsigned int) this->tendancyMoney && !v29->taskStack->numberInTaskList[2]) {
-                        this->fun_4FD590();
+                        patch::smart_ai::callVanillaGoldDigIfAllowed(this);
                     }
                 }
                 if (getTask(this) == 4) {

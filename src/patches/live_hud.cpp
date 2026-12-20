@@ -43,7 +43,7 @@ flame_config::define_flame_option<bool> o_spectator_mode(
     "- Reveals the whole dungeon & minimap for you (while every AI stays 100% fair on visGrid).\n"
     "- Gives you 100% free camera movement (WASD/mouse/wheel/minimap + F10 to jump between Keepers)\n"
     "  while blocking all world-mutating clicks so you cannot accidentally interfere.\n"
-    "- Auto-enables FLAME LIVE HUD [F9] with full Keeper stats & live creature roster!\n",
+    "- Toggle FLAME LIVE HUD anytime with F9 (or enable 'Show Live HUD on Start [F9]').\n",
     false
 );
 
@@ -575,7 +575,7 @@ namespace {
     if (patch::ai_sandbox::enabled()) return;
 
     if (o_spectator_mode.get() && cfg.useFe_playMode == 2) {
-        // 1) Hand over Player 1 cleanly to Smart AI (Ded_AI_v27) so all Keepers play AI vs AI live!
+        // 1) Hand over Player 1 cleanly to Smart AI (Ded_AI_v28) so all Keepers play AI vs AI live!
         uint16_t meTag = world->v_getMEPlayerTagId();
         if (meTag > 0u && meTag < 4096u && dk2::sceneObjectsPresent[meTag]) {
             auto *me = (dk2::CPlayer *) dk2::sceneObjects[meTag];
@@ -586,10 +586,10 @@ namespace {
         }
         // 2) Reveal full dungeon & minimap strictly for the spectator (every AI remains 100% blind on visGrid!)
         revealMapForHumanOnly(world);
-        // 3) Activate read-only spectator guard & open FLAME LIVE HUD automatically
+        // 3) Activate read-only spectator guard; respect flame:live-hud (default OFF, toggle anytime with F9)
         g_spectatorActive = true;
         g_hudInitialized = true;
-        g_hudVisible = true;
+        g_hudVisible = o_live_hud_default.get();
         patch::log::dbg("[live_hud] Interactive Spectator Mode ACTIVE (P1->AI, full vision for viewer, read-only camera, F9=HUD, F10=Jump Keeper)");
     } else if (o_player_no_fog_of_war.get()) {
         revealMapForHumanOnly(world);

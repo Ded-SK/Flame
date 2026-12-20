@@ -305,7 +305,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 if (!isLivingCombatCreature(ec) || !ec->_belongsTo((int16_t) myTag)) continue;
                 if ((ec->creatureData->flags & 0x4000) != 0) continue;
                 uint8_t etid = ec->typeId;
-                if (ec->level <= 3 && (etid == 12 || etid == 32 || etid == 7 || etid == 33 || etid == 10)) {
+                // v28.0 Phase E (E5): Never treat Elite Firefly(32) / Elite Goblin(33) as disposable cull fodder!
+                if (ec->level <= 3 && (etid == 12 || etid == 7 || etid == 10)) {
                     hasCullCandLv3 = true;
                     break;
                 }
@@ -632,8 +633,30 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     // v26.0 Wave 4D Consolidation: Reuse single per-tick cached Heart-connectivity BFS grid (-55 lines)!
     const std::vector<uint8_t> *heartConn = getHeartConnectedGrid(cp);
 
-    uint16_t roomTag = cp->cplayer->roomList;
-    for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
+    // v28.0 Phase F3 + F7: Prioritize room-geometry-fix order: Homeless Lair (urgent!) & CombatPit (#1)
+    // -> Hatchery & Library (#2) -> others (#3) so homeless creatures NEVER wait behind CombatPit/Library!
+    bool lairHomelessUrgent = (curLairCap > 0 && lairDemand >= curLairCap && cp->cplayer->money >= 900);
+    uint16_t orderedTags[128] = {};
+    int orderedCount = 0;
+    for (int tier = 0; tier < 3; ++tier) {
+        uint16_t scanTag = cp->cplayer->roomList;
+        for (int g = 0; g < 256 && isValidRoomTag(scanTag); ++g) {
+            dk2::CRoom *sr = (dk2::CRoom *) dk2::sceneObjects[scanTag];
+            uint16_t nextT = sr->playerRoomListNodeY;
+            int rTier = ((lairHomelessUrgent && sr->typeId == CRoom_typeId_unk_2)
+                         || sr->typeId == CRoom_typeId_CombatPit) ? 0
+                        : ((sr->typeId == CRoom_typeId_Hatchery || sr->typeId == CRoom_typeId_Library) ? 1 : 2);
+            if (rTier == tier && orderedCount < 128) {
+                orderedTags[orderedCount++] = scanTag;
+            }
+            if (nextT == scanTag) break;
+            scanTag = nextT;
+        }
+    }
+
+    for (int rIdx = 0; rIdx < orderedCount; ++rIdx) {
+        uint16_t roomTag = orderedTags[rIdx];
+        if (!isValidRoomTag(roomTag)) continue;
         dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
         uint16_t nextRoomTag = room->playerRoomListNodeY;
 
@@ -673,13 +696,12 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 }
             }
             if (isProtectedElitePart) {
-                if (nextRoomTag == roomTag) break;
-                roomTag = nextRoomTag;
                 continue;
             }
         }
 
-        bool wantLairExpand = paydayBudget && !paydayTight && room->typeId == CRoom_typeId_unk_2
+        bool wantLairExpand = (lairHomelessUrgent || (paydayBudget && !paydayTight))
+                              && room->typeId == CRoom_typeId_unk_2
                               && (curLairSlabs < 9 || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
         // Lair and Treasury give full capacity from any contiguous layout (no strict square needed).
         int curTrsGoldCap = curTreasurySlabs * 3000 + 16000;
@@ -688,7 +710,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                   && (curTreasurySlabs < desiredTreasurySlabs
                                       || (cp->cplayer->money >= curTrsGoldCap - 3500));
         if (!room->destroyed && !room->beingDeleted && room->playerId == myTag
-            && (isRoomRequiring3x3Core((int) room->typeId) || wantLairExpand || wantTreasuryExpand)
+            && (isRoomRequiring3x3Core((int) room->typeId) || room->typeId == CRoom_typeId_Hatchery
+                || wantLairExpand || wantTreasuryExpand)
             && (int) room->typeId != activeBuildRoom
             && !(room->gameTickLastOnChangeSize > 0 && tick >= (uint32_t) room->gameTickLastOnChangeSize
                  && (tick - (uint32_t) room->gameTickLastOnChangeSize) < 120u)
@@ -742,20 +765,47 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     }
                 }
 
+                // v28.0 Phase F11 (#65c): Do not spend gold expanding far captured broken (func==0) ruins
+                // when we already have a functional room of that type OR it's > 28 tiles from Heart!
+                if (room->functional == 0) {
+                    dk2::Pos2us *geoHeart = cp->cplayer->getDungeonHeartPosition();
+                    if (geoHeart) {
+                        int rdxH = (int) room->centrePos.x - (int) geoHeart->x;
+                        int rdyH = (int) room->centrePos.y - (int) geoHeart->y;
+                        int rDistHeartSq = rdxH * rdxH + rdyH * rdyH;
+                        if (rDistHeartSq > 22 * 22) {
+                            bool hasOtherFunc = false;
+                            forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *orRm) {
+                                if (orRm && orRm != room && !orRm->destroyed && !orRm->beingDeleted
+                                    && orRm->typeId == room->typeId && orRm->functional != 0) {
+                                    hasOtherFunc = true;
+                                }
+                            });
+                            if (hasOtherFunc || rDistHeartSq > 28 * 28) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                int libBookTilesCheck = (room->typeId == CRoom_typeId_Library)
+                                        ? countLibraryBookcaseTiles(cp->world, cp->cplayer) : 1;
                 bool crooked = isRoomRequiring3x3Core((int) room->typeId)
-                               && (core3x3Count == 0)
-                               && (bbW < 3 || bbH < 3 || slabCount < 9
-                                   || (room->functional == 0 && room->totalCapacity == 0));
+                               && ((core3x3Count == 0
+                                    && (bbW < 3 || bbH < 3 || slabCount < 9
+                                        || (room->functional == 0 && room->totalCapacity == 0)))
+                                   || (room->typeId == CRoom_typeId_Library && libBookTilesCheck == 0));
+                // v28.0 Phase E (E2): Expand 3x3 Temple ONLY directly toward 5x5 (25 slabs for Dark Angel!),
+                // never wasting 21k expanding a functional 3x3 Temple to a useless 4x4!
                 bool wantTemple5x5 = (cp->cplayer->money >= 36000
                                       && (tactics->synergy.casterPreserveWeight >= 60
                                           || tactics->synergy.bastionWeight >= 55
                                           || tactics->synergy.tycoonWeight >= 55))
                                      || cp->cplayer->money >= 48000;
-                int desiredTempleSlabs = wantTemple5x5 ? 25 : 16;
                 bool undersizedTemple = !crooked
+                                        && wantTemple5x5
                                         && (smartEndgameEconomy() || smartArenaFirstEconomy())
                                         && room->typeId == CRoom_typeId_Temple
-                                        && slabCount < desiredTempleSlabs
+                                        && slabCount < 25
                                         && !paydayTight;
                 // v24.6/v25.0: Base cap = 16 slabs (4x4); expand ONLY ONE room at a time to 25 (5x5)
                 // when rich (>=15k gold & army>=10 & not saving for TortureRoom), in ARCHETYPE order:
@@ -776,9 +826,9 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                         else if (!(tactics->eliteAttractedMask & 2u)) wantWksp5x5 = true;
                     }
                 }
-                // v27.0 Live-Spectator Fix + Audit Fix (3.1): Always grow CombatPit to 5x5 (25 slabs)
-                // in-place as soon as gold >= 1,500g (2 slabs) and !paydayTight — breaks the 4.5k deadlock!
-                int desiredPitSlabs = 25;
+                // v28.0 Phase F3: Priority CombatPit expansion scaled to army size (25 -> up to 30 slabs when
+                // army >= 16), expanding cleanly along EITHER axis (lengthwise or widthwise, e.g. 6x4 / 7x4 / 6x5)!
+                int desiredPitSlabs = (lairDemand >= 16 && cp->cplayer->money >= 6000) ? 30 : 25;
                 bool tinyUnusablePit = (!crooked && room->typeId == CRoom_typeId_CombatPit && slabCount < 12);
                 bool undersizedPit = tinyUnusablePit
                                      || (!crooked
@@ -790,10 +840,12 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 int desiredLibSlabs = wantLib5x5 ? 25 : 16;
                 int libBookTiles = (room->typeId == CRoom_typeId_Library)
                                    ? countLibraryBookcaseTiles(cp->world, cp->cplayer) : 0;
+                // v28.0 Phase F1 (#6): Allow expanding the SINGLE Library past 5x5 up to 6x6 (36 slabs) when
+                // bookcases are full instead of wasting 9 slabs on a tiny 1-bookcase 2nd 3x3 Library!
                 bool libBookcaseFull = (room->typeId == CRoom_typeId_Library
                                         && playerHasPendingResearch(cp)
                                         && !hasFreeLibraryBookcaseSlotCached(cp)
-                                        && slabCount < 25
+                                        && slabCount < 36
                                         && cp->cplayer->money >= 2000);
                 bool undersizedLibrary = !crooked
                                          && smartLibraryGrowth()
@@ -804,33 +856,50 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                                  && (slabCount < 16 ? playerHasPendingResearch(cp) : wantLib5x5)
                                                  && !paydayTight));
                 bool undersizedLair = !crooked
-                                      && paydayBudget
-                                      && !paydayTight
+                                      && (lairHomelessUrgent || (paydayBudget && !paydayTight))
                                       && room->typeId == CRoom_typeId_unk_2
                                       && (curLairSlabs < 9 || (curLairCap > 0 && lairDemand + 1 >= curLairCap));
-                // v15.6 + v26.0: Canonical atomic full-side expansion for Hatchery (4x4 -> 5x5 when Workshop
-                // is online for Bile Demons & Bloz(41)!), Prison, TortureRoom & Workshop under budget discipline.
-                bool wantHatch5x5 = false;
-                if (room->typeId == CRoom_typeId_Hatchery && cp->cplayer->money >= 10000) {
+                // v28.0 Phase F1 (#4): Verified DK2 Creatures.kwd (+0xdb0): Bile Demon (id=3) strictly requires
+                // Workshop (3x3 ok) + Hatchery 5x5 (25 slabs)! Compute hasCoreFor5x5 OUTSIDE room->typeId check
+                // (fixes dead wantHatch5x5 code on Workshop L855!) and lower Hatchery 5x5 gold gates (4500/3500)!
+                bool hasCoreFor5x5 = false;
+                {
                     dk2::CRoom *wChk = nullptr, *lChk = nullptr, *pChk = nullptr, *tChk = nullptr;
-                    wantHatch5x5 = (cp->cplayer->findRoomOfType(CRoom_typeId_Workshop, &wChk) != 0 && wChk && !wChk->destroyed)
-                                   && (cp->cplayer->findRoomOfType(CRoom_typeId_Library, &lChk) != 0 && lChk && !lChk->destroyed)
-                                   && ((cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pChk) != 0 && pChk && !pChk->destroyed)
-                                       || (cp->cplayer->findRoomOfType(CRoom_typeId_unk_7, &tChk) != 0 && tChk && !tChk->destroyed));
+                    hasCoreFor5x5 = (cp->cplayer->findRoomOfType(CRoom_typeId_Workshop, &wChk) != 0 && wChk && !wChk->destroyed)
+                                    && (cp->cplayer->findRoomOfType(CRoom_typeId_Library, &lChk) != 0 && lChk && !lChk->destroyed)
+                                    && ((cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pChk) != 0 && pChk && !pChk->destroyed)
+                                        || (cp->cplayer->findRoomOfType(CRoom_typeId_unk_7, &tChk) != 0 && tChk && !tChk->destroyed));
                 }
+                bool wantHatch5x5 = (room->typeId == CRoom_typeId_Hatchery && hasCoreFor5x5 && cp->cplayer->money >= 4500);
                 int desiredHatchSlabs = wantHatch5x5 ? 25 : 16;
                 bool undersizedHatchery = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Hatchery
                                           && slabCount < desiredHatchSlabs
                                           && (wantHatch5x5 || lairDemand >= 14)
-                                          && cp->cplayer->money >= 8000;
-                if (undersizedHatchery && slabCount <= 6) {
+                                          && cp->cplayer->money >= 3500;
+                if (undersizedHatchery) {
                     dk2::Pos2us *geoHeartH = cp->cplayer->getDungeonHeartPosition();
                     if (geoHeartH) {
+                        // v28.0 Phase F8 (#25): Cap forward Proxy Hatchery regardless of slabCount (fixes 5x5 bloat!)
+                        // ONLY when player has >= 2 Hatcheries AND this is NOT the closest Hatchery to Heart
+                        // (preserves 5x5 Bile Demon Hatchery on maps with a single remote home Hatchery!).
+                        int hatchCnt = 0;
+                        uint16_t closestHatchTag = 0;
+                        int closestHatchDSq = INT32_MAX;
+                        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *hr) {
+                            if (!hr || hr->destroyed || hr->beingDeleted || hr->typeId != CRoom_typeId_Hatchery) return;
+                            ++hatchCnt;
+                            int dxH = (int) hr->centrePos.x - (int) geoHeartH->x;
+                            int dyH = (int) hr->centrePos.y - (int) geoHeartH->y;
+                            int dSqH = dxH * dxH + dyH * dyH;
+                            if (dSqH < closestHatchDSq) { closestHatchDSq = dSqH; closestHatchTag = hr->f0_tagId; }
+                        });
                         int hdx = (int) room->centrePos.x - (int) geoHeartH->x;
                         int hdy = (int) room->centrePos.y - (int) geoHeartH->y;
-                        if (hdx * hdx + hdy * hdy >= 14 * 14) {
-                            undersizedHatchery = false;  // Keep Forward Proxy Hatchery compact 2x2!
+                        int maxProxyHatchSlabs = (lairDemand >= 10) ? 9 : 6;
+                        if (hatchCnt >= 2 && room->f0_tagId != closestHatchTag
+                            && hdx * hdx + hdy * hdy >= 14 * 14 && slabCount >= maxProxyHatchSlabs) {
+                            undersizedHatchery = false;
                         }
                     }
                 }
@@ -846,24 +915,36 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                          && slabCount < 16
                                          && (curPrisonUsed >= 1 || room->usedCapacity >= 1)
                                          && cp->cplayer->money >= 6500;
-                // v27.0 Live-Spectator Fix: Base Workshop stays compact 3x3 (9 slabs); only expand to 5x5 (25 slabs)
-                // when rich (>= 25k) & Hatchery >= 16 to attract Bile Demons / Knud elite (never stealing early gold
-                // or geometry-fix turns from CombatPit 5x5 / Library 4x4!).
+                // v28.0 Phase F1 (#4): Fixed dead wantHatch5x5 check -> use hasCoreFor5x5 for Workshop 5x5 (Knud/craft)!
                 int bileDemonsNow = (int) cp->cplayer->GetNumberOfCreaturesOfType(3u);
-                bool wantBileWksp5x5 = (wantWksp5x5 || (bileDemonsNow < 2 && wantHatch5x5 && cp->cplayer->money >= 25000));
+                bool wantBileWksp5x5 = (wantWksp5x5 || (bileDemonsNow < 2 && hasCoreFor5x5 && cp->cplayer->money >= 15000));
                 int desiredWkspSlabs = wantBileWksp5x5 ? 25 : 9;
                 bool undersizedWorkshop = !crooked && !paydayTight
                                           && room->typeId == CRoom_typeId_Workshop
                                           && wantBileWksp5x5 && slabCount < desiredWkspSlabs
-                                          && cp->cplayer->money >= 25000;
+                                          && cp->cplayer->money >= 15000;
                 bool undersizedTreasury = !crooked && wantTreasuryExpand;
-                if (undersizedTreasury && smartForwardTreasury() && slabCount <= 8) {
+                if (undersizedTreasury && smartForwardTreasury()) {
                     dk2::Pos2us *geoHeart = cp->cplayer->getDungeonHeartPosition();
                     if (geoHeart) {
+                        // v28.0 Phase F8 (#25): Same proxy cap for forward Treasuries (regardless of slabCount!),
+                        // strictly when player has >= 2 Treasuries AND this is NOT the closest Treasury to Heart!
+                        int trsCnt = 0;
+                        uint16_t closestTrsTag = 0;
+                        int closestTrsDSq = INT32_MAX;
+                        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *tr) {
+                            if (!tr || tr->destroyed || tr->beingDeleted || tr->typeId != CRoom_typeId_Treasury) return;
+                            ++trsCnt;
+                            int dxT = (int) tr->centrePos.x - (int) geoHeart->x;
+                            int dyT = (int) tr->centrePos.y - (int) geoHeart->y;
+                            int dSqT = dxT * dxT + dyT * dyT;
+                            if (dSqT < closestTrsDSq) { closestTrsDSq = dSqT; closestTrsTag = tr->f0_tagId; }
+                        });
                         int fdx = (int) room->centrePos.x - (int) geoHeart->x;
                         int fdy = (int) room->centrePos.y - (int) geoHeart->y;
-                        if (fdx * fdx + fdy * fdy >= 11 * 11) {
-                            undersizedTreasury = false;  // Keep forward depots & Gem Treasury rings compact!
+                        if (trsCnt >= 2 && room->f0_tagId != closestTrsTag
+                            && fdx * fdx + fdy * fdy >= 11 * 11 && slabCount >= 9) {
+                            undersizedTreasury = false;  // Keep forward depots & Gem Treasury rings compact (<= 3x3)!
                         }
                     }
                 }
@@ -884,7 +965,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (holdForFirstTorture && !crooked) {
                     undersizedTemple = false;
-                    undersizedHatchery = false;
+                    if (cp->cplayer->money < 6000) undersizedHatchery = false;
                     undersizedWorkshop = false;
                     if (slabCount >= 12) undersizedPit = false;
                     if (!libBookcaseFull) undersizedLibrary = false;
@@ -892,7 +973,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (holdForFirstGraveyard && !crooked) {
                     undersizedTemple = false;
-                    undersizedHatchery = false;
+                    // v28.0 Phase F1 (#4): Never block cheap Hatchery 5x5 (2.7k, unlocks Bile Demon!) for 18k Graveyard!
                     undersizedWorkshop = false;
                     undersizedPrison = false;
                     undersizedTorture = false;
@@ -911,6 +992,8 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     };
                     std::vector<AdjCand> buildCands;
                     std::vector<AdjCand> digCands;
+                    bool hasPendingSideDig = false;
+                    bool hasUnclaimedSideFloor = false;
                     static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
                     int playerAndRoom = (int) myTag | ((int) room->typeId << 16);
 
@@ -921,13 +1004,16 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                         return false;
                     };
 
-                    int targetSide = ((undersizedLibrary && desiredLibSlabs >= 25)
-                                      || (undersizedPit && desiredPitSlabs >= 25)
-                                      || (undersizedWorkshop && desiredWkspSlabs >= 25)
-                                      || (undersizedTemple && desiredTempleSlabs >= 25)
-                                      || (undersizedHatchery && desiredHatchSlabs >= 25)) ? 5
-                                     : (wantCanonical4x4 ? 4
-                                        : (undersizedLair ? (desiredLairSlabs >= 25 ? 5 : 4) : 3));
+                    int targetSide = (undersizedLibrary && libBookcaseFull && slabCount >= 25 && slabCount < 36)
+                                     ? ((bbW >= 6 || bbH >= 6) ? 7 : 6)
+                                     : (undersizedPit
+                                        ? ((slabCount < desiredPitSlabs && (bbW >= 5 || bbH >= 5)) ? 7 : 5)
+                                        : (((undersizedLibrary && desiredLibSlabs >= 25)
+                                            || (undersizedWorkshop && desiredWkspSlabs >= 25)
+                                            || undersizedTemple
+                                            || (undersizedHatchery && desiredHatchSlabs >= 25)) ? 5
+                                           : (wantCanonical4x4 ? 4
+                                              : (undersizedLair ? (desiredLairSlabs >= 25 ? 5 : 4) : 3))));
                     // v24.1 + v26.0 Atomic Full-Side Rectangular Room Expansion:
                     // Pick ONE side (0=Left,1=Right,2=Top,3=Bottom) ONLY if 100% of its `len` tiles are
                     // buildable or diggable (never glue 1-2 partial tiles onto a rock/wall-blocked side!).
@@ -947,14 +1033,26 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                 if (!me || (me->_roomIdFFF & 0x0FFFu) != 0) return;
                                 if (cp->world->v_sub_509280(tx, ty, playerAndRoom, (int) room->typeId)) {
                                     ++buildable;
-                                } else if (isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, true)
-                                           && !isProtectedChokeWall(tactics, tx, ty)) {
-                                    ++diggable;
+                                } else {
+                                    uint16_t tOwn = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                                    dk2::MyTerrainDataObj *ttd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                    if ((tOwn == 0u || tOwn == dk2::g_neutralPlayerId) && isTerrainWalkableFloor(ttd)) {
+                                        // v28.0 Phase F4: Freshly dug neutral floor awaiting Imp claim is valid expansion space!
+                                        ++diggable;
+                                    } else if (isTileDiggableForPlayer(cp->world, myTag, tx, ty, mapW, mapH, true)
+                                               && !isProtectedChokeWall(tactics, tx, ty)) {
+                                        ++diggable;
+                                    }
                                 }
                             }
                             // v26.0: STRICT full-side requirement — never start expanding a side that cannot finish cleanly!
                             if (buildable + diggable < len) return;
                             int sc = buildable * 40 + diggable * 12 + ((buildable == len) ? 200 : 0);
+                            // v28.0 Phase F8 (#35): Strongly prefer squaring CombatPit to 5x5 BEFORE elongating
+                            // to 4x6/4x7, while preserving 4x6/4x7 fallback if the short axis is rock-blocked!
+                            if (undersizedPit && ((sideIdx <= 1) ? (bbW < 5) : (bbH < 5))) {
+                                sc += 500;
+                            }
                             if (sc > bestSideScore) {
                                 bestSideScore = sc;
                                 bestSide = sideIdx;
@@ -1023,6 +1121,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                     buildCands.push_back({ax, ay, widenPrio});
                                 }
                             } else {
+                                uint16_t aOwn = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                                dk2::MyTerrainDataObj *atd = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                                if ((aOwn == 0u || aOwn == dk2::g_neutralPlayerId) && isTerrainWalkableFloor(atd)) {
+                                    hasUnclaimedSideFloor = true;
+                                }
                                 bool digOk = isTileDiggableForPlayer(cp->world, myTag, ax, ay, mapW, mapH, false);
                                 if (!digOk && (flexCapacityRoom || wantCanonical4x4 || crooked)
                                     && !isProtectedChokeWall(tactics, ax, ay)
@@ -1039,21 +1142,27 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                             dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
                                             if (bme) {
                                                 uint16_t bOwn = (uint16_t) (bme->_playerIdFFF & 0x0FFFu);
+                                                uint16_t bRoom = (uint16_t) (bme->_roomIdFFF & 0x0FFFu);
+                                                bool hazardousBeyond = (bme->arr6DA4A8_idx == kTerrainImpenetrableRock
+                                                                        || bme->arr6DA4A8_idx == kTerrainWater
+                                                                        || bme->arr6DA4A8_idx == kTerrainLava
+                                                                        || bme->arr6DA4A8_idx == kTerrainGems);
+                                                bool ownSafeFloorBeyond = (bOwn == myTag && bRoom == 0u && !hazardousBeyond
+                                                                           && isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx)));
                                                 bool safeSolid = (bOwn == 0u || bOwn == myTag)
                                                                  && !isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx))
-                                                                 && bme->arr6DA4A8_idx != kTerrainImpenetrableRock
-                                                                 && bme->arr6DA4A8_idx != kTerrainWater
-                                                                 && bme->arr6DA4A8_idx != kTerrainLava
-                                                                 && bme->arr6DA4A8_idx != kTerrainGems;
-                                                bool ownFloorBeyond = (bOwn == myTag)
-                                                                      && isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx));
-                                                if (flexCapacityRoom ? !ownFloorBeyond : safeSolid) digOk = true;
+                                                                 && !hazardousBeyond;
+                                                // v28.0 Phase F3: Allow expanding Library/Hatchery/Pit/etc. toward our OWN
+                                                // safe empty corridor too (fixes false libExpandBlocked when corridor sits above/below!).
+                                                if (flexCapacityRoom ? !ownSafeFloorBeyond : (safeSolid || ownSafeFloorBeyond)) digOk = true;
                                             }
                                         }
                                     }
                                 }
-                                if (digOk && !hasTileDigTask(cp->cplayer, ax, ay)) {
-                                    if (!hasCand(digCands, ax, ay)) {
+                                if (digOk) {
+                                    if (hasTileDigTask(cp->cplayer, ax, ay)) {
+                                        hasPendingSideDig = true;
+                                    } else if (!hasCand(digCands, ax, ay)) {
                                         digCands.push_back({ax, ay, widenPrio});
                                     }
                                 }
@@ -1106,14 +1215,21 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                                                                 : (undersizedLair ? " lair-upgrade"
                                                                                    : (undersizedTreasury ? " treasury-upgrade" : ""))))))));
 
+                    // v28.0 Phase F3/F4: NEVER mark *ExpandBlocked = true while Imps are digging OR claiming the side!
+                    bool trulyBlocked = (buildCands.empty() && digCands.empty() && !hasPendingSideDig && !hasUnclaimedSideFloor);
                     if (undersizedLair) {
-                        tactics->lairExpandBlocked = (buildCands.empty() && digCands.empty());
+                        tactics->lairExpandBlocked = trulyBlocked;
+                    }
+                    if (undersizedHatchery) {
+                        tactics->hatchExpandBlocked = trulyBlocked;
+                    } else if (room->typeId == CRoom_typeId_Hatchery && slabCount >= 25) {
+                        tactics->hatchExpandBlocked = false;
                     }
                     if (undersizedLibrary && libBookcaseFull) {
-                        tactics->libExpandBlocked = (buildCands.empty() && digCands.empty());
+                        tactics->libExpandBlocked = trulyBlocked;
                     }
                     if (undersizedPit) {
-                        tactics->pitExpandBlocked = (buildCands.empty() && digCands.empty());
+                        tactics->pitExpandBlocked = trulyBlocked;
                     } else if (room->typeId == CRoom_typeId_CombatPit && slabCount >= 25) {
                         tactics->pitExpandBlocked = false;
                     }
@@ -1153,7 +1269,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     if (!digCands.empty() && cp->cplayer->taskStack
                         && cp->cplayer->taskStack->numberOfFreeTasks > 20) {
                         int dug = 0;
-                        int digCap = (undersizedLibrary || undersizedPit) ? 5 : 3;
+                        // v28.0 Phase F1 (#4): Dig the full chosen side (up to 6 tiles) so 4x4->5x5 Hatchery/Workshop/
+                        // Temple & 5x5->6x5 Library complete in 1 pass instead of 1500t of 3-tile trickle!
+                        int digCap = (bestSide >= 0 && bestSideLen > 0)
+                                     ? std::min(6, bestSideLen)
+                                     : ((undersizedLibrary || undersizedPit) ? 5 : 3);
                         for (size_t di = 0; di < digCands.size() && dug < digCap; ++di) {
                             if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
                             uint32_t packed = ((uint32_t) (uint16_t) digCands[di].y << 16)
@@ -1266,13 +1386,19 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                                     || rType == CRoom_typeId_unk_7 || rType == CRoom_typeId_Workshop
                                                     || rType == CRoom_typeId_Graveyard));
                     bool protectSoleLibrary = (rType == CRoom_typeId_Library && ownedLibCount <= 1);
-                    bool allowStripSell = !protectSoleLibrary
-                                          && (stalledBrokenSecondary
-                                              || (deadCrookedStrip && !protectNearComplete
-                                                  && ((!undersizedTemple && !undersizedLair && !undersizedTreasury && !isProtectedRoomType(rType))
-                                                      || rType == CRoom_typeId_Library
-                                                      || rType == CRoom_typeId_Workshop
-                                                      || rType == CRoom_typeId_CombatPit)));
+                    // v28.0 Phase F9 (#41): Allow demolishing a completely empty, bookcase-less dead Library
+                    // (0 bookcases, 0 objects/spells, stuck >= 600t, trulyBlocked) so Keeper recovers 50% gold
+                    // and builds a real 3x3 Library instead of staying res=0 for 45,000 ticks!
+                    bool emptyDeadLib = (rType == CRoom_typeId_Library && libBookTiles == 0
+                                         && room->objectList == 0 && roomBrokenAge >= 600u && trulyBlocked);
+                    bool allowStripSell = emptyDeadLib
+                                          || (!protectSoleLibrary
+                                              && (stalledBrokenSecondary
+                                                  || (deadCrookedStrip && !protectNearComplete
+                                                      && ((!undersizedTemple && !undersizedLair && !undersizedTreasury && !isProtectedRoomType(rType))
+                                                          || rType == CRoom_typeId_Library
+                                                          || rType == CRoom_typeId_Workshop
+                                                          || rType == CRoom_typeId_CombatPit))));
                     if (allowStripSell
                         && cp->world->v_testCoordsInBounds_509090((uint32_t) room->firstSlab.x,
                                                                   (uint32_t) room->firstSlab.y)
@@ -1314,8 +1440,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             }
         }
 
-        if (nextRoomTag == roomTag) break;
-        roomTag = nextRoomTag;
+        (void) nextRoomTag;
     }
 
     return tendancySpeedLeft;

@@ -16,7 +16,9 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <dk2/GameAction.h>
@@ -262,6 +264,8 @@ namespace patch::smart_ai::detail {
     extern flame_config::define_flame_option<int> o_scouting_interval_ticks;
     extern flame_config::define_flame_option<int> o_scouting_sight_cooldown_ticks;
     extern flame_config::define_flame_option<bool> o_smart_chokepoint_defense;
+    extern flame_config::define_flame_option<bool> o_enable_doors;
+    extern flame_config::define_flame_option<bool> o_enable_traps;
     extern flame_config::define_flame_option<int> o_chokepoint_interval_ticks;
     extern flame_config::define_flame_option<int> o_chokepoint_max_doors;
     extern flame_config::define_flame_option<int> o_chokepoint_max_traps;
@@ -359,6 +363,7 @@ namespace patch::smart_ai::detail {
     extern flame_config::define_flame_option<bool> o_multiplayer;
     extern flame_config::define_flame_option<int> o_peace_truce_ticks;
     extern flame_config::define_flame_option<std::string> o_log_file;
+    extern flame_config::define_flame_option<bool> o_match_logs;
 
     inline bool isPeaceTruceActive(uint32_t tick) {
         int truceTicks = o_peace_truce_ticks.get();
@@ -815,6 +820,7 @@ namespace patch::smart_ai::detail {
 
         bool sellRoomAttempted = false;
         uint32_t lastSellRoomTick = 0;
+        uint32_t sellRoomBackoffUntilTick = 0;
         int roomsSoldCount = 0;
         bool sellRoomSkipLogged = false;
         uint32_t lastSellRoomSkipLogTick = 0;
@@ -886,6 +892,8 @@ namespace patch::smart_ai::detail {
             uint16_t x = 0;
             uint16_t y = 0;
             uint32_t lastSeenTick = 0;
+            bool isGem = false;
+            bool stillPresent = true;
         };
         struct EnemyContactMemory {
             bool seen = false;
@@ -901,6 +909,10 @@ namespace patch::smart_ai::detail {
             uint16_t discoveredHeartX = 0;
             uint16_t discoveredHeartY = 0;
             bool hasDiscoveredHeart = false;
+            // v28.0 Phase F6: Honest Fleeing-Enemy Trail (where wounded/fleeing visible enemies run home -> enemy base!)
+            uint16_t lastRetreatX = 0;
+            uint16_t lastRetreatY = 0;
+            uint32_t lastRetreatTick = 0;
             // v12.4 strictly fair-vision observed enemy features
             int obsMelee = 0;
             int obsRanged = 0;
@@ -955,6 +967,7 @@ namespace patch::smart_ai::detail {
         };
         CachedVisGrid visCache[3];
         uint32_t visCacheNext = 0;
+        std::vector<uint8_t> visOwnMask;
         std::vector<uint8_t> exploredGrid;
         int exploredW = 0;
         int exploredH = 0;
@@ -1067,8 +1080,40 @@ namespace patch::smart_ai::detail {
             UnderSiege = 3,
         };
 
+        struct BriefingEnemyStart {
+            uint16_t playerTag = 0;
+            uint16_t heartX = 0;
+            uint16_t heartY = 0;
+        };
+        struct BriefingFlankRoute {
+            uint16_t targetPlayerTag = 0;
+            std::vector<std::pair<uint16_t, uint16_t>> tiles;
+            uint16_t progressIdx = 0;
+            uint8_t blockedStrikes = 0;
+        };
+
         bool mapBriefingDone = false;
         std::vector<StaticPoi> briefingPois;
+        std::vector<BriefingEnemyStart> briefingEnemyStarts;
+        std::vector<BriefingFlankRoute> briefingFlankRoutes;
+        uint8_t briefingDijkstraStage = 0;  // 0=init/main, 1=flank1, 2=flank2, 3=done
+        std::vector<int> briefingDijkstraPen;
+        int briefingMainPathLen = 0;
+        uint8_t activeBriefingFlankIdx = 0;
+        uint32_t lastBriefingFlankDigTick = 0;
+        uint32_t briefingFlankDigCount = 0;
+        bool briefingDebriefScanDone = false;
+        uint32_t lastPreAssaultScanTick = 0;
+        uint8_t preAssaultEnemyIdx = 0;
+        uint32_t lastPreDigScanTick = 0;
+        uint32_t lastPreBridgeScanTick = 0;
+        uint32_t lastApproachWatchScanTick = 0;
+        uint8_t approachWatchRouteIdx = 0;
+        uint32_t lastAntiImpHarassTick = 0;
+        uint32_t lastAntiImpHarassScanTick = 0;
+        uint32_t lastTempoModeLogTick = 0;
+        uint32_t tempoModeLockUntilTick = 0;
+        uint32_t matchStartSeed = 0;
 
         bool scoutingAttempted = false;
         uint32_t lastScoutingTick = 0;
@@ -1118,6 +1163,8 @@ namespace patch::smart_ai::detail {
         bool macroLogSet = false;
         uint32_t lastMacroLogTick = 0;
         uint32_t lastMoodCareTick = 0;
+        RecentEvacAttempt moodCareCooldowns[16];
+        uint32_t moodCareCooldownNext = 0;
 
         // v8.2 gold-stall-watchdog tracking
         bool goldWatchInitialized = false;
@@ -1200,6 +1247,7 @@ namespace patch::smart_ai::detail {
         uint32_t lastLairExpandLogTick = 0;
         bool lairExpandLogSet = false;
         bool lairExpandBlocked = false;
+        bool hatchExpandBlocked = false;
         bool libExpandBlocked = false;
         bool pitExpandBlocked = false;
         uint8_t parallelRoomType = 0;
@@ -1255,6 +1303,26 @@ namespace patch::smart_ai::detail {
         uint32_t postSkirmishUntilTick = 0;
         bool postSkirmishLogSet = false;
         uint32_t lastPostSkirmishLogTick = 0;
+
+        // v28.0 Phase A + D2: Cached 25x25 local walkable-distance BFS (prevents dropping through walls!)
+        struct LocalWalkDistCache {
+            bool valid = false;
+            uint32_t tick = 0;
+            uint16_t originX = 0;
+            uint16_t originY = 0;
+            uint8_t maxSteps = 0;
+            uint8_t dist[25 * 25] = {};
+        };
+        LocalWalkDistCache localWalkCache[4];
+        uint8_t localWalkCacheNext = 0;
+
+        // v28.0 Phase A: Rear room stamping during distant combat + honest Post-CTA hand redistribution
+        uint32_t lastRearCombatBuildTick = 0;
+        int rearCombatBuildCount = 0;
+        uint32_t postCtaRedistributeUntilTick = 0;
+        uint32_t lastPostCtaRedistTick = 0;
+        bool postCtaWasHeartDanger = false;
+        int postCtaRedistMoves = 0;
 
         uint32_t observedAttackTicks[8] = {};
         uint32_t observedAttackNext = 0;
@@ -1478,6 +1546,7 @@ namespace patch::smart_ai::detail {
         // Create Gold analytics, mana-cap expansion and periodic honest match analytics
         int taskAuditLastGoldMined = 0;
         uint32_t lastArenaRotateTick = 0;
+        uint32_t pitSoloSinceTick[4] = {};
         RecentEvacAttempt arenaRotateCooldowns[12];
         uint32_t arenaRotateCooldownNext = 0;
         uint32_t lastLowHpEvacTick = 0;
@@ -1499,6 +1568,7 @@ namespace patch::smart_ai::detail {
         int createGoldCastCount = 0;
         int createGoldManaSpent = 0;
         int staleDigTasksCleared = 0;
+        uint32_t lastOrphanDigPruneTick = 0;
         int arenaNoviceRotations = 0;
         uint32_t lastMatchAnalyticsTick = 0;
         bool matchAnalyticsLogged = false;
@@ -1769,10 +1839,66 @@ namespace patch::smart_ai::detail {
             int playerCount = 2;
             int lavaWaterRatioPct = 0;
             int opennessPct = 0;
+            bool hasLava = false;
             bool startsWithPortal = false;
             bool isIslandMap = false;
             bool isCrampedMap = false;
         } passport;
+
+        // v28.0 Phase F2 (#11, #12, #13): SafeEconomyBudget + SmartGemCap + AttackReadiness cache
+        struct BriefingGoldVein {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            bool isGem = false;
+            bool ownHalf = false;
+            int initGold = 4000;
+        };
+        std::vector<BriefingGoldVein> briefingGoldVeins;
+        bool safeEcoComputed = false;
+        bool hasSafeGem = false;
+        bool safeEcoDeficitMode = false;
+        int safeGoldRemaining = 0;
+        int contestedGoldRemaining = 0;
+        int safePaydayRunwayTenths = 60;  // 6.0 Payday default before first scan
+        uint32_t lastSafeEcoTick = 0;
+
+        int gemStopCap = 65000;
+        int gemResumeFloor = 42000;
+        bool gemMiningPaused = false;
+
+        uint32_t attackReadyCacheTick = 0;
+        bool attackReadyCacheValid = false;
+        int attackReadyTop6LvTenths = 10;
+        int attackReadyLv4Plus = 0;
+        int attackReadyTargetTenths = 40;
+        bool attackReadyPowerSpike = false;
+        bool attackReady80Pct = false;
+        bool attackReadyHasHeal = false;
+
+        // v28.0 Phase F8: HeroFarmEval per-tick cache, opening Library hold tracker & dominantRush stuck guard
+        uint32_t heroFarmCacheTick = 0;
+        bool heroFarmCacheValid = false;
+        bool heroFarmCacheSeen = false;
+        bool heroFarmCacheCapture = false;
+        bool heroFarmCacheKill = false;
+        bool heroFarmCacheHardRush = false;
+        int heroFarmCacheMelee = 0;
+        int heroFarmCacheRanged = 0;
+        uint32_t openLibHoldStartTick = 0;
+        int openLibHoldStartMoney = 0;
+        bool openLibHoldExpired = false;
+        int dominantRushStuckSinceTick = -1;
+        // v28.0 Phase F9 (#43 & #51): 6-step rolling-cta anti-orbit history + per-player log throttling
+        uint16_t recentRollingCtaX[6] = {};
+        uint16_t recentRollingCtaY[6] = {};
+        uint8_t recentRollingCtaCount = 0;
+        uint8_t recentRollingCtaNext = 0;
+        int bestRollingDistToGoal = INT32_MAX;
+        uint8_t rollingNoProgressSteps = 0;
+        uint16_t rollingGoalX = 0;
+        uint16_t rollingGoalY = 0;
+        uint32_t roomBlockLoggedMask = 0u;
+        uint32_t lastRetreatNoneLogTick = 0u;
 
         // v27.0 Wave 2 + Audit Fixes (2.1-2.4): Fair 2x2-block integer Influence Maps
         // Separate rawVuln (persistent 2100t memory) vs net vulnerability (rawVuln - 0.65*threat) so Pass 3 never erases memory!
@@ -2001,6 +2127,9 @@ namespace patch::smart_ai::detail {
     // ---- Internal cross-module function declarations ----
     void aiLog(const char *format, ...);
     void flushAiLogs();
+    void beginMatchLogFile(const std::wstring &mapName, bool isLoadedSave, const char *savePath);
+    void noteMatchLogSaved(const char *savePath, const std::wstring &mapName, uint32_t tick);
+    void endMatchLogFile();
     uint8_t clampUnsignedByte(int value, int minValue);
     bool isNearTile(const dk2::CCreature *creature, uint16_t tileX, uint16_t tileY, int radius);
     int levelIndex(const dk2::CCreature *creature);
@@ -2157,7 +2286,9 @@ namespace patch::smart_ai::detail {
                           int *outMinLvl = nullptr, int *outMaxLvl = nullptr);
     bool isTerrainSolid(const dk2::MyTerrainDataObj *td);
     bool isTerrainWalkableFloor(const dk2::MyTerrainDataObj *td);
+    bool isImpWalkableFloorOrBridge(dk2::CWorld *world, const dk2::MyMapElement *me);
     bool isTerrainPassableOrBridgeable(const dk2::MyTerrainDataObj *td, uint8_t terrIdx, bool canBridge);
+    int pruneOrphanedDigTasks(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick, bool isBackground);
     bool isProtectedChokeWall(const PlayerTactics *tactics, int x, int y);
     bool isSkeletonCreature(const dk2::CCreature *c);
     bool isWarlockCreature(const dk2::CCreature *c);
@@ -2267,12 +2398,26 @@ namespace patch::smart_ai::detail {
     int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
                                      int centerX, int centerY, int radius);
+    int countFairEnemyRangedNearTile(dk2::MyComputerPlayer *cp,
+                                     const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                     int centerX, int centerY, int radius);
     int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
     void cancelCallToArmsClean(dk2::MyComputerPlayer *cp);
     bool isCtaTargetBlocked(const PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
     uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick, uint32_t overrideDur = 0u);
     bool isTileReachableByOpenGrid(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
                                    int visW, int visH, uint16_t targetX, uint16_t targetY);
+    // v28.0 Phase A: Fast cached 25x25 stack mini-BFS (open own/neutral doors & bridges passable, locked doors
+    // & walls blocked, strictly respects isTileExplored || isGridCellVisible even with briefing=true!).
+    const uint8_t *computeLocalWalkDist(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                        int originX, int originY, int maxSteps = 12);
+    inline uint8_t sampleLocalWalkDist(const uint8_t *grid, int originX, int originY, int tx, int ty) {
+        if (!grid) return 255u;
+        int lx = tx - originX + 12;
+        int ly = ty - originY + 12;
+        if (lx < 0 || ly < 0 || lx >= 25 || ly >= 25) return 255u;
+        return grid[ly * 25 + lx];
+    }
     int findPriorityAttackerTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                    uint16_t &outEnemyTag, uint16_t &outX, uint16_t &outY);
     void resetFairCtaState(PlayerTactics &tactics);
@@ -2283,11 +2428,108 @@ namespace patch::smart_ai::detail {
     int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
     int countActiveResearchers(dk2::CPlayer *player);
     bool isProtectedResearcher(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    // v28.0 Phase F2 helpers (strict dependency layers: State -> Decisions -> Building/Economy)
+    void updateSafeEconomyBudget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    void updateSmartGemCap(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    struct AttackReadinessEval {
+        int top6LvTenths = 10;
+        int lv4Plus = 0;
+        int targetLvTenths = 40;
+        int estEnemyPower = 400;
+        bool powerSpikeReady = false;
+        bool ready80Pct = false;
+        bool hasHeal = false;
+    };
+    AttackReadinessEval evaluateAttackReadiness(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                int observedEnemyPower, int oppConf, bool isGoodHero);
+    struct HeroFarmEval {
+        bool seen = false;
+        bool captureMode = false;
+        bool killMode = false;
+        bool hardRushRanged = false;
+        int meleeCount = 0;
+        int rangedCount = 0;
+    };
+    HeroFarmEval evaluateHeroFarmState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    dk2::CRoom *findBestSafeOwnRoom(dk2::MyComputerPlayer *cp, int roomType, bool preferFreeSpot,
+                                    bool allowFullFallback, const HotPoint *hotPoints, int hotCount,
+                                    uint32_t tick, uint16_t excludeRoomTag = 0);
+    bool isImpOnProtectedTask(const PlayerTactics &tactics, const dk2::CCreature *ic, uint32_t tick);
+    bool isPrisonWantedNow(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, const RoomInventory &inv, int money);
+    bool isTrainingRoomWantedNow(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, const RoomInventory &inv, int money);
     int countActiveCrafters(dk2::CPlayer *player);
     bool isProtectedWorkshopCrafter(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
     bool isMapGoldExhausted(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, uint32_t tick);
     bool isVisibleEnemyReaperNear(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
                                   int visW, int visH, int x, int y, int radius);
+    // v28.0 Phase E (E4): Condensed DK2 v1.70 Creature Power Tier table (48 types x 10 levels, ~960B,
+    // by @coolkid696969) for equal-power Combat Pit Buddy System pairing (hard ceiling <= 2.2x ratio!).
+    inline uint16_t creaturePowerTier(uint8_t tid, int level) {
+        static constexpr uint16_t kPower[48][10] = {
+            /* 0 None         */ { 250, 250, 250, 250, 250, 250, 250, 250, 250, 250 },
+            /* 1 Imp          */ { 250, 250, 250, 250, 250, 250, 250, 250, 250, 250 },
+            /* 2 PrinceTrist  */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /* 3 BileDemon    */ { 750,2000,2000,3000,3000,4000,6000,8000,10000,10000},
+            /* 4 DarkMistress */ { 500, 750,1000,2000,2000,2000,3000,4000,8000,10000},
+            /* 5 Warlock      */ { 250, 250, 250, 250, 250, 250, 250, 500, 750, 750 },
+            /* 6 DarkElf      */ { 250, 250, 250, 250, 500, 500, 500, 500, 750,1000 },
+            /* 7 Goblin       */ { 250, 250, 250, 250, 500, 750, 750,1000,3000,4000 },
+            /* 8 Vampire      */ { 750,1000,2000,2000,3000,3000,4000,6000,10000,10000},
+            /* 9 Skeleton     */ { 250, 250, 500, 500, 750, 750,1000,2000,3000,6000 },
+            /*10 Troll        */ { 250, 250, 250, 250, 500, 500, 500, 750,2000,3000 },
+            /*11 Salamander   */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
+            /*12 Firefly      */ { 250, 250, 250, 250, 250, 500, 500, 500,2000,3000 },
+            /*13 Knight       */ { 750,1000,2000,2000,3000,3000,4000,6000,10000,10000},
+            /*14 Dwarf        */ { 250, 250, 250, 250, 500, 500, 500, 750,2000,3000 },
+            /*15 Giant        */ { 500, 750,2000,2000,2000,3000,3000,6000,10000,10000},
+            /*16 Wizard       */ { 250, 250, 250, 250, 500, 500, 500, 750,1000,2000 },
+            /*17 Elf          */ { 250, 250, 250, 250, 500, 500, 500, 750,1000,2000 },
+            /*18 Thief        */ { 250, 250, 500, 500, 750, 750,1000,2000,3000,6000 },
+            /*19 Monk         */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
+            /*20 Fairy        */ { 250, 250, 250, 250, 500, 500, 750,1000,2000,4000 },
+            /*21 KingReginald */ {2000,3000,6000,6000,8000,10000,10000,10000,10000,10000},
+            /*22 BlackKnight  */ {1000,2000,2000,3000,4000,6000,6000,8000,10000,10000},
+            /*23 DarkAngel    */ {1000,2000,3000,3000,4000,6000,8000,10000,10000,10000},
+            /*24 Rogue        */ { 250, 500, 500, 750,1000,2000,2000,2000,6000,8000 },
+            /*25 Guard        */ { 500, 750,1000,2000,2000,3000,3000,4000,10000,10000},
+            /*26 PrinceFelix  */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /*27 HornedReaper */ {3000,4000,6000,8000,10000,10000,10000,10000,10000,10000},
+            /*28 StoneKnight  */ { 750,1000,2000,2000,3000,3000,4000,6000,10000,10000},
+            /*29 LordOfLand   */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /*30 RoyalGuard   */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /*31 PrinceBalder */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /*32 EliteFly     */ { 250, 250, 250, 250, 500, 500, 750,2000,3000,6000 },
+            /*33 EliteGoblin  */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
+            /*34 Almeric      */ { 250, 250, 250, 250, 250, 250, 250, 500, 750, 750 },
+            /*35 Knud         */ { 250, 250, 250, 250, 500, 500, 750,2000,3000,6000 },
+            /*36 Zenobia      */ { 250, 250, 250, 250, 500, 500, 500, 500, 750,1000 },
+            /*37 Bane         */ { 250, 250, 500, 500, 750,1000,1000,2000,4000,6000 },
+            /*38 Dominique    */ { 750,1000,2000,2000,3000,4000,4000,6000,10000,10000},
+            /*39 Furnace      */ { 500, 500, 750,1000,2000,2000,2000,3000,8000,10000},
+            /*40 Gervaise     */ { 500, 750,1000,2000,2000,2000,3000,4000,8000,10000},
+            /*41 Bloz         */ { 750,2000,2000,3000,3000,4000,6000,8000,10000,10000},
+            /*42 Kessler      */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
+            /*43 Kaleb        */ {2000,2000,3000,4000,6000,8000,8000,10000,10000,10000},
+            /*44 Zachariah    */ {3000,6000,8000,10000,10000,10000,10000,10000,10000,10000},
+            /*45 Maiden       */ { 500, 750,2000,2000,2000,3000,3000,6000,10000,10000},
+            /*46 JackInBox    */ { 250, 250, 250, 250, 250, 250, 250, 250, 250, 250 },
+            /*47 Unused       */ { 250, 250, 250, 250, 250, 250, 250, 250, 250, 250 },
+        };
+        int lvIdx = std::clamp(level, 1, 10) - 1;
+        return (tid < 48u) ? kPower[tid][lvIdx] : 500u;
+    }
+
+    // Hard Buddy System safety invariant: maxPower <= 2.2x minPower (or <= 2.8x when allow28x for Lv<=4 / Heal ready,
+    // unblocking BlackKnight Lv2 + Mistress/Salamander while still preventing Lv8 veterans oneshotting Lv1 novices!).
+    inline bool areCombatPitBuddiesCompatible(uint8_t tidA, int lvA, uint8_t tidB, int lvB, bool allow28x = false) {
+        int pA = (int) creaturePowerTier(tidA, lvA);
+        int pB = (int) creaturePowerTier(tidB, lvB);
+        int lo = std::min(pA, pB);
+        int hi = std::max(pA, pB);
+        int maxRatio10 = allow28x ? 28 : 22;
+        return hi * 10 <= lo * maxRatio10;
+    }
+
     // Unified check: spell is genuinely pending research (status == 2), NOT disabled on map (0/4) or unlocked (3)!
     inline bool isSpellPendingResearch(const dk2::MyComputerPlayer *cp, int spellId) {
         return cp && cp->cplayer && cp->cplayer->fun_4BAFA0(spellId) == 2;
@@ -2329,6 +2571,7 @@ namespace patch::smart_ai::detail {
     bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                      int roomType, uint32_t tick);
     void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
+    void tickBriefingFlankPlanner(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
     void updateMacroStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
                              const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv);
     void updateProactiveState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,

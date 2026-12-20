@@ -9,6 +9,7 @@
 #include <dk2/world/map/MyMapElement.h>
 #include <dk2/world/nav/MyNavigationSystem.h>
 #include <patches/gui/game/esc_options/btn_autosave.h>
+#include <patches/smart_ai.h>
 
 #include "dk2/engine/game_engine.h"
 #include "dk2_functions.h"
@@ -282,6 +283,7 @@ int dk2::CWorld::saveToFile(const char *path) {
     this->saveAllToTbDiscFile(&file);
     MyFile_Disc_delete(&status, file);
     patch::autosave::updateLastAutoSaveTime();
+    patch::smart_ai::onSaveGame(this, path);
     return 1;
 }
 int dk2::CWorld::loadFromFile(const char *a2_savePath) {
@@ -324,6 +326,7 @@ int dk2::CWorld::loadFromFile(const char *a2_savePath) {
         return 0;
     }
     patch::autosave::updateLastAutoSaveTime();
+    patch::smart_ai::onLoadGame(this, a2_savePath);
     if (buf_field_A3A3) {
         dk2::operator_delete((void*) this->buf_field_A3A3);
         this->buf_field_A3A3 = 0;

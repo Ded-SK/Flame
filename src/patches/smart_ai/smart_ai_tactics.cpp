@@ -68,17 +68,25 @@ namespace patch::smart_ai::detail {
         });
         tactics.passport.startsWithPortal = hasPortal;
 
-        // Coarse 2-tile grid sample of terrain categories (NO coordinates stored!)
+        // Coarse 2-tile grid sample of terrain categories (NO coordinates stored!).
+        // v28.0 Phase F8 (#40): In strict-fog (!fairStaticMapBriefing), sample strictly on exploredGrid so
+        // strict-fog has 0% map-wide peek on tick 1 (updated incrementally on safeEco refreshes!).
+        bool strictFogPassport = !patch::smart_ai::fairStaticMapBriefing();
         int sampled = 0;
         int liquidCnt = 0;
+        int lavaCnt = 0;
         int openCnt = 0;
         for (int y = 2; y < mapH - 2; y += 2) {
             for (int x = 2; x < mapW - 2; x += 2) {
+                if (strictFogPassport && !isTileExplored(tactics, x, y)) continue;
                 dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
                 if (!me) continue;
                 ++sampled;
                 uint8_t idx = me->arr6DA4A8_idx;
-                if (idx == kTerrainWater || idx == kTerrainLava) {
+                if (idx == kTerrainLava) {
+                    ++liquidCnt;
+                    ++lavaCnt;
+                } else if (idx == kTerrainWater) {
                     ++liquidCnt;
                 } else {
                     dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(idx);
@@ -90,13 +98,14 @@ namespace patch::smart_ai::detail {
             tactics.passport.lavaWaterRatioPct = (liquidCnt * 100) / sampled;
             tactics.passport.opennessPct = (openCnt * 100) / sampled;
         }
+        tactics.passport.hasLava = (lavaCnt >= 2);
         tactics.passport.isIslandMap = (tactics.passport.lavaWaterRatioPct >= 18);
         tactics.passport.isCrampedMap = (tactics.passport.opennessPct <= 18);
 
-        aiLog("[smart_ai] map-passport: player=%d size=%dx%d keepers=%d liquid=%d%% open=%d%% "
+        aiLog("[smart_ai] map-passport: player=%d size=%dx%d keepers=%d liquid=%d%% lava=%d open=%d%% "
               "startsPortal=%d island=%d cramped=%d (0-coords)",
               (int) cp->cplayer->f0_tagId, mapW, mapH, tactics.passport.playerCount,
-              tactics.passport.lavaWaterRatioPct, tactics.passport.opennessPct,
+              tactics.passport.lavaWaterRatioPct, (int) tactics.passport.hasLava, tactics.passport.opennessPct,
               (int) tactics.passport.startsWithPortal,
               (int) tactics.passport.isIslandMap,
               (int) tactics.passport.isCrampedMap);
@@ -659,7 +668,30 @@ namespace patch::smart_ai::detail {
                 mode = PlayerTactics::TempoModeKind::AsymmetricRisk;
             }
         }
-        tactics.activeTempoMode = mode;
+        // v28.0 Phase D2 (D2.3): Real 210t hysteresis on activeTempoMode + fix Heart-siege & Balanced ping-pong!
+        // During heartInDanger SurvivalSiege owns priority anyway -> clamp mode to Balanced instead of thrashing.
+        if (tactics.situation.heartInDanger) {
+            mode = PlayerTactics::TempoModeKind::Balanced;
+        }
+        PlayerTactics::TempoModeKind prevTempoMode = tactics.activeTempoMode;
+        bool allowModeSwitch = (mode == prevTempoMode)
+                               || tactics.situation.heartInDanger
+                               || (tick >= tactics.tempoModeLockUntilTick);
+        if (!allowModeSwitch) {
+            mode = prevTempoMode;
+        } else if (mode != prevTempoMode) {
+            tactics.activeTempoMode = mode;
+            tactics.tempoModeLockUntilTick = (mode != PlayerTactics::TempoModeKind::Balanced)
+                                             ? (tick + 210u)
+                                             : (tick + 100u);
+            if (tactics.lastTempoModeLogTick == 0u || tick < tactics.lastTempoModeLogTick
+                || (tick - tactics.lastTempoModeLogTick) >= 60u) {
+                tactics.lastTempoModeLogTick = tick;
+                aiLog("[smart_ai] tempo-mode: player=%d tick=%u %s -> %s (ownPwr=%d refEnPwr=%d army=%d fort=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, tempoModeName(prevTempoMode), tempoModeName(mode),
+                      ownPwr, refEnemyPwr, bb.livingCombatCount, tactics.observedEnemyFortCount);
+            }
+        }
 
         // 6. Set Single Canonical Veto Priority Level
         // Audit Fix (#2): Don't trigger SurvivalSiege on distant siegeAlarmActive when a dominant leader
@@ -684,6 +716,441 @@ namespace patch::smart_ai::detail {
         tactics.hornySpearheadY = targetY;
     }
 
+    // ========================================================================
+    // v28.0 Phase F2 (#13): SafeEconomyBudget — O(100) staggered every 240t!
+    // Strictly fair: subtracts mined briefing veins ONLY on isTileExplored || visGrid,
+    // and in strict-fog NEVER triggers deficit mode before tick>=3000 && goldStallRecoveries>0!
+    // ========================================================================
+    void updateSafeEconomyBudget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        uint32_t stagger = (uint32_t) (myTag * 53u) % 240u;
+        // v28.0 Phase F8 (#21): Real per-player staggering (fixes unreachable dead stagger line!)
+        if (tactics.safeEcoComputed && tick >= tactics.lastSafeEcoTick) {
+            uint32_t elapsed = tick - tactics.lastSafeEcoTick;
+            if (elapsed < 240u) return;
+            if (((tick + stagger) % 240u) >= 60u && elapsed < 300u) return;
+        }
+        tactics.lastSafeEcoTick = tick;
+        tactics.safeEcoComputed = true;
+
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 2, 3, visW, visH);
+        bool hasSafeGem = false;
+        int safeGold = 0;
+        int contestedGold = 0;
+
+        if (patch::smart_ai::fairStaticMapBriefing() && !tactics.briefingGoldVeins.empty()) {
+            for (const auto &gv : tactics.briefingGoldVeins) {
+                bool knownLive = isTileExplored(tactics, (int) gv.x, (int) gv.y)
+                                 || isGridCellVisible(visGrid, visW, visH, (int) gv.x, (int) gv.y);
+                bool stillPresent = true;
+                if (knownLive) {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem((int) gv.x, (int) gv.y);
+                    stillPresent = me && (me->arr6DA4A8_idx == kTerrainGold || me->arr6DA4A8_idx == kTerrainGems);
+                }
+                if (!stillPresent) continue;
+                bool dangerous = isTileInDigDangerZone(tactics, (int) gv.x, (int) gv.y, tick, 6)
+                                 || (knownLive && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) gv.x, (int) gv.y, 8) > 0);
+                if (gv.ownHalf && !dangerous) {
+                    if (gv.isGem) hasSafeGem = true;
+                    else safeGold += gv.initGold;
+                } else {
+                    contestedGold += gv.isGem ? 50000 : gv.initGold;
+                }
+            }
+        } else {
+            // Strict-fog mode: scan strictly tactics.discoveredGoldAnchors (<= 64 entries).
+            // v28.0 Phase F8 (#21): Refresh live tile terrain ONLY when isGridCellVisible (0% fog X-Ray!);
+            // in dark fog, rely strictly on cached stillPresent / isGem from last visible observation!
+            for (auto &da : tactics.discoveredGoldAnchors) {
+                if (!cp->world->v_testCoordsInBounds_509090((uint32_t) da.x, (uint32_t) da.y)) continue;
+                bool visNow = isGridCellVisible(visGrid, visW, visH, (int) da.x, (int) da.y);
+                if (visNow) {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem((int) da.x, (int) da.y);
+                    da.stillPresent = (me && (me->arr6DA4A8_idx == kTerrainGold || me->arr6DA4A8_idx == kTerrainGems));
+                    da.isGem = (me && me->arr6DA4A8_idx == kTerrainGems);
+                }
+                if (!da.stillPresent) continue;
+                bool dangerous = isTileInDigDangerZone(tactics, (int) da.x, (int) da.y, tick, 6)
+                                 || (visNow && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) da.x, (int) da.y, 8) > 0);
+                if (!dangerous) {
+                    if (da.isGem) hasSafeGem = true;
+                    else safeGold += 12000;
+                } else {
+                    contestedGold += da.isGem ? 50000 : 12000;
+                }
+            }
+            // Also incrementally refresh strict-fog MapPassport hasLava / liquid ratio strictly on exploredGrid
+            if (tactics.passport.computed && tactics.passport.mapW > 4 && tactics.passport.mapH > 4) {
+                int sL = 0, liqL = 0, lavL = 0;
+                for (int yy = 2; yy < tactics.passport.mapH - 2; yy += 4) {
+                    for (int xx = 2; xx < tactics.passport.mapW - 2; xx += 4) {
+                        if (!isTileExplored(tactics, xx, yy)) continue;
+                        dk2::MyMapElement *meL = cp->world->v_getMapElem(xx, yy);
+                        if (!meL) continue;
+                        ++sL;
+                        if (meL->arr6DA4A8_idx == kTerrainLava) { ++liqL; ++lavL; }
+                        else if (meL->arr6DA4A8_idx == kTerrainWater) { ++liqL; }
+                    }
+                }
+                if (sL >= 16) {
+                    tactics.passport.lavaWaterRatioPct = (liqL * 100) / sL;
+                    tactics.passport.hasLava = (lavL >= 2);
+                    tactics.passport.isIslandMap = (tactics.passport.lavaWaterRatioPct >= 18);
+                }
+            }
+        }
+        if (tactics.gemEconomyOnline) hasSafeGem = true;
+
+        PlayerEconomyStats st = computePlayerEconomyStats(cp->world, cp->cplayer);
+        int effWage = std::max(2000, st.totalWage);
+        int64_t safeLiq = (int64_t) cp->cplayer->money + (int64_t) (hasSafeGem ? 500000 : safeGold);
+        int runwayTenths = (int) std::min<int64_t>(999, (safeLiq * 10) / effWage);
+
+        tactics.hasSafeGem = hasSafeGem;
+        tactics.safeGoldRemaining = safeGold;
+        tactics.contestedGoldRemaining = contestedGold;
+        tactics.safePaydayRunwayTenths = runwayTenths;
+
+        bool strictFogGuard = !patch::smart_ai::fairStaticMapBriefing()
+                              && (tick < 3000u || tactics.goldStallRecoveries == 0);
+        tactics.safeEcoDeficitMode = (!hasSafeGem && !strictFogGuard && runwayTenths < 25);
+    }
+
+    // ========================================================================
+    // v28.0 Phase F2 (#11): SmartGemCap — dynamic hysteresis cap + MP-safe GameAction(41) untag!
+    // ========================================================================
+    void updateSmartGemCap(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return;
+        RoomInventory inv;
+        collectRoomInventory(cp, inv);
+        PlayerEconomyStats st = computePlayerEconomyStats(cp->world, cp->cplayer);
+
+        int paydayReserve = std::max(12000, st.totalWage * 2);
+        int pendingBuild = 0;
+        auto addIfNeeded = [&](uint8_t rt, int ownedRooms, int cost) {
+            if (ownedRooms > 0) return;
+            if (cp->cplayer->fun_4BAB20(rt) != 3) return;
+            if (patch::smart_ai::isRoomBuildDisabled(cp, (int) rt)) return;
+            if (tactics.roomBuildFailCount[rt] >= 2u) return;
+            pendingBuild += cost;
+        };
+        addIfNeeded(CRoom_typeId_Library,     inv.library.rooms,    9600);
+        addIfNeeded(CRoom_typeId_CombatPit,   inv.combatPit.rooms, 12000);
+        addIfNeeded(CRoom_typeId_Workshop,    inv.workshop.rooms,   5400);
+        // v28.0 Phase F8 (#33): True DK2 3x3 prices (Prison 6750, TortureRoom 13500), drop bloated +8000
+        // Workshop 5x5 & perpetual +48000 Temple 5x5 that pinned stopCap to 95k so SmartGemCap actually fires!
+        addIfNeeded(CRoom_typeId_Prison,      inv.prison.rooms,     6750);
+        addIfNeeded(CRoom_typeId_TortureRoom, inv.torture.rooms,   13500);
+        addIfNeeded(CRoom_typeId_Graveyard,   inv.graveyard.rooms, 18000);
+        if (inv.combatPit.rooms > 0 && inv.combatPit.slabs < 25 && !tactics.pitExpandBlocked) pendingBuild += 8000;
+        if (inv.library.rooms > 0 && inv.library.slabs < 25 && !tactics.libExpandBlocked) pendingBuild += 6000;
+        if (inv.temple.rooms == 0
+            && cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 3
+            && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Temple)
+            && tactics.roomBuildFailCount[CRoom_typeId_Temple] < 2u) {
+            pendingBuild += 27000;
+        }
+
+        int stopCap = std::clamp(paydayReserve + pendingBuild + 10000, 28000, 95000);
+        int resumeFloor = (stopCap * 65) / 100;
+        tactics.gemStopCap = stopCap;
+        tactics.gemResumeFloor = resumeFloor;
+
+        int curMoney = cp->cplayer->money;
+        int vaultGoldCap = inv.treasury.slabs * 3000 + 16000;
+        bool vaultAlmostFull = (inv.treasury.rooms > 0 && curMoney >= (vaultGoldCap * 95) / 100);
+        bool prevPaused = tactics.gemMiningPaused;
+        if (tactics.paydayTight || curMoney <= resumeFloor) {
+            tactics.gemMiningPaused = false;
+        } else if (tactics.gemEconomyOnline && (curMoney >= stopCap || vaultAlmostFull)) {
+            tactics.gemMiningPaused = true;
+        }
+
+        // On transition false -> true, untag ONLY kTerrainGems in taskList[2] via MP-safe GameAction { actionKind = 41 }!
+        if (tactics.gemMiningPaused && !prevPaused && cp->cplayer->taskStack) {
+            std::vector<std::pair<uint16_t, uint16_t>> gemMarks;
+            dk2::MyTask task{};
+            if (cp->cplayer->taskStack->getTaskByListHeadIdx(2u, (char *) &task)) {
+                int guard = 0;
+                do {
+                    if (cp->world->v_testCoordsInBounds_509090((uint32_t) task.positionX, (uint32_t) task.positionY)) {
+                        dk2::MyMapElement *me = cp->world->v_getMapElem((int) task.positionX, (int) task.positionY);
+                        if (me && me->arr6DA4A8_idx == kTerrainGems) {
+                            gemMarks.push_back({task.positionX, task.positionY});
+                        }
+                    }
+                } while (++guard < 128 && cp->cplayer->taskStack->getTaskByIdx(task.id, &task));
+            }
+            int untagged = 0;
+            for (const auto &pt : gemMarks) {
+                dk2::GameAction act{};
+                act.data1 = ((uint32_t) pt.second << 16) | pt.first;
+                act.data2 = act.data1;
+                act.actionKind = 41;
+                act.playerTagId = cp->cplayer->f0_tagId;
+                if (cp->world->callActionHandler(&act) != 0) ++untagged;
+            }
+            if (untagged > 0) {
+                aiLog("[smart_ai] smart-gem-cap: player=%d tick=%u PAUSED gem mining (untagged=%d gold=%d cap=%d resume=%d wage=%d)",
+                      (int) cp->cplayer->f0_tagId, tick, untagged, curMoney, stopCap, resumeFloor, st.totalWage);
+            }
+        }
+    }
+
+    // ========================================================================
+    // v28.0 Phase F2 (#12): AttackReadiness — top6AvgLv + countLv4Plus + expectedPowerByTick!
+    // Zero heap allocs (int top6[6] on stack), cached per tick, shared by planFairAttack & tickSmartOffensiveCloser!
+    // ========================================================================
+    AttackReadinessEval evaluateAttackReadiness(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                int observedEnemyPower, int oppConf, bool isGoodHero) {
+        AttackReadinessEval ev;
+        if (!cp || !cp->world || !cp->cplayer) return ev;
+        uint32_t tick = cp->world->getGameTick();
+
+        if (!tactics.attackReadyCacheValid || tactics.attackReadyCacheTick != tick) {
+            int top6[6] = {0, 0, 0, 0, 0, 0};
+            int nTop = 0;
+            int lv4Plus = 0;
+            int totalHp = 0;
+            int combatCnt = 0;
+            bool hasDarkAngelOrHorny = false;
+            for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(c)) continue;
+                ++combatCnt;
+                totalHp += creatureHealthPercent(c);
+                int lv = (int) c->level;
+                if (lv >= 4) ++lv4Plus;
+                if (c->typeId == 23u || c->typeId == 44u || isCreatureHornedReaper(cp->world, c)) {
+                    hasDarkAngelOrHorny = true;
+                }
+                if (nTop < 6) {
+                    top6[nTop++] = lv;
+                } else {
+                    int minI = 0;
+                    for (int i = 1; i < 6; ++i) {
+                        if (top6[i] < top6[minI]) minI = i;
+                    }
+                    if (lv > top6[minI]) top6[minI] = lv;
+                }
+            }
+            int sumTop = 0;
+            for (int i = 0; i < nTop; ++i) sumTop += top6[i];
+            // v28.0 Phase F8 (#40): Pad missing top-6 slots with Lv1 (divide by 6, never nTop!) so 1 Lv4 fighter
+            // never reports a fake 4.0 army average!
+            int paddedTop6 = sumTop + std::max(0, 6 - nTop);
+            int top6Tenths = (paddedTop6 * 10) / 6;
+            int avgHp = (combatCnt > 0) ? (totalHp / combatCnt) : 100;
+
+            bool healAvailOnMap = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 2 || cp->cplayer->fun_4BAFA0(kSpellHeal) == 3);
+            bool hasHeal = !healAvailOnMap || (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3);
+            int manaPct = (cp->cplayer->maxMana > 0)
+                          ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) : 0;
+
+            auto arch = tactics.archetype;
+            bool aggroArch = (arch == PlayerTactics::KeeperArchetype::TempoAggressor
+                              || arch == PlayerTactics::KeeperArchetype::CrimsonAssassin
+                              || arch == PlayerTactics::KeeperArchetype::ShadowRaider);
+            bool lateArch = (arch == PlayerTactics::KeeperArchetype::GoldenTycoon
+                             || arch == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                             || arch == PlayerTactics::KeeperArchetype::IronBastion
+                             || arch == PlayerTactics::KeeperArchetype::NecroLord);
+            bool smallMap = (tactics.passport.computed && std::max(tactics.passport.mapW, tactics.passport.mapH) <= 58);
+
+            // v28.0 Phase F9 (#50b): Gently tune readiness targets (-0.4 Lv) & decay start (t=3600) so 3P/4P
+            // Keepers push decisively after building their core spike instead of turtling to 45k timeout!
+            int targetTenths = (aggroArch || smallMap) ? 31 : (lateArch ? 44 : 38);
+            int reqLv4 = (aggroArch || smallMap) ? 3 : (lateArch ? 5 : 4);
+
+            // SafeEconomyBudget modifier: rich/gem maps push slightly higher spike; poor/depleted push earlier!
+            if (tactics.hasSafeGem || tactics.safePaydayRunwayTenths >= 50) {
+                targetTenths += 4;
+            } else if (tactics.safeEcoDeficitMode || tactics.safePaydayRunwayTenths < 22) {
+                targetTenths -= 8;
+                reqLv4 = std::max(2, reqLv4 - 2);
+            }
+
+            // Smooth anti-passivity decay starting at t=3600 (fully lifted at stalemateBreak or t>=8400)
+            if (tactics.stalemateBreakActive || tick >= 8400u) {
+                targetTenths = 10;
+                reqLv4 = 0;
+            } else if (tick > 3600u) {
+                int decay = (int) ((tick - 3600u) / 200u);
+                targetTenths = std::max(18, targetTenths - decay);
+                reqLv4 = std::max(1, reqLv4 - (decay / 5));
+            }
+
+            RoomInventory arInv;
+            collectRoomInventory(cp, arInv);
+            bool pitDisabled = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) != 3
+                                || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
+            bool levelSpikeOk = pitDisabled || hasDarkAngelOrHorny
+                                || (top6Tenths >= targetTenths && lv4Plus >= reqLv4);
+            bool powerSpike = levelSpikeOk && (hasHeal || tick >= 6000u)
+                              && manaPct >= 35 && avgHp >= 75;
+            bool ready80 = pitDisabled || hasDarkAngelOrHorny
+                           || (top6Tenths * 10 >= targetTenths * 8 && lv4Plus >= std::max(1, reqLv4 - 1));
+
+            tactics.attackReadyCacheTick = tick;
+            tactics.attackReadyCacheValid = true;
+            tactics.attackReadyTop6LvTenths = top6Tenths;
+            tactics.attackReadyLv4Plus = lv4Plus;
+            tactics.attackReadyTargetTenths = targetTenths;
+            tactics.attackReadyPowerSpike = powerSpike;
+            tactics.attackReady80Pct = ready80;
+            tactics.attackReadyHasHeal = hasHeal;
+        }
+
+        ev.top6LvTenths = tactics.attackReadyTop6LvTenths;
+        ev.lv4Plus = tactics.attackReadyLv4Plus;
+        ev.targetLvTenths = tactics.attackReadyTargetTenths;
+        ev.powerSpikeReady = tactics.attackReadyPowerSpike;
+        ev.ready80Pct = tactics.attackReady80Pct;
+        ev.hasHeal = tactics.attackReadyHasHeal;
+
+        // Honest lower floor for unseen enemy keeper army (calibrated in defenceFor() scale; NEVER overrides Good Heroes!)
+        if (isGoodHero) {
+            ev.estEnemyPower = std::max(350, observedEnemyPower);
+        } else {
+            int expectedByTick = 400 + (int) std::min<uint32_t>(tick / 3u, 1800u);
+            if (oppConf < 55 || observedEnemyPower < 400) {
+                ev.estEnemyPower = std::max(observedEnemyPower, expectedByTick);
+            } else {
+                ev.estEnemyPower = std::max(400, observedEnemyPower);
+            }
+        }
+        return ev;
+    }
+
+    // ========================================================================
+    // v28.0 Phase F2 (#17): SmartHeroFarming — CaptureMode vs KillMode + Hard Rush vs Ranged!
+    // ========================================================================
+    HeroFarmEval evaluateHeroFarmState(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
+        HeroFarmEval hf;
+        if (!cp || !cp->world || !cp->cplayer) return hf;
+        // v28.0 Phase F8 (#22): Per-tick cache (eliminates 12x redundant scans!) + filter 0xD8/0x4C/beingDragged
+        // so imprisoned/unconscious Heroes in our Prison NEVER permanently lock captureMode/hardRushRanged!
+        uint32_t tick = cp->world->getGameTick();
+        if (tactics.heroFarmCacheValid && tactics.heroFarmCacheTick == tick) {
+            hf.seen = tactics.heroFarmCacheSeen;
+            hf.captureMode = tactics.heroFarmCacheCapture;
+            hf.killMode = tactics.heroFarmCacheKill;
+            hf.hardRushRanged = tactics.heroFarmCacheHardRush;
+            hf.meleeCount = tactics.heroFarmCacheMelee;
+            hf.rangedCount = tactics.heroFarmCacheRanged;
+            return hf;
+        }
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+
+        PlayerEconomyStats st = computePlayerEconomyStats(cp->world, cp->cplayer);
+        int ownAvgLv = std::max(1, st.avgLevelTenths / 10);
+
+        int sTierValuable = 0;
+        int aTierValuable = 0;
+        int totalVisibleHeroes = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!pl) break;
+            pTag = pl->nextIdx;
+            if (pl->f0_tagId != dk2::g_goodPlayerId) continue;
+            forEachOwnedCreatureSafe(pl, [&](dk2::CCreature *hc) -> bool {
+                if (!hc || !hc->creatureData || hc->f3C_health <= 0) return true;
+                if (hc->cstate.currentStateId == 0xD8 || hc->cstate.currentStateId == 0x4C) return true;
+                if (hc->beingDragged != 0 || (hc->stateFlags & 0x00200001u) != 0u) return true;
+                int hx = (int) (hc->f16_pos.x >> 12);
+                int hy = (int) (hc->f16_pos.y >> 12);
+                if (!isGridCellVisible(visGrid, visW, visH, hx, hy)) return true;
+                ++totalVisibleHeroes;
+                uint8_t tid = hc->typeId;
+                int lv = (int) hc->level;
+                if (creatureDropRole(hc) == DropRole::RangedOrMagic) ++hf.rangedCount;
+                else ++hf.meleeCount;
+
+                bool isSTier = (tid == 19u /*Monk*/ || tid == 16u /*Wizard*/ || tid == 13u /*Knight*/
+                                || tid == 15u /*Giant*/ || tid == 20u /*Fairy*/ || tid == 28u /*StoneKnight*/
+                                || tid == 30u /*RoyalGuard*/ || isHeroBossCreature(hc));
+                bool isATier = (tid == 17u /*Elf*/ || tid == 25u /*Guard*/ || tid == 18u /*Thief*/);
+                if (isSTier && lv >= std::max(1, ownAvgLv - 2)) {
+                    ++sTierValuable;
+                } else if (isATier && lv >= std::max(1, ownAvgLv - 1)) {
+                    ++aTierValuable;
+                }
+                return true;
+            });
+        }
+        hf.seen = (totalVisibleHeroes > 0) || tactics.goodHeroesSeen;
+        if (totalVisibleHeroes > 0) {
+            hf.captureMode = (sTierValuable >= 1 || aTierValuable >= 2);
+            hf.killMode = !hf.captureMode && (ownAvgLv >= 4);
+            hf.hardRushRanged = (hf.rangedCount > 0 && (hf.meleeCount == 0 || hf.rangedCount >= hf.meleeCount * 2));
+        } else if (tactics.goodHeroesSeen) {
+            hf.captureMode = true;  // Default conservative capture if Good Heroes seen in memory
+        }
+        tactics.heroFarmCacheTick = tick;
+        tactics.heroFarmCacheValid = true;
+        tactics.heroFarmCacheSeen = hf.seen;
+        tactics.heroFarmCacheCapture = hf.captureMode;
+        tactics.heroFarmCacheKill = hf.killMode;
+        tactics.heroFarmCacheHardRush = hf.hardRushRanged;
+        tactics.heroFarmCacheMelee = hf.meleeCount;
+        tactics.heroFarmCacheRanged = hf.rangedCount;
+        return hf;
+    }
+
+    // ========================================================================
+    // v28.0 Phase F2 (#15 & #16): Unified Room Gates (shared across all 3 builders!)
+    // ========================================================================
+    bool isPrisonWantedNow(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, const RoomInventory &inv, int money) {
+        if (!cp || !cp->cplayer) return false;
+        if (cp->cplayer->fun_4BAB20(CRoom_typeId_Prison) != 3
+            || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Prison)) {
+            return false;
+        }
+        if (inv.prison.rooms > 0) return true;
+        // 1. Live combat / open enemy contact / Siege
+        if (hasRealCombatImpl(cp) || tactics.situation.heartInDanger || countSeenEnemyContacts(tactics) > 0) {
+            return true;
+        }
+        // 2. Valuable Good Heroes discovered (CaptureMode!)
+        HeroFarmEval hf = evaluateHeroFarmState(cp, tactics);
+        if (hf.captureMode) return true;
+        // 3. Pre-build Prison at ~80% AttackReadiness so it finishes (~400t) right before the first big fight!
+        AttackReadinessEval ar = evaluateAttackReadiness(cp, tactics, 0, 0, false);
+        if (ar.ready80Pct && inv.library.rooms > 0 && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)) {
+            return true;
+        }
+        // 4. Gold abundance once combat core (Library + Pit + Workshop + Torture) is built
+        bool coreBuilt = (inv.library.rooms > 0 && inv.combatPit.rooms > 0
+                          && inv.workshop.rooms > 0 && inv.torture.rooms > 0);
+        if (coreBuilt && (money >= 25000 || tactics.hasSafeGem)) return true;
+        return false;
+    }
+
+    bool isTrainingRoomWantedNow(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, const RoomInventory &inv, int money) {
+        if (!cp || !cp->cplayer) return false;
+        if (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) != 3
+            || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_unk_7)) {
+            return false;
+        }
+        // Always allow immediately if CombatPit is disabled on this custom map!
+        bool pitAvail = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
+                         && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
+        if (!pitAvail) return true;
+        // Otherwise strictly AFTER basic core (Library + Pit + Lair + Hatchery + Workshop)
+        bool coreDone = (inv.library.rooms > 0 && inv.combatPit.rooms > 0
+                         && inv.lair.rooms > 0 && inv.hatchery.rooms > 0 && inv.workshop.rooms > 0);
+        if (!coreDone) return false;
+        // Needed for Salamanders on Lava maps, Undead leveling (Skeleton/Vampire Lv1-3), or Lv4 Teleport Imps when rich!
+        bool hasUndeadNeedingTrain = (cp->cplayer->GetNumberOfCreaturesOfType(9u) > 0u
+                                      || cp->cplayer->GetNumberOfCreaturesOfType(8u) > 0u);
+        if (tactics.passport.hasLava || hasUndeadNeedingTrain || money >= 18000) {
+            return true;
+        }
+        return false;
+    }
+
 }  // namespace patch::smart_ai::detail
 
 // ============================================================================
@@ -693,13 +1160,15 @@ namespace patch::smart_ai::detail {
 //  - Horny Spearhead: dynamically releases army CTA when visGrid confirms enemy door
 //    destroyed/opened (or upper timeout 200t), NEVER a blind 40-60t timer!
 // ============================================================================
-char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
         return tendancySpeedLeft;
     }
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics || (!tactics->hornySpearheadActive && !tactics->feintActive)) {
+        return tendancySpeedLeft;
+    }
     syncMapState();
-    PlayerTactics *tactics = findOrCreateTactics(cp);
-    if (!tactics) return tendancySpeedLeft;
     uint32_t tick = cp->world->getGameTick();
     if (isPeaceTruceActive(tick)) return tendancySpeedLeft;
     if (tactics->situation.heartInDanger) {
@@ -753,6 +1222,9 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
         uint32_t fAge = (tick >= tactics->feintStartTick) ? (tick - tactics->feintStartTick) : 0u;
         if (fAge > 140u) {
             tactics->feintActive = false;
+            aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u expired without Phase-2 CTA (flank=(%u,%u) mana=%d ctaInUse=%d)",
+                  (int) myTag, tick, (unsigned) tactics->feintFlankX, (unsigned) tactics->feintFlankY,
+                  cp->cplayer->mana, (int) ((cp->flags & MCPF_CallToArmsInUse) != 0));
         } else if (fAge >= 80u && (cp->flags & MCPF_CallToArmsInUse) == 0
                    && cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3) {
             tactics->fairCtaTargetX = tactics->feintFlankX;
@@ -768,6 +1240,23 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
                       fAge, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY);
                 return afterCta;
             }
+            // v28.0 Phase F11 (#56): If flank CTA couldn't fire by fAge >= 120t, give 1 fallback CTA attempt
+            // on the front vector (if valid & unblocked) instead of letting the feint silently rot!
+            if (fAge >= 120u && tactics->feintFrontX > 2u && tactics->feintFrontY > 2u
+                && !isCtaTargetBlocked(*tactics, tactics->feintFrontX, tactics->feintFrontY, tick)) {
+                tactics->fairCtaTargetX = tactics->feintFrontX;
+                tactics->fairCtaTargetY = tactics->feintFrontY;
+                tactics->breachCtaDispatching = true;
+                char afterFront = patch::smart_ai::tickFairCallToArmsStart(cp, tendancySpeedLeft);
+                tactics->breachCtaDispatching = false;
+                if (afterFront < tendancySpeedLeft) {
+                    tactics->feintActive = false;
+                    tactics->lastMajorAttackTick = tick;
+                    aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u PHASE-2 FRONT-FALLBACK CTA (%u,%u) after %ut",
+                          (int) myTag, tick, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY, fAge);
+                    return afterFront;
+                }
+            }
         }
         return tendancySpeedLeft;
     }
@@ -777,6 +1266,33 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
         return tendancySpeedLeft;
     }
     // Start new Feint & Pincer only when army >= 15, stalemateBreak / active FlankVectorShift Execute / ExposedRear,
+    return tendancySpeedLeft;
+}
+
+char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
+    if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
+        return tendancySpeedLeft;
+    }
+    syncMapState();
+    PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (!tactics) return tendancySpeedLeft;
+    uint32_t tick = cp->world->getGameTick();
+    if (isPeaceTruceActive(tick)) return tendancySpeedLeft;
+    if (tactics->situation.heartInDanger) {
+        tactics->feintActive = false;
+        tactics->hornySpearheadActive = false;
+        return tendancySpeedLeft;
+    }
+    if (tactics->hornySpearheadActive || tactics->feintActive) {
+        char afterFollow = tickActiveBreachFollowThrough(cp, tendancySpeedLeft);
+        if (afterFollow != tendancySpeedLeft) return afterFollow;
+    }
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    uint16_t myTag = cp->cplayer->f0_tagId;
+
+    // ------------------------------------------------------------------------
+    // BREACH C: Initiate Feint & Pincer (Phase 1 — drop 2-3 melee decoys on front, NO CTA!)
     // NOT while banking mana for Summon Horny (preserves 4P Horny Spearheads!), cooldown 2,400t.
     const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
     bool wantFeint = (tactics->stalemateBreakActive
@@ -784,10 +1300,12 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
                           && tactics->activeGambitPhase == PlayerTactics::GambitPhase::Execute)
                       || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear)
                      && !isHornyManaBankingActive(cp, tactics, tick)
+                     && cp->cplayer->mana >= 15000
                      && bb.livingCombatCount >= 15
                      && tactics->situation.avgHpPct >= 72
                      && tendancySpeedLeft >= 2
                      && (cp->flags & MCPF_CallToArmsInUse) == 0
+                     && cp->cannotAttackCounter == 0
                      && (tactics->lastFeintTick == 0u || tick < tactics->lastFeintTick
                          || (tick - tactics->lastFeintTick) >= 2400u);
     if (!wantFeint || !tactics->influence.valid) return tendancySpeedLeft;
@@ -819,7 +1337,8 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     // via visGrid BEFORE dropping Phase-1 decoys! Lifts Feint Phase-1 -> Phase-2 conversion from 9.5% -> 60%+!
     int visW = 0, visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
-    if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, flankX, flankY)) {
+    if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, flankX, flankY)
+        || isCtaTargetBlocked(*tactics, flankX, flankY, tick)) {
         bool foundOpen = false;
         int bestDist = INT32_MAX;
         uint16_t openX = 0, openY = 0;
@@ -829,7 +1348,8 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
                 if (nx < 2 || ny < 2 || nx >= mapW - 2 || ny >= mapH - 2) continue;
                 int d = std::abs(dx) + std::abs(dy);
                 if (d >= bestDist) continue;
-                if (isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) nx, (uint16_t) ny)) {
+                if (!isCtaTargetBlocked(*tactics, (uint16_t) nx, (uint16_t) ny, tick)
+                    && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) nx, (uint16_t) ny)) {
                     bestDist = d;
                     openX = (uint16_t) nx;
                     openY = (uint16_t) ny;

@@ -1,4 +1,5 @@
 #include "smart_ai_internal.h"
+#include <filesystem>
 
 namespace patch::smart_ai::detail {
 
@@ -1266,6 +1267,16 @@ namespace patch::smart_ai::detail {
         "and Lava barriers (StoneBridge only on Lava) toward gold, Mana Vaults, flanks and enemies\n",
         false
     );
+    flame_config::define_flame_option<bool> o_enable_doors(
+        "flame:ai:enable-doors", flame_config::OG_Config,
+        "Allow Smart AI to manufacture and place doors/barricades (false = no doors/barricades)\n",
+        false
+    );
+    flame_config::define_flame_option<bool> o_enable_traps(
+        "flame:ai:enable-traps", flame_config::OG_Config,
+        "Allow Smart AI to manufacture and place chokepoint traps (false = save gold/crafters for doors & Bile Demons)\n",
+        false
+    );
     flame_config::define_flame_option<bool> o_multiplayer(
         "flame:ai:multiplayer", flame_config::OG_Config,
         "Allow the smart AI overlay in multiplayer games\n"
@@ -1283,13 +1294,34 @@ namespace patch::smart_ai::detail {
         "Empty disables file logging\n",
         ""
     );
+    flame_config::define_flame_option<bool> o_match_logs(
+        "flame:ai:match-logs", flame_config::OG_Config,
+        "Save a separate Smart AI log file for every match into flame/logs/ (continues the same match file across saves & reloads)\n",
+        true
+    );
 
 
     namespace {
         FILE *g_aiLogFp = nullptr;
-        std::string g_aiLogPath;
+        std::wstring g_aiLogPathW;
+        std::wstring g_activeMatchLogPathW;
         bool g_aiLogAtExitRegistered = false;
         uint32_t g_aiLogLinesSinceFlush = 0;
+
+        std::filesystem::path resolveMatchLogsDirFs() {
+            namespace fs = std::filesystem;
+            wchar_t exeBuf[MAX_PATH * 4]{};
+            DWORD len = GetModuleFileNameW(nullptr, exeBuf, (DWORD) (sizeof(exeBuf) / sizeof(exeBuf[0])));
+            std::error_code ec;
+            if (len > 0 && len < (DWORD) (sizeof(exeBuf) / sizeof(exeBuf[0]))) {
+                return fs::path(exeBuf).parent_path() / L"flame" / L"logs";
+            }
+            return fs::current_path(ec) / L"flame" / L"logs";
+        }
+
+        std::filesystem::path getMatchSaveIndexFs() {
+            return resolveMatchLogsDirFs() / L".match_saves.idx";
+        }
 
         void __cdecl closeAiLogFile() {
             if (g_aiLogFp) {
@@ -1297,10 +1329,261 @@ namespace patch::smart_ai::detail {
                 std::fclose(g_aiLogFp);
                 g_aiLogFp = nullptr;
             }
-            g_aiLogPath.clear();
+            g_aiLogPathW.clear();
             g_aiLogLinesSinceFlush = 0;
         }
+
+        void ensureMatchLogDir() {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::create_directories(resolveMatchLogsDirFs(), ec);
+        }
+
+        bool fileExistsW(const std::filesystem::path &path) {
+            if (path.empty()) return false;
+            DWORD attr = GetFileAttributesW(path.c_str());
+            return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        }
+
+        std::wstring utf8OrAnsiToWide(const std::string &s) {
+            if (s.empty()) return std::wstring();
+            int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
+            UINT cp = CP_UTF8;
+            DWORD flags = MB_ERR_INVALID_CHARS;
+            if (n <= 0) {
+                cp = CP_ACP;
+                flags = 0;
+                n = MultiByteToWideChar(cp, flags, s.data(), (int) s.size(), nullptr, 0);
+            }
+            if (n <= 0) return std::wstring();
+            std::wstring out((size_t) n, L'\0');
+            MultiByteToWideChar(cp, flags, s.data(), (int) s.size(), out.data(), n);
+            return out;
+        }
+
+        std::string wideToUtf8(const std::wstring &w) {
+            if (w.empty()) return std::string();
+            int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), nullptr, 0, nullptr, nullptr);
+            if (n <= 0) return std::string();
+            std::string out((size_t) n, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), out.data(), n, nullptr, nullptr);
+            return out;
+        }
+
+        std::string sanitizeFileToken(const std::string &raw, const char *fallback, size_t maxLen = 40) {
+            std::string out;
+            out.reserve(std::min(raw.size(), maxLen));
+            for (unsigned char c : raw) {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                    out.push_back((char) c);
+                } else if (c == ' ' || c == '.') {
+                    if (!out.empty() && out.back() != '_') out.push_back('_');
+                }
+                if (out.size() >= maxLen) break;
+            }
+            while (!out.empty() && out.back() == '_') out.pop_back();
+            return out.empty() ? std::string(fallback) : out;
+        }
+
+        std::string sanitizeMapTag(const std::wstring &mapName) {
+            std::string narrow;
+            narrow.reserve(mapName.size());
+            for (wchar_t wc : mapName) {
+                if (wc >= 32 && wc < 127) narrow.push_back((char) wc);
+                else narrow.push_back('_');
+            }
+            return sanitizeFileToken(narrow, "match", 40);
+        }
+
+        std::string normalizeSaveKey(const char *savePath) {
+            if (!savePath || !savePath[0]) return std::string();
+            std::string s(savePath);
+            size_t slash = s.find_last_of("\\/");
+            if (slash != std::string::npos) s = s.substr(slash + 1);
+            // Strip .sav / .nsav extension case-insensitively
+            auto stripExt = [&](const char *ext) {
+                size_t elen = std::strlen(ext);
+                if (s.size() > elen) {
+                    bool match = true;
+                    for (size_t i = 0; i < elen; ++i) {
+                        char a = s[s.size() - elen + i];
+                        char b = ext[i];
+                        if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+                        if (a != b) { match = false; break; }
+                    }
+                    if (match) s.resize(s.size() - elen);
+                }
+            };
+            stripExt(".nsav");
+            stripExt(".sav");
+            std::string key;
+            key.reserve(s.size());
+            for (unsigned char c : s) {
+                if (c >= 'A' && c <= 'Z') c = (unsigned char) (c - 'A' + 'a');
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '(' || c == ')' || c == ' ') {
+                    key.push_back((char) c);
+                }
+            }
+            return key;
+        }
+
+        std::vector<std::pair<std::string, std::string>> readSaveLogIndex() {
+            std::vector<std::pair<std::string, std::string>> rows;
+            std::filesystem::path idxPath = getMatchSaveIndexFs();
+            FILE *fp = _wfopen(idxPath.c_str(), L"r");
+            if (!fp) return rows;
+            char buf[512];
+            while (std::fgets(buf, sizeof(buf), fp)) {
+                size_t len = std::strlen(buf);
+                while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+                char *eq = std::strchr(buf, '=');
+                if (!eq || eq == buf) continue;
+                *eq = '\0';
+                std::string k(buf);
+                std::string v(eq + 1);
+                if (!k.empty() && !v.empty()) {
+                    rows.emplace_back(std::move(k), std::move(v));
+                }
+            }
+            std::fclose(fp);
+            return rows;
+        }
+
+        void writeSaveLogIndex(const std::vector<std::pair<std::string, std::string>> &rows) {
+            ensureMatchLogDir();
+            std::filesystem::path idxPath = getMatchSaveIndexFs();
+            FILE *fp = _wfopen(idxPath.c_str(), L"w");
+            if (!fp) return;
+            // Keep at most the most recent 128 save->log links
+            size_t start = (rows.size() > 128u) ? (rows.size() - 128u) : 0u;
+            for (size_t i = start; i < rows.size(); ++i) {
+                std::fprintf(fp, "%s=%s\n", rows[i].first.c_str(), rows[i].second.c_str());
+            }
+            std::fclose(fp);
+        }
+
+        std::wstring lookupSaveLogW(const std::string &saveKey) {
+            if (saveKey.empty()) return std::wstring();
+            auto rows = readSaveLogIndex();
+            for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+                if (it->first == saveKey) {
+                    std::filesystem::path entry = utf8OrAnsiToWide(it->second);
+                    if (entry.is_relative()) {
+                        // Support both bare filename (new) and legacy "flame\\logs\\..." entries
+                        entry = resolveMatchLogsDirFs() / entry.filename();
+                    }
+                    return entry.wstring();
+                }
+            }
+            return std::wstring();
+        }
+
+        void linkSaveToLog(const std::string &saveKey, const std::wstring &logPathW) {
+            if (saveKey.empty() || logPathW.empty()) return;
+            // Store just the filename so moving/renaming the game folder still preserves save->log links!
+            std::string fileNameUtf8 = wideToUtf8(std::filesystem::path(logPathW).filename().wstring());
+            if (fileNameUtf8.empty()) return;
+            auto rows = readSaveLogIndex();
+            rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                      [&](const auto &p) { return p.first == saveKey; }),
+                       rows.end());
+            rows.emplace_back(saveKey, std::move(fileNameUtf8));
+            writeSaveLogIndex(rows);
+        }
+
+        std::wstring makeUniqueMatchLogPathW(const std::wstring &mapName, const std::string &loadSaveKey) {
+            ensureMatchLogDir();
+            std::filesystem::path dir = resolveMatchLogsDirFs();
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::string mapTag = sanitizeMapTag(mapName);
+            char baseBuf[256];
+            if (!loadSaveKey.empty()) {
+                std::string saveTag = sanitizeFileToken(loadSaveKey, "save", 24);
+                std::snprintf(baseBuf, sizeof(baseBuf), "%04u-%02u-%02u_%02u-%02u-%02u_%s_load_%s",
+                              (unsigned) st.wYear, (unsigned) st.wMonth, (unsigned) st.wDay,
+                              (unsigned) st.wHour, (unsigned) st.wMinute, (unsigned) st.wSecond,
+                              mapTag.c_str(), saveTag.c_str());
+            } else {
+                std::snprintf(baseBuf, sizeof(baseBuf), "%04u-%02u-%02u_%02u-%02u-%02u_%s",
+                              (unsigned) st.wYear, (unsigned) st.wMonth, (unsigned) st.wDay,
+                              (unsigned) st.wHour, (unsigned) st.wMinute, (unsigned) st.wSecond,
+                              mapTag.c_str());
+            }
+            std::filesystem::path candidate = dir / utf8OrAnsiToWide(std::string(baseBuf) + ".log");
+            for (int n = 2; fileExistsW(candidate) && n <= 99; ++n) {
+                candidate = dir / utf8OrAnsiToWide(std::string(baseBuf) + "_" + std::to_string(n) + ".log");
+            }
+            return candidate.wstring();
+        }
+
+        std::wstring resolveActiveAiLogPathW() {
+            // Automated sandbox / tournament runs with explicit log-file keep exact control
+            if (patch::ai_sandbox::enabled() && !o_log_file.get().empty()) {
+                return utf8OrAnsiToWide(o_log_file.get());
+            }
+            if (o_match_logs.get()) {
+                return g_activeMatchLogPathW;  // empty during main menu -> zero junk menu log
+            }
+            return utf8OrAnsiToWide(o_log_file.get());
+        }
     }  // namespace
+
+    void beginMatchLogFile(const std::wstring &mapName, bool isLoadedSave, const char *savePath) {
+        if (!o_match_logs.get()) {
+            g_activeMatchLogPathW.clear();
+            return;
+        }
+        if (patch::ai_sandbox::enabled() && !o_log_file.get().empty()) {
+            return;
+        }
+        if (!isLoadedSave && (mapName.empty() || mapName == L"FrontEnd3DLevel")) {
+            endMatchLogFile();
+            return;
+        }
+        std::wstring effectiveMap = (mapName.empty() || mapName == L"FrontEnd3DLevel")
+                                        ? std::wstring(L"saved_match")
+                                        : mapName;
+        closeAiLogFile();
+        if (isLoadedSave) {
+            std::string saveKey = normalizeSaveKey(savePath);
+            std::wstring existing = lookupSaveLogW(saveKey);
+            if (!existing.empty() && fileExistsW(existing)) {
+                g_activeMatchLogPathW = existing;
+            } else {
+                g_activeMatchLogPathW = makeUniqueMatchLogPathW(effectiveMap, saveKey);
+                if (!saveKey.empty()) {
+                    linkSaveToLog(saveKey, g_activeMatchLogPathW);
+                }
+            }
+        } else {
+            g_activeMatchLogPathW = makeUniqueMatchLogPathW(effectiveMap, std::string());
+        }
+    }
+
+    void noteMatchLogSaved(const char *savePath, const std::wstring &mapName, uint32_t tick) {
+        if (!o_match_logs.get()) return;
+        if (patch::ai_sandbox::enabled() && !o_log_file.get().empty()) return;
+        std::string saveKey = normalizeSaveKey(savePath);
+        if (saveKey.empty()) return;
+        if (g_activeMatchLogPathW.empty() && !mapName.empty() && mapName != L"FrontEnd3DLevel") {
+            g_activeMatchLogPathW = makeUniqueMatchLogPathW(mapName, std::string());
+        }
+        if (!g_activeMatchLogPathW.empty()) {
+            linkSaveToLog(saveKey, g_activeMatchLogPathW);
+            std::string fname = wideToUtf8(std::filesystem::path(g_activeMatchLogPathW).filename().wstring());
+            aiLog("[smart_ai] === GAME SAVED: save=%s map=%ls tick=%u log=%s ===",
+                  saveKey.c_str(), mapName.c_str(), tick, fname.c_str());
+            flushAiLogs();
+        }
+    }
+
+    void endMatchLogFile() {
+        closeAiLogFile();
+        g_activeMatchLogPathW.clear();
+    }
 
     void flushAiLogs() {
         if (g_aiLogFp) {
@@ -1316,15 +1599,15 @@ namespace patch::smart_ai::detail {
         vsnprintf(msg, sizeof(msg), format, args);
         va_end(args);
         patch::log::dbg("%s", msg);
-        const std::string &path = o_log_file.get();
-        if (path.empty()) return;
+        std::wstring pathW = resolveActiveAiLogPathW();
+        if (pathW.empty()) return;
         // v16.0 Phase 4: Persistent 8KB buffered FILE* replaces 233k CreateFile/CloseHandle syscalls!
-        if (!g_aiLogFp || g_aiLogPath != path) {
+        if (!g_aiLogFp || g_aiLogPathW != pathW) {
             closeAiLogFile();
-            g_aiLogFp = std::fopen(path.c_str(), "a");
+            g_aiLogFp = _wfopen(pathW.c_str(), L"a");
             if (!g_aiLogFp) return;
             std::setvbuf(g_aiLogFp, nullptr, _IOFBF, 8192);
-            g_aiLogPath = path;
+            g_aiLogPathW = pathW;
             if (!g_aiLogAtExitRegistered) {
                 g_aiLogAtExitRegistered = true;
                 std::atexit(closeAiLogFile);
@@ -1389,4 +1672,8 @@ namespace patch::smart_ai::detail {
      * runtime option changes cannot stack the bonuses.
      */
 }  // namespace patch::smart_ai::detail
+
+std::wstring patch::smart_ai::getMatchLogsDirW() {
+    return detail::resolveMatchLogsDirFs().wstring();
+}
 

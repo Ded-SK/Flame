@@ -6,6 +6,7 @@
 #define FLAME_PATCH_SMART_AI_H
 
 #include <cstdint>
+#include <string>
 
 namespace dk2 {
     struct MyComputerPlayer;
@@ -42,7 +43,10 @@ namespace patch::smart_ai {
      * that bonuses cannot be applied twice to a restarted dungeon keeper.
      */
     void reset();
-    void onMatchStart(dk2::CWorld *world, bool isLoadedSave);
+    void onMatchStart(dk2::CWorld *world, bool isLoadedSave, const char *savePath = nullptr);
+    void onSaveGame(dk2::CWorld *world, const char *savePath);
+    void onLoadGame(dk2::CWorld *world, const char *savePath);
+    std::wstring getMatchLogsDirW();
 
     /**
      * Applies one-time tuning to a freshly initialized computer player.
@@ -222,6 +226,10 @@ namespace patch::smart_ai {
      */
     bool shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
     bool shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    void noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    bool isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
+    int getDungeonHeartHpPercent(dk2::MyComputerPlayer *cp);
+    bool isVisibleEnemyReaperNearTile(dk2::MyComputerPlayer *cp, int tx, int ty, int radius);
 
     /**
      * True when the low-army reserve guard is currently active, i.e. the
@@ -541,6 +549,10 @@ namespace patch::smart_ai {
     char tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     bool isPrePaydayTrainingFreeze(dk2::MyComputerPlayer *cp);
     char tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickRearBuildDuringDistantCombat(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickPostCtaHandRedistribute(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickPostCtaHeartEmergencyRecall(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     bool getKeeperLiveBrief(uint16_t playerTagId, const char *&outArchetype,
                             const char *&outGambit, const char *&outPhase, const char *&outTempo);
 
@@ -715,6 +727,10 @@ namespace patch::smart_ai {
     char tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
 
     bool smartChokepointDefense();
+    bool enableDoors();
+    bool enableTraps();
+    bool isGemMiningPaused(dk2::MyComputerPlayer *cp);
+    void callVanillaGoldDigIfAllowed(dk2::MyComputerPlayer *cp);
     int chokepointIntervalTicks();
     int chokepointMaxDoors();
     int chokepointMaxTraps();

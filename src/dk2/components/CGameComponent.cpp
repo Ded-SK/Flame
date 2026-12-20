@@ -147,7 +147,8 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
         CWorld_instance.fun_5111E0();
     }
     if (!gameCfg.useFe2d_unk1 && !gameCfg.useFe3d) {
-        patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0);
+        const char *loadedSavName = gameCfg.hasSaveFile ? gameCfg.getSavFile() : nullptr;
+        patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0, loadedSavName);
         patch::live_hud::onMatchStart(this->gameSession.pWorld);
     }
     if (!gameCfg.useFe2d_unk1) {

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <lodepng.h>
 #include <map>
 #include <string>
@@ -15,10 +16,12 @@
 #include "MyTimer.h"
 #include "alt_res_section.h"
 #include "options_section.h"
+#include "patches/smart_ai.h"
 #include "patches/welcome_window/resources/resources.h"
 #include "tools/bug_hunter/MyVersionInfo.h"
 #include "tools/last_error.h"
 #include "welcome_window_imgui.h"
+#include <shellapi.h>
 
 static ImVec2 operator -(const ImVec2& l, const ImVec2& r) { return {l.x - r.x, l.y - r.y}; }
 static ImVec2 operator +(const ImVec2& l, const ImVec2& r) { return {l.x + r.x, l.y + r.y}; }
@@ -254,8 +257,19 @@ struct WelcomeWindow {
 
     bool is_settings = false;
     bool confirm_defaults = false;
+    bool confirm_clear_logs = false;
     bool options_loaded = false;
     float anim_time = 0.0f;
+
+    struct MatchLogEntry {
+        std::string name;
+        uint64_t sizeBytes = 0;
+        std::filesystem::file_time_type mtime{};
+    };
+    std::vector<MatchLogEntry> _log_entries;
+    uint64_t _log_total_bytes = 0;
+    bool _logs_scanned = false;
+    std::string _logs_status_msg;
 
     SIZE _bg_size{};
     ImTextureID _bg = ImTextureID_Invalid;
@@ -531,21 +545,21 @@ struct WelcomeWindow {
         quickBoolCheckbox("Skip Intro Movies", "flame:skip-intro",
                           "Skip Bullfrog / EA intro videos straight to the Main Menu.");
 
-        dk2_ui::drawSectionHeader(titleFont(), "SMART AI & FLAME v27.0");
+        dk2_ui::drawSectionHeader(titleFont(), "SMART AI & FLAME v28.0");
         // Non-destructive 1-click presets: switches ONLY flame:ai:enabled without touching custom [flame.ai] settings!
         bool aiOn = getOptBool("flame:ai:enabled");
         ImGui::TextDisabled("Active Preset:");
         ImGui::SameLine();
         ImGui::TextColored(aiOn ? ImVec4(0.96f, 0.78f, 0.38f, 1.0f) : ImVec4(0.68f, 0.74f, 0.80f, 1.0f),
-                           "%s", aiOn ? "Smart AI v27 (100% Fair)" : "Pure Fix (Vanilla AI)");
-        if (ImGui::Button("Preset: Smart AI v27", ImVec2(170, 26))) {
+                           "%s", aiOn ? "Smart AI v28 (100% Fair)" : "Pure Fix (Vanilla AI)");
+        if (ImGui::Button("Preset: Smart AI v28", ImVec2(170, 26))) {
             auto it = _opt._options.find("flame:ai:enabled");
             if (it != _opt._options.end() && it->second) {
                 it->second->value.bool_value = true;
                 _opt.update_changes();
             }
         }
-        Tooltip("Enables fair Ded_AI_v27 Skirmish/MP AI (keeps all your [flame.ai] settings).");
+        Tooltip("Enables fair Ded_AI_v28 Skirmish/MP AI (keeps all your [flame.ai] settings).");
         ImGui::SameLine();
         if (ImGui::Button("Preset: Pure Fix", ImVec2(150, 26))) {
             auto it = _opt._options.find("flame:ai:enabled");
@@ -577,12 +591,151 @@ struct WelcomeWindow {
         quickBoolCheckbox("No Fog of War (Player Only, SP)", "flame:player-no-fog-of-war",
                           "Reveals the dungeon & minimap strictly for the human player in Single Player. Auto-disabled in Multiplayer; Smart AI stays 100% blind behind its own fair fog-of-war.");
         quickBoolCheckbox("Spectator Mode (Watch AI vs AI, Free Camera)", "flame:spectator-mode",
-                          "Hands Player 1 to Ded_AI_v27 in SP Skirmish, reveals full map for you (AI stays 100% fair), unlocks free camera + F10 Keeper jump, opens Live HUD [F9], and blocks all interference clicks!");
+                          "Hands Player 1 to Ded_AI_v28 in SP Skirmish, reveals full map for you (AI stays 100% fair), unlocks free camera + F10 Keeper jump, and blocks all interference clicks! Press F9 anytime to toggle Live HUD.");
         quickBoolCheckbox("Show Live HUD on Start [F9]", "flame:live-hud",
                           "Show the Obsidian & Forged Gold FLAME LIVE HUD automatically at match start (DirectDraw / D3D renderer; auto-hidden under OpenGL). Toggle anytime in-game with F9.");
 
         dk2_ui::drawSectionHeader(titleFont(), _altRes.isChanged() ? "ALTERNATIVE RESOURCES*" : "ALTERNATIVE RESOURCES");
         _altRes.render();
+    }
+
+    static std::filesystem::path getMatchLogsDir() {
+        return std::filesystem::path(patch::smart_ai::getMatchLogsDirW());
+    }
+
+    void refreshMatchLogsList() {
+        namespace fs = std::filesystem;
+        _log_entries.clear();
+        _log_total_bytes = 0;
+        _logs_scanned = true;
+        std::error_code ec;
+        fs::path dir = getMatchLogsDir();
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+        for (const auto &entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return (char) std::tolower(c); });
+            if (ext != ".log") continue;
+            MatchLogEntry item;
+            item.name = entry.path().filename().string();
+            item.sizeBytes = (uint64_t) entry.file_size(ec);
+            item.mtime = entry.last_write_time(ec);
+            _log_total_bytes += item.sizeBytes;
+            _log_entries.push_back(std::move(item));
+        }
+        std::sort(_log_entries.begin(), _log_entries.end(),
+                  [](const MatchLogEntry &a, const MatchLogEntry &b) {
+                      if (a.mtime != b.mtime) return a.mtime > b.mtime;
+                      return a.name > b.name;
+                  });
+    }
+
+    void clearAllMatchLogs() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path dir = getMatchLogsDir();
+        int removed = 0;
+        if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
+            for (const auto &entry : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string fname = entry.path().filename().string();
+                std::string ext = entry.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return (char) std::tolower(c); });
+                if (ext == ".log" || fname == ".match_saves.idx") {
+                    if (fs::remove(entry.path(), ec) && ext == ".log") {
+                        ++removed;
+                    }
+                }
+            }
+        }
+        refreshMatchLogsList();
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "Cleared %d match log file(s).", removed);
+        _logs_status_msg = buf;
+    }
+
+    void openMatchLogsFolder() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path dir = getMatchLogsDir();
+        fs::create_directories(dir, ec);
+        std::wstring dirW = dir.wstring();
+        ShellExecuteW(nullptr, L"open", dirW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
+    static std::string formatBytesSize(uint64_t bytes) {
+        char buf[48];
+        if (bytes >= 1024ull * 1024ull) {
+            std::snprintf(buf, sizeof(buf), "%.2f MB", (double) bytes / (1024.0 * 1024.0));
+        } else if (bytes >= 1024ull) {
+            std::snprintf(buf, sizeof(buf), "%.1f KB", (double) bytes / 1024.0);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%llu B", (unsigned long long) bytes);
+        }
+        return std::string(buf);
+    }
+
+    void logs_settings() {
+        if (!_logs_scanned) refreshMatchLogsList();
+
+        dk2_ui::drawSectionHeader(titleFont(), "AI MATCH LOGS");
+
+        quickBoolCheckbox("Save Per-Match AI Logs (flame/logs/)", "flame:ai:match-logs",
+                          "ON by default: writes a separate Smart AI log file for every match into flame/logs/ "
+                          "(automatically continues the same file when you save & reload!). "
+                          "Share any .log file for bug reports or AI balance feedback.");
+
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.76f, 0.68f, 0.56f, 0.95f),
+                           "Folder: flame\\logs\\   |   Files: %d   |   Total Size: %s",
+                           (int) _log_entries.size(), formatBytesSize(_log_total_bytes).c_str());
+
+        ImGui::Spacing();
+        float availW = std::max(320.0f, ImGui::GetContentRegionAvail().x);
+        float gap = 8.0f;
+        float openW = std::floor((availW - gap * 2.0f) * 0.45f);
+        float clearW = std::floor((availW - gap * 2.0f) * 0.33f);
+        float refW = std::max(72.0f, availW - openW - clearW - gap * 2.0f);
+        float btnH = 30.0f;
+        if (dk2_ui::forgedButton("##btn_open_logs", "OPEN LOGS FOLDER", {openW, btnH}, titleFont(), 12.5f, true, false, anim_time)) {
+            openMatchLogsFolder();
+        }
+        Tooltip("Open flame\\logs\\ in Windows Explorer to view or send match logs.");
+
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(_log_entries.empty());
+        if (dk2_ui::forgedButton("##btn_clear_logs", "CLEAR LOGS", {clearW, btnH}, titleFont(), 12.5f, false, false, anim_time)) {
+            confirm_clear_logs = true;
+        }
+        ImGui::EndDisabled();
+        Tooltip("Delete all saved per-match .log files in flame\\logs\\ (asks Yes / No).");
+
+        ImGui::SameLine(0.0f, gap);
+        if (dk2_ui::forgedButton("##btn_refresh_logs", "REFRESH", {refW, btnH}, titleFont(), 12.0f, false, false, anim_time)) {
+            _logs_status_msg.clear();
+            refreshMatchLogsList();
+        }
+
+        if (!_logs_status_msg.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), "%s", _logs_status_msg.c_str());
+        }
+
+        dk2_ui::drawSectionHeader(titleFont(), "RECENT MATCH LOGS");
+        ImGui::BeginChild("logs_list_box", {0.0f, 0.0f}, ImGuiChildFlags_Borders);
+        if (_log_entries.empty()) {
+            ImGui::TextColored(ImVec4(0.65f, 0.57f, 0.46f, 0.9f),
+                               "No match logs saved yet. Start any Skirmish or Campaign match and your log will appear here.");
+        } else {
+            for (const auto &item : _log_entries) {
+                ImGui::TextColored(ImVec4(0.94f, 0.88f, 0.76f, 1.0f), "%s", item.name.c_str());
+                ImGui::SameLine(std::max(260.0f, ImGui::GetContentRegionAvail().x - 80.0f));
+                ImGui::TextColored(ImVec4(0.72f, 0.62f, 0.48f, 0.95f), "%s", formatBytesSize(item.sizeBytes).c_str());
+            }
+        }
+        ImGui::EndChild();
     }
 
     void settings_tick() {
@@ -594,13 +747,19 @@ struct WelcomeWindow {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5.0f);
-        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v27.0");
+        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v28.0");
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("Settings", ImGuiTabBarFlags_None)) {
             if (ImGui::BeginTabItem("Quick Setup")) {
                 ImGui::BeginChild("quick_scroll", {0, 0}, ImGuiChildFlags_None);
                 simple_settings();
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Logs")) {
+                ImGui::BeginChild("logs_scroll", {0, 0}, ImGuiChildFlags_None);
+                logs_settings();
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
@@ -634,7 +793,7 @@ struct WelcomeWindow {
         if (dk2_ui::forgedButton("##btn_def", "DEFAULTS", {102.0f, btnH}, titleFont(), 13.0f, false, false, anim_time)) {
             confirm_defaults = true;
         }
-        Tooltip("Restore our recommended Flame & Smart AI v25.0 default setup (asks Yes / No).");
+        Tooltip("Restore our recommended Flame & Smart AI v28.0 default setup (asks Yes / No).");
     }
 
     void drawConfirmDefaultsModal() {
@@ -672,7 +831,7 @@ struct WelcomeWindow {
             ImGui::BeginGroup();
             ImGui::PushTextWrapPos(p1.x - 22.0f);
             ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
-                               "Reset graphics, Flame and Smart AI settings back to our curated v25.0 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
+                               "Reset graphics, Flame and Smart AI settings back to our curated v28.0 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
                                "Your hotkeys, audio volume and player name will remain intact.");
@@ -696,6 +855,67 @@ struct WelcomeWindow {
             if (dk2_ui::forgedButton("##confirm_no", "NO", {btnW, btnH}, titleFont(), 16.0f, false, false, anim_time)
                 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 confirm_defaults = false;
+            }
+            ImGui::End();
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+    }
+
+    void drawConfirmClearLogsModal() {
+        ImVec2 vp = io.DisplaySize;
+        ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(vp, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        if (ImGui::Begin("confirm_clear_logs_overlay", NULL,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled({0.0f, 0.0f}, vp, IM_COL32(6, 4, 3, 200));
+
+            float boxW = std::min(372.0f, vp.x - 36.0f);
+            float boxH = 224.0f;
+            ImVec2 p0 = {std::floor((vp.x - boxW) * 0.5f), std::floor((vp.y - boxH) * 0.5f)};
+            ImVec2 p1 = {p0.x + boxW, p0.y + boxH};
+
+            dl->AddRectFilled({p0.x + 4.0f, p0.y + 6.0f}, {p1.x + 4.0f, p1.y + 6.0f}, IM_COL32(0, 0, 0, 170), 5.0f);
+            dl->AddRectFilledMultiColor(p0, p1,
+                                        IM_COL32(28, 19, 15, 252), IM_COL32(28, 19, 15, 252),
+                                        IM_COL32(14, 9, 8, 254),   IM_COL32(14, 9, 8, 254));
+            dl->AddRect(p0, p1, dk2_ui::kColGoldMid, 4.0f, 0, 1.8f);
+            dl->AddRect({p0.x + 4.0f, p0.y + 4.0f}, {p1.x - 4.0f, p1.y - 4.0f},
+                        IM_COL32(180, 134, 62, 80), 3.0f, 0, 1.0f);
+            dk2_ui::drawCornerBrackets(dl, p0, p1, 16.0f, dk2_ui::kColGoldBright, 1.8f);
+
+            dk2_ui::drawCenteredShadowText(dl, titleFont(), 17.5f, vp.x * 0.5f, p0.y + 18.0f,
+                                           "CLEAR ALL AI LOGS?", dk2_ui::kColGoldBright, 1.6f);
+            dk2_ui::drawOrnateDivider(dl, p0.x + 26.0f, p1.x - 26.0f, p0.y + 46.0f);
+
+            ImGui::SetCursorPos({p0.x + 22.0f, p0.y + 58.0f});
+            ImGui::BeginGroup();
+            ImGui::PushTextWrapPos(p1.x - 22.0f);
+            ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
+                               "Are you sure you want to permanently delete all %d match log file(s) (%s) from flame\\logs\\?",
+                               (int) _log_entries.size(), formatBytesSize(_log_total_bytes).c_str());
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
+                               "Your game saves and Flame settings will not be affected.");
+            ImGui::PopTextWrapPos();
+            ImGui::EndGroup();
+
+            float btnW = (boxW - 56.0f) * 0.5f;
+            float btnH = 38.0f;
+            float btnY = p1.y - btnH - 18.0f;
+
+            ImGui::SetCursorPos({p0.x + 22.0f, btnY});
+            if (dk2_ui::forgedButton("##clear_logs_yes", "YES", {btnW, btnH}, titleFont(), 16.0f, true, false, anim_time)) {
+                clearAllMatchLogs();
+                confirm_clear_logs = false;
+            }
+            ImGui::SetCursorPos({p0.x + 22.0f + btnW + 12.0f, btnY});
+            if (dk2_ui::forgedButton("##clear_logs_no", "NO", {btnW, btnH}, titleFont(), 16.0f, false, false, anim_time)
+                || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                confirm_clear_logs = false;
             }
             ImGui::End();
         }
@@ -746,7 +966,7 @@ struct WelcomeWindow {
                                        "DUNGEON KEEPER 2", dk2_ui::kColGoldBright, 2.2f);
         dk2_ui::drawOrnateDivider(dl, vp.x * 0.14f, vp.x * 0.86f, 54.0f);
         dk2_ui::drawCenteredShadowText(dl, titleFont(), 12.5f, vp.x * 0.5f, 62.0f,
-                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v25.0", dk2_ui::kColBronzeMuted, 1.4f);
+                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v28.0", dk2_ui::kColBronzeMuted, 1.4f);
 
         // Bottom forged control cluster
         float panelW = vp.x - 48.0f;
@@ -773,6 +993,8 @@ struct WelcomeWindow {
         if (dk2_ui::forgedButton("##btn_settings", "SETTINGS", {setW, subH},
                                  titleFont(), 15.0f, false, true, anim_time)) {
             load_options();
+            _logs_scanned = false;
+            _logs_status_msg.clear();
             is_settings = true;
         }
         ImGui::SetCursorPos({leftX + setW + gap, subY});
@@ -811,8 +1033,9 @@ struct WelcomeWindow {
             ImGui::SetNextWindowPos({0.0f, 0.0f});
             ImGui::SetNextWindowSize({io.DisplaySize.x, io.DisplaySize.y - bt_h});
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            bool anyModal = confirm_defaults || confirm_clear_logs;
             if(ImGui::Begin("settings_win", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove)) {
-                ImGui::BeginDisabled(confirm_defaults);
+                ImGui::BeginDisabled(anyModal);
                 settings_tick();
                 ImGui::EndDisabled();
                 ImGui::End();
@@ -827,7 +1050,7 @@ struct WelcomeWindow {
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 dl->AddLine({0.0f, io.DisplaySize.y - bt_h}, {io.DisplaySize.x, io.DisplaySize.y - bt_h},
                             dk2_ui::kColGoldDim, 1.5f);
-                ImGui::BeginDisabled(confirm_defaults);
+                ImGui::BeginDisabled(anyModal);
                 settings_bottom_tick();
                 ImGui::EndDisabled();
                 ImGui::End();
@@ -837,6 +1060,8 @@ struct WelcomeWindow {
 
             if (confirm_defaults) {
                 drawConfirmDefaultsModal();
+            } else if (confirm_clear_logs) {
+                drawConfirmClearLogsModal();
             }
         } else {
             ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);

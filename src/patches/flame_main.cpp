@@ -306,6 +306,66 @@ namespace {
         }
     }
 
+    //  7h) v28.0 #18a/#18b CBridge::fun_43D9B0 @ 0x0043DA7C & CBridge::fun_4484A0 @ 0x004484BE
+    //      (caught on M48_AI_BastionFour_4P: eip=0x004484E1 addr=0x0 & eip=0x0043DAF0 addr=0x17B):
+    //      Stock DKII-DX.exe fun_43D9B0 clamps x1>=0 and x2<=w-1, FORGETS to clamp x1<=w-1 / y1<=h-1,
+    //      and then swaps (x1,x2) if x1>x2 -> iterating x=w (OOB!) and crashing in [arr6DA4A8[idx]+0x17B]
+    //      or NULL getPFEffectId(x, y) deref! Guard both sites with cmap_size + mapElem + terrain bounds!
+    const uintptr_t kBr43DAOk   = 0x0043DA82u;
+    const uintptr_t kBr43DASkip = 0x0043DB2Eu;
+    __declspec(naked) void cBridge_43DA7C_oobTileGuard() {
+        __asm {
+            mov edx, dword ptr [esp + 0x14]     // edx = this (CBridge*)
+            cmp ebp, dword ptr [edx + 0x32E]    // x < cmap_size.w ?
+            jae br43da_skip
+            cmp ebx, dword ptr [edx + 0x332]    // y < cmap_size.h ?
+            jae br43da_skip
+            push eax
+            mov ecx, eax
+            call myMapElement_isInBounds
+            test eax, eax
+            pop eax
+            jz br43da_skip
+            xor ecx, ecx
+            mov cl, byte ptr [eax + 0x0A]
+            cmp ecx, 64
+            jae br43da_skip
+            cmp dword ptr [ecx*4 + 0x006DA4A8], 0
+            jz br43da_skip
+            mov esi, eax
+            mov ax, word ptr [esi + 8]
+            jmp dword ptr [kBr43DAOk]
+        br43da_skip:
+            jmp dword ptr [kBr43DASkip]
+        }
+    }
+
+    const uintptr_t kBr4484Ok   = 0x004484C3u;
+    const uintptr_t kBr4484Exit = 0x0044856Au;
+    __declspec(naked) void cBridge_4484BE_oobTileGuard() {
+        __asm {
+            cmp ebx, dword ptr [esi + 0x32E]    // x < cmap_size.w ?
+            jae br4484_exit
+            cmp edi, dword ptr [esi + 0x332]    // y < cmap_size.h ?
+            jae br4484_exit
+            push eax
+            mov ecx, eax
+            call myMapElement_isInBounds
+            test eax, eax
+            pop eax
+            jz br4484_exit
+            xor ecx, ecx
+            mov cl, byte ptr [eax + 0x0A]
+            cmp ecx, 64
+            jae br4484_exit
+            cmp dword ptr [ecx*4 + 0x006DA4A8], 0
+            jz br4484_exit
+            jmp dword ptr [kBr4484Ok]
+        br4484_exit:
+            jmp dword ptr [kBr4484Exit]
+        }
+    }
+
     //  7c) v27.0 #12 CWorld::sub_5090C0 @ 0x005090C0 (bounds guard for out-of-bounds particle/effect pos):
     //      Stock DKII-DX.exe indexes [mapGrid + (y>>12)*w + (x>>12)] without checking 0<=x<w, 0<=y<h.
     static int __fastcall cWorld_5090C0_safe(uint8_t *pWorld, int32_t *posXY) {
@@ -525,6 +585,8 @@ namespace {
         static const uint8_t kExpMap4545C[11] = {0x8B, 0xF9, 0xB9, 0x00, 0x10, 0x00, 0x00, 0x66, 0x8B, 0x47, 0x02};
         static const uint8_t kExpMap4549[13]  = {0x8B, 0x04, 0x85, 0xA8, 0xA4, 0x6D, 0x00, 0x8B, 0x80, 0x7B, 0x01, 0x00, 0x00};
         static const uint8_t kExpSt47B5[7]    = {0x8B, 0x14, 0x8D, 0x40, 0xE5, 0x6E, 0x00};
+        static const uint8_t kExpBr43DA[6]    = {0x8B, 0xF0, 0x66, 0x8B, 0x46, 0x08};
+        static const uint8_t kExpBr4484[5]    = {0x33, 0xC9, 0x8A, 0x48, 0x0A};
         static const uint8_t kExpW5090[6]   = {0x8B, 0x81, 0xF2, 0x09, 0x00, 0x00};
         static const uint8_t kExpTask507[10] = {0x8B, 0x54, 0x24, 0x04, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00};
         static const uint8_t kExpTask507B[7] = {0x66, 0x39, 0x9E, 0x50, 0x46, 0x00, 0x00};
@@ -545,6 +607,8 @@ namespace {
         bool okMap4545 = patchNByteJmp(0x004545C7u, kExpMap4545C, sizeof(kExpMap4545C), (void *) &myMapElement_4545C7_boundsGuard);
         bool okMap4549 = patchNByteJmp(0x00454957u, kExpMap4549,  sizeof(kExpMap4549),  (void *) &myMapElement_454957_nullTerrainGuard);
         bool okSt47B5  = patchNByteJmp(0x0047B5F2u, kExpSt47B5,   sizeof(kExpSt47B5),   (void *) &cState_47B5F2_nullRoomGuard);
+        bool okBr43DA  = patchNByteJmp(0x0043DA7Cu, kExpBr43DA,   sizeof(kExpBr43DA),   (void *) &cBridge_43DA7C_oobTileGuard);
+        bool okBr4484  = patchNByteJmp(0x004484BEu, kExpBr4484,   sizeof(kExpBr4484),   (void *) &cBridge_4484BE_oobTileGuard);
         bool okW5090   = patchNByteJmp(0x005090C0u, kExpW5090,   sizeof(kExpW5090),   (void *) &cWorld_5090C0_boundsGuard);
         bool okTask507 = patchNByteJmp(0x00507E40u, kExpTask507, sizeof(kExpTask507), (void *) &playerTaskStack_507E40_nullGuard);
         bool okTask507B = patchNByteJmp(0x00507BBBu, kExpTask507B, sizeof(kExpTask507B), (void *) &playerTaskStack_507BB0_nullGuard);
@@ -552,10 +616,10 @@ namespace {
         bool okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
         bool okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
         bool okPay11   = patchNByteJmp(0x004BE206u, kExpPay11,   sizeof(kExpPay11),   (void *) &cPlayer_4BE206_paydayCtaFix);
-        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
+        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
                         (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0,
                         (int) okEff446, (int) okEff446E, (int) okEff446D, (int) okRoom4FC, (int) okMap4545, (int) okMap4549, (int) okSt47B5,
-                        (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
+                        (int) okBr43DA, (int) okBr4484, (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
                         (int) okTrap76, (int) okAnger24, (int) okPay11);
     }
 
