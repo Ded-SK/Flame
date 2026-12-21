@@ -561,10 +561,65 @@ namespace patch::smart_ai::detail {
     }
 
     inline bool hasLibraryOrUnavailable(dk2::MyComputerPlayer *cp, const RoomInventory &inv) {
-        if (inv.library.rooms > 0) return true;
+        if (inv.library.functionalRooms > 0) return true;
         if (!cp || !cp->cplayer) return false;
         return cp->cplayer->fun_4BAB20(CRoom_typeId_Library) != 3
                || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Library);
+    }
+
+    // v29.0 Stage 1 (#12): Flat L1 room footprint reservation entry (<=16 entries, zero heap allocs).
+    struct RoomReservation {
+        int16_t x0 = 0;
+        int16_t y0 = 0;
+        int8_t w = 0;
+        int8_t h = 0;
+        uint16_t ownerRoomTag = 0;
+        uint8_t roomType = 0;
+        bool isExpansionReserve = false;
+    };
+
+    struct ExpansionReserveSlot {
+        uint16_t roomTag = 0;
+        uint8_t roomType = 0;
+        int16_t x0 = 0;
+        int16_t y0 = 0;
+        int8_t w = 0;
+        int8_t h = 0;
+        uint32_t updatedTick = 0;
+    };
+
+    inline bool isTileReservedForRoomFootprint(const RoomReservation *rects, int count,
+                                               int tx, int ty,
+                                               uint16_t ignoreRoomTag = 0u,
+                                               bool ignoreExpansionReserves = false) {
+        for (int i = 0; i < count; ++i) {
+            const RoomReservation &r = rects[i];
+            if (r.w <= 0 || r.h <= 0) continue;
+            if (ignoreRoomTag != 0u && r.ownerRoomTag == ignoreRoomTag) continue;
+            if (ignoreExpansionReserves && r.isExpansionReserve) continue;
+            if (tx >= r.x0 && tx < r.x0 + r.w && ty >= r.y0 && ty < r.y0 + r.h) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool doesRectOverlapReservation(const RoomReservation *rects, int count,
+                                           int rx0, int ry0, int rw, int rh,
+                                           uint16_t ignoreRoomTag = 0u,
+                                           bool ignoreExpansionReserves = false) {
+        int rx1 = rx0 + rw;
+        int ry1 = ry0 + rh;
+        for (int i = 0; i < count; ++i) {
+            const RoomReservation &r = rects[i];
+            if (r.w <= 0 || r.h <= 0) continue;
+            if (ignoreRoomTag != 0u && r.ownerRoomTag == ignoreRoomTag) continue;
+            if (ignoreExpansionReserves && r.isExpansionReserve) continue;
+            if (rx0 < r.x0 + r.w && rx1 > r.x0 && ry0 < r.y0 + r.h && ry1 > r.y0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // v15.4: Magic Special Box helpers (object->typeObj->flags & 0x04, typeId 117..128)
@@ -771,7 +826,7 @@ namespace patch::smart_ai::detail {
         RecentRoleLog roleLogs[8];
         uint32_t roleLogNext = 0;
 
-        WoundedRecovery recoveries[16];
+        WoundedRecovery recoveries[32];
         uint32_t recoveryNext = 0;
         RecentRecoveryLog recoveryLogs[8];
         uint32_t recoveryLogNext = 0;
@@ -901,6 +956,7 @@ namespace patch::smart_ai::detail {
             uint16_t lastContactX = 0;
             uint16_t lastContactY = 0;
             int observedPower = 0;
+            int peakObservedPower = 0;
             uint32_t lastPowerDecayTick = 0;
             uint16_t discoveredRoomX = 0;
             uint16_t discoveredRoomY = 0;
@@ -987,6 +1043,7 @@ namespace patch::smart_ai::detail {
         NeutralCreatureSight discoveredNeutrals[8];
         uint32_t discoveredNeutralNext = 0;
         bool goodHeroesSeen = false;
+        uint8_t goodHeroesSeenCount = 0;
         int goodHeroCount = 0;
         int goodHeroPower = 0;
         int goodHeroMaxLevel = 0;
@@ -1006,6 +1063,7 @@ namespace patch::smart_ai::detail {
             uint16_t y = 0;
             uint8_t typeId = 0;
             uint8_t attempts = 0;
+            int16_t bestApproachDist = 9999;
             bool guarded = false;
             int guardPower = 0;
             uint32_t seenTick = 0;
@@ -1261,6 +1319,11 @@ namespace patch::smart_ai::detail {
         int16_t heartCannonY = 0;
         uint32_t lastHeartCannonFlipTick = 0;
         uint32_t lastImpDecoyTick = 0;
+        uint16_t lastImpDecoyTag = 0;
+        uint32_t lastImpDecoyProtectUntil = 0;
+        int16_t reaperSuppressX = -1;
+        int16_t reaperSuppressY = -1;
+        uint32_t reaperSuppressUntilTick = 0;
         bool gemEconomyOnline = false;
         int16_t gemSeamX = 0;
         int16_t gemSeamY = 0;
@@ -1322,6 +1385,7 @@ namespace patch::smart_ai::detail {
         uint32_t postCtaRedistributeUntilTick = 0;
         uint32_t lastPostCtaRedistTick = 0;
         bool postCtaWasHeartDanger = false;
+        bool postCtaWasElasticDisengage = false;
         int postCtaRedistMoves = 0;
 
         uint32_t observedAttackTicks[8] = {};
@@ -1380,7 +1444,11 @@ namespace patch::smart_ai::detail {
         uint8_t roomBuildFailCount[32] = {};
         uint32_t roomBuildCooldownUntil[32] = {};
         uint8_t lastSelectedRoomType = 0;
+        uint8_t lastSelectedRoomCount = 0;
         uint32_t lastSelectedRoomTick = 0;
+        // v29.0 Stage 1 (#12 + #45): Max 2 active directional room-expansion reserves (lazily refreshed
+        // from live engine rooms on room-geometry-fix -> 100% Save/Load & MP deterministic!).
+        ExpansionReserveSlot expansionReserves[2] = {};
 
         uint32_t threatLogTick = 0;
         uint16_t threatLogX = 0;
@@ -1547,6 +1615,7 @@ namespace patch::smart_ai::detail {
         int taskAuditLastGoldMined = 0;
         uint32_t lastArenaRotateTick = 0;
         uint32_t pitSoloSinceTick[4] = {};
+        uint16_t pitSoloRoomTag[4] = {};
         RecentEvacAttempt arenaRotateCooldowns[12];
         uint32_t arenaRotateCooldownNext = 0;
         uint32_t lastLowHpEvacTick = 0;
@@ -1629,6 +1698,7 @@ namespace patch::smart_ai::detail {
         uint16_t lastRollingCtaY = 0;
         int burstDropCount = 0;
         uint32_t lastFlankDigTick = 0;
+        uint32_t lastKillzoneFlankDigTick = 0;
         uint8_t flankDigSideToggle = 0;
         int16_t flankCommitX = -1;
         int16_t flankCommitY = -1;
@@ -1652,6 +1722,12 @@ namespace patch::smart_ai::detail {
         DigDangerZone digDangerZones[8];
         uint8_t digDangerNext = 0;
         int digDangerUntagged = 0;
+        struct RecentUntagSpot {
+            int16_t x = 0;
+            int16_t y = 0;
+            uint32_t tick = 0;
+        } lastUntagSpots[4];
+        uint8_t lastUntagSpotNext = 0;
 
         // v14.0 Stage 3 state: forward Treasury, rolling CTA & active prisoner hauling
         uint32_t lastForwardTreasuryTick = 0;
@@ -1660,14 +1736,17 @@ namespace patch::smart_ai::detail {
         uint32_t lastPrisonerHaulTick = 0;
         RecentEvacAttempt prisonerHaulCooldowns[12];
         uint32_t prisonerHaulCooldownNext = 0;
-        RecentImpMove prisonerImpCooldowns[8];
+        RecentImpMove prisonerImpCooldowns[16];
         int prisonerHaulDispatches = 0;
         uint32_t lastImprisonStateChangeTick = 0;
 
         // v14.1 state: proactive fair bridge building
         uint32_t lastBridgeBuildTick = 0;
         uint32_t lastNewBridgeStartTick = 0;
+        uint32_t lastShorePierceTick = 0;
+        uint8_t shorePiercesBuilt = 0;
         int bridgesBuiltSlabs = 0;
+        int islandBridgeBuiltSlabs = 0;
 
         // v17.0 state: Pro PvP combat unit micro (pull-out, ranged kiting, tank sniper-drop, proxy-drop, re-engage)
         uint32_t lastCombatMicroTick = 0;
@@ -1693,11 +1772,34 @@ namespace patch::smart_ai::detail {
             PyroDespot = 9,      // Inferno AoE wipes, Fireburst trap batteries, StoneBridge lava pushes & bridge-lava-drop
             GoldenTycoon = 10,   // Macro economy boom: 14+ imps, fast work-slaps, 2x CombatPit, Temple & rich army swarm
             SiegeBreaker = 11,   // Anti-bunker multi-prong: Shadow Flank Dig + Surface Area Breach + Tremor + Imp raids
+            // v29.0 Block A8 "Sixteen Keepers (4x4)": 4 new pro-viable archetypes
+            JuggernautTide = 12, // Heavy melee steamroller: Black Knight + Bile Demon + Portal culling + 2x Pit + Heal ROI
+            DarkTemplar = 13,    // Early 5x5 Temple + Dark Angels + Prayer Mana Engine + Horny push
+            HeroCrusader = 14,   // Early Prison+Torture Hero farmer: Monks/Wizards/Knights + Prison-Heal + Capture Snowball
+            RiftTactician = 15,  // Mobility/Island master: bridges + 4-5 Lv4 Teleport Imps + Portals + Flank/Vulture raids
         };
         KeeperArchetype archetype = KeeperArchetype::TempoAggressor;
         uint8_t midgameGambit = 0;   // 0=Balanced, 1=EarlyTempoSpike, 2=FlankVectorShift, 3=MagicFortressShift
         bool archetypeInitialized = false;
         bool archetypePivoted = false;
+        // v29.0 Stage 3 (Block B #1 Flagship): Two-Stage Budget-Tiered Archetypes (0% dupes!) + Portal Species Math
+        enum class OpeningBranch : uint8_t {
+            LibToPit = 0,
+            PitToLib = 1,
+            LibToTrainWksp = 2,
+        };
+        enum class EconomyTier : uint8_t {
+            Poor = 0,
+            Mid = 1,
+            Rich = 2,
+        };
+        OpeningBranch openingBranch = OpeningBranch::LibToPit;
+        EconomyTier economyTier = EconomyTier::Mid;
+        bool phase2Specialized = false;
+        bool strictFogTierUpgraded = false;
+        uint32_t archSeedSaved = 0;
+        uint8_t archPlayerSlot = 0;
+        uint32_t lastSpecEvalTick = 0;
         uint32_t lastImpTrainTick = 0;
         uint32_t lastSurfaceBreachTick = 0;
         uint32_t lastProxyHatcheryTick = 0;
@@ -1743,6 +1845,10 @@ namespace patch::smart_ai::detail {
             int pyroWeight = 0;             // 0..100: PyroDespot / Inferno AoE + Fireburst traps + lava bridges
             int tycoonWeight = 0;           // 0..100: GoldenTycoon / macro imp boom + 2x Pit + Temple swarm
             int siegeWeight = 0;            // 0..100: SiegeBreaker / anti-bunker multi-angle breach + Tremor
+            int juggernautWeight = 0;       // 0..100: JuggernautTide / BlackKnight+BileDemon heavy melee steamroller
+            int templarWeight = 0;          // 0..100: DarkTemplar / early Temple + Dark Angels + Horny prayer engine
+            int crusaderWeight = 0;         // 0..100: HeroCrusader / early Prison+Torture Hero conversion snowball
+            int riftWeight = 0;             // 0..100: RiftTactician / bridges + Teleport Imps + multi-portal flanks
             int antiCasterFocus = 0;        // 0..100: Counter vs ArcaneController backline
             int flankBreachBias = 0;        // 0..100: Multi-angle pressure vs TurtleFortifier / Tempo / Raider / Siege
             bool captureModeActive = false; // True when Prison has free capacity & capture synergy is active
@@ -1787,14 +1893,166 @@ namespace patch::smart_ai::detail {
         int cachedHeartConnH = 0;
         uint32_t cachedHeartConnTick = 0;
         bool cachedHeartConnValid = false;
+        bool cachedHeartConnBlockDoors = true;
+        // v29.0 Stage 2 (#37): Reusable BFS scratch buffers (eliminates per-call heap churn & deque allocs!).
+        std::vector<int32_t> bfsParentScratch;
+        std::vector<int16_t> bfsDistScratch;
+        std::vector<uint8_t> bfsMarkScratch;
+        std::vector<uint8_t> bfsMarkScratch2;
+        std::vector<int> bfsQueueScratch;
+        std::vector<int> heartConnQueueScratch;
         uint32_t cachedLibStatusTick = 0;
         bool cachedLibStatusValid = false;
         bool cachedHasFreeBookSlot = false;
         int cachedPendingResearch = 0;
+        // v29.0 A4-1 (Tech #6): Per-player per-tick caches moved out of global statics for 100% MP/SaveLoad safety!
+        uint32_t cachedResPitTick = 0xFFFFFFFFu;
+        bool cachedResUsablePit = false;
+        int cachedResTotalWarlocks = 0;
+        uint32_t cachedReserveActiveTick = 0xFFFFFFFFu;
+        bool cachedReserveActiveVal = false;
+        // v29.0 A4-1 (#46, #49, #50, #55): Anti-drop-stun, pull-out throttle, Deathball detector & pitEvac CD
+        bool enemyDeathballDetected = false;
+        uint32_t enemyDeathballSeenTick = 0;
+        uint32_t lastPullOutTick = 0;
+        uint32_t lastArenaEvacBurstTick = 0;
+        RecentEvacAttempt sniperDropImmunity[32];
+        uint32_t sniperDropImmunityNext = 0;
+        uint32_t lastLastStandCtaTick = 0;
+        // v29.0 A4-2 (#60, #61, #63) + A9-1: Unified ActiveAttackRouteOrder + Dial's 32-Bucket WeightedNavGrid scratches
+        struct AttackRouteOrder {
+            bool active = false;
+            bool reconDone = false;
+            bool hasLiquidAhead = false;
+            uint16_t goalX = 0;
+            uint16_t goalY = 0;
+            uint8_t obstacleKind = 0;  // 0=None, 1=Fog, 2=Earth, 3=Liquid, 4=Door
+            uint16_t breachX = 0;
+            uint16_t breachY = 0;
+            uint32_t createdTick = 0;
+        } routeOrder;
+        std::vector<uint16_t> navCostScratch;
+        std::vector<int32_t> navParentScratch;
+        std::vector<int> navBuckets[32];
+        std::vector<int> digBuckets[32];
+        uint32_t lastNavGridTick = 0;
+        // v29.0 A4-3 (#67): In-Match Killzone Memory (up to 4 fortified choke killzones) + Unified StrategicPosture
+        struct FortifiedKillzone {
+            uint16_t x = 0;
+            uint16_t y = 0;
+            uint32_t untilTick = 0;
+            uint8_t fails = 0;
+        } killzones[4];
+        enum class StrategicPosture : uint8_t {
+            AttritionStrangle = 0,
+            GreedScaleBoom = 1,
+            DesperateTimingAllIn = 2,
+            SurgicalKillPush = 3,
+            AsymmetricGuerrilla = 4,
+            SurvivalFortress = 5,
+        };
+        StrategicPosture posture = StrategicPosture::AttritionStrangle;
+        uint32_t lastPostureEvalTick = 0;
+        uint32_t lastPostureChangeTick = 0;
 
         // v27.0 Wave 1: CAD low-HP debounce + Pre-Payday Training unload throttle + BeliefBlackboard
         uint32_t cadLowHpSinceTick = 0;
         uint32_t lastPrePaydayUnloadTick = 0;
+        // v29.0 Block A6 state (strictly per-player in PlayerTactics — 0 global static caches!)
+        int assaultBridgeBuiltSlabs = 0;
+        uint32_t lastDigFerryTick = 0;
+        uint32_t lastVolleyDropTick = 0;
+        uint32_t lastTurncoatTick = 0;
+        uint16_t lastTurncoatTargetTag = 0;
+        uint32_t lastKillProgressTick = 0;
+        uint32_t lastKillProgressCount = 0;
+        uint32_t recentAttackerTick[16] = {};
+        uint32_t backstabDefenseUntilTick = 0;
+        uint16_t backstabTargetX = 0;
+        uint16_t backstabTargetY = 0;
+        uint32_t captureSnowballPauseUntilTick = 0;
+        uint32_t captureSnowballCooldownUntilTick = 0;
+        uint32_t elasticLowHpSinceTick = 0;
+
+        // v29.0 Block A7 + A9 + A10 state (strictly per-player in PlayerTactics — 0 global static caches!)
+        uint32_t lastArenaScanTick = 0;
+        uint32_t lastSpectatorHealTick = 0;
+        uint16_t arenaReadyReturnTags[16] = {};
+        uint32_t arenaReadyReturnTick[16] = {};
+        uint8_t arenaReadyReturnNext = 0;
+        RecentEvacAttempt spectatorHealPending[8];
+        uint32_t spectatorHealPendingNext = 0;
+        RecentEvacAttempt needyHoldSince[16];
+        uint32_t needyHoldSinceNext = 0;
+        struct ImpStuckTrack {
+            uint16_t tag = 0;
+            int16_t x = 0;
+            int16_t y = 0;
+            uint32_t sinceTick = 0;
+        } impStuck[8];
+        uint32_t lastStuckImpCheckTick = 0;
+        uint32_t lastOpenHeartRingTick = 0;
+        struct DamagedRoomSnap {
+            uint16_t roomTag = 0;
+            uint8_t roomType = 0;
+            int16_t minX = 0;
+            int16_t minY = 0;
+            int16_t maxX = 0;
+            int16_t maxY = 0;
+            uint16_t peakSlabs = 0;
+            uint32_t lastDamagedTick = 0;
+        } damagedRooms[8];
+        struct VisibleHostileDevice {
+            uint16_t tag = 0;
+            int16_t x = 0;
+            int16_t y = 0;
+            uint8_t kind = 0;    // 1=CTrap, 2=MagicDoor
+            uint8_t typeId = 0;
+            uint8_t range = 0;
+        } visHostileDevices[16];
+        uint8_t visHostileDeviceCount = 0;
+        struct FiringDangerZone {
+            uint16_t sourceTag = 0;
+            int16_t x = 0;
+            int16_t y = 0;
+            uint8_t radius = 0;
+            uint32_t untilTick = 0;
+        } firingZones[12];
+        uint8_t firingZoneNext = 0;
+        struct BodyRetryTrack {
+            uint16_t tag = 0;
+            uint8_t attempts = 0;
+            uint32_t lastTick = 0;
+        } bodyRetries[16];
+        uint8_t bodyRetryNext = 0;
+        uint32_t lastTurretAssaultTick = 0;
+        uint32_t nextTurretAssaultTick = 0;
+        struct TurretAssaultTrack {
+            uint16_t tag = 0;
+            uint8_t attempts = 0;
+            uint32_t lastTick = 0;
+        } turretAssaults[8];
+        uint8_t turretAssaultNext = 0;
+        uint32_t lastDynImpUntagTick = 0;
+        uint32_t lastHeroSnapDropTick = 0;
+        uint32_t lastCombatHealTick = 0;
+        uint16_t lastCombatHealTag = 0;
+        RecentEvacAttempt combatHealCooldowns[16];
+        uint32_t combatHealCooldownNext = 0;
+        uint32_t lastHandAssaultTick = 0;
+        uint32_t handAssaultStartTick = 0;
+        uint32_t handAssaultLastContactTick = 0;
+        int handAssaultStartLosses = 0;
+        uint32_t brokeDroughtSinceTick = 0;
+        uint32_t lastRearLibTick = 0;
+        int capturedRoomsSoldCount = 0;
+        int8_t elimLockEnemyIdx = -1;
+        uint32_t elimLockUntilTick = 0;
+        uint32_t creepClaimUntilTick = 0;
+        int16_t creepClaimX = 0;
+        int16_t creepClaimY = 0;
+        uint32_t lastCreepClaimImpTick = 0;
+        uint32_t lastHunterSightTick = 0;
 
         struct VisibleEnemySnap {
             uint16_t tag = 0;
@@ -2133,6 +2391,15 @@ namespace patch::smart_ai::detail {
     uint8_t clampUnsignedByte(int value, int minValue);
     bool isNearTile(const dk2::CCreature *creature, uint16_t tileX, uint16_t tileY, int radius);
     int levelIndex(const dk2::CCreature *creature);
+    // v29.0 A5-1 (#3): Real Obj6F2550 Lv 2..10 multiplier tables lie at +0xE5 (HP), +0x109 (threat), +0x12D (money)
+    static_assert(offsetof(dk2::Obj6F2550, healthMultiplier_byLevel) == 0xE1);
+    inline int readObj6F2550LevelMult(const dk2::Obj6F2550 *obj, size_t baseOff, int level) {
+        if (!obj || level <= 1) return 100;
+        const auto *tbl = reinterpret_cast<const int16_t *>(
+            reinterpret_cast<const uint8_t *>(obj) + baseOff);
+        return (int) tbl[std::clamp(level, 2, 10) - 2];
+    }
+
     int maxHealthFor(const dk2::CCreature *creature);
     int defenceFor(const dk2::CCreature *creature);
     void clearRetreatNoneKey();
@@ -2215,12 +2482,15 @@ namespace patch::smart_ai::detail {
                                    const char *&outMode, const char *&outFailReason);
     bool isValidRoomTag(uint16_t tag);
     bool hasTortureHealedTag(const PlayerTactics &tactics, uint16_t tag);
-    int getTortureHealCount(const PlayerTactics &tactics, uint16_t tag);
-    void markTortureHealedTag(PlayerTactics &tactics, uint16_t tag);
+    int getTortureHealCount(const PlayerTactics &tactics, uint16_t tag, bool isPrison = false);
+    void markTortureHealedTag(PlayerTactics &tactics, uint16_t tag, bool isPrison = false);
     bool findFreeTortureSlab(dk2::CWorld *world, dk2::CRoom *tortureRoom,
                              dk2::Vec3i &outPos, uint8_t &outTileX, uint8_t &outTileY);
     void updateRoomOwners(dk2::CWorld *world, uint32_t tick);
     bool isRoomCapturedByPlayer(uint16_t roomTagId, uint16_t playerTagId);
+    uint32_t getRoomCapturedAtTick(uint16_t roomTagId, uint16_t playerTagId);
+    char tickReleaseTrappedImps(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickActiveTurretAssault(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     bool isProtectedRoomType(uint8_t typeId);
     bool isImpOnRecentArray(const RecentImpMove *arr, int count, uint16_t impTag,
                             uint32_t tick, uint32_t cooldownTicks);
@@ -2387,6 +2657,19 @@ namespace patch::smart_ai::detail {
                                  bool allowOwnReinforcedWall);
     int countGoldTilesNear(dk2::CWorld *world, int gx, int gy, int radius,
                            const PlayerTactics *exploredFilter = nullptr);
+    // v29.0 Stage 0 (#34): Unified 100% fair filter for invisible enemies and genuinely captive prisoners
+    // (NEVER treats free enemy raiders standing inside our Prison/TortureRoom as invisible!).
+    inline bool isEnemyHiddenOrCaptive(const dk2::CCreature *ec) {
+        if (!ec) return true;
+        if (ec->invisibleTimer != 0u) return true;
+        if (ec->prisonOwner != 0u) return true;
+        if (const_cast<dk2::CCreature *>(ec)->fun_485210() != 0
+            && (ec->stateFlags2 & 0x4000u) == 0u) {
+            return true;
+        }
+        return false;
+    }
+
     bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius,
                                   const PlayerTactics *exploredFilter = nullptr);
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
@@ -2462,6 +2745,107 @@ namespace patch::smart_ai::detail {
     bool isMapGoldExhausted(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, uint32_t tick);
     bool isVisibleEnemyReaperNear(dk2::MyComputerPlayer *cp, const std::vector<uint8_t> &visGrid,
                                   int visW, int visH, int x, int y, int radius);
+    // v29.0 Block A6-0: Unified unconscious check (0xD8 knockout + 0xD9 post-interruption unconscious on floor!)
+    inline bool isUnconsciousBody(const dk2::CCreature *c) {
+        return c && (c->cstate.currentStateId == 0xD8 || c->cstate.currentStateId == 0xD9);
+    }
+
+    // v29.0 Block A6-0 / A6-11: Exact unclipped 1v1 Creature Power table from DK2 v1.70 (gid=1060792042)
+    // Preserves true exponential Lv8->Lv9 (2.25x) & Lv8->Lv10 (4.0x) power spikes without 10,000 cap!
+    inline int rawPower1v1(uint8_t tid, int level) {
+        static constexpr int kRaw[48][10] = {
+            /* 0 None         */ {  100,  156,  224,  305,  398,  504,  622,  896,  2016,  3583 },
+            /* 1 Imp          */ {    1,    2,    2,    2,    3,    3,    3,    4,     6,     8 },
+            /* 2 PrinceTrist  */ { 1039, 1623, 2337, 3180, 4154, 5257, 6491, 9347, 21030, 37386 },
+            /* 3 BileDemon    */ {  679, 1062, 1529, 2081, 2718, 3440, 4247, 6115, 13759, 24461 },
+            /* 4 DarkMistress */ {  381,  596,  858, 1168, 1525, 1930, 2383, 3431,  7720, 13725 },
+            /* 5 Warlock      */ {   60,   75,   90,  105,  120,  135,  150,  360,   540,   720 },
+            /* 6 DarkElf      */ {   85,  106,  128,  245,  280,  315,  350,  420,   630,   840 },
+            /* 7 Goblin       */ {  100,  156,  224,  305,  398,  504,  622,  896,  2016,  3583 },
+            /* 8 Vampire      */ {  503,  786, 1132, 1541, 2013, 2548, 3146, 4530, 10192, 18120 },
+            /* 9 Skeleton     */ {  128,  200,  288,  393,  513,  649,  801, 1154,  2596,  4615 },
+            /*10 Troll        */ {   74,  115,  166,  225,  294,  372,  460,  662,  1490,  2649 },
+            /*11 Salamander   */ {  169,  263,  379,  516,  674,  853, 1053, 1517,  3413,  6067 },
+            /*12 Firefly      */ {   59,   92,  133,  181,  236,  299,  369,  531,  1194,  2123 },
+            /*13 Knight       */ {  574,  896, 1291, 1757, 2295, 2904, 3586, 5163, 11617, 20653 },
+            /*14 Dwarf        */ {   64,  100,  145,  197,  257,  325,  401,  578,  1301,  2312 },
+            /*15 Giant        */ {  446,  696, 1002, 1364, 1782, 2256, 2785, 4010,  9022, 16040 },
+            /*16 Wizard       */ {   90,  113,  135,  158,  360,  405,  450,  540,   810,  1080 },
+            /*17 Elf          */ {  113,  141,  169,  263,  300,  338,  375,  525,   788,  1050 },
+            /*18 Thief        */ {  135,  211,  303,  413,  539,  682,  842, 1213,  2729,  4852 },
+            /*19 Monk         */ {  186,  291,  419,  570,  745,  943, 1164, 1676,  3770,  6703 },
+            /*20 Fairy        */ {   92,  144,  207,  282,  369,  467,  576,  830,  1867,  3318 },
+            /*21 KingReginald */ { 1836, 2868, 4130, 5621, 7342, 9292,11472,16520, 37169, 66079 },
+            /*22 BlackKnight  */ {  800, 1249, 1799, 2449, 3198, 4048, 4998, 7196, 16192, 28786 },
+            /*23 DarkAngel    */ {  972, 1519, 2187, 2976, 3887, 4920, 6074, 8747, 19680, 34987 },
+            /*24 Rogue        */ {  218,  340,  489,  666,  870, 1101, 1360, 1958,  4405,  7831 },
+            /*25 Guard        */ {  431,  673,  969, 1319, 1723, 2181, 2692, 3877,  8722, 15506 },
+            /*26 PrinceFelix  */ { 1039, 1623, 2337, 3180, 4154, 5257, 6491, 9347, 21030, 37386 },
+            /*27 HornedReaper */ { 2097, 3276, 4718, 6422, 8387,10615,13105,18872, 42461, 75487 },
+            /*28 StoneKnight  */ {  574,  897, 1292, 1759, 2297, 2907, 3589, 5169, 11630, 20675 },
+            /*29 LordOfLand   */ { 1039, 1623, 2337, 3180, 4154, 5257, 6491, 9347, 21030, 37386 },
+            /*30 RoyalGuard   */ { 1103, 1724, 2482, 3379, 4413, 5585, 6895, 9929, 22341, 39718 },
+            /*31 PrinceBalder */ { 1039, 1623, 2337, 3180, 4154, 5257, 6491, 9347, 21030, 37386 },
+            /*32 EliteFly     */ {  114,  178,  257,  350,  457,  578,  714, 1028,  2312,  4111 },
+            /*33 EliteGoblin  */ {  169,  265,  381,  519,  678,  858, 1059, 1525,  3431,  6099 },
+            /*34 Almeric      */ {   60,   75,   90,  105,  120,  135,  150,  360,   540,   720 },
+            /*35 Knud         */ {  135,  211,  304,  414,  540,  684,  844, 1216,  2735,  4862 },
+            /*36 Zenobia      */ {   85,  106,  128,  245,  280,  315,  350,  420,   630,   840 },
+            /*37 Bane         */ {  155,  242,  348,  474,  620,  784,  968, 1394,  3136,  5575 },
+            /*38 Dominique    */ {  621,  970, 1397, 1901, 2483, 3143, 3880, 5587, 12571, 22349 },
+            /*39 Furnace      */ {  308,  481,  693,  944, 1232, 1560, 1926, 2773,  6240, 11092 },
+            /*40 Gervaise     */ {  394,  615,  886, 1205, 1574, 1992, 2460, 3542,  7970, 14169 },
+            /*41 Bloz         */ {  681, 1064, 1532, 2086, 2724, 3448, 4257, 6130, 13792, 24519 },
+            /*42 Kessler      */ { 1011, 1580, 2275, 3097, 4045, 5119, 6320, 9101, 20477, 36404 },
+            /*43 Kaleb        */ { 1210, 1890, 2722, 3705, 4839, 6124, 7560,10887, 24496, 43548 },
+            /*44 Zachariah    */ { 2981, 4657, 6706, 9128,11923,15089,18629,26826, 60358,107303 },
+            /*45 Maiden       */ {  473,  740, 1065, 1450, 1894, 2397, 2959, 4261,  9588, 17045 },
+            /*46 JackInBox    */ {  100,  156,  224,  305,  398,  504,  622,  896,  2016,  3583 },
+            /*47 Unused       */ {  100,  156,  224,  305,  398,  504,  622,  896,  2016,  3583 },
+        };
+        int lvIdx = std::clamp(level, 1, 10) - 1;
+        return (tid < 48u) ? kRaw[tid][lvIdx] : 300;
+    }
+
+    // v29.0 Block A6-0 / A6-11: Team ranged/caster threat value (protects glass cannons in Heal & prioritizes
+    // them for sniper Thunderbolt/Inferno at their exact spell-unlock breakpoints: Warlock Lv4/8, DarkElf Lv4/8,
+    // Wizard Lv5/9, ElvenArcher Lv4/8, Fairy Lv4+, Monk army-heal!).
+    inline int rangedThreatValue(uint8_t tid, int level) {
+        int lv = std::clamp(level, 1, 10);
+        if (tid == 5u /*Warlock*/ || tid == 34u /*Almeric*/) {
+            int base = (lv >= 8) ? (1900 + (lv - 8) * 650) : ((lv >= 4) ? (750 + (lv - 4) * 260) : (260 + lv * 95));
+            return (tid == 34u) ? (base + 500) : base;
+        }
+        if (tid == 16u /*Wizard*/) {
+            return (lv >= 5) ? (1250 + (lv - 5) * 420) : (320 + lv * 120);
+        }
+        if (tid == 6u /*DarkElf*/ || tid == 36u /*Zenobia*/) {
+            int base = (lv >= 8) ? (1700 + (lv - 8) * 550) : ((lv >= 4) ? (820 + (lv - 4) * 210) : (250 + lv * 90));
+            return (tid == 36u) ? (base + 300) : base;
+        }
+        if (tid == 17u /*Elf*/) {
+            return (lv >= 8) ? (1750 + (lv - 8) * 550) : ((lv >= 4) ? (860 + (lv - 4) * 220) : (280 + lv * 100));
+        }
+        if (tid == 20u /*Fairy*/) {
+            return (lv >= 4) ? (900 + (lv - 4) * 360) : (340 + lv * 130);
+        }
+        if (tid == 19u /*Monk*/) {
+            return 750 + lv * 340;  // Army Heal + anti-Undead!
+        }
+        return 0;
+    }
+
+    inline int effectiveUnitValue(uint8_t tid, int level) {
+        return std::max(rawPower1v1(tid, level), rangedThreatValue(tid, level));
+    }
+
+    int countLivingHostileKeepers(dk2::MyComputerPlayer *cp);
+    bool isHornyWarchestHeld(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                             uint32_t tick, int *outFloor = nullptr);
+    bool canSkeletonEnterCombatPit(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                                   const dk2::CCreature *c);
+    char tickSmartImpDigFerry(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+
     // v28.0 Phase E (E4): Condensed DK2 v1.70 Creature Power Tier table (48 types x 10 levels, ~960B,
     // by @coolkid696969) for equal-power Combat Pit Buddy System pairing (hard ceiling <= 2.2x ratio!).
     inline uint16_t creaturePowerTier(uint8_t tid, int level) {
@@ -2473,20 +2857,20 @@ namespace patch::smart_ai::detail {
             /* 4 DarkMistress */ { 500, 750,1000,2000,2000,2000,3000,4000,8000,10000},
             /* 5 Warlock      */ { 250, 250, 250, 250, 250, 250, 250, 500, 750, 750 },
             /* 6 DarkElf      */ { 250, 250, 250, 250, 500, 500, 500, 500, 750,1000 },
-            /* 7 Goblin       */ { 250, 250, 250, 250, 500, 750, 750,1000,3000,4000 },
+            /* 7 Goblin       */ { 250, 250, 250, 500, 500, 750, 750,1000,3000,4000 },
             /* 8 Vampire      */ { 750,1000,2000,2000,3000,3000,4000,6000,10000,10000},
             /* 9 Skeleton     */ { 250, 250, 500, 500, 750, 750,1000,2000,3000,6000 },
             /*10 Troll        */ { 250, 250, 250, 250, 500, 500, 500, 750,2000,3000 },
             /*11 Salamander   */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
-            /*12 Firefly      */ { 250, 250, 250, 250, 250, 500, 500, 500,2000,3000 },
+            /*12 Firefly      */ { 250, 250, 250, 250, 250, 500, 500, 750,2000,3000 },
             /*13 Knight       */ { 750,1000,2000,2000,3000,3000,4000,6000,10000,10000},
             /*14 Dwarf        */ { 250, 250, 250, 250, 500, 500, 500, 750,2000,3000 },
             /*15 Giant        */ { 500, 750,2000,2000,2000,3000,3000,6000,10000,10000},
             /*16 Wizard       */ { 250, 250, 250, 250, 500, 500, 500, 750,1000,2000 },
-            /*17 Elf          */ { 250, 250, 250, 250, 500, 500, 500, 750,1000,2000 },
+            /*17 Elf          */ { 250, 250, 250, 500, 500, 500, 500, 750,1000,2000 },
             /*18 Thief        */ { 250, 250, 500, 500, 750, 750,1000,2000,3000,6000 },
             /*19 Monk         */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
-            /*20 Fairy        */ { 250, 250, 250, 250, 500, 500, 750,1000,2000,4000 },
+            /*20 Fairy        */ { 250, 250, 250, 500, 500, 500, 750,1000,2000,4000 },
             /*21 KingReginald */ {2000,3000,6000,6000,8000,10000,10000,10000,10000,10000},
             /*22 BlackKnight  */ {1000,2000,2000,3000,4000,6000,6000,8000,10000,10000},
             /*23 DarkAngel    */ {1000,2000,3000,3000,4000,6000,8000,10000,10000,10000},
@@ -2498,10 +2882,10 @@ namespace patch::smart_ai::detail {
             /*29 LordOfLand   */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
             /*30 RoyalGuard   */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
             /*31 PrinceBalder */ {2000,2000,3000,4000,6000,6000,8000,10000,10000,10000},
-            /*32 EliteFly     */ { 250, 250, 250, 250, 500, 500, 750,2000,3000,6000 },
+            /*32 EliteFly     */ { 250, 250, 500, 500, 500, 750, 750,2000,3000,6000 },
             /*33 EliteGoblin  */ { 250, 500, 500, 750, 750,1000,2000,2000,4000,8000 },
             /*34 Almeric      */ { 250, 250, 250, 250, 250, 250, 250, 500, 750, 750 },
-            /*35 Knud         */ { 250, 250, 250, 250, 500, 500, 750,2000,3000,6000 },
+            /*35 Knud         */ { 250, 250, 500, 500, 750, 750,1000,2000,3000,6000 },
             /*36 Zenobia      */ { 250, 250, 250, 250, 500, 500, 500, 500, 750,1000 },
             /*37 Bane         */ { 250, 250, 500, 500, 750,1000,1000,2000,4000,6000 },
             /*38 Dominique    */ { 750,1000,2000,2000,3000,4000,4000,6000,10000,10000},
@@ -2519,6 +2903,28 @@ namespace patch::smart_ai::detail {
         return (tid < 48u) ? kPower[tid][lvIdx] : 500u;
     }
 
+    // v29.0 A4-1 (#66): Team combat power combining accurate 1v1 creaturePowerTier (250..10,000) scaled by HP%
+    // PLUS ranged/caster support value when protected by a frontline melee screen (so glass cannons keep team value!).
+    inline int effectiveTeamCombatPower(const dk2::CCreature *c, bool hasTankScreen = true) {
+        if (!c || c->f3C_health <= 0) return 0;
+        int lv = std::clamp((int) c->level, 1, 10);
+        int base1v1 = (int) creaturePowerTier(c->typeId, lv);
+        int hpPct = std::clamp(patch::smart_ai::creatureHealthPercent(c), 10, 100);
+        int supportBonus = 0;
+        if (hasTankScreen) {
+            uint8_t tid = c->typeId;
+            if (tid == 5u /*Warlock*/ || tid == 34u /*Almeric*/ || tid == 16u /*Wizard*/) {
+                supportBonus = (lv >= 4) ? (600 + (lv - 4) * 280) : (lv * 140);
+            } else if (tid == 19u /*Monk*/) {
+                supportBonus = 500 + lv * 220;  // Army Heal + anti-Undead!
+            } else if (tid == 6u /*DarkElf*/ || tid == 36u /*Zenobia*/
+                       || tid == 17u /*Elf*/ || tid == 20u /*Fairy*/) {
+                supportBonus = 250 + lv * 180;
+            }
+        }
+        return ((base1v1 + supportBonus) * (40 + hpPct * 60 / 100)) / 100;
+    }
+
     // Hard Buddy System safety invariant: maxPower <= 2.2x minPower (or <= 2.8x when allow28x for Lv<=4 / Heal ready,
     // unblocking BlackKnight Lv2 + Mistress/Salamander while still preventing Lv8 veterans oneshotting Lv1 novices!).
     inline bool areCombatPitBuddiesCompatible(uint8_t tidA, int lvA, uint8_t tidB, int lvB, bool allow28x = false) {
@@ -2534,9 +2940,38 @@ namespace patch::smart_ai::detail {
     inline bool isSpellPendingResearch(const dk2::MyComputerPlayer *cp, int spellId) {
         return cp && cp->cplayer && cp->cplayer->fun_4BAFA0(spellId) == 2;
     }
-    const std::vector<uint8_t> *getHeartConnectedGrid(dk2::MyComputerPlayer *cp);
+    struct PortalSpeciesBudget {
+        int portalCap = 15;
+        int ownedPortals = 1;
+        int blackKnightCap = 0;   // CombatPit isCenterTile count (3x3=1, 4x3=2, 4x4=4, 5x5=9)
+        int darkAngelCap = 0;     // 2 per 5x5 Temple
+        int warlockCap = 0;       // Library totalCapacity
+        int mistressCap = 0;      // TortureRoom totalCapacity
+        int bileTrollCap = 0;     // Workshop/Hatchery totalCapacity
+        int otherCap = 2;         // Goblin(1) + Firefly(1) + Training/GuardPost/Casino
+        int speciesCapTotal = 2;
+        int speciesDeficit = 0;   // max(0, portalCap - speciesCapTotal)
+    };
+    PortalSpeciesBudget computePortalSpeciesBudget(dk2::MyComputerPlayer *cp, const RoomInventory &inv);
+    void evaluateTwoStageArchetypeSpecialization(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                                 const RoomInventory &inv, uint32_t tick);
+    const char *strategicPostureName(PlayerTactics::StrategicPosture p);
+    void updateUnifiedStrategicPosture(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                       const PlayerEconomyStats *stats, const RoomInventory *inv, uint32_t tick);
+    bool computeAttackRouteOrder(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                 int goalX, int goalY, uint32_t tick);
+    void recordKillzoneFailure(PlayerTactics &tactics, int x, int y, uint32_t tick);
+    bool isTileInFortifiedKillzone(const PlayerTactics &tactics, int x, int y, uint32_t tick);
+    const std::vector<uint8_t> *getHeartConnectedGrid(dk2::MyComputerPlayer *cp, bool blockHostileDoors = true);
+    int buildRoomReservationTable(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, RoomReservation outRects[16]);
+    bool isSecondCombatPitAllowed(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                                  const RoomInventory &inv, const PlayerEconomyStats *stats,
+                                  int money, bool inSiege);
+    int countHomeHatcherySlabs(dk2::MyComputerPlayer *cp, int maxHeartDist = 18);
+    int countRoomsOfType(dk2::MyComputerPlayer *cp, int roomType);
     bool isTileConnectedToHeart(dk2::MyComputerPlayer *cp, uint16_t targetX, uint16_t targetY);
     int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player);
+    bool roomHasFreeBookcaseSlot(dk2::CWorld *world, const dk2::CRoom *r);
     bool hasFreeLibraryBookcaseSlot(dk2::CWorld *world, dk2::CPlayer *player);
     bool hasFreeLibraryBookcaseSlotCached(dk2::MyComputerPlayer *cp);
     bool isHornyManaBankingActive(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick);
@@ -2689,8 +3124,99 @@ namespace patch::smart_ai::detail {
             cp->world->rooms.sub_4F09B0((uint32_t) sx, (uint32_t) sy, (uint32_t) sx, (uint32_t) sy);
             if (ok) ++soldSlabs;
         }
+        if (soldSlabs > 0) {
+            if (PlayerTactics *st = findTactics(cp)) {
+                st->lastAiRoomSaleTick = cp->world->getGameTick();
+            }
+        }
         if (soldSlabs > 0) invalidateTickCaches(cp);
         return soldSlabs;
+    }
+
+    // ---- v29.0 Block A7-0 + A10 verified helpers (exact DK2 IDs, 0 magic typos!) ----
+    inline bool isCreatureFearless(const dk2::CWorld *world, const dk2::CCreature *c, uint32_t tick) {
+        if (!c) return false;
+        return isSkeletonCreature(c) || isVampireCreature(c) || isDarkAngelCreature(c)
+               || isCreatureHornedReaper(world, c)
+               || ((c->stateFlags2 & 0x00002000u /*StateFlags2_CasinoGamblingFearless*/) != 0u)
+               || (c->fearlessUntil > (int) tick);
+    }
+
+    inline bool isHostileShootingDoor(const dk2::CDoor *d) {
+        return d && d->typeId == 4u /*Magic Door*/ && d->blueprint == 0 && d->f3C_health > 0;
+    }
+
+    inline bool isHostileCombatTrap(dk2::CTrap *t, int &outRange, bool &outFiresRanged) {
+        outRange = 0;
+        outFiresRanged = false;
+        if (!t || t->f3C_health <= 0 || t->v_f28_hasNoHealth()) return false;
+        switch (t->typeId) {
+        case 3u:  outRange = 7; outFiresRanged = true; return true;  // Sentry
+        case 6u:  outRange = 6; outFiresRanged = true; return true;  // Lightning
+        case 7u:  outRange = 5; outFiresRanged = true; return true;  // Freeze
+        case 8u:  outRange = 5; outFiresRanged = true; return true;  // Fear
+        case 5u:  outRange = 4; outFiresRanged = true; return true;  // Fireburst
+        case 2u:  outRange = 3; outFiresRanged = true; return true;  // Boulder
+        case 16u: outRange = 3; outFiresRanged = false; return true; // JackInBox
+        default: return false;
+        }
+    }
+
+    inline bool isCreatureSpectatingPit(const dk2::CCreature *c) {
+        if (!c || c->f3C_health <= 0 || c->isInBattleFlag != 0) return false;
+        if ((c->stateFlags & 0x00008000u /*StateFlags1_CombatPitFighter*/) != 0u) return false;
+        if (!isValidRoomTag(c->roomId)) return false;
+        const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+        return rm && !rm->destroyed && rm->typeId == kRoomCombatPit;
+    }
+
+    inline bool isTileInFiringZone(const PlayerTactics &tactics, int x, int y, uint32_t tick) {
+        for (int i = 0; i < 12; ++i) {
+            const auto &z = tactics.firingZones[i];
+            if (z.untilTick <= tick || z.radius == 0u) continue;
+            if (std::max(std::abs(x - (int) z.x), std::abs(y - (int) z.y)) <= (int) z.radius) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool isTileOrWorkPosInFiringZone(const PlayerTactics &tactics, int x, int y, uint32_t tick) {
+        if (isTileInFiringZone(tactics, x, y, tick)) return true;
+        static const int kO4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int d = 0; d < 4; ++d) {
+            if (isTileInFiringZone(tactics, x + kO4[d][0], y + kO4[d][1], tick)) return true;
+        }
+        return false;
+    }
+
+    inline uint32_t getBodyRetryCooldownTicks(const PlayerTactics &tactics, uint16_t bodyTag, uint32_t tick) {
+        for (int i = 0; i < 16; ++i) {
+            const auto &b = tactics.bodyRetries[i];
+            if (b.tag == bodyTag && b.lastTick > 0u && tick >= b.lastTick && (tick - b.lastTick) < 600u) {
+                if (b.attempts >= 3u) return 240u;
+                if (b.attempts == 2u) return 140u;
+                return 90u;
+            }
+        }
+        return 90u;
+    }
+
+    inline void recordBodyRetryAttempt(PlayerTactics &tactics, uint16_t bodyTag, uint32_t tick) {
+        for (int i = 0; i < 16; ++i) {
+            auto &b = tactics.bodyRetries[i];
+            if (b.tag == bodyTag) {
+                if (tick < b.lastTick || (tick - b.lastTick) >= 600u) b.attempts = 1u;
+                else if (b.attempts < 10u) ++b.attempts;
+                b.lastTick = tick;
+                return;
+            }
+        }
+        auto &slot = tactics.bodyRetries[tactics.bodyRetryNext & 15u];
+        tactics.bodyRetryNext = (uint8_t) ((tactics.bodyRetryNext + 1u) & 15u);
+        slot.tag = bodyTag;
+        slot.attempts = 1u;
+        slot.lastTick = tick;
     }
 
 }  // namespace patch::smart_ai::detail

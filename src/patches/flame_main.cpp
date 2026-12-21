@@ -15,6 +15,7 @@
 #include <tools/flame_config.h>
 #include "gog_patch.h"
 #include "patches/inspect_tools.h"
+#include "patches/ai_sandbox.h"
 #include "patches/micro_patches.h"
 #include "patches/original_compatible.h"
 #include "tools/bug_hunter.h"
@@ -190,8 +191,8 @@ namespace {
 
     //  7b) v27.0 #9b CEffectElement::init sibling link block @ 0x00446E48..0x00446F10:
     //      Exact twin of 0x00446F48 when effect is already linked (jumps to 0x00446FC6 with ebx=0).
-    //      Audit Fix (1.4): If re-link fails (eax==0), clear linked bit 0 at [esi+0x100] so the effect
-    //      does not stay falsely marked as linked on the map!
+    //      Audit Fix (1.4) + v29.0 Stage 0 (#30): Use 1-byte `and byte ptr [esi+0x100], 0xFE` so we never
+    //      touch adjacent flags, and keep eax==0 failure clearing linked bit cleanly.
     __declspec(naked) void cEffectElement_446E48_nullGuard() {
         __asm {
             mov ecx, eax
@@ -199,28 +200,33 @@ namespace {
             call cEffectElement_446F48_linkSafe
             test eax, eax
             jnz eff446e_done
-            and dword ptr [esi + 0x100], 0xFFFFFFFE
+            and byte ptr [esi + 0x100], 0xFE
         eff446e_done:
             xor ebx, ebx
             jmp dword ptr [kEff446Skipped]
         }
     }
 
-    //  7d) v27.0 #13 CEffectElement::init unlink block @ 0x00446D19:
-    //      Guards both eax (pHeadWord from 0x4472D0) and ebp (curElem from sceneEffects) before unlink.
-    const uintptr_t kEff446DOk   = 0x00446D20u;
-    const uintptr_t kEff446DSkip = 0x00446D2Eu;
+    //  7d) v27.0 #13 + v29.0 Stage 0 (#30) + A5-1 (#1) CEffectElement::init unlink block @ 0x00446D19:
+    //      If ebp == NULL, reload edx=[esp+0x20] and jump cleanly past the unlink epilogue (0x00446E19: mov ecx, [edx])
+    //      so 0x00446DA1 never dereferences [NULL+6]; 0x00446D2E is used strictly when eax == NULL.
+    const uintptr_t kEff446DOk      = 0x00446D20u;
+    const uintptr_t kEff446DSkip    = 0x00446D2Eu;
+    const uintptr_t kEff446DEbpNull = 0x00446E19u;
     __declspec(naked) void cEffectElement_446D19_nullGuard() {
         __asm {
-            test eax, eax
-            jz eff446d_skip
             test ebp, ebp
+            jz eff446d_ebp_null
+            test eax, eax
             jz eff446d_skip
             mov cx, word ptr [eax]
             mov dx, word ptr [ebp + 6]
             jmp dword ptr [kEff446DOk]
         eff446d_skip:
             jmp dword ptr [kEff446DSkip]
+        eff446d_ebp_null:
+            mov edx, dword ptr [esp + 0x20]
+            jmp dword ptr [kEff446DEbpNull]
         }
     }
 
@@ -366,6 +372,57 @@ namespace {
         }
     }
 
+    //  7i) v29.0 CCreature/CState terrain lookup null/OOB guard @ 0x00469CBB
+    //      (caught on T08_SK_CalderaCrown_3P: eip=0x00469CC7 addr=0x17B):
+    //      Stock DKII-DX.exe dereferences [g_terrainDataArr[me->arr6DA4A8_idx] + 0x17B] without
+    //      checking me bounds or NULL terrain slot. Guard both and skip cleanly to 0x00469E21!
+    const uintptr_t kCrea469COk   = 0x00469CC7u;
+    const uintptr_t kCrea469CSkip = 0x00469E21u;
+    __declspec(naked) void cCreature_469CBB_oobTileGuard() {
+        __asm {
+            push eax
+            mov ecx, eax
+            call myMapElement_isInBounds
+            test eax, eax
+            pop eax
+            jz crea469c_skip
+            xor ecx, ecx
+            mov cl, byte ptr [eax + 0x0A]
+            cmp ecx, 64
+            jae crea469c_skip
+            mov edx, dword ptr [ecx*4 + 0x006DA4A8]
+            test edx, edx
+            jz crea469c_skip
+            jmp dword ptr [kCrea469COk]
+        crea469c_skip:
+            jmp dword ptr [kCrea469CSkip]
+        }
+    }
+
+    //  7j) v29.0 Stock DKII-DX.exe MyComputerPlayer::sub_502230 infinite loop fix @ 0x00502353
+    //      (caught live on M12_Caverns_4P t=21488: 100% CPU hang):
+    //      The inner water/lava span loop 0x00502353..0x00502412 steps (x,y) toward (tx,ty) via
+    //      (delta < 0 ? -1 : +1) without checking (x == tx && y == ty), oscillating ty <-> ty+1 forever
+    //      whenever the destination tile itself is water/lava. Exit cleanly to 0x00502418 upon reaching (tx,ty)!
+    const uintptr_t kBr5023Ok   = 0x00502359u;
+    const uintptr_t kBr5023Exit = 0x00502418u;
+    __declspec(naked) void myComputerPlayer_502353_bridgeLoopGuard() {
+        __asm {
+            mov ax, word ptr [esp + 0x10]
+            cmp ax, word ptr [edi + 0x72]
+            jne br5023_step
+            mov ax, word ptr [esp + 0x12]
+            cmp ax, word ptr [edi + 0x74]
+            je br5023_exit
+        br5023_step:
+            mov ebx, dword ptr [esp + 0x12]
+            xor ecx, ecx
+            jmp dword ptr [kBr5023Ok]
+        br5023_exit:
+            jmp dword ptr [kBr5023Exit]
+        }
+    }
+
     //  7c) v27.0 #12 CWorld::sub_5090C0 @ 0x005090C0 (bounds guard for out-of-bounds particle/effect pos):
     //      Stock DKII-DX.exe indexes [mapGrid + (y>>12)*w + (x>>12)] without checking 0<=x<w, 0<=y<h.
     static int __fastcall cWorld_5090C0_safe(uint8_t *pWorld, int32_t *posXY) {
@@ -508,40 +565,12 @@ namespace {
         }
     }
 
-    // 10) v27.0 Wave 3: 60-240 FPS-safe & Pause-safe CBridge::sub_441250 camera shake @ 0x00441250!
-    //     Stock DKII-DX.exe decrements [this+0x132B] and applies random jitter on EVERY render frame
-    //     (running 7x too fast at 144 FPS and vibrating while paused). We decrement strictly once per
-    //     gameTick advance and apply smooth coherent shake from (gameTick + tickPercent256 / 256.0f).
+    // 10) v27.0 Wave 3 + v29.0 Stage 0 (#28): Unified 60-240 FPS-safe & Pause-safe camera shake helper
+    //     shared by BOTH CBridge::sub_441250 @ 0x00441250 AND CBridge::updateCameraState (CBridge.cpp:669)!
+    //     Single s_lastShakeTick + cached (s_offX, s_offY) guarantees f132B decrements strictly once per
+    //     gameTick advance (never double-decremented, zero 240Hz jitter, zero shake on pause or "off").
     static void __fastcall cBridge_441250_shakeSafe(uint8_t *pBridge, int32_t *outCamXY) {
-        if (!pBridge || !outCamXY) return;
-        int32_t &shakeLeft = *reinterpret_cast<int32_t *>(pBridge + 0x132Bu);
-        if (shakeLeft <= 0) return;
-
-        int32_t gameTick = *reinterpret_cast<int32_t *>(pBridge + 0x2629u);
-        uint32_t tickFrac = *reinterpret_cast<uint32_t *>(pBridge + 0x262Du);
-
-        static uint8_t *s_lastBridge = nullptr;
-        static int32_t s_lastShakeTick = -1;
-        if (pBridge != s_lastBridge || gameTick < s_lastShakeTick) {
-            s_lastBridge = pBridge;
-            s_lastShakeTick = gameTick;
-        } else if (gameTick != s_lastShakeTick) {
-            int32_t delta = (gameTick > s_lastShakeTick && (gameTick - s_lastShakeTick) <= 8)
-                            ? (gameTick - s_lastShakeTick) : 1;
-            shakeLeft = (shakeLeft > delta) ? (shakeLeft - delta) : 0;
-            s_lastShakeTick = gameTick;
-        }
-        if (shakeLeft <= 0) return;
-
-        // Respect flame:tremor-effect-mode = "off" (still decrements shakeLeft cleanly above)
-        if (o_tremor_effect_mode.get() == "off") return;
-
-        float t = (float) (gameTick % 4096) + (float) (tickFrac & 0xFFu) / 256.0f;
-        float env = (shakeLeft < 8) ? ((float) shakeLeft / 8.0f) : 1.0f;
-        int32_t dx = (int32_t) (std::sin(t * 2.7f) * 85.0f * env);
-        int32_t dy = (int32_t) (std::cos(t * 3.1f + 0.8f) * 85.0f * env);
-        outCamXY[0] += dx;
-        outCamXY[1] += dy;
+        patch::applyFpsSafeCameraShake(pBridge, outCamXY);
     }
 
     __declspec(naked) void cBridge_441250_fpsSafeCameraShake() {
@@ -587,6 +616,7 @@ namespace {
         static const uint8_t kExpSt47B5[7]    = {0x8B, 0x14, 0x8D, 0x40, 0xE5, 0x6E, 0x00};
         static const uint8_t kExpBr43DA[6]    = {0x8B, 0xF0, 0x66, 0x8B, 0x46, 0x08};
         static const uint8_t kExpBr4484[5]    = {0x33, 0xC9, 0x8A, 0x48, 0x0A};
+        static const uint8_t kExpCrea469C[12] = {0x33, 0xC9, 0x8A, 0x48, 0x0A, 0x8B, 0x14, 0x8D, 0xA8, 0xA4, 0x6D, 0x00};
         static const uint8_t kExpW5090[6]   = {0x8B, 0x81, 0xF2, 0x09, 0x00, 0x00};
         static const uint8_t kExpTask507[10] = {0x8B, 0x54, 0x24, 0x04, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00};
         static const uint8_t kExpTask507B[7] = {0x66, 0x39, 0x9E, 0x50, 0x46, 0x00, 0x00};
@@ -594,6 +624,7 @@ namespace {
         static const uint8_t kExpTrap76[8]  = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x54, 0x24, 0x0C};
         static const uint8_t kExpAnger24[7] = {0xF6, 0x81, 0x8A, 0x06, 0x00, 0x00, 0x04};
         static const uint8_t kExpPay11[9]   = {0xE8, 0xB5, 0xA6, 0xFC, 0xFF, 0x85, 0xC0, 0x75, 0x2A};
+        static const uint8_t kExpBr5023[6]  = {0x8B, 0x5C, 0x24, 0x12, 0x33, 0xC9};
         bool okLeave   = patchNByteJmp(0x0045A055u, kExpLeave,   sizeof(kExpLeave),   (void *) &leavingDungeon_195_nullGuard);
         bool okSub512  = patchNByteJmp(0x00512DD6u, kExpSub512,  sizeof(kExpSub512),  (void *) &sub_512D20_nullGuard);
         bool okTask508 = patchNByteJmp(0x00508210u, kExpTask508, sizeof(kExpTask508), (void *) &myTaskStack_508200_nullGuard);
@@ -609,17 +640,22 @@ namespace {
         bool okSt47B5  = patchNByteJmp(0x0047B5F2u, kExpSt47B5,   sizeof(kExpSt47B5),   (void *) &cState_47B5F2_nullRoomGuard);
         bool okBr43DA  = patchNByteJmp(0x0043DA7Cu, kExpBr43DA,   sizeof(kExpBr43DA),   (void *) &cBridge_43DA7C_oobTileGuard);
         bool okBr4484  = patchNByteJmp(0x004484BEu, kExpBr4484,   sizeof(kExpBr4484),   (void *) &cBridge_4484BE_oobTileGuard);
+        bool okCr469C  = patchNByteJmp(0x00469CBBu, kExpCrea469C, sizeof(kExpCrea469C), (void *) &cCreature_469CBB_oobTileGuard);
+        bool okBr5023  = patchNByteJmp(0x00502353u, kExpBr5023,   sizeof(kExpBr5023),   (void *) &myComputerPlayer_502353_bridgeLoopGuard);
         bool okW5090   = patchNByteJmp(0x005090C0u, kExpW5090,   sizeof(kExpW5090),   (void *) &cWorld_5090C0_boundsGuard);
         bool okTask507 = patchNByteJmp(0x00507E40u, kExpTask507, sizeof(kExpTask507), (void *) &playerTaskStack_507E40_nullGuard);
         bool okTask507B = patchNByteJmp(0x00507BBBu, kExpTask507B, sizeof(kExpTask507B), (void *) &playerTaskStack_507BB0_nullGuard);
         bool okCam4412 = patchNByteJmp(0x00441250u, kExpCam4412, sizeof(kExpCam4412), (void *) &cBridge_441250_fpsSafeCameraShake);
-        bool okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
-        bool okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
-        bool okPay11   = patchNByteJmp(0x004BE206u, kExpPay11,   sizeof(kExpPay11),   (void *) &cPlayer_4BE206_paydayCtaFix);
-        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
+        bool okTrap76 = false, okAnger24 = false, okPay11 = false;
+        if (!patch::original_compatible::enable) {
+            okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
+            okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
+            okPay11   = patchNByteJmp(0x004BE206u, kExpPay11,   sizeof(kExpPay11),   (void *) &cPlayer_4BE206_paydayCtaFix);
+        }
+        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d cr469C=%d br5023=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
                         (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0,
                         (int) okEff446, (int) okEff446E, (int) okEff446D, (int) okRoom4FC, (int) okMap4545, (int) okMap4549, (int) okSt47B5,
-                        (int) okBr43DA, (int) okBr4484, (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
+                        (int) okBr43DA, (int) okBr4484, (int) okCr469C, (int) okBr5023, (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
                         (int) okTrap76, (int) okAnger24, (int) okPay11);
     }
 
@@ -704,9 +740,29 @@ void patch::flameInit(int argc, const char **argv) {
         initConsole();
     }
 
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && _stricmp(argv[i], "-hidden-sandbox") == 0) {
+            patch::ai_sandbox::setHiddenWindow(true);
+            break;
+        }
+    }
     if (*o_single_core) {
+        int coreIdx = 0;
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (argv[i] && _stricmp(argv[i], "-cpu-core") == 0 && argv[i + 1]) {
+                int parsed = atoi(argv[i + 1]);
+                if (parsed >= 0 && parsed < 32) coreIdx = parsed;
+                break;
+            }
+        }
         HANDLE hProc = GetCurrentProcess();
-        SetProcessAffinityMask(hProc, 1);
+        DWORD_PTR procMask = 0, sysMask = 0;
+        DWORD_PTR targetMask = ((DWORD_PTR) 1u) << coreIdx;
+        if (GetProcessAffinityMask(hProc, &procMask, &sysMask) && (sysMask & targetMask) != 0) {
+            SetProcessAffinityMask(hProc, targetMask);
+        } else {
+            SetProcessAffinityMask(hProc, 1);
+        }
     }
     if(o_windowed.get()) {
         o_gog_enabled.set_tmp(false);  // gog is incompatible with windowed mode
@@ -741,10 +797,8 @@ void patch::flameStaticCleanup() {
     if (flame_config::changed()) flame_config::save();
 }
 
-void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
-    if (!world) return;
-    uint32_t tick = world->getGameTick();
-    struct StuckTrack {
+namespace {
+    struct EngineStuckTrack {
         int32_t lastX = 0;
         int32_t lastY = 0;
         uint16_t stillTicks = 0;
@@ -753,18 +807,95 @@ void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
         uint8_t lastTypeId = 0;
         uint32_t lastSeenTick = 0;
     };
-    static StuckTrack s_track[4096];
-    static uint32_t s_lastRunTick = 0;
-    static dk2::CWorld *s_lastWorld = nullptr;
-    if (world != s_lastWorld || tick <= 2u || tick < s_lastRunTick) {
-        std::memset(s_track, 0, sizeof(s_track));
-        s_lastWorld = world;
-        s_lastRunTick = tick;
+    EngineStuckTrack g_engineFixTrack[4096];
+    uint32_t g_engineFixLastRunTick = 0;
+    dk2::CWorld *g_engineFixLastWorld = nullptr;
+    uint8_t *g_shakeLastBridge = nullptr;
+    int32_t g_shakeLastTick = -1;
+    int32_t g_shakePrevLeft = 0;
+    int32_t g_shakeOffX = 0;
+    int32_t g_shakeOffY = 0;
+    bool g_shakeTickAdvanced = false;
+}  // namespace
+
+void patch::applyFpsSafeCameraShake(uint8_t *pBridge, int32_t *outCamXY) {
+    if (!pBridge || !outCamXY) return;
+    int32_t &shakeLeft = *reinterpret_cast<int32_t *>(pBridge + 0x132Bu);
+    if (shakeLeft <= 0) {
+        g_shakePrevLeft = 0;
         return;
     }
-    if ((tick - s_lastRunTick) < 20u) return;
-    uint32_t dt = tick - s_lastRunTick;
-    s_lastRunTick = tick;
+    if (o_tremor_effect_mode.get() == "off") {
+        shakeLeft = 0;
+        g_shakePrevLeft = 0;
+        g_shakeOffX = 0;
+        g_shakeOffY = 0;
+        return;
+    }
+
+    int32_t gameTick = *reinterpret_cast<int32_t *>(pBridge + 0x2629u);
+    uint32_t tickFrac = *reinterpret_cast<uint32_t *>(pBridge + 0x262Du);
+
+    if (pBridge != g_shakeLastBridge || gameTick < g_shakeLastTick) {
+        g_shakeLastBridge = pBridge;
+        g_shakeLastTick = gameTick;
+        g_shakePrevLeft = shakeLeft;
+        g_shakeOffX = 0;
+        g_shakeOffY = 0;
+        g_shakeTickAdvanced = false;
+    } else if (gameTick != g_shakeLastTick) {
+        bool freshShake = (g_shakePrevLeft <= 0 || shakeLeft > g_shakePrevLeft);
+        int32_t delta = freshShake
+                        ? 1
+                        : ((gameTick > g_shakeLastTick && (gameTick - g_shakeLastTick) <= 8)
+                           ? (gameTick - g_shakeLastTick) : 1);
+        shakeLeft = (shakeLeft > delta) ? (shakeLeft - delta) : 0;
+        g_shakeLastTick = gameTick;
+        g_shakePrevLeft = shakeLeft;
+        g_shakeTickAdvanced = true;
+        if (shakeLeft <= 0) {
+            g_shakeOffX = 0;
+            g_shakeOffY = 0;
+            return;
+        }
+        float t = (float) (gameTick % 4096) + (float) (tickFrac & 0xFFu) / 256.0f;
+        float env = (shakeLeft < 8) ? ((float) shakeLeft / 8.0f) : 1.0f;
+        g_shakeOffX = (int32_t) (std::sin(t * 2.7f) * 85.0f * env);
+        g_shakeOffY = (int32_t) (std::cos(t * 3.1f + 0.8f) * 85.0f * env);
+    }
+    if (shakeLeft <= 0 || !g_shakeTickAdvanced) return;
+    if (dk2::CWorld_instance.pGameSession && dk2::CWorld_instance.pGameSession->inMenu) return;
+    outCamXY[0] += g_shakeOffX;
+    outCamXY[1] += g_shakeOffY;
+}
+
+void patch::resetEngineGameplayFixes() {
+    std::memset(g_engineFixTrack, 0, sizeof(g_engineFixTrack));
+    g_engineFixLastRunTick = 0;
+    g_engineFixLastWorld = nullptr;
+    g_shakeLastBridge = nullptr;
+    g_shakeLastTick = -1;
+    g_shakePrevLeft = 0;
+    g_shakeOffX = 0;
+    g_shakeOffY = 0;
+    g_shakeTickAdvanced = false;
+}
+
+void patch::tickEngineGameplayFixes(dk2::CWorld *world) {
+    if (!world || patch::original_compatible::enable) return;
+    uint32_t tick = world->getGameTick();
+    if (world != g_engineFixLastWorld || tick <= 2u || tick < g_engineFixLastRunTick
+        || (tick - g_engineFixLastRunTick) > 100u) {
+        std::memset(g_engineFixTrack, 0, sizeof(g_engineFixTrack));
+        g_engineFixLastWorld = world;
+        g_engineFixLastRunTick = tick;
+        return;
+    }
+    if ((tick - g_engineFixLastRunTick) < 20u) return;
+    uint32_t dt = tick - g_engineFixLastRunTick;
+    g_engineFixLastRunTick = tick;
+    using StuckTrack = EngineStuckTrack;
+    auto &s_track = g_engineFixTrack;
 
     int mapW = world->v_getCMapWidth_508FA0();
     int mapH = world->v_getCMapHeight_508FB0();

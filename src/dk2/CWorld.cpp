@@ -9,6 +9,8 @@
 #include <dk2/world/map/MyMapElement.h>
 #include <dk2/world/nav/MyNavigationSystem.h>
 #include <patches/gui/game/esc_options/btn_autosave.h>
+#include <patches/flame_main.h>
+#include <patches/live_hud.h>
 #include <patches/smart_ai.h>
 
 #include "dk2/engine/game_engine.h"
@@ -337,8 +339,13 @@ int dk2::CWorld::loadFromFile(const char *a2_savePath) {
     }
     this->v_sub_509820();
     this->fA3AF = 0;
-    if (MyResources_instance.gameCfg.useFe_playMode != 3)
+    // v29.0 Stage 0 (#25 + #29): Reset engine gameplay fixes for BOTH SP saves & MP Resync,
+    // and re-apply live_hud::onMatchStart strictly in SP (never MP!).
+    patch::resetEngineGameplayFixes();
+    if (MyResources_instance.gameCfg.useFe_playMode != 3) {
+        patch::live_hud::onMatchStart(this, true);
         return 1;
+    }
     CNetworkCommunication_instance.fun_524050(1, 0);
     if (MyResources_instance.gameCfg.useFe_playMode != 3)
         return 1;

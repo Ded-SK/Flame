@@ -226,10 +226,14 @@ namespace patch::smart_ai {
      */
     bool shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
     bool shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
+    bool isFreshCombatMicroDropLock(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature, uint32_t lockTicks = 45u);
     void noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
     bool isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
     int getDungeonHeartHpPercent(dk2::MyComputerPlayer *cp);
     bool isVisibleEnemyReaperNearTile(dk2::MyComputerPlayer *cp, int tx, int ty, int radius);
+    void noteReaperThreatSuppressed(dk2::MyComputerPlayer *cp, int tx, int ty, int eventSlot);
+    void clearSuppressedThreatSlot(dk2::MyComputerPlayer *cp, int eventSlot);
+    bool isReaperThreatSuppressed(dk2::MyComputerPlayer *cp, int tx, int ty);
 
     /**
      * True when the low-army reserve guard is currently active, i.e. the
@@ -551,6 +555,7 @@ namespace patch::smart_ai {
     char tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickRearBuildDuringDistantCombat(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
+    char tickRearLibraryDuringDistantCombat(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickPostCtaHandRedistribute(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     char tickPostCtaHeartEmergencyRecall(dk2::MyComputerPlayer *cp, char tendancySpeedLeft);
     bool getKeeperLiveBrief(uint16_t playerTagId, const char *&outArchetype,

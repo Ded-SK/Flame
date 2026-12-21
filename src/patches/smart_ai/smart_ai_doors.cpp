@@ -115,11 +115,14 @@ void patch::smart_ai::noteTaskTimeout(dk2::MyComputerPlayer *cp, int prevTask) {
     if (!tactics) return;
 
     uint32_t tick = cp->world->getGameTick();
-    int rt = (int) (cp->currentRoomToBuild & 0x7Fu);
-    if (rt == 0 && (cp->flags & MCPF_NextRoomToBuildSet) != 0) {
+    int rt = (cp->currentRoomToBuild == 0xE5u) ? 0 : (int) (cp->currentRoomToBuild & 0x7Fu);
+    if ((rt == 0 || rt >= 32) && (cp->flags & MCPF_NextRoomToBuildSet) != 0) {
         rt = (int) (cp->nextRoomToBuild & 0x7Fu);
     }
     if (rt > 0 && rt < 32 && (prevTask == 1 || prevTask == 2 || prevTask == 3 || prevTask == 7)) {
+        // v29.0 A5-3 (#4): Prevent double failCount increment on the next selectSmartNextRoom call!
+        tactics->lastSelectedRoomType = 0u;
+        tactics->lastSelectedRoomCount = 0u;
         bool isCriticalRoom = (rt == kRoomLair || rt == kRoomHatchery
                                || rt == kRoomLibrary || rt == kRoomCombatPit);
         // v15.0 + v17.3: For critical core rooms, try Direct 3x3 Room Placer on the VERY FIRST timeout
@@ -129,7 +132,7 @@ void patch::smart_ai::noteTaskTimeout(dk2::MyComputerPlayer *cp, int prevTask) {
             if (tryBuildPlannedRoomDirectly(cp, *tactics, rt, tick)) {
                 tactics->roomBuildFailCount[rt] = 0;
                 tactics->roomBuildCooldownUntil[rt] = 0;
-                cp->currentRoomToBuild = 0;
+                cp->currentRoomToBuild = 0xE5u;
                 cp->flags &= ~MCPF_NextRoomToBuildSet;
                 return;
             }
@@ -447,20 +450,27 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    // v23.1: Execute delayed wall-breach dig 3 ticks AFTER Tremor so the engine has actually
-    // converted the enemy ReinforcedWall into soft diggable earth (fixes same-tick dug=0!).
-    if (tactics->pendingBreachDigX >= 0 && tactics->pendingBreachDigTick > 0u
-        && tick >= tactics->pendingBreachDigTick) {
-        int px = (int) tactics->pendingBreachDigX;
-        int py = (int) tactics->pendingBreachDigY;
-        tactics->pendingBreachDigX = -1;
-        tactics->pendingBreachDigY = -1;
-        tactics->pendingBreachDigTick = 0u;
-        int sx = -1, sy = -1, fdSq = INT32_MAX;
-        int dug = dispatchDigCorridorToward(cp, px, py, 6, sx, sy, fdSq);
-        if (dug > 0) {
-            aiLog("[smart_ai] tremor-wall-breach-dig: player=%d tick=%u tagged %d softened tile(s) at (%d,%d) -> (%d,%d)",
-                  (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, px, py);
+    // v23.1 + v29.0 Stage 2 (#37): Execute delayed wall-breach dig 3 ticks AFTER Tremor; clear stale entries!
+    if (tactics->pendingBreachDigX >= 0 && tactics->pendingBreachDigTick > 0u) {
+        if (tick < tactics->pendingBreachDigTick && (tactics->pendingBreachDigTick - tick) > 120u) {
+            tactics->pendingBreachDigX = -1;
+            tactics->pendingBreachDigY = -1;
+            tactics->pendingBreachDigTick = 0u;
+        } else if (tick >= tactics->pendingBreachDigTick) {
+            int px = (int) tactics->pendingBreachDigX;
+            int py = (int) tactics->pendingBreachDigY;
+            bool expired = (tick - tactics->pendingBreachDigTick) > 120u;
+            tactics->pendingBreachDigX = -1;
+            tactics->pendingBreachDigY = -1;
+            tactics->pendingBreachDigTick = 0u;
+            if (!expired) {
+                int sx = -1, sy = -1, fdSq = INT32_MAX;
+                int dug = dispatchDigCorridorToward(cp, px, py, 6, sx, sy, fdSq);
+                if (dug > 0) {
+                    aiLog("[smart_ai] tremor-wall-breach-dig: player=%d tick=%u tagged %d softened tile(s) at (%d,%d) -> (%d,%d)",
+                          (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, px, py);
+                }
+            }
         }
     }
     if (tick < 2400u || tactics->situation.heartInDanger) return tendancySpeedLeft;
@@ -476,9 +486,29 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
     collectRoomInventory(cp, closerInv);
     if (!hasLibraryOrUnavailable(cp, closerInv)) return tendancySpeedLeft;
 
+    // v29.0 A6-13: Anti-Sandwich Turtle — hold offensive closer while >=2 hostile Keepers raid our Heart!
+    if (countLivingHostileKeepers(cp) >= 2) {
+        int activeAtk = 0;
+        for (int ai = 0; ai < 16; ++ai) {
+            uint32_t rt = tactics->recentAttackerTick[ai];
+            if (rt > 0u && tick >= rt && (tick - rt) <= 600u) ++activeAtk;
+        }
+        if (activeAtk >= 2) return tendancySpeedLeft;
+    }
+    // v29.0 A6-14 (W3): Capture-Snowball Timing Pivot (hard 480t max pause, 1800t CD, functional TortureRoom!)
+    if (!tactics->situation.heartInDanger && closerInv.torture.functionalRooms > 0 && closerInv.torture.used >= 2) {
+        if (tactics->captureSnowballPauseUntilTick > tick) {
+            return tendancySpeedLeft;
+        }
+        if (tick >= tactics->captureSnowballCooldownUntilTick) {
+            tactics->captureSnowballPauseUntilTick = tick + 480u;
+            tactics->captureSnowballCooldownUntilTick = tick + 1800u;
+            return tendancySpeedLeft;
+        }
+    }
+
     // Select best honestly discovered enemy base/room/contact from fair EnemyContactMemory
-    // v27.0 Wave 1: On 3P/4P maps (multiple contacts), prioritize finishing off the WEAKEST discovered neighbor
-    // (lower observedPower) to break 4P stalemates!
+    // v27.0 Wave 1 + v29.0 A6-13 (Vulture): NEVER reward observedPower == 0; reward fresh weakened neighbors!
     int bestTargetX = -1, bestTargetY = -1;
     int bestTargetScore = INT32_MIN;
     int bestObsPwr = 0;
@@ -496,8 +526,11 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
         if (tx <= 2 || ty <= 2) continue;
         int sc = (mem.hasDiscoveredHeart ? 620 : (mem.hasDiscoveredRoom ? 400 : 120))
                  - (int) std::min<uint32_t>(age / 30u, 200u);
-        if (seenEnemyCnt >= 2 && mem.observedPower > 0) {
+        if (seenEnemyCnt >= 2 && mem.observedPower > 0 && age <= 900u) {
             sc += std::clamp(220 - mem.observedPower / 12, 0, 220);
+            if (mem.peakObservedPower >= 1000 && mem.observedPower * 100 <= mem.peakObservedPower * 65) {
+                sc += 260;  // Vulture third-party punish!
+            }
         }
         if (sc > bestTargetScore) {
             bestTargetScore = sc;
@@ -506,6 +539,14 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             bestObsPwr = mem.observedPower;
             bestTargetIsHeart = mem.hasDiscoveredHeart;
         }
+    }
+    // v29.0 A6-12: Deadlock Breaker in tickSmartOffensiveCloser — if stalled >= 3000t with army >= 12,
+    // explicitly compute WeightedNavGrid attack route so bridge/breach builders get their order!
+    if (bestTargetX > 2 && bestTargetY > 2 && living >= 12 && !isPeaceTruceActive(tick)
+        && tactics->lastKillProgressTick > 0u && tick >= tactics->lastKillProgressTick
+        && (tick - tactics->lastKillProgressTick) >= 3000u) {
+        tactics->stalemateBreakActive = true;
+        (void) computeAttackRouteOrder(cp, *tactics, bestTargetX, bestTargetY, tick);
     }
     // v28.0 Phase C (C1) + Phase D (D5) + Phase F3: Conscious Briefing Flank Route Digger!
     // NEVER dig pointless flank tunnels while under siege / recovering / heavily fighting, or when already winning
@@ -670,8 +711,8 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             || (tick - tactics->lastProactiveCtaTick) >= effProCtaCd)) {
         auto arch = tactics->archetype;
         const PlayerTactics::BeliefBlackboard &bb = bbPre;
+        // v29.0 A12-13: Remove SiegeBreaker from minPushArmy=9 (now 11) so it builds Pit+Workshop before pushing!
         int minPushArmy = (arch == PlayerTactics::KeeperArchetype::TempoAggressor
-                           || arch == PlayerTactics::KeeperArchetype::SiegeBreaker
                            || arch == PlayerTactics::KeeperArchetype::BloodWarlord
                            || arch == PlayerTactics::KeeperArchetype::NecroLord) ? 9
                           : ((arch == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 12 : 11);
@@ -682,9 +723,12 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
         bool necroCloserPush = (arch == PlayerTactics::KeeperArchetype::NecroLord
                                 && living >= 10 && bb.avgCombatLevelX10 >= 32
                                 && (killsTot >= tactics->totalArmyLosses + 4 || ownPwr >= std::max(300, bestObsPwr)));
+        bool ironBastionSteamroller = (tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
+                                       && bb.avgCombatLevelX10 >= 50 && living >= 16);
         bool multiFrontFinisher = (seenEnemyCnt >= 2 && (living >= 18 || bb.avgCombatLevelX10 >= 42)
                                    && ownPwr * 100 >= std::max(300, bestObsPwr) * 110);
-        bool dominancePush = heartKillReady || necroCloserPush || multiFrontFinisher || tactics->stalemateBreakActive
+        bool dominancePush = heartKillReady || necroCloserPush || ironBastionSteamroller || multiFrontFinisher
+                             || tactics->stalemateBreakActive
                              || (tactics->activeGambitPhase == PlayerTactics::GambitPhase::Execute && living >= 10)
                              || ((living >= minPushArmy)
                                  && (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
@@ -692,8 +736,9 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
                                      || ownPwr * 100 >= std::max(300, bestObsPwr) * 120
                                      || (tick >= 4800u && living >= minPushArmy + 3)));
         // v28.0 Phase F2/F4: Apply unified AttackReadiness gate — NEVER blocks heartKillReady, Counter-Push,
-        // stalemateBreak, or >=1.5x intel overmatch!
-        if (dominancePush && !heartKillReady && !counterPushReady && !tactics->stalemateBreakActive) {
+        // stalemateBreak, ironBastionSteamroller, or >=1.5x intel overmatch!
+        if (dominancePush && !heartKillReady && !counterPushReady && !tactics->stalemateBreakActive
+            && !ironBastionSteamroller) {
             int oppConfC = tactics->opponentConfidence;
             AttackReadinessEval arC = evaluateAttackReadiness(cp, *tactics, bestObsPwr, oppConfC, false);
             bool intelOvermatch = (oppConfC >= 55 && bestObsPwr > 0 && ownPwr * 10 >= bestObsPwr * 15);
@@ -703,7 +748,7 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
         }
         // v28.0 Phase F8 (#19): Removed erroneous hardRushRanged override here — tickSmartOffensiveCloser
         // targets enemy Keepers (enemyMemory[]), NOT Good Heroes! hardRushRanged belongs strictly in planFairAttack!
-        if (tactics->lanchesterHoldActive && !tactics->stalemateBreakActive && !counterPushReady) {
+        if (tactics->lanchesterHoldActive && !tactics->stalemateBreakActive && !counterPushReady && !ironBastionSteamroller) {
             dominancePush = false;
         }
         if (counterPushReady || dominancePush) {
@@ -845,8 +890,17 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             break;
         }
     }
-    // v26.0 Wave 4F (#42): Allow anti-turtle flank digging at living >= 7 when PressAdvantage + blocked CTA!
-    int minFlankLiving = (hasBlockedCta && tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 7 : 10;
+    // v26.0 Wave 4F (#42) + v29.0 A12-13: Require Pit(>=16) & army>=12 for SiegeBreaker flank digging!
+    int minFlankLiving = (tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker)
+                         ? 12
+                         : ((hasBlockedCta && tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 7 : 10);
+    if (tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) {
+        dk2::CRoom *pitChkSB = nullptr;
+        if (!cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitChkSB)
+            || !pitChkSB || pitChkSB->destroyed || pitChkSB->size < 16u) {
+            return tendancySpeedLeft;
+        }
+    }
     bool allowDuringDistraction = parallelFlankArch && (ctaActiveNow || hasRealCombatImpl(cp)) && living >= minFlankLiving;
     if (hasRealCombatImpl(cp) && !allowDuringDistraction) return tendancySpeedLeft;
     if (tactics->paydayTight && living < 12) return tendancySpeedLeft;
@@ -1185,10 +1239,10 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                 } else if (doorOnCooldown) {
                     wantLock = true;  // 80t hysteresis prevents boundary flapping at ownNear 1 <-> 2
                 } else if (!areaSafeOnCooldown && enemiesNearUnlock == 0) {
-                    // v27.0 Gold-Control Guard + Audit Fix (3.2): Synchronize unlock threshold with economy.cpp (8,000g)
-                    // so the Training Room door never flaps open at 4,000g while economy.cpp waits for 8,000g!
+                    // v29.0 Stage 2 (#36): Align Training Room door unlock threshold cleanly to 4,000g (matching
+                    // isPrePaydayTrainingFreeze) so door never ping-pongs between 4,000g and 8,000g!
                     bool holdLockedTrainDoor = false;
-                    if (patch::smart_ai::isPrePaydayTrainingFreeze(cp) || cp->cplayer->money < 8000) {
+                    if (patch::smart_ai::isPrePaydayTrainingFreeze(cp) || cp->cplayer->money < 4000) {
                         static const int kTD[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
                         bool adjTr = false, adjOt = false;
                         for (int k = 0; k < 4; ++k) {
@@ -1340,7 +1394,7 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
 
     // Skip if an Imp is already next to the corpse
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-        if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
+        if (isWorker(c) && c->f3C_health > 0 && !isUnconsciousBody(c)
             && isNearTile(c, bestX, bestY, 2)) {
             return tendancySpeedLeft;
         }
@@ -1354,7 +1408,7 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
         if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) continue;
         if (cp->cplayer->hasThingInHand(ic->f0_tagId)) continue;
         if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) continue;
-        if ((ic->stateFlags & 0x00200001u) != 0 || ic->cstate.currentStateId == 0xD8
+        if ((ic->stateFlags & 0x00200001u) != 0 || isUnconsciousBody(ic)
             || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52
             || ic->cstate.currentStateId == 193) continue;
         if (creatureHealthPercent(ic) < 75) continue;
@@ -1389,6 +1443,7 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
                           bestBody->f0_tagId, tick, moved);
         recordImpOnRecentArray(tactics->corpseImpCooldowns, 8, bestImp->f0_tagId, tick, moved);
         if (moved) {
+            rememberImpMove(*tactics, bestImp->f0_tagId, tick, true, 120);
             ++tactics->corpseDispatches;
             aiLog("[smart_ai] graveyard-vampires: player=%d tick=%u body=%u(type=%u,lvl=%u) at (%u,%u) -> imp=%d drop=(%u,%u) (total=%d)",
                   (int) myTag, tick, (unsigned) bestBody->f0_tagId,
@@ -1457,6 +1512,84 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
     dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
     if (!heart) return tendancySpeedLeft;
     uint16_t myTag = cp->cplayer->f0_tagId;
+
+    // v29.0 A7-3: Build FIRST Treasury right beside fairly explored Gems within dHeart <= 15 (before heart-treasury-pocket!)
+    if (inv.treasury.rooms == 0 && cp->cplayer->money >= slabCost * 4 + 400) {
+        int mapWG = cp->world->v_getCMapWidth_508FA0();
+        int mapHG = cp->world->v_getCMapHeight_508FB0();
+        int hx = (int) heart->x, hy = (int) heart->y;
+        int visWG = 0, visHG = 0;
+        const std::vector<uint8_t> &visGG = getFairVisibilityGrid(cp, *tactics, 3, 5, visWG, visHG);
+        int nearGemX = -1, nearGemY = -1, bestGemD = 999;
+        for (int gy = std::max(2, hy - 15); gy <= std::min(mapHG - 3, hy + 15); ++gy) {
+            for (int gx = std::max(2, hx - 15); gx <= std::min(mapWG - 3, hx + 15); ++gx) {
+                if (!isTileExplored(*tactics, gx, gy)) continue;
+                dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
+                if (!gme || gme->arr6DA4A8_idx != kTerrainGems) continue;
+                int dH = std::max(std::abs(gx - hx), std::abs(gy - hy));
+                if (dH <= 15 && dH < bestGemD
+                    && countFairEnemyCombatNearTile(cp, visGG, visWG, visHG, gx, gy, 8) == 0) {
+                    bestGemD = dH;
+                    nearGemX = gx;
+                    nearGemY = gy;
+                }
+            }
+        }
+        if (nearGemX >= 0 && !isTileOrWorkPosInFiringZone(*tactics, nearGemX, nearGemY, tick)) {
+            int pAndR = (int) myTag | ((int) CRoom_typeId_Treasury << 16);
+            RoomReservation gemResRects[16];
+            int gemResCount = buildRoomReservationTable(cp, *tactics, gemResRects);
+            auto canGemTrSlab = [&](int tx, int ty) -> bool {
+                if (tx < 2 || ty < 2 || tx >= mapWG - 2 || ty >= mapHG - 2) return false;
+                if (isTileOrWorkPosInFiringZone(*tactics, tx, ty, tick)) return false;
+                if (isTileReservedForRoomFootprint(gemResRects, gemResCount, tx, ty, 0u)) return false;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || (me->_roomIdFFF & 0x0FFFu) != 0) return false;
+                if (me->sub_454110()) return false;
+                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+                return isTerrainWalkableFloor(td) && cp->world->v_sub_509280(tx, ty, pAndR, CRoom_typeId_Treasury);
+            };
+            // v29.0 A11-22: Place a clean 2x2 block beside Gems with exits >= 2 & RoomReservation safety!
+            int bestGX = -1, bestGY = -1;
+            static const int kGT4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+            for (int dy = -2; dy <= 1 && bestGX < 0; ++dy) {
+                for (int dx = -2; dx <= 1 && bestGX < 0; ++dx) {
+                    int bx = nearGemX + dx, by = nearGemY + dy;
+                    if (!canGemTrSlab(bx, by) || !canGemTrSlab(bx + 1, by)
+                        || !canGemTrSlab(bx, by + 1) || !canGemTrSlab(bx + 1, by + 1)) continue;
+                    int exits = 0;
+                    for (int py = by - 1; py <= by + 2; ++py) {
+                        for (int px = bx - 1; px <= bx + 2; ++px) {
+                            if (px >= bx && px <= bx + 1 && py >= by && py <= by + 1) continue;
+                            if ((px < bx || px > bx + 1) && (py < by || py > by + 1)) continue;
+                            if (px < 1 || py < 1 || px >= mapWG - 1 || py >= mapHG - 1) continue;
+                            dk2::MyMapElement *eme = cp->world->v_getMapElem(px, py);
+                            if (eme && isImpWalkableFloorOrBridge(cp->world, eme)) ++exits;
+                        }
+                    }
+                    if (exits >= 2) { bestGX = bx; bestGY = by; }
+                }
+            }
+            int builtGemT = 0;
+            if (bestGX >= 0) {
+                for (int dy = 0; dy < 2; ++dy) {
+                    for (int dx = 0; dx < 2; ++dx) {
+                        if (cp->cplayer->fun_4C5B40((uint32_t) (bestGX + dx), (uint32_t) (bestGY + dy),
+                                                    CRoom_typeId_Treasury, 0, 0)) {
+                            ++builtGemT;
+                        }
+                    }
+                }
+            }
+            if (builtGemT > 0) {
+                invalidateTickCaches(cp);
+                tactics->lastForwardTreasuryTick = tick;
+                aiLog("[smart_ai] forward-treasury: player=%d tick=%u FIRST Treasury (%d slabs 2x2) right beside Gems(%d,%d)",
+                      (int) myTag, tick, builtGemT, nearGemX, nearGemY);
+                return (char) (tendancySpeedLeft - 1);
+            }
+        }
+    }
 
     // v28.0 Phase D (D7): Run compact 2x2 Heart Treasury pocket ABOVE tick<1800, Library & Workshop gates!
     // Triggers when 0 Treasuries exist & Heart gold vault is nearly full (vaultFree < 5,000g -> money >= 11,000g),
@@ -1548,7 +1681,7 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
             int distH = std::max(std::abs((int) r->centrePos.x - (int) heart->x),
                                  std::abs((int) r->centrePos.y - (int) heart->y));
             if (distH < 10) return;
-            if (goldHintHasRemainingGold(cp->world, (int) r->centrePos.x, (int) r->centrePos.y, 7)) return;
+            if (goldHintHasRemainingGold(cp->world, (int) r->centrePos.x, (int) r->centrePos.y, 7, tactics)) return;
             deadDepot = r;
         });
         if (deadDepot) {
@@ -1596,7 +1729,12 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
                 dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
                 if (!gme || gme->arr6DA4A8_idx != kTerrainGems) continue;
                 if (!isGridCellVisible(visGrid, visW, visH, gx, gy)) continue;
+                if (isTileOrWorkPosInFiringZone(*tactics, gx, gy, tick)) continue;
                 if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, gx, gy, 7) > 0) continue;
+                if (isTileInDigDangerZone(*tactics, gx, gy, tick, 5)) {
+                    int gChebH = std::max(std::abs(gx - (int) heart->x), std::abs(gy - (int) heart->y));
+                    if (gChebH > 12 || countFairEnemyCombatNearTile(cp, visGrid, visW, visH, gx, gy, 5) > 0) continue;
+                }
                 // Must have at least 1 own claimed adjacent tile AND at least 1 missing ring slab (buildable or diggable)
                 bool hasOwnAdj = false;
                 bool needsRingWork = false;
@@ -1669,6 +1807,7 @@ char patch::smart_ai::tickSmartForwardTreasury(dk2::MyComputerPlayer *cp, char t
                         } else if (ringDug < 3 && cp->cplayer->taskStack
                                    && cp->cplayer->taskStack->numberOfFreeTasks > 20
                                    && (nme->arr6DA4A8_idx == 2 || nme->arr6DA4A8_idx == kTerrainGold)
+                                   && !isTileOrWorkPosInFiringZone(*tactics, nx, ny, tick)
                                    && !hasTileDigTask(cp->cplayer, nx, ny)) {
                             bool orthoReach = false;
                             for (int od = 0; od < 4; ++od) {
@@ -1826,17 +1965,8 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     // v28.0 Phase F5 + F11 (#62): Protect only the very last Imp (<2), and during heartInDanger allow
     // surgical VIP Lv 5+ prisoner snatches on safe own floor strictly via a free Lv 4+ Teleport Imp!
     bool siegeVipOnly = tactics->situation.heartInDanger;
-    if ((int) cp->cplayer->GetNumberOfCreaturesOfType(1u) < 2) return tendancySpeedLeft;
-    int lv4HaulImps = 0;
-    for (dk2::CCreature *icH : safeOwnedCreatures(cp->cplayer)) {
-        if (icH && isWorker(icH) && icH->f3C_health > 0 && icH->level >= 4
-            && icH->carryingId == 0 && icH->draggingId == 0 && icH->isInBattleFlag == 0
-            && !cp->cplayer->hasThingInHand(icH->f0_tagId)
-            && (icH->stateFlags & 0x00200001u) == 0 && icH->cstate.currentStateId != 0xD8) {
-            ++lv4HaulImps;
-        }
-    }
-    if (siegeVipOnly && lv4HaulImps == 0) return tendancySpeedLeft;
+    int totalHaulImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
+    if (totalHaulImps < 2) return tendancySpeedLeft;
 
     RoomInventory inv;
     collectRoomInventory(cp, inv);
@@ -1851,9 +1981,29 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     HotPoint hotPoints[16];
     int hotCount = collectHotPoints(cp, hotPoints, 16);
 
+    // v29.0 A6-4: Count ONLY genuinely ready-to-drop Lv4+ Teleport Imps!
+    int lv4HaulImps = 0;
+    for (dk2::CCreature *icH : safeOwnedCreatures(cp->cplayer)) {
+        if (!icH || !isWorker(icH) || icH->f3C_health <= 0 || icH->level < 4) continue;
+        if (icH->carryingId != 0 || icH->draggingId != 0 || icH->isInBattleFlag != 0) continue;
+        if (cp->cplayer->hasThingInHand(icH->f0_tagId)) continue;
+        if ((icH->stateFlags & 0x00200001u) != 0 || isUnconsciousBody(icH)
+            || icH->cstate.currentStateId == 51 || icH->cstate.currentStateId == 52
+            || icH->cstate.currentStateId == 193) continue;
+        if (creatureHealthPercent(icH) < 55) continue;
+        if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, icH->f0_tagId, tick, 150u)) continue;
+        if (hotCount > 0 && isNearAnyHotPoint(icH, hotPoints, hotCount, 2)) continue;
+        if (isImpOnRecentArray(tactics->prisonerImpCooldowns, 16, icH->f0_tagId, tick, 135u)
+            || isImpOnRecentArray(tactics->rescueImpCooldowns, 16, icH->f0_tagId, tick, 135u)) continue;
+        ++lv4HaulImps;
+    }
+    if (siegeVipOnly && lv4HaulImps == 0) return tendancySpeedLeft;
+
     dk2::CCreature *bestPrisoner = nullptr;
     uint16_t bestX = 0, bestY = 0;
     int bestScore = INT32_MIN;
+    bool bestNeedsLv4Imp = false;
+    bool bestStrictExact = false;
 
     for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
@@ -1864,11 +2014,12 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || isWorker(ec)) continue;
             if ((ec->creatureData->flags & 0x4000) != 0) continue;
-            if (ec->cstate.currentStateId != 0xD8) continue;  // Unconscious
+            if (!isUnconsciousBody(ec) || ec->f3C_health <= 0) continue;  // 0xD8 || 0xD9 with live timer!
             if (ec->beingDragged != 0) continue;
             // v15.0 Phase 3C: bit 0x00200000 is Unconscious (always 1 on 0xD8); keep 0x00000001 (CreatureDying)!
             if ((ec->stateFlags & 0x00000001u) != 0 || other->hasThingInHand(ec->f0_tagId)) continue;
-            if (wasTagOnCooldown(tactics->prisonerHaulCooldowns, 12, ec->f0_tagId, tick, 75u)) continue;
+            uint32_t prisRetryCd = getBodyRetryCooldownTicks(*tactics, ec->f0_tagId, tick);
+            if (wasTagOnCooldown(tactics->prisonerHaulCooldowns, 12, ec->f0_tagId, tick, prisRetryCd)) continue;
 
             if (isValidRoomTag(ec->roomId)) {
                 const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
@@ -1895,37 +2046,64 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
             }
             // v28.0 Phase F5 + F8 (#34): Safe nimble Prisoner Haul — Lv4+ Teleport Imps can snatch from own
             // floor with cover, while Lv1-3 non-teleport Imps require enOnTopRad >= 1 and effT <= alliesCov!
+            int bodyTicksP = ec->f3C_health;
+            bool tightTimerP = (bodyTicksP < 35);
+            if (tightTimerP && (!onOwn || lv4HaulImps == 0)) continue;
             int alliesCov = 0;
             for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
-                if (!isLivingCombatCreature(ac) || ac->cstate.currentStateId == 0xD8
+                if (!isLivingCombatCreature(ac) || isUnconsciousBody(ac)
                     || creatureHealthPercent(ac) < 35) continue;
                 if (isNearTile(ac, (uint16_t) ex, (uint16_t) ey, 5)) ++alliesCov;
             }
-            int enOnTopRad = (onOwn && lv4HaulImps > 0) ? 0 : (onOwn ? 1 : 2);
-            int enOnTop = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, enOnTopRad);
-            if (enOnTop > 0) continue;
+            bool needsLv4ForThis = tightTimerP;
+            bool strictExactForThis = tightTimerP;
+            int enR0 = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, 0);
+            int enR1 = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, 1);
+            if (enR0 > 0) continue;
             int enNear4 = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ex, ey, onOwn ? 4 : 5);
             if (siegeVipOnly && (ec->level < 5 || !onOwn || enNear4 > 0)) continue;
             int enRanged6 = countFairEnemyRangedNearTile(cp, visGrid, visW, visH, ex, ey, 6);
             if (!onOwn && isTileInDigDangerZone(*tactics, ex, ey, tick, 4)) {
                 continue;
             }
-            if (enNear4 > 0 || enRanged6 >= 2) {
+            int ecRawPwr = rawPower1v1(ec->typeId, (int) ec->level);
+            bool vipBodyP = (ec->level >= 4 || ecRawPwr >= 1500 || isGoodHero);
+            if (enNear4 > 0 || enRanged6 >= 2 || enR1 > 0) {
+                // v29.0 A12-7: Sync anti-suicide thresholds with tickUnconsciousRescue (kills 308x haul->imp-save!)
+                bool superVipP = ((int) ec->level >= 5 || ecRawPwr >= 2500);
+                if (enNear4 >= 4 && !(superVipP && enR1 == 0 && lv4HaulImps > 0)) {
+                    continue;
+                }
                 int effT = std::max(enNear4, enRanged6);
                 if (!onOwn) {
-                    if (alliesCov < effT + 1) continue;
-                } else if (lv4HaulImps == 0 && effT > alliesCov) {
-                    continue;
+                    if (enR1 > 0 || alliesCov < effT + 1) continue;
+                    if (totalHaulImps <= 5 || enNear4 >= 3 || ((int) ec->level <= 2 && enNear4 >= 1)) {
+                        if (lv4HaulImps == 0) continue;
+                        needsLv4ForThis = true;
+                    }
+                } else if (enNear4 >= 4 || totalHaulImps <= 5
+                           || enNear4 >= 3
+                           || ((int) ec->level <= 2 && enNear4 >= 1)
+                           || (enR1 > 1 && alliesCov < 2)
+                           || (!vipBodyP && effT > alliesCov)) {
+                    if (lv4HaulImps == 0) continue;
+                    needsLv4ForThis = true;
+                } else {
+                    strictExactForThis = true;
                 }
             }
 
-            int score = (int) ec->level * 120 + (creatureDropRole(ec) == DropRole::RangedOrMagic ? 80 : 30)
-                        + (isGoodHero ? 120 : 0) + (onOwn ? 50 : 0);
+            int urgencyTimerBonus = (bodyTicksP <= 120 && vipBodyP) ? 450 : ((240 - std::min(240, bodyTicksP)) * 2);
+            int score = (int) ec->level * 120 + std::min(800, ecRawPwr / 6) + urgencyTimerBonus
+                        + (creatureDropRole(ec) == DropRole::RangedOrMagic ? 80 : 30)
+                        + (isGoodHero ? 180 : 0) + (onOwn ? 90 : 0);
             if (score > bestScore) {
                 bestScore = score;
                 bestPrisoner = ec;
                 bestX = (uint16_t) ex;
                 bestY = (uint16_t) ey;
+                bestNeedsLv4Imp = needsLv4ForThis;
+                bestStrictExact = strictExactForThis;
             }
         }
     }
@@ -1933,7 +2111,7 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
 
     // v15.0 Phase 3 (Safety Contract #1): skip only if an imp is already dragging this exact prisoner.
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-        if (isWorker(c) && c->f3C_health > 0 && c->cstate.currentStateId != 0xD8
+        if (isWorker(c) && c->f3C_health > 0 && !isUnconsciousBody(c)
             && c->draggingId == bestPrisoner->f0_tagId) {
             return tendancySpeedLeft;
         }
@@ -1945,23 +2123,21 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     int bestImpScore = INT32_MIN;
     for (dk2::CCreature *ic : safeOwnedCreatures(cp->cplayer)) {
         if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) continue;
-        if (siegeVipOnly && ic->level < 4) continue;
+        if ((siegeVipOnly || bestNeedsLv4Imp) && ic->level < 4) continue;
         if (cp->cplayer->hasThingInHand(ic->f0_tagId)) continue;
         if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) continue;
-        if ((ic->stateFlags & 0x00200001u) != 0 || ic->cstate.currentStateId == 0xD8
+        if ((ic->stateFlags & 0x00200001u) != 0 || isUnconsciousBody(ic)
+            || ic->cstate.currentStateId == 0x4C
+            || (ic->lastDroppedCounter < 35u && wasRecentlyImpMoved(*tactics, ic->f0_tagId, tick, 40))
             || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52
             || ic->cstate.currentStateId == 193) continue;
-        // v28.0 Phase F8 (#34): Match imp-emergency-save shield (>50% HP) so haul Imps don't immediately bounce back!
-        int minHaulHp = (ic->level >= 4) ? 55 : 65;
+        // v28.0 Phase F8 (#34) + v29.0 A11-7: Match imp-emergency-save shield (hp>=70 Lv1-3, >=55 Lv4+) & cross-check all Imp CDs!
+        int minHaulHp = (ic->level >= 4) ? 55 : 70;
         if (creatureHealthPercent(ic) < minHaulHp) continue;
+        if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 150u)) continue;
         if (hotCount > 0 && isNearAnyHotPoint(ic, hotPoints, hotCount, 2)) continue;
-        bool impRecent = false;
-        for (const RecentImpMove &rm : tactics->prisonerImpCooldowns) {
-            if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 60u) {
-                impRecent = true; break;
-            }
-        }
-        if (impRecent) continue;
+        if (isImpOnRecentArray(tactics->prisonerImpCooldowns, 16, ic->f0_tagId, tick, 135u)
+            || isImpOnRecentArray(tactics->rescueImpCooldowns, 16, ic->f0_tagId, tick, 135u)) continue;
         int dSq = distanceToThreatSq(ic, bestX, bestY);
         int sc = (ic->level >= 4 ? 10000 : 0) + (ic->cstate.sub_478A20() == 5 ? 300 : 0) - std::min(dSq, 4000);
         if (sc > bestImpScore) {
@@ -1972,9 +2148,20 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     uint16_t dropX = 0, dropY = 0;
     bool haveDrop = false;
     if (bestImp) {
-        if (findValidDropTileAroundPoint(cp->world, myTag, bestImp, bestX, bestY, 3, dropX, dropY)) {
+        // v29.0 A6-4: Check EXACT target tile (bestX, bestY) explicitly FIRST; under strictExact (combat walking Imp),
+        // forbid r=1..8 fallback so Imps never walk into fire!
+        if (cp->world->v_testCoordsInBounds_509090((uint32_t) bestX, (uint32_t) bestY)
+            && dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) bestImp, (int) bestX, (int) bestY)) {
+            dropX = bestX;
+            dropY = bestY;
             haveDrop = true;
-        } else {
+        } else if (!bestStrictExact && findValidDropTileAroundPoint(cp->world, myTag, bestImp, bestX, bestY, 3, dropX, dropY)) {
+            // v29.0 A10-12: Verify real walkable path <= 8 steps (blocks walls AND locked doors!)
+            const uint8_t *pWalk = computeLocalWalkDist(cp, *tactics, (int) bestX, (int) bestY, 8);
+            if (sampleLocalWalkDist(pWalk, (int) bestX, (int) bestY, (int) dropX, (int) dropY) <= 8u) {
+                haveDrop = true;
+            }
+        } else if (!bestStrictExact) {
             // v15.3 + v28.0 Phase F8 (#34): Prisoner lies on neutral/enemy floor — compute local walk dist ONCE,
             // step 1 tile at a time (s=1..8) toward Heart, and cap fallback distance to <= 6 (<= 8 for Lv4+ Imp)
             // with real walkDist <= 8 so Imps never trek 18 tiles through enemy territory!
@@ -2004,10 +2191,12 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
         bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "prisoner-haul-imp");
         recordTagCooldown(tactics->prisonerHaulCooldowns, 12, tactics->prisonerHaulCooldownNext,
                           bestPrisoner->f0_tagId, tick, moved);
-        recordImpOnRecentArray(tactics->prisonerImpCooldowns, 8, bestImp->f0_tagId, tick, moved);
+        recordBodyRetryAttempt(*tactics, bestPrisoner->f0_tagId, tick);
+        recordImpOnRecentArray(tactics->prisonerImpCooldowns, 16, bestImp->f0_tagId, tick, moved);
         // Protect freshly-dropped prisoner-hauling Imp from evacuateImps/imp-emergency-save for 90t!
         recordImpOnRecentArray(tactics->rescueImpCooldowns, 16, bestImp->f0_tagId, tick, moved);
         if (moved) {
+            rememberImpMove(*tactics, bestImp->f0_tagId, tick, true, 120);
             ++tactics->prisonerHaulDispatches;
             aiLog("[smart_ai] prisoner-haul: player=%d tick=%u enemy=%u(type=%u,lvl=%u) at (%u,%u) -> imp=%d drop=(%u,%u) prison=%d/%d (total=%d)",
                   (int) myTag, tick, (unsigned) bestPrisoner->f0_tagId,
@@ -2047,40 +2236,175 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         && (tick - tactics->lastBridgeTrapSellTick) < 360u) {
         return tendancySpeedLeft;  // v15.6: keep collapsed lava bridge open while enemies burn / vanguard dies!
     }
-    // Audit Fix (#3a): Compute liquidHeavyMap BEFORE the slab cap so wide 16-22 tile straits on
-    // Alcatraz/Hopping/Islands are NOT cut off mid-ocean at 24 slabs!
+    // v29.0 Stage 2 (#39): Split bridge budgets — mainBridgeCap (28 / 56 liquidHeavyMap) +
+    // islandObjectiveCap (+20 strictly for short span <= 6 bridges to verified fair Island Objectives:
+    // Dungeon Special, neutral Portal, ManaVault, Gems, or neutral room!).
     bool liquidHeavyMap = (tactics->passport.computed
                            && (tactics->passport.isIslandMap || tactics->passport.lavaWaterRatioPct >= 15));
-    int maxBridgeSlabs = liquidHeavyMap ? 56 : 24;
-    if (tactics->bridgesBuiltSlabs >= maxBridgeSlabs) {
+    int riftBridgeBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::RiftTactician) ? 12 : 0;
+    int mainBridgeCap = (liquidHeavyMap ? 56 : 28) + riftBridgeBonus;
+    int islandObjCap = 20;
+    // v29.0 A9-1: Dynamically expand assaultBridgeCap (+16 every 3000t of deadlock, up to 96) so island bridges never stop 2 slabs short!
+    int deadlockExtraSlabs = 0;
+    if (tactics->lastKillProgressTick > 0u && tick >= tactics->lastKillProgressTick
+        && (tick - tactics->lastKillProgressTick) >= 3000u && cp->cplayer->money >= 3000) {
+        deadlockExtraSlabs = std::min(72, (int) ((tick - tactics->lastKillProgressTick) / 3000u) * 16);
+    }
+    int assaultBridgeCap = 24 + riftBridgeBonus + deadlockExtraSlabs;
+    bool hasActiveLiquidRoute = (tactics->routeOrder.active
+                                 && (tactics->routeOrder.obstacleKind == 3u
+                                     || (tactics->routeOrder.obstacleKind == 2u && tactics->routeOrder.hasLiquidAhead))
+                                 && tick >= tactics->routeOrder.createdTick
+                                 && (tick - tactics->routeOrder.createdTick) <= 1200u);
+    bool mainBudgetLeft = (tactics->bridgesBuiltSlabs < mainBridgeCap);
+    bool islandBudgetLeft = (tactics->islandBridgeBuiltSlabs < islandObjCap);
+    bool assaultBudgetLeft = (hasActiveLiquidRoute && tactics->assaultBridgeBuiltSlabs < assaultBridgeCap);
+    if (!mainBudgetLeft && !islandBudgetLeft && !assaultBudgetLeft) {
         return tendancySpeedLeft;
     }
-    if (hasRealCombatImpl(cp) || tactics->situation.heartInDanger) {
+    if (tactics->situation.heartInDanger) {
         return tendancySpeedLeft;
+    }
+    bool inMinorCombatOnly = false;
+    if (hasRealCombatImpl(cp)) {
+        if (hasActiveLiquidRoute && tactics->situation.fightingCount <= 3 && (mainBudgetLeft || assaultBudgetLeft)) {
+            inMinorCombatOnly = true;
+        } else {
+            return tendancySpeedLeft;
+        }
     }
 
     bool canWood = (cp->cplayer->fun_4BAB20(CRoom_typeId_WoodenBridge) == 3)
                    && !isRoomBuildDisabled(cp, CRoom_typeId_WoodenBridge);
     bool canStone = (cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 3)
                     && !isRoomBuildDisabled(cp, CRoom_typeId__StoneBridge);
+    bool stoneBridgeAvailableOnMap = (cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) != 0)
+                                     && !isRoomBuildDisabled(cp, CRoom_typeId__StoneBridge);
     if (!canWood && !canStone) return tendancySpeedLeft;
+
+    // v29.0 A9-1 + A11-10 + A12-2 (Shore-Wall Piercing Phase 1): Allow Lava shore piercing when canStone OR
+    // (canWood && (!stoneBridgeAvailableOnMap || islandLavaDeadlock)) with span <= 6 check! Cap at shorePiercesBuilt < 8!
+    bool isIslandMapNow = (tactics->passport.computed && tactics->passport.isIslandMap);
+    bool islandLavaDeadlock = (isIslandMapNow && canWood && tick >= 6000u
+                               && tactics->lastKillProgressTick > 0u && tick >= tactics->lastKillProgressTick
+                               && (tick - tactics->lastKillProgressTick) >= 2400u);
+    bool canPierceLava = canStone || (canWood && (!stoneBridgeAvailableOnMap || islandLavaDeadlock));
+    bool canShorePierce = (tactics->shorePiercesBuilt < 8u)
+                          && (tactics->lastShorePierceTick == 0u || tick < tactics->lastShorePierceTick
+                              || (tick - tactics->lastShorePierceTick) >= 180u);
+    if (hasActiveLiquidRoute && canShorePierce
+        && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 16u) {
+        int bx = (int) tactics->routeOrder.breachX;
+        int by = (int) tactics->routeOrder.breachY;
+        int mapWS = cp->world->v_getCMapWidth_508FA0();
+        int mapHS = cp->world->v_getCMapHeight_508FB0();
+        uint16_t myTagS = cp->cplayer->f0_tagId;
+        if (bx >= 2 && by >= 2 && bx < mapWS - 2 && by < mapHS - 2) {
+            static const int kO4S[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            bool hasOwnFloorAdj = false;
+            for (int d = 0; d < 4; ++d) {
+                dk2::MyMapElement *nme = cp->world->v_getMapElem(bx + kO4S[d][0], by + kO4S[d][1]);
+                if (nme && (nme->_playerIdFFF & 0x0FFFu) == myTagS) {
+                    dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                    if (isTerrainWalkableFloor(ntd)) { hasOwnFloorAdj = true; break; }
+                }
+            }
+            bool wantPiercePhase1 = (tactics->routeOrder.obstacleKind == 2u && tactics->routeOrder.hasLiquidAhead)
+                                    ? hasOwnFloorAdj
+                                    : !hasOwnFloorAdj;
+            if (wantPiercePhase1) {
+                int pierceX = -1, pierceY = -1;
+                auto tryShoreWall = [&](int wx, int wy) -> bool {
+                    if (wx < 2 || wy < 2 || wx >= mapWS - 2 || wy >= mapHS - 2) return false;
+                    if (!isTileDiggableForPlayer(cp->world, myTagS, wx, wy, mapWS, mapHS, true)) return false;
+                    if (hasTileDigTask(cp->cplayer, wx, wy)) return false;
+                    if (isProtectedChokeWall(tactics, wx, wy)
+                        || isTileInDigDangerZone(*tactics, wx, wy, tick, 6)
+                        || isTileOrWorkPosInFiringZone(*tactics, wx, wy, tick)) return false;
+                    bool adjLiquidOk = false;
+                    bool adjOwnRoom = false;
+                    for (int od = 0; od < 4; ++od) {
+                        int ox = wx + kO4S[od][0], oy = wy + kO4S[od][1];
+                        dk2::MyMapElement *ome = cp->world->v_getMapElem(ox, oy);
+                        if (!ome) continue;
+                        if ((ome->_roomIdFFF & 0x0FFFu) != 0) { adjOwnRoom = true; break; }
+                        if (ome->arr6DA4A8_idx == kTerrainWater) {
+                            adjLiquidOk = true;
+                        } else if (ome->arr6DA4A8_idx == kTerrainLava && canPierceLava) {
+                            if (canStone) {
+                                adjLiquidOk = true;
+                            } else {
+                                // Lava wood-hop: verify span <= 6 opposite shore OR island fog horizon >= 2!
+                                for (int st = 1; st <= 6; ++st) {
+                                    int rx = ox + kO4S[od][0] * st, ry = oy + kO4S[od][1] * st;
+                                    if (rx < 2 || ry < 2 || rx >= mapWS - 2 || ry >= mapHS - 2) break;
+                                    if (!isTileExplored(*tactics, rx, ry)) {
+                                        if (isIslandMapNow && st >= 2) { adjLiquidOk = true; break; }
+                                        break;
+                                    }
+                                    dk2::MyMapElement *rme = cp->world->v_getMapElem(rx, ry);
+                                    if (!rme) break;
+                                    if (rme->arr6DA4A8_idx != kTerrainLava && rme->arr6DA4A8_idx != kTerrainWater
+                                        && rme->arr6DA4A8_idx != kTerrainImpenetrableRock) {
+                                        adjLiquidOk = true; break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (adjOwnRoom || !adjLiquidOk) return false;
+                    pierceX = wx; pierceY = wy;
+                    return true;
+                };
+                if (!tryShoreWall(bx, by)) {
+                    for (int d = 0; d < 4; ++d) {
+                        if (tryShoreWall(bx + kO4S[d][0], by + kO4S[d][1])) break;
+                    }
+                }
+                if (pierceX >= 0) {
+                    int dsx = -1, dsy = -1, dSq = INT32_MAX;
+                    int dug = dispatchDigCorridorToward(cp, pierceX, pierceY, 4, dsx, dsy, dSq);
+                    if (dug == 0) {
+                        uint32_t pk = ((uint32_t) (uint16_t) pierceY << 16) | (uint16_t) pierceX;
+                        dk2::GameAction act{};
+                        act.data1 = pk; act.data2 = pk; act.actionKind = 40; act.playerTagId = myTagS;
+                        if (cp->world->callActionHandler(&act) != 0) dug = 1;
+                    }
+                    if (dug > 0) {
+                        tactics->lastBridgeBuildTick = tick;
+                        tactics->lastShorePierceTick = tick;
+                        if (tactics->shorePiercesBuilt < 250u) ++tactics->shorePiercesBuilt;
+                        aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u pierced %d shore tile(s) at (%d,%d) for bridge dock",
+                              (int) myTagS, tick, dug, pierceX, pierceY);
+                    }
+                }
+            }
+        }
+    }
 
     int woodCost = canWood ? std::max(1, roomSlabCost(cp->world, CRoom_typeId_WoodenBridge)) : 999999;
     int stoneCost = canStone ? std::max(1, roomSlabCost(cp->world, CRoom_typeId__StoneBridge)) : 999999;
     int minCost = std::min(woodCost, stoneCost);
     int bridgeArmy = countLivingCombatCreatures(cp);
-    // v22.1 Island-Famine Breakout: On mined-out water/lava islands (Islands, Styx, FireAndWater),
-    // paydayTight + 1800g reserve created a Catch-22 deadlock (can't mine gold without a 200g bridge,
-    // can't build bridge because no gold!). Allow breakout bridging with >= 2x slab cost!
+    // v29.0 A9-1 + A12-2: Lower islandDeadlockBypass money floor to minCost*2 + 200 on isIslandMap!
+    int bypassMinGold = isIslandMapNow ? (minCost * 2 + 200) : (minCost * 4 + 800);
+    bool islandDeadlockBypass = (isIslandMapNow
+                                 || tactics->stalemateBreakActive
+                                 || (tactics->lastKillProgressTick > 0u && tick >= tactics->lastKillProgressTick
+                                     && (tick - tactics->lastKillProgressTick) >= 3000u))
+                                && (tactics->ticksToPayday <= 0 || tactics->ticksToPayday > 300
+                                    || cp->cplayer->money >= tactics->totalArmyWage + minCost * 2)
+                                && cp->cplayer->money >= bypassMinGold
+                                && bridgeArmy >= 8;
     bool islandGoldFamine = (tick >= 2400u && bridgeArmy >= 6
                              && cp->cplayer->money >= minCost * 2
                              && (tactics->outcome.consecutiveDigStalls >= 1
                                  || tactics->goldStallRecoveries >= 2
                                  || (tactics->paydayTight && tactics->goldNetPer300Ticks <= 0)));
-    if (tactics->paydayTight && !islandGoldFamine) {
+    if (tactics->paydayTight && !islandGoldFamine && !islandDeadlockBypass) {
         return tendancySpeedLeft;
     }
-    if (!islandGoldFamine && cp->cplayer->money < minCost * 3 + 1200) return tendancySpeedLeft;
+    if (!islandGoldFamine && !islandDeadlockBypass && cp->cplayer->money < minCost * 3 + 1200) return tendancySpeedLeft;
     if (cp->cplayer->money < minCost * 2) return tendancySpeedLeft;
     if (!islandGoldFamine && shouldHoldGoldForLibrary(cp) && cp->cplayer->money < 8000) return tendancySpeedLeft;
 
@@ -2105,11 +2429,16 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     uint32_t newBridgeCd = (tactics->bridgesBuiltSlabs >= 14) ? 1200u : 600u;
     bool canStartNewBridge = (tactics->lastNewBridgeStartTick == 0u || tick < tactics->lastNewBridgeStartTick
                               || (tick - tactics->lastNewBridgeStartTick) >= newBridgeCd);
-    // P0 #5: On water/lava-heavy maps (liquidHeavyMap computed above), extend bridge ray to 22 tiles!
-    int maxBridgeRay = (allowExpansionBridges && liquidHeavyMap && bridgeArmy >= 10
-                        && cp->cplayer->money >= minCost * 3 + 1500)
+    bool canStartAssaultBridge = hasActiveLiquidRoute
+                                 && (tactics->lastNewBridgeStartTick == 0u || tick < tactics->lastNewBridgeStartTick
+                                     || (tick - tactics->lastNewBridgeStartTick) >= 240u);
+    // P0 #5 + v29.0 A6-7 + A9-1: Extend bridge ray to 22 on liquidHeavyMap / islandDeadlockBypass!
+    int maxBridgeRay = ((allowExpansionBridges || islandDeadlockBypass) && liquidHeavyMap && bridgeArmy >= 8
+                        && cp->cplayer->money >= minCost * 3 + 800)
                        ? 22
-                       : ((allowExpansionBridges && bridgeArmy >= 12 && cp->cplayer->money >= minCost * 4 + 2000) ? 14 : 9);
+                       : (((hasActiveLiquidRoute || islandDeadlockBypass) && bridgeArmy >= 8 && cp->cplayer->money >= minCost * 4 + 800)
+                          ? 16
+                          : ((allowExpansionBridges && bridgeArmy >= 12 && cp->cplayer->money >= minCost * 4 + 2000) ? 14 : 9));
 
     tactics->lastBridgeBuildTick = tick;
 
@@ -2129,6 +2458,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int bestScore = INT32_MIN;
     bool bestFromExisting = false;
     bool bestLavaWoodHop = false;
+    bool bestIsIslandObjective = false;
+    bool bestIsRouteAssault = false;
     const char *bestReason = "land";
 
     // v15.0 Phase 1: bounding-box acceleration around own rooms, creatures and Heart
@@ -2186,7 +2517,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     fromExistingBridge = true;
                 }
             }
-            if (!fromExistingBridge && !canStartNewBridge) continue;
+            if (!fromExistingBridge && !canStartNewBridge && !canStartAssaultBridge) continue;
 
             for (int d = 0; d < 4; ++d) {
                 int dx = kDirs[d][0];
@@ -2205,17 +2536,17 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (smartImpDangerUntag() && isTileInDigDangerZone(*tactics, sx, sy, tick, 7)) continue;
 
-                // Pass #14: On Lava maps where StoneBridge is disabled by the map itself (Alcatraz, Hopping, Islands:
-                // !canStone && canWood), allow safe ONE-TICK WoodenBridge "lava hops" (span <= 6, strictly to a
-                // visible solid shore, never into fog!) so Keepers can actually cross stepping stones!
+                // v29.0 Stage 2 (#39) + A12-2: Allow WoodenBridge lava-hop when !stoneBridgeAvailableOnMap
+                // OR on deadlocked isIslandMap (islandLavaDeadlock) over span <= 6!
                 bool hasLava = (firstTerr == kTerrainLava);
-                bool allowLavaWoodHop = (!canStone && canWood && allowExpansionBridges && !fromExistingBridge);
+                bool allowLavaWoodHop = ((!stoneBridgeAvailableOnMap || islandLavaDeadlock)
+                                         && canWood && (allowExpansionBridges || islandDeadlockBypass) && !fromExistingBridge);
                 if (hasLava && !canStone && !allowLavaWoodHop) continue;
 
                 int span = 0;
                 int landX = -1, landY = -1;
                 bool validSpan = true;
-                int rayLimit = (hasLava && !canStone) ? std::min(maxBridgeRay, 9) : maxBridgeRay;
+                int rayLimit = (hasLava && !canStone) ? std::min(maxBridgeRay, 7) : maxBridgeRay;
                 for (int step = 0; step < rayLimit; ++step) {
                     int px = sx + dx * step;
                     int py = sy + dy * step;
@@ -2253,7 +2584,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     uint8_t tIdx = pme->arr6DA4A8_idx;
                     if ((pme->_roomIdFFF & 0x0FFFu) == 0 && (tIdx == kTerrainWater || tIdx == kTerrainLava)) {
                         if (tIdx == kTerrainLava) hasLava = true;
-                        if (hasLava && !canStone && (!allowLavaWoodHop || span >= 8)) { validSpan = false; break; }
+                        if (hasLava && !canStone && (!allowLavaWoodHop || span >= 6)) { validSpan = false; break; }
                         ++span;
                         // P0 #5: If Sight of Evil revealed an entire 22-tile open sea strait toward map center
                         // on an island/liquid map, step the bridge forward 3 slabs at a time instead of aborting!
@@ -2275,7 +2606,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (!validSpan || span <= 0 || landX < 0) continue;
                 bool isLavaWoodHop = (hasLava && !canStone && canWood);
-                if (isLavaWoodHop && span > 8) continue;
+                if (isLavaWoodHop && (!allowLavaWoodHop || span > 6)) continue;
                 if (isPeaceTruceActive(tick)) {
                     dk2::Pos2us *ownHb = cp->cplayer->getDungeonHeartPosition();
                     bool bridgeToEnemyHalf = false;
@@ -2308,18 +2639,48 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 int bCost = (bType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
                 int minMoneyNeeded = isLavaWoodHop
                                      ? (bCost * span + 1200)
-                                     : (islandGoldFamine
-                                        ? (bCost * 2)
+                                     : ((islandGoldFamine || islandDeadlockBypass)
+                                        ? (bCost * 2 + 400)
                                         : ((span > 9) ? (bCost * 4 + 2000) : (bCost * std::min(span, 3) + 800)));
                 if (cp->cplayer->money < minMoneyNeeded) continue;
-                if (span > 9 && (!allowExpansionBridges || (!islandGoldFamine && bridgeArmy < 12))) continue;
+                // v29.0 A6-7: Detect isRouteAssaultCand EARLY (BEFORE budget/span/minorCombat gates!)
+                // NEVER extend span > 6 for burning isLavaWoodHop!
+                bool isRouteAssaultCand = false;
+                if (hasActiveLiquidRoute && !isLavaWoodHop) {
+                    int dStartGoal = std::abs(sx - (int) tactics->routeOrder.goalX) + std::abs(sy - (int) tactics->routeOrder.goalY);
+                    int dLandGoal = std::abs(landX - (int) tactics->routeOrder.goalX) + std::abs(landY - (int) tactics->routeOrder.goalY);
+                    int dToBreach = std::max(std::abs(sx - (int) tactics->routeOrder.breachX),
+                                             std::abs(sy - (int) tactics->routeOrder.breachY));
+                    if (dToBreach <= 8 || dLandGoal + 2 < dStartGoal) {
+                        isRouteAssaultCand = true;
+                    }
+                }
+                if (inMinorCombatOnly && !isRouteAssaultCand) continue;
+                if (!fromExistingBridge && !canStartNewBridge && !(isRouteAssaultCand && canStartAssaultBridge)) continue;
+                if (span > 9) {
+                    bool assaultSpanOk = (isRouteAssaultCand && span <= 16 && !isLavaWoodHop
+                                          && (!hasLava || canStone) && bridgeArmy >= 8);
+                    if (!assaultSpanOk && (!allowExpansionBridges || (!islandGoldFamine && bridgeArmy < 12))) continue;
+                }
 
                 int shoreValue = 0;
                 const char *reason = "shore";
+                bool isIslandObjective = false;
                 bool shoreKnown = isGridCellVisible(visGrid, visW, visH, landX, landY)
                                   || isTileExplored(*tactics, landX, landY);
+                // Check if a fairly discovered Dungeon Special sits on this island (r<=6 from landX,landY)
+                bool hasIslandSpecial = false;
+                if (shoreKnown && span <= 6) {
+                    for (int si = 0; si < 16; ++si) {
+                        const auto &ds = tactics->discoveredSpecials[si];
+                        if (ds.used && std::max(std::abs((int) ds.x - landX), std::abs((int) ds.y - landY)) <= 6) {
+                            hasIslandSpecial = true;
+                            break;
+                        }
+                    }
+                }
                 if (!shoreKnown) {
-                    if (!allowExpansionBridges || isLavaWoodHop) continue;
+                    if (!allowExpansionBridges || isLavaWoodHop || !mainBudgetLeft) continue;
                     shoreValue = islandGoldFamine ? 420 : 340;
                     reason = "unexplored-shore";
                 } else {
@@ -2344,20 +2705,38 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     bool isReadyHeroShore = (!openSeaProbe && lOwner == dk2::g_goodPlayerId
                                              && bridgeInv.prison.rooms > 0
                                              && bridgeArmy >= 6);
+                    bool nearGemShore = (lTerr == kTerrainGems);
+                    if (!nearGemShore && span <= 6) {
+                        for (int gy = std::max(1, landY - 3); gy <= std::min(mapH - 2, landY + 3) && !nearGemShore; ++gy) {
+                            for (int gx = std::max(1, landX - 3); gx <= std::min(mapW - 2, landX + 3); ++gx) {
+                                if (!isTileExplored(*tactics, gx, gy) && !isGridCellVisible(visGrid, visW, visH, gx, gy)) continue;
+                                dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
+                                if (gme && gme->arr6DA4A8_idx == kTerrainGems) { nearGemShore = true; break; }
+                            }
+                        }
+                    }
                     if (openSeaProbe) {
                         shoreValue = fromExistingBridge ? 360 : 290;
                         reason = "open-sea-probe";
+                    } else if (hasIslandSpecial) {
+                        shoreValue = 720;
+                        reason = "island-special";
+                        isIslandObjective = true;
+                    } else if (nearGemShore) {
+                        shoreValue = 680;
+                        reason = "island-gem";
+                        isIslandObjective = true;
                     } else if (goldHintHasRemainingGold(cp->world, landX, landY, 3, tactics)) {
                         if (!allowGoldBridges) continue;
                         shoreValue = 620;
                         reason = "gold-vein";
                     } else if (lTerr == kTerrainNeutralManaVault) {
                         if (!allowExpansionBridges) continue;
-                        shoreValue = 560;
+                        shoreValue = 600;
                         reason = "mana-vault";
+                        isIslandObjective = (span <= 6);
                     } else if (isEnemy) {
                         if (!allowExpansionBridges || isPeaceTruceActive(tick)) continue;
-                        // v27.0 Wave 2 Amphibious Bridge-Breach: bonus from VulnerabilityMap for low-threat enemy flanks!
                         int vulnBonus = tactics->influence.valid
                                         ? std::min(180, sampleInfluenceVulnerability(*tactics, landX, landY))
                                         : 0;
@@ -2369,13 +2748,18 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         reason = "hero-island";
                     } else if (lRoom != 0 && lOwner == dk2::g_neutralPlayerId) {
                         if (!allowExpansionBridges) continue;
-                        shoreValue = 500;
+                        shoreValue = 560;
                         reason = "neutral-room";
+                        isIslandObjective = (span <= 6);
                     } else if (ltd && ((ltd->_flags & 0x08) != 0 || isTerrainWalkableFloor(ltd))) {
                         if (!allowExpansionBridges) continue;
                         shoreValue = 320;
                         reason = "open-land";
                     } else {
+                        continue;
+                    }
+                    if (!mainBudgetLeft && !(isIslandObjective && span <= 6 && islandBudgetLeft)
+                        && !(isRouteAssaultCand && assaultBudgetLeft)) {
                         continue;
                     }
                 }
@@ -2415,6 +2799,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 }
 
                 int score = shoreValue + (fromExistingBridge ? 450 : 0) - span * (span > 9 ? 55 : 75);
+                // v29.0 A4-2 (#60) + A6-7: Strongly prioritize route-assault-bridge along ActiveAttackRouteOrder!
+                if (isRouteAssaultCand) {
+                    score += 520;
+                    reason = "route-assault-bridge";
+                }
                 if (score > bestScore) {
                     bestScore = score;
                     bestStartX = sx;
@@ -2425,13 +2814,149 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     bestBridgeType = bType;
                     bestFromExisting = fromExistingBridge;
                     bestLavaWoodHop = isLavaWoodHop;
+                    bestIsIslandObjective = isIslandObjective;
+                    bestIsRouteAssault = isRouteAssaultCand;
                     bestReason = reason;
                 }
             }
         }
     }
 
-    if (bestStartX < 0 || bestBridgeType == 0) return tendancySpeedLeft;
+    if (bestStartX < 0 || bestBridgeType == 0) {
+        // v29.0 A9-1 + A11-10 + A12-2: Island Shoreline Dock Pierce Phase 2!
+        // Supports Lava docks via canPierceLava (with span<=6 or island fog horizon check when !canStone!),
+        // caps at shorePiercesBuilt < 8, and skips if >= 2 passable open docks already exist near aim (fixes 31x Clover)!
+        if ((liquidHeavyMap || islandDeadlockBypass) && (allowExpansionBridges || islandDeadlockBypass)
+            && (mainBudgetLeft || assaultBudgetLeft)
+            && cp->cplayer->taskStack && cp->cplayer->taskStack->numberOfFreeTasks > 16u
+            && (canStartNewBridge || canStartAssaultBridge) && canShorePierce) {
+            int aimX = (tactics->routeOrder.active && tactics->routeOrder.goalX > 0) ? (int) tactics->routeOrder.goalX : (mapW / 2);
+            int aimY = (tactics->routeOrder.active && tactics->routeOrder.goalY > 0) ? (int) tactics->routeOrder.goalY : (mapH / 2);
+            int openLiquidShores = 0;
+            bool openDockNearRoute = false;
+            for (int y = bbMinY; y <= bbMaxY && openLiquidShores < 4; ++y) {
+                for (int x = bbMinX; x <= bbMaxX && openLiquidShores < 4; ++x) {
+                    dk2::MyMapElement *ome = cp->world->v_getMapElem(x, y);
+                    if (!ome || (ome->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                    dk2::MyTerrainDataObj *otd = cp->world->v_f70_508DD0_getTerrainDataObj(ome->arr6DA4A8_idx);
+                    if (!isTerrainWalkableFloor(otd)) continue;
+                    for (int d = 0; d < 4; ++d) {
+                        dk2::MyMapElement *fme = cp->world->v_getMapElem(x + kDirs[d][0], y + kDirs[d][1]);
+                        if (!fme || (fme->_roomIdFFF & 0x0FFFu) != 0) continue;
+                        uint8_t ft = fme->arr6DA4A8_idx;
+                        if (ft == kTerrainWater || (ft == kTerrainLava && canPierceLava)) {
+                            ++openLiquidShores;
+                            if (hasActiveLiquidRoute
+                                && std::max(std::abs(x - (int) tactics->routeOrder.breachX),
+                                            std::abs(y - (int) tactics->routeOrder.breachY)) <= 10) {
+                                openDockNearRoute = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            bool skipRedundantPierce = (openLiquidShores >= 2) && (!hasActiveLiquidRoute || openDockNearRoute);
+            int bestPX = -1, bestPY = -1, bestP2X = -1, bestP2Y = -1, bestPScore = INT32_MIN;
+            auto hasAdjRoomAt = [&](int rx, int ry) -> bool {
+                for (int od = 0; od < 4; ++od) {
+                    dk2::MyMapElement *ome = cp->world->v_getMapElem(rx + kDirs[od][0], ry + kDirs[od][1]);
+                    if (ome && (ome->_roomIdFFF & 0x0FFFu) != 0) return true;
+                }
+                return false;
+            };
+            auto isLavaWoodHopRayValid = [&](int sxL, int syL, int dxL, int dyL) -> bool {
+                if (canStone) return true;
+                int dCurAim = std::abs(sxL - aimX) + std::abs(syL - aimY);
+                int dNextAim = std::abs((sxL + dxL) - aimX) + std::abs((syL + dyL) - aimY);
+                bool towardAim = (dNextAim < dCurAim);
+                for (int st = 1; st <= 6; ++st) {
+                    int rx = sxL + dxL * st, ry = syL + dyL * st;
+                    if (rx < 2 || ry < 2 || rx >= mapW - 2 || ry >= mapH - 2) return false;
+                    bool knownR = isGridCellVisible(visGrid, visW, visH, rx, ry) || isTileExplored(*tactics, rx, ry);
+                    if (!knownR) return (isIslandMapNow && st >= 2 && towardAim);
+                    dk2::MyMapElement *rme = cp->world->v_getMapElem(rx, ry);
+                    if (!rme) return false;
+                    uint8_t rt = rme->arr6DA4A8_idx;
+                    if (rt != kTerrainLava && rt != kTerrainWater) {
+                        return (rt != kTerrainImpenetrableRock);
+                    }
+                }
+                return false;
+            };
+            if (!skipRedundantPierce) {
+            for (int y = bbMinY; y <= bbMaxY; ++y) {
+                for (int x = bbMinX; x <= bbMaxX; ++x) {
+                    if (!isGridCellVisible(visGrid, visW, visH, x, y) && !isTileExplored(*tactics, x, y)) continue;
+                    if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
+                    if (hasTileDigTask(cp->cplayer, x, y)) continue;
+                    if (isProtectedChokeWall(tactics, x, y)
+                        || isTileInDigDangerZone(*tactics, x, y, tick, 6)
+                        || isTileOrWorkPosInFiringZone(*tactics, x, y, tick)) continue;
+                    if (hasAdjRoomAt(x, y)) continue;
+                    for (int d = 0; d < 4; ++d) {
+                        int dx = kDirs[d][0], dy = kDirs[d][1];
+                        dk2::MyMapElement *bme = cp->world->v_getMapElem(x - dx, y - dy);
+                        dk2::MyMapElement *fme = cp->world->v_getMapElem(x + dx, y + dy);
+                        if (!bme || !fme) continue;
+                        if ((bme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                        dk2::MyTerrainDataObj *btd = cp->world->v_f70_508DD0_getTerrainDataObj(bme->arr6DA4A8_idx);
+                        if (!isTerrainWalkableFloor(btd)) continue;
+                        if ((fme->_roomIdFFF & 0x0FFFu) != 0) continue;
+                        uint8_t ft = fme->arr6DA4A8_idx;
+                        int p2x = -1, p2y = -1;
+                        uint8_t liqTerr = ft;
+                        int lx = x + dx, ly = y + dy;
+                        if (ft != kTerrainWater && !(ft == kTerrainLava && canPierceLava && isLavaWoodHopRayValid(lx, ly, dx, dy))) {
+                            int x2 = x + dx, y2 = y + dy;
+                            int x3 = x + 2 * dx, y3 = y + 2 * dy;
+                            if (x3 < 2 || y3 < 2 || x3 >= mapW - 2 || y3 >= mapH - 2) continue;
+                            if (!isGridCellVisible(visGrid, visW, visH, x2, y2) && !isTileExplored(*tactics, x2, y2)) continue;
+                            if (!isGridCellVisible(visGrid, visW, visH, x3, y3) && !isTileExplored(*tactics, x3, y3)) continue;
+                            if (!isTileDiggableForPlayer(cp->world, myTag, x2, y2, mapW, mapH, true)) continue;
+                            if (hasTileDigTask(cp->cplayer, x2, y2) || hasAdjRoomAt(x2, y2)) continue;
+                            if (isProtectedChokeWall(tactics, x2, y2)
+                                || isTileInDigDangerZone(*tactics, x2, y2, tick, 6)
+                                || isTileOrWorkPosInFiringZone(*tactics, x2, y2, tick)) continue;
+                            dk2::MyMapElement *lme2 = cp->world->v_getMapElem(x3, y3);
+                            if (!lme2 || (lme2->_roomIdFFF & 0x0FFFu) != 0) continue;
+                            liqTerr = lme2->arr6DA4A8_idx;
+                            if (liqTerr != kTerrainWater
+                                && !(liqTerr == kTerrainLava && canPierceLava && isLavaWoodHopRayValid(x3, y3, dx, dy))) continue;
+                            p2x = x2; p2y = y2;
+                            lx = x3; ly = y3;
+                        }
+                        int distAim = std::abs(lx - aimX) + std::abs(ly - aimY);
+                        int sc = 1000 - distAim * 10 + (liqTerr == kTerrainWater ? 40 : 0) - (p2x >= 0 ? 60 : 0);
+                        if (sc > bestPScore) {
+                            bestPScore = sc;
+                            bestPX = x; bestPY = y;
+                            bestP2X = p2x; bestP2Y = p2y;
+                        }
+                    }
+                }
+            }
+            }
+            if (bestPX >= 0) {
+                uint32_t pk = ((uint32_t) (uint16_t) bestPY << 16) | (uint16_t) bestPX;
+                dk2::GameAction act{};
+                act.data1 = pk; act.data2 = pk; act.actionKind = 40; act.playerTagId = myTag;
+                if (cp->world->callActionHandler(&act) != 0) {
+                    if (bestP2X >= 0) {
+                        uint32_t pk2 = ((uint32_t) (uint16_t) bestP2Y << 16) | (uint16_t) bestP2X;
+                        dk2::GameAction act2{};
+                        act2.data1 = pk2; act2.data2 = pk2; act2.actionKind = 40; act2.playerTagId = myTag;
+                        cp->world->callActionHandler(&act2);
+                    }
+                    tactics->lastShorePierceTick = tick;
+                    if (tactics->shorePiercesBuilt < 250u) ++tactics->shorePiercesBuilt;
+                    aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u opened island dock at (%d,%d)%s toward (%d,%d)",
+                          (int) myTag, tick, bestPX, bestPY, (bestP2X >= 0 ? " (2-tile)" : ""), aimX, aimY);
+                }
+            }
+        }
+        return tendancySpeedLeft;
+    }
     if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, bestStartX, bestStartY, 7) > 0) {
         return tendancySpeedLeft;
     }
@@ -2459,7 +2984,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                               || isOwnBridgeAt(bestStartX + bestDy, bestStartY - bestDx);
     bool isSeaProbe = (std::strcmp(bestReason, "open-sea-probe") == 0
                        || std::strcmp(bestReason, "unexplored-shore") == 0);
-    bool wantWideBridge = !bestLavaWoodHop && !isSeaProbe && !alreadyHasParallel && !tactics->paydayTight
+    bool spendingAssaultCap = (bestIsRouteAssault && assaultBudgetLeft);
+    bool wantWideBridge = !bestLavaWoodHop && !isSeaProbe && !spendingAssaultCap && !alreadyHasParallel && !tactics->paydayTight
                           && (cp->cplayer->money >= 11000
                               || (isAssaultBridge && cp->cplayer->money >= costPerSlab * 4 + 2500));
     int perpSides[2][2] = {{-bestDy, bestDx}, {bestDy, -bestDx}};
@@ -2499,8 +3025,15 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         if (!bestFromExisting) {
             tactics->lastNewBridgeStartTick = tick;
         }
-        // Temporary burning WoodenBridge lava-hops count lightly (2) so burned hops don't exhaust the cap forever!
-        tactics->bridgesBuiltSlabs += bestLavaWoodHop ? 2 : built;
+        // v29.0 Stage 2 (#39): Charge island-objective bridges to separate +20 islandObjectiveCap when main cap is spent!
+        int slabsCharge = bestLavaWoodHop ? 2 : built;
+        if (spendingAssaultCap) {
+            tactics->assaultBridgeBuiltSlabs += slabsCharge;
+        } else if (bestIsIslandObjective && (!mainBudgetLeft || tactics->bridgesBuiltSlabs >= mainBridgeCap)) {
+            tactics->islandBridgeBuiltSlabs += slabsCharge;
+        } else {
+            tactics->bridgesBuiltSlabs += slabsCharge;
+        }
         aiLog("[smart_ai] smart-bridge-builder: player=%d tick=%u built %d/%d %s slab(s) from (%d,%d) dir=(%d,%d) target=%s%s (total=%d)",
               (int) myTag, tick, built, bestSpan,
               (bestBridgeType == CRoom_typeId__StoneBridge) ? "StoneBridge" : "WoodenBridge",
@@ -2616,7 +3149,7 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
                 dk2::CCreature *imp = freeImps.empty()
                                       ? nullptr
                                       : pickNearestIdleImp(cp, *tactics, freeImps, tactics->prisonerImpCooldowns,
-                                                           8, bestNx, bestNy, tick);
+                                                           16, bestNx, bestNy, tick);
                 if (imp) {
                     uint16_t dropX = 0, dropY = 0;
                     bool foundDrop = findValidDropTileAroundPoint(cp->world, myTag, imp, bestNx, bestNy, 3, dropX, dropY);
@@ -2631,6 +3164,7 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
                         }
                     }
                     if (foundDrop && safeMoveCreatureToTile(cp, imp, dropX, dropY, "neutral-recruit-imp")) {
+                        rememberImpMove(*tactics, imp->f0_tagId, tick, true, 120);
                         ++ns.attempts;
                         ++tactics->neutralRecruitDispatches;
                         aiLog("[smart_ai] neutral-recruit: player=%d tick=%u mode=imp-claim target=%u(lvl=%u) at (%u,%u) -> imp=%d drop=(%u,%u) (attempt=%u total=%d)",
@@ -2671,9 +3205,16 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
         }
         RoomInventory inv;
         collectRoomInventory(cp, inv);
+        // v29.0 A4-2 (#59 Mine #5): For SEALED Hero chambers (breach-chamber), require BOTH functional Prison
+        // (size >= 9, free >= 3) AND functional TortureRoom (if available on map!) before breaking open the wall!
+        bool tortureReadyForHeroes = (inv.torture.functionalRooms > 0
+                                      || cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) != 3
+                                      || isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
         if (tactics->goodHeroBreachAttempts < 3u
             && hasLibraryOrUnavailable(cp, inv)
-            && inv.prison.rooms > 0 && inv.prison.capacity >= 4 && inv.prison.used < inv.prison.capacity
+            && inv.prison.functionalRooms > 0 && inv.prison.slabs >= 9
+            && (inv.prison.capacity - inv.prison.used) >= 3
+            && tortureReadyForHeroes
             && tactics->situation.valid
             && tactics->situation.combatCount >= 7
             && tactics->situation.avgHpPct >= 75) {
@@ -2803,7 +3344,7 @@ char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char
             dk2::CCreature *imp = freeImps.empty()
                                   ? nullptr
                                   : pickNearestIdleImp(cp, *tactics, freeImps, tactics->prisonerImpCooldowns,
-                                                       8, ss.x, ss.y, tick);
+                                                       16, ss.x, ss.y, tick);
             if (imp) {
                 uint16_t dropX = 0, dropY = 0;
                 bool foundDrop = false;
@@ -2849,11 +3390,19 @@ char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char
                     }
                 }
                 if (foundDrop && safeMoveCreatureToTile(cp, imp, dropX, dropY, "special-collect-imp")) {
-                    ++ss.attempts;
+                    // v29.0 Stage 2 (#6): Track real approach progress — reset attempts when genuinely closing gap!
+                    int curDist = std::max(std::abs((int) dropX - (int) ss.x), std::abs((int) dropY - (int) ss.y));
+                    if (curDist < (int) ss.bestApproachDist) {
+                        ss.bestApproachDist = (int16_t) curDist;
+                        ss.attempts = 1u;
+                    } else {
+                        ++ss.attempts;
+                    }
                     recordTagCooldown(tactics->specialTagCooldowns, 16, tactics->specialTagCooldownNext,
                                       ss.tag, tick, true);
                     recordTagCooldown(tactics->selfPreserveCooldowns, 32, tactics->selfPreserveCooldownNext,
                                       imp->f0_tagId, tick, true);
+                    rememberImpMove(*tactics, imp->f0_tagId, tick, true, 120);
                     ++tactics->specialCollectDispatches;
                     aiLog("[smart_ai] special-collect: player=%d tick=%u mode=imp-claim box=%s(id=%u,tag=%u) at (%u,%u) -> imp=%d drop=(%u,%u) (attempt=%u total=%d)",
                           (int) myTag, tick, magicSpecialName(ss.typeId), (unsigned) ss.typeId, (unsigned) ss.tag,
@@ -2867,7 +3416,13 @@ char patch::smart_ai::tickSmartSpecialBoxManager(dk2::MyComputerPlayer *cp, char
             int digX = -1, digY = -1, fDistSq = INT32_MAX;
             int tagged = dispatchDigCorridorToward(cp, (int) ss.x, (int) ss.y, 6, digX, digY, fDistSq);
             if (tagged > 0) {
-                ++ss.attempts;
+                int curDigDist = (fDistSq < INT32_MAX) ? (int) std::sqrt((double) fDistSq) : 9999;
+                if (curDigDist < (int) ss.bestApproachDist) {
+                    ss.bestApproachDist = (int16_t) curDigDist;
+                    ss.attempts = 1u;
+                } else {
+                    ++ss.attempts;
+                }
                 recordTagCooldown(tactics->specialTagCooldowns, 16, tactics->specialTagCooldownNext,
                                   ss.tag, tick, true);
                 ++tactics->specialCollectDispatches;
@@ -3044,15 +3599,9 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
                     && (tick - tactics->lastKillSpecialTargetTick) < 240u) {
                     continue;
                 }
-                if (ec->cstate.currentStateId == 0xD8 || ec->cstate.currentStateId == 0x4C) continue;
+                if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 0x4C) continue;
                 if ((ec->stateFlags & 0x00200001u) != 0) continue;
-                if (isValidRoomTag(ec->roomId)) {
-                    const dk2::CRoom *er = (const dk2::CRoom *) dk2::sceneObjects[ec->roomId];
-                    if (er && er->playerId == myTag
-                        && (er->typeId == CRoom_typeId_Prison || er->typeId == CRoom_typeId_TortureRoom)) {
-                        continue;
-                    }
-                }
+                if (isEnemyHiddenOrCaptive(ec)) continue;
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
@@ -3094,26 +3643,28 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
                 urg = 840; rsn = "post-battle-recovery";
             }
             break;
-        case 127u:  // KillCreatures: snipe strongest visible enemy combat creature!
+        case 127u:  // KillCreatures: v29.0 A6-14 — strictly target high-value rawPower>=2000 or rangedThreat>=1500!
             if (bestSnipeTarget) {
-                if (bestSnipeLevel >= 4 || (bestSnipeLevel >= 2 && (combatNow || ctaActive))
-                    || (tick >= 7200u && bestSnipeTarget->isInBattleFlag != 0)) {
+                int snipeRaw = rawPower1v1(bestSnipeTarget->typeId, bestSnipeLevel);
+                int snipeRng = rangedThreatValue(bestSnipeTarget->typeId, bestSnipeLevel);
+                bool highValSnipe = (snipeRaw >= 2000 || snipeRng >= 1500);
+                if (highValSnipe || tactics->situation.heartInDanger
+                    || (tick >= 12000u && bestSnipeLevel >= 4 && bestSnipeTarget->isInBattleFlag != 0)) {
                     urg = 960;
                     tgt = bestSnipeTarget->f0_tagId;
-                    rsn = (bestSnipeLevel >= 4) ? "snipe-elite-enemy" : "snipe-combat-enemy";
+                    rsn = highValSnipe ? "snipe-elite-enemy" : "snipe-combat-enemy";
                 }
             }
             break;
-        case 117u:  // IncreaseLevel: v26.0 Wave 4H-B (#10 / Trap #3) — hold until strong mass/levels!
-            // Completely removed old (combatCount * 100 >= maxCap * 70) that burned box on 9 Lv1s at t=1.7k!
-            if (stats.combatCount >= 13
-                || (stats.combatCount >= 10 && stats.avgLevelTenths >= 25)) {
+        case 117u:  // IncreaseLevel: v26.0 + v29.0 A6-14 — hold for real high-level mass (Lv8->9 = 2.25x power!)
+            if ((stats.combatCount >= 14 && stats.avgLevelTenths >= 35)
+                || (stats.combatCount >= 12 && stats.avgLevelTenths >= 50)) {
                 urg = 920; rsn = "full-army-levelup";
             } else if (tactics->situation.heartInDanger && stats.combatCount >= 6) {
                 urg = 950; rsn = "heart-defense-levelup";
-            } else if (fightingCount >= 6 && stats.combatCount >= 9) {
+            } else if (fightingCount >= 6 && stats.combatCount >= 10) {
                 urg = 940; rsn = "decisive-battle-levelup";
-            } else if (tick >= 6000u && stats.combatCount >= 9) {
+            } else if (tick >= 12000u && stats.combatCount >= 10 && stats.avgLevelTenths >= 25) {
                 urg = 890; rsn = "midgame-levelup";
             }
             break;
@@ -3128,13 +3679,16 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
                 rsn = combatNow ? "combat-mana-refill" : "low-mana-refill";
             }
             break;
-        case 121u:  // IncreaseGold: use when cash is tight without overflowing Treasury
+        case 121u:  // IncreaseGold: use when cash is tight without overflowing real DK2 Treasury capacity
+        {
+            int realVaultCap = 16000 + inv.treasury.slabs * 3000;
             if (money < 12000 || tactics->paydayTight
-                || (money < 22000 && (inv.treasury.capacity == 0 || inv.treasury.capacity - money >= 5000))) {
+                || (money < 22000 && (realVaultCap - money >= 5000))) {
                 urg = (money < 6000 || tactics->paydayTight) ? 880 : 810;
                 rsn = tactics->paydayTight ? "payday-gold-boost" : "economy-gold-boost";
             }
             break;
+        }
         case 125u:  // MakeHappy: use when creatures are actually unhappy
             if (typeOnCooldown(125u, 240u)) break;
             if (stats.unhappyCount >= 2 || (stats.unhappyCount >= 1 && (combatNow || ctaActive))) {
@@ -3272,7 +3826,7 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
-            if (ec->cstate.currentStateId == 0xD8 || ec->cstate.currentStateId == 0x4C) continue;
+            if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 0x4C) continue;
             if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0) continue;
             int ex = (int) (ec->f16_pos.x >> 12);
             int ey = (int) (ec->f16_pos.y >> 12);

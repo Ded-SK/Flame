@@ -5,6 +5,7 @@
 #include "dk2/inputs/WinEventHandlers.h"
 #include "dk2/ControlKeysUpdater.h"
 #include "dk2/MyCb6723D0.h"
+#include "dk2/inputs/InputSurf.h"
 #include "dk2/MyDxInputState.h"
 #include "dk2/MyDxKeyboard.h"
 #include "dk2/MyDxMouse.h"
@@ -160,6 +161,10 @@ void dk2::MyMouseCb::call(int listNum, void *arg) {  // listNum=0
     }
 }
 
+namespace dk2 {
+    extern thread_local bool g_inputCursorSemaAcquired;
+}
+
 void dk2::MyCb6723D0::call(int listNum, void *arg) {  // listNum=[0, 1]
     auto *evt = (Event0_winShown7 *) arg;
     if (listNum == 0) {
@@ -175,9 +180,18 @@ void dk2::MyCb6723D0::call(int listNum, void *arg) {  // listNum=[0, 1]
             this->inputCursor.Event1_2Handler_updateCursor();
             break;
         case 1:
-        case 3:
+        case 3: {
+            if (!g_inputCursorSemaAcquired) return;
+            g_inputCursorSemaAcquired = false;
+            InputSurf *surfObj = this->inputCursor.pInputSurf;
+            if (!surfObj || !this->inputCursor.cursorDrawer
+                || !surfObj->v_getCurOffScreenSurf() || !surfObj->v_getPrimarySurf()) {
+                this->inputCursor.setAndRelease();
+                return;
+            }
             this->inputCursor.Event1_3Handler();
             break;
+        }
         default:
             return;
         }

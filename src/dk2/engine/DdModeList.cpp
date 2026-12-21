@@ -5,6 +5,7 @@
 #include "dk2/engine/DdModeList.h"
 #include "dk2/dk2_memory.h"
 #include "game_engine.h"
+#include "patches/ai_sandbox.h"
 
 namespace dk2 {
 
@@ -46,7 +47,7 @@ namespace dk2 {
             if(!((DdModeList*) lpContext)->callback(lpDesc)) return DDENUMRET_CANCEL;
             return DDENUMRET_OK;
         };
-        if (useWindowContext) {
+        if (useWindowContext && !patch::ai_sandbox::isHiddenWindow()) {
             HWND hWindow = hWnd;
             if (!hWnd) {
                 BullfrogWindow_registerClass();

@@ -20,6 +20,7 @@
 #include "gog_patch.h"
 #include "patches/big_resolution_fix/expand_surf_idx_array.h"
 #include "patches/micro_patches.h"
+#include "patches/ai_sandbox.h"
 #include "patches/live_hud.h"
 #include "patches/smart_ai.h"
 #include "tools/bug_hunter.h"
@@ -206,7 +207,16 @@ BOOL __cdecl dk2::CDefaultPlayerInterface_onMouseAction(
 #endif
     if (patch::live_hud::isSpectatorModeActive()) {
         // Read-only Spectator Mode: allow GUI/minimap/Esc & free WASD/mouse-wheel/Q-E camera,
-        // but block 3D world left/right clicks so viewer can never dig, slap, pick up or cast!
+        // clear sticky build/spell cursor on RMB (0xF1) and allow RMB to close map (_mode == 7)!
+        a4_dplif->f10C = 0;
+        if (a1_KeyCode_F0toF3 == 0xF1 && a2_isPressed) {
+            if (a4_dplif->_someTy) {
+                a4_dplif->sub_4094C0();
+            }
+            if (a4_dplifa->_mode == 7) {
+                a4_dplif->handleRightClick(a2_isPressed, &a4_dplif->_underHand);
+            }
+        }
         return 1;
     }
     if (a1_KeyCode_F0toF3 == 0xF0) {
@@ -444,6 +454,7 @@ BOOL dk2::CDefaultPlayerInterface::checkAllowToDrop(CThing *thingInHand, int a4_
 }
 
 int dk2::CPlayer::dropThingFromHand(Vec3i *a2_pos, uint16_t *a3_pDirection) {
+    patch::ai_sandbox::ScopedPlayerEval sandboxEval(this);
     if (this->thingsInHand_count == 0) return 0;
     Vec3i resolvedPos = *a2_pos;
     uint16_t v5_tagId = thingsInHand[this->thingsInHand_count - 1];
@@ -1054,7 +1065,7 @@ int dk2::CDefaultPlayerInterface::fun_4039A0(int a4) {
         this->f101 = 0;
         this->f105 = 1;
     }
-    if (pPlayer->status && !patch::live_hud::isSpectatorModeActive()) {
+    if (pPlayer->status && !patch::live_hud::isSpectatorModeActive() && !patch::ai_sandbox::enabled()) {
         if ((pPlayer->playerFlags & 0x400000) == 0) {
             this->f101 = 1;
             this->fFD = 1;

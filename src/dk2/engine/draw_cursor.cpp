@@ -309,13 +309,28 @@ void dk2::CursorDrawer::updateCursorAndForceDraw(
     this->updateCursorAndDraw(mousePos, surf2);
 }
 
+namespace dk2 {
+    thread_local bool g_inputCursorSemaAcquired = false;
+}
+
 void dk2::InputCursor::Event1_2Handler_updateCursor() {
-    this->waitForSema(1);
+    g_inputCursorSemaAcquired = false;
+    if (!this->cursorDrawer || !this->pInputSurf) return;
+    if (!this->waitForSema(1)) return;
     InputSurf *f4_pobj = this->pInputSurf;
+    if (!f4_pobj || !this->cursorDrawer) {
+        this->setAndRelease();
+        return;
+    }
     char forceDraw = (char)f4_pobj->v_isSurfaceFlag();
     char f12__doDrawCursor = this->_doDrawCursor;
     MyDdSurfaceEx *offscr = f4_pobj->v_getCurOffScreenSurf();
     MyDdSurfaceEx *primary = f4_pobj->v_getPrimarySurf();
+    if (!offscr || !primary) {
+        this->setAndRelease();
+        return;
+    }
+    g_inputCursorSemaAcquired = true;
     this->cursorDrawer->updateCursorAndForceDraw(this->pMousePos, &primary->dd_surf, offscr, f12__doDrawCursor, forceDraw);
 }
 

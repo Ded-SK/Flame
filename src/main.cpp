@@ -219,8 +219,21 @@ bool dk2::dk2_main1(int argc, LPCSTR *argv) {
 int __cdecl dk2::dk2_main(int argc, LPCSTR *argv) {
     bug_hunter::displayCrash();
     uint32_t try_level = 0;
+    bool allowMultiInstance = false;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && _stricmp(argv[i], "-allow-multi-instance") == 0) {
+            allowMultiInstance = true;
+            break;
+        }
+    }
+    char mutexName[64];
+    if (allowMultiInstance) {
+        snprintf(mutexName, sizeof(mutexName), "DKII MUTEX_%lu", (unsigned long) GetCurrentProcessId());
+    } else {
+        strcpy(mutexName, "DKII MUTEX");
+    }
     MyMutex mutex;
-    mutex.constructor("DKII MUTEX");
+    mutex.constructor(mutexName);
     if (!mutex.alredyExists) {
         patch::flameInit(argc, argv);
         bool result = dk2_main1(argc, argv);

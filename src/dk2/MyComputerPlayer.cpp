@@ -53,22 +53,36 @@ namespace dk2 {
         cp->flags = flags;
     }
 
+    // v29.0 A5-1 (#3): Real Obj6F2550 Lv 2..10 multiplier tables start at +0xE5 (HP), +0x109 (threat), +0x12D (money)
+    // (MSVC folded base[level-2] into (base-4)[level] at +0xE1 / +0x105 / +0x129 in DKII-DX.EXE v1.70).
+    static_assert(offsetof(dk2::Obj6F2550, healthMultiplier_byLevel) == 0xE1);
+    inline int readObj6F2550LevelMult(const dk2::Obj6F2550 *obj, size_t baseOff, int level) {
+        if (!obj || level <= 1) return 100;
+        const auto *tbl = reinterpret_cast<const int16_t *>(
+            reinterpret_cast<const uint8_t *>(obj) + baseOff);
+        return (int) tbl[std::clamp(level, 2, 10) - 2];
+    }
+
     uint32_t getMaxHealth(CCreature *i_creature) {
-        uint32_t maxHealth = i_creature->level == 1
+        if (!i_creature || !i_creature->creatureData) return 1u;
+        int lvl = (int) i_creature->level;
+        uint32_t maxHealth = (lvl <= 1 || !g_pObj6F2550)
                 ? i_creature->creatureData->health
-                : i_creature->creatureData->health
-                * g_pObj6F2550->healthMultiplier_byLevel[(unsigned __int8) i_creature->level]
-                / 100;
-        return maxHealth;
+                : (uint32_t) ((int64_t) i_creature->creatureData->health
+                * readObj6F2550LevelMult(g_pObj6F2550, 0xE5u, lvl)
+                / 100);
+        return maxHealth > 0u ? maxHealth : 1u;
     }
 
     uint32_t getDefenceLevel(CCreature *i_creature) {
-        int16_t defenceLevel = i_creature->level == 1
-                ? i_creature->creatureData->_threatLevel
-                : i_creature->creatureData->_threatLevel
-                * g_pObj6F2550->_threatLevelMultiplier[(unsigned __int8) i_creature->level]
-                / 100;
-        return defenceLevel;
+        if (!i_creature || !i_creature->creatureData) return 0u;
+        int lvl = (int) i_creature->level;
+        int defenceLevel = (lvl <= 1 || !g_pObj6F2550)
+                ? (int) i_creature->creatureData->_threatLevel
+                : (int) ((int64_t) i_creature->creatureData->_threatLevel
+                * readObj6F2550LevelMult(g_pObj6F2550, 0x109u, lvl)
+                / 100);
+        return (uint32_t) std::max(0, defenceLevel);
     }
 
     /**
@@ -87,7 +101,8 @@ namespace dk2 {
         return (mapElem->_playerIdFFF & 0xFFF) == cp->cplayer->f0_tagId;
     }
 
-    void moveCreaturesToThreat(dk2::MyComputerPlayer *cp, char a2_tendancySpeed) {
+    char moveCreaturesToThreat(dk2::MyComputerPlayer *cp, char a2_tendancySpeed) {
+        const char origBudget = a2_tendancySpeed;
         if (a2_tendancySpeed > 0 && patch::smart_ai::enabled() && patch::smart_ai::smartBurstWaveDrop()) {
             uint16_t initThreatX = cp->respondToAttack[getCurrentEventTask(cp)].x;
             uint16_t initThreatY = cp->respondToAttack[getCurrentEventTask(cp)].y;
@@ -97,11 +112,12 @@ namespace dk2 {
                 a2_tendancySpeed = (char) std::min<int>(6, (int) a2_tendancySpeed + burstBonus);
             }
         }
+        std::vector<CCreature *> attempted;
         while (a2_tendancySpeed) {
             int totalNumberOfOwnedCreatures = cp->cplayer->totalNumberOfOwnedThings[0];
             if (!totalNumberOfOwnedCreatures) {
                 updateFlags_finishTask(cp);
-                return;
+                return 0;
             }
             CCreature *i_creature = nullptr;
             bool nearest = patch::smart_ai::enabled() && patch::smart_ai::threatNearest();
@@ -133,9 +149,19 @@ namespace dk2 {
                 int cost;
             };
             std::vector<DefenderCandidate> qualityCandidates;
-            std::vector<CCreature *> attempted;
             bool heartUnderAttack = patch::smart_ai::enabled()
                                     && patch::smart_ai::isThreatNearHeart(cp, threatTileX, threatTileY);
+            // v29.0 Stage 0 (#14): Short 50t tile suppression around visible enemy Horned Reaper
+            // outside Heart defense so respondToAttack does not churn create -> dismiss every tick!
+            if (patch::smart_ai::enabled() && !heartUnderAttack
+                && patch::smart_ai::isReaperThreatSuppressed(cp, (int) threatTileX, (int) threatTileY)) {
+                int cet = getCurrentEventTask(cp);
+                MyRespondToAttack *mrtaSup = &cp->respondToAttack[cet];
+                mrtaSup->_threatLevel = 0;
+                patch::smart_ai::clearSuppressedThreatSlot(cp, cet);
+                updateFlags_finishTask(cp);
+                return std::min(origBudget, a2_tendancySpeed);
+            }
             int heartHpPctDef = heartUnderAttack ? patch::smart_ai::getDungeonHeartHpPercent(cp) : 100;
             bool criticalDefense = patch::smart_ai::enabled()
                                    && (patch::smart_ai::isSiegeCombatAlarmActive(cp) || heartUnderAttack);
@@ -198,10 +224,22 @@ namespace dk2 {
                         }
                         continue;
                     }
-                    // v28.0 Phase F8 (#30): Check shouldSkipRecentlyMicroMoved ABOVE shouldHoldWoundedRecovery so
-                    // fresh anti-bait-pull / pro-micro / Library researchers NEVER leak into recoveryResortCreature!
-                    if (!heartUnderAttack && patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
-                        continue;
+                    // v28.0 Phase F8 (#30) + v29.0 A4-1 (Tech #3): Outside Heart attack respect full micro/researcher guard;
+                    // DURING Heart attack respect ONLY fresh 45t combat-micro drop lock for units ALREADY defending
+                    // near Heart (r<=7) — kills heart-tank-drop <-> defender drop-stun carousel while mobilizing crafters!
+                    if (!heartUnderAttack) {
+                        if (patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
+                            continue;
+                        }
+                    } else if (patch::smart_ai::isFreshCombatMicroDropLock(cp, i_creature, 45u)) {
+                        Pos2us *hPosLock = cp->cplayer ? cp->cplayer->getDungeonHeartPosition() : nullptr;
+                        if (hPosLock) {
+                            int cxL = (int) (i_creature->f16_pos.x >> 12);
+                            int cyL = (int) (i_creature->f16_pos.y >> 12);
+                            if (std::max(std::abs(cxL - (int) hPosLock->x), std::abs(cyL - (int) hPosLock->y)) <= 7) {
+                                continue;
+                            }
+                        }
                     }
                     // v28.0 Phase F11 (#54): Even during heartUnderAttack (while Heart HP >= 35%), hold freshly
                     // pulled-out <=35% HP veterans in lastResortCreature so pull-out -> threat stops throwing
@@ -339,7 +377,7 @@ namespace dk2 {
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
                 // patch::log::dbg("nothing to drop thr=%d", mrta->_threatLevel);
                 updateFlags_finishTask(cp);
-                return;
+                return 0;
             }
             if (i_creature->_belongsTo(cp->cplayer->f0_tagId)) {
                 dk2::Vec3i dropLoc = {0, 0, 0};
@@ -411,11 +449,17 @@ namespace dk2 {
                         }
                     }
 
-                    // v28.0 Phase F11 (#55): Never drop lone defenders directly onto a visible invulnerable
-                    // Horned Reaper outside Heart defense (kills 242x threat -> reaper-evac ping-pongs!).
+                    // v28.0 Phase F11 (#55) + v29.0 Stage 0 (#14): Never drop lone defenders directly onto a
+                    // visible invulnerable Horned Reaper outside Heart defense, and cleanly finish eventTask
+                    // (instead of bare break;) + suppress tile for 50t so tickRespondToAttack never paralyzes the AI tick!
                     if (patch::smart_ai::enabled() && !heartUnderAttack
                         && patch::smart_ai::isVisibleEnemyReaperNearTile(cp, (int) roleDropX, (int) roleDropY, 2)) {
-                        break;
+                        int cet = getCurrentEventTask(cp);
+                        patch::smart_ai::noteReaperThreatSuppressed(cp, (int) threatTileX, (int) threatTileY, cet);
+                        MyRespondToAttack *mrtaReap = &cp->respondToAttack[cet];
+                        mrtaReap->_threatLevel = 0;
+                        updateFlags_finishTask(cp);
+                        return std::min(origBudget, (char) (a2_tendancySpeed + 1));
                     }
 
                     uint16_t origCreatureX = (uint16_t) (i_creature->f16_pos.x >> 12);
@@ -501,9 +545,10 @@ namespace dk2 {
             if (mrta->_threatLevel <= 0) {
                 mrta->_threatLevel = 0;
                 updateFlags_finishTask(cp);
-                return;
+                return 0;
             }
         }
+        return 0;
     }
     void moveCreaturesBack(dk2::MyComputerPlayer *cp, char a2_tendancySpeed) {
         bool countOnlyOnSuccess = patch::smart_ai::enabled() && patch::smart_ai::countOnlyOnSuccess();
@@ -567,7 +612,7 @@ namespace dk2 {
                 }
                 // Post-evacuation grace: do not drag the creature back into
                 // the retreat/evacuation loop while it is supposed to rest.
-                if (patch::smart_ai::enabled() && patch::smart_ai::woundedRecoveryGraceTicks() > 0
+                if (patch::smart_ai::enabled()
                     && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
                     continue;
                 }
@@ -668,8 +713,7 @@ namespace dk2 {
 char dk2::MyComputerPlayer::tickRespondToAttack(char a2_tendancySpeed) {
     if (this->respondToAttack[getCurrentEventTask(this)]._threatLevel >= 0) {
         if (!a2_tendancySpeed) return 0;
-        moveCreaturesToThreat(this, a2_tendancySpeed);
-        return 0;
+        return moveCreaturesToThreat(this, a2_tendancySpeed);
     }
     moveCreaturesBack(this, a2_tendancySpeed);
     return 0;
@@ -738,7 +782,7 @@ int dk2::MyComputerPlayer::tick() {
     int numberOfEventTasks = getNumberOfEventTasks(this);
     bool ranDefenseEvent = (numberOfEventTasks != 0);
     if (numberOfEventTasks != 0) {
-        while (tendancySpeedLeft) {
+        while (tendancySpeedLeft && getNumberOfEventTasks(this) != 0) {
             int cet = getCurrentEventTask(this);
             uint32_t taskId = this->eventTasks[cet];
             if (taskId != 1) {
@@ -758,12 +802,20 @@ int dk2::MyComputerPlayer::tick() {
                 // v13.6: Separate siege combat-magic budget from arena/fortify care budget so
                 // emergency Heal or Summon Horny never loses its tick to CombatPit evacuation.
                 char spellBudget = 1;
-                if (patch::smart_ai::smartSpells()
+                // v29.0 A4-1 (Tech #1): When Horny is ready & mana >= 100k, run trySummonHorny BEFORE
+                // castSmartCombatSpells so Tremor/Inferno never burn the 100k warchest first!
+                bool hornyFirstDef = (this->cplayer && this->cplayer->mana >= 100000
+                                      && this->cplayer->fun_4BAFA0(5u) == 3
+                                      && patch::smart_ai::summonHorny());
+                if (hornyFirstDef) {
+                    spellBudget = (char) patch::smart_ai::trySummonHorny(this, spellBudget);
+                }
+                if (spellBudget > 0 && patch::smart_ai::smartSpells()
                     && (patch::smart_ai::hasRealCombat(this)
                         || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
                     spellBudget = (char) patch::smart_ai::castSmartCombatSpells(this, spellBudget);
                 }
-                if (spellBudget > 0 && patch::smart_ai::summonHorny()) {
+                if (!hornyFirstDef && spellBudget > 0 && patch::smart_ai::summonHorny()) {
                     spellBudget = (char) patch::smart_ai::trySummonHorny(this, spellBudget);
                 }
                 char careBudget = 1;
@@ -779,11 +831,16 @@ int dk2::MyComputerPlayer::tick() {
                 }
                 if (patch::smart_ai::dynamicImpControl() && this->cplayer) {
                     uint32_t curImpCntD = this->cplayer->GetNumberOfCreaturesOfType(1u);
-                    if ((curImpCntD < 5u && this->cplayer->mana >= 12000)
-                        || (curImpCntD < 6u && this->cplayer->mana >= 16000)) {
+                    if ((curImpCntD < 5u && this->cplayer->mana >= 5000)
+                        || (curImpCntD < 7u && this->cplayer->mana >= 12000)) {
                         char impSlot = 1;
                         (void) patch::smart_ai::tickDynamicImpControl(this, impSlot);
                     }
+                }
+                // v29.0 A10-9: Dedicated rear Library scholar slot in protracted 3P/4P combat (90t CD, !heartInDanger)!
+                if (patch::smart_ai::smartRoleMicro()) {
+                    char libSlotD = 1;
+                    (void) patch::smart_ai::tickRearLibraryDuringDistantCombat(this, libSlotD);
                 }
                 // v28.0 Phase F9 (#48): Active Breach Phase-2 / Horny Spearhead follow-through in defense combat branch
                 // (O(1) no-op when !feintActive && !hornySpearheadActive; never starts a new Phase-1 here!).
@@ -816,12 +873,18 @@ int dk2::MyComputerPlayer::tick() {
                 }
             } else {
                 char siegeBudget = 1;
-                if (patch::smart_ai::smartSpells()
+                bool hornyFirstS = (this->cplayer && this->cplayer->mana >= 100000
+                                    && this->cplayer->fun_4BAFA0(5u) == 3
+                                    && patch::smart_ai::summonHorny());
+                if (hornyFirstS) {
+                    siegeBudget = (char) patch::smart_ai::trySummonHorny(this, siegeBudget);
+                }
+                if (siegeBudget > 0 && patch::smart_ai::smartSpells()
                     && (patch::smart_ai::hasRealCombat(this)
                         || patch::smart_ai::isSiegeCombatAlarmActive(this))) {
                     siegeBudget = (char) patch::smart_ai::castSmartCombatSpells(this, siegeBudget);
                 }
-                if (siegeBudget > 0 && patch::smart_ai::summonHorny()) {
+                if (!hornyFirstS && siegeBudget > 0 && patch::smart_ai::summonHorny()) {
                     siegeBudget = (char) patch::smart_ai::trySummonHorny(this, siegeBudget);
                 }
                 if (siegeBudget > 0 && patch::smart_ai::smartArenaTactics()) {
@@ -878,7 +941,10 @@ int dk2::MyComputerPlayer::tick() {
             0x64u, &this->world->gameSeed,
             "D:\\Dev\\DK2\\Projects\\Source\\Game\\ComputerPlayer.cpp", 5751);
     if (tendancySpeedLeft) {
-        if (rand64 < 0x32) {
+        // v29.0 A7-1: Bypass 50% RNG skip in peace for smartArenaTactics (guarded internally by 12t lastArenaScanTick!)
+        bool smartArenaPeaceRun = (patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()
+                                   && !patch::smart_ai::hasRealCombat(this));
+        if (rand64 < 0x32 || smartArenaPeaceRun) {
             if (patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()) {
                 bool holdOneSlot = patch::smart_ai::smartTickBudget()
                                    && this->tendancySpeed >= 2
@@ -911,10 +977,19 @@ int dk2::MyComputerPlayer::tick() {
             tendancySpeedLeft = this->def_5000A0(tendancySpeedLeft);
         }
         if (tendancySpeedLeft && (this->flagsFFFF & 0x10) != 0) {
+            // v29.0 A5-1 (#5): Run trySummonHorny BEFORE combat spells & dynamic imps in offensive/main branch too
+            // when Horny is unlocked & mana >= 100k so spells/imps never eat the Horny warchest!
+            bool hornyFirstOff = (patch::smart_ai::enabled() && patch::smart_ai::summonHorny()
+                                  && this->cplayer && this->cplayer->mana >= 100000
+                                  && this->cplayer->fun_4BAFA0(5u) == 3);
+            if (hornyFirstOff) {
+                tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(
+                        this, (char) tendancySpeedLeft);
+            }
             bool realCombatNow = patch::smart_ai::enabled()
                                  ? patch::smart_ai::hasRealCombat(this)
                                  : ((this->flags & MCPF_FightGoingOn) != 0);
-            if (realCombatNow) {
+            if (tendancySpeedLeft && realCombatNow) {
                 if (patch::smart_ai::enabled() && patch::smart_ai::smartSpells()) {
                     // def_503060 skips its original combat spell selection whenever
                     // randomInt(4) < (flags2 & 7) (0050323F). Force those 3 bits to 7
@@ -932,12 +1007,12 @@ int dk2::MyComputerPlayer::tick() {
                 } else {
                     tendancySpeedLeft = this->def_503060(tendancySpeedLeft);
                 }
-            } else if (patch::smart_ai::enabled() && patch::smart_ai::smartSpells()
+            } else if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::smartSpells()
                        && patch::smart_ai::smartSiegeDefense()
                        && patch::smart_ai::isSiegeCombatAlarmActive(this)) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::castSmartCombatSpells(
                         this, (char) tendancySpeedLeft);
-            } else if (!patch::smart_ai::enabled() || !patch::smart_ai::dynamicImpControl()) {
+            } else if (tendancySpeedLeft && (!patch::smart_ai::enabled() || !patch::smart_ai::dynamicImpControl())) {
                 int v15_numberOfImps = this->cplayer->GetNumberOfCreaturesOfType(1u);
                 if ( v15_numberOfImps < this->maximumImps ) {
                     if ( this->cplayer->dungeonArea / this->tilesPerImpRatio > v15_numberOfImps ) {
@@ -965,7 +1040,7 @@ int dk2::MyComputerPlayer::tick() {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickDynamicImpControl(
                         this, (char) tendancySpeedLeft);
             }
-            if (tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::summonHorny()) {
+            if (!hornyFirstOff && tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::summonHorny()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(
                         this, (char) tendancySpeedLeft);
             }
@@ -989,11 +1064,16 @@ int dk2::MyComputerPlayer::tick() {
             }
             if (patch::smart_ai::enabled() && patch::smart_ai::dynamicImpControl() && this->cplayer) {
                 uint32_t curImpCntO = this->cplayer->GetNumberOfCreaturesOfType(1u);
-                if ((curImpCntO < 5u && this->cplayer->mana >= 12000)
-                    || (curImpCntO < 6u && this->cplayer->mana >= 16000)) {
+                if ((curImpCntO < 5u && this->cplayer->mana >= 5000)
+                    || (curImpCntO < 7u && this->cplayer->mana >= 12000)) {
                     char impSlotO = 1;
                     (void) patch::smart_ai::tickDynamicImpControl(this, impSlotO);
                 }
+            }
+            // v29.0 A10-9: Dedicated rear Library scholar slot in offensive/CTA combat too (fixes 90.4% rsch==0)!
+            if (patch::smart_ai::enabled() && patch::smart_ai::smartRoleMicro()) {
+                char libSlotO = 1;
+                (void) patch::smart_ai::tickRearLibraryDuringDistantCombat(this, libSlotO);
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled()
                 && (patch::smart_ai::hasRealCombat(this)

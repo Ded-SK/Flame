@@ -3,6 +3,7 @@
 //
 
 #include "dk2/CBridge.h"
+#include "patches/flame_main.h"
 #include "dk2/CWorld.h"
 #include "dk2/entities/CRoom.h"
 #include "dk2/entities/data/MyRoomDataObj.h"
@@ -666,13 +667,13 @@ int dk2::CBridge::updateCameraState(UpdateCameraStateArgs *arg0) {
         this->f1327 = 0;
     v108.z.value = -v91;
 
-    int v92 = this->f132B;
-    if (v92 > 0) {
-        this->f132B = v92 - 1;
-        unsigned int v93 = randomInt(0xC8u, &this->f72, "D:\\Dev\\DK2\\Projects\\Source\\Game\\Bridge.cpp", 4070);
-        v108.x.value = v108.x.value + v93 - 100;
-        unsigned int v94 = randomInt(0xC8u, &this->f72, "D:\\Dev\\DK2\\Projects\\Source\\Game\\Bridge.cpp", 4071);
-        v108.y.value = v108.y.value + v94 - 100;
+    // v29.0 Stage 0 (#28): Share the unified 20Hz FPS-safe & Pause-safe shake helper with 0x00441250
+    // (zero double-decrement of f132B, zero 144-240Hz randomInt jitter, freezes cleanly on pause/"off").
+    if (this->f132B > 0) {
+        int32_t camXY[2] = {(int32_t) v108.x.value, (int32_t) v108.y.value};
+        patch::applyFpsSafeCameraShake(reinterpret_cast<uint8_t *>(this), camXY);
+        v108.x.value = (uint32_t) camXY[0];
+        v108.y.value = (uint32_t) camXY[1];
     }
     this->camera.setLocOffset(&v108);
     v116 = this->pCPCEngineInterface->v_f2C_updateCameraState(arg0);

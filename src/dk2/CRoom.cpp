@@ -272,6 +272,7 @@ int dk2::CPlayer::fun_4C5B40(
         int a4_roomTypeId,
         int a5_freeFlag,
         int a6_bool) {
+    patch::ai_sandbox::ScopedPlayerEval sandboxEval(this);
     typedef uint16_t(__fastcall *FnSub4F0390)(
             dk2::MyRooms *, int, int, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t);
     const auto fn4F0390 = reinterpret_cast<FnSub4F0390>(0x004F0390);
@@ -312,6 +313,7 @@ int dk2::CPlayer::fun_4C5C30_buildRoom(
         int a6_bool,
         int a7_bool,
         int a8_orientation) {
+    patch::ai_sandbox::ScopedPlayerEval sandboxEval(this);
     // disable-casino safety net: the AI room selection already skips the
     // Casino, but any other path that still asks an active AI player to build
     // it is rejected here with the same false return value as a failed

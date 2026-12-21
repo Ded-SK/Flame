@@ -13,7 +13,7 @@ namespace dk2 {
 namespace patch::live_hud {
 
     // Match start hook: applies Player-Only No Fog of War and/or Interactive Spectator Mode (SP-only!)
-    void onMatchStart(dk2::CWorld *world);
+    void onMatchStart(dk2::CWorld *world, bool isLoadedSave = false);
 
     // True when Interactive Spectator Mode is currently active in a live Single Player match
     bool isSpectatorModeActive();

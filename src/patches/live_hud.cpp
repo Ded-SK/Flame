@@ -92,6 +92,11 @@ namespace {
         uint8_t typeCounts[48] = {};
     };
 
+    std::vector<KeeperRow> g_cachedRows;
+    DWORD g_lastRowsMs = 0;
+    dk2::CWorld *g_lastRowsWorld = nullptr;
+    bool g_cachedLocalAliveHuman = false;
+
     void ensureHudInit() {
         if (!g_hudInitialized) {
             g_hudInitialized = true;
@@ -181,7 +186,7 @@ namespace {
         row.tag = (int) pl->f0_tagId;
         row.playerNum = (int) pl->playerNumber;
         row.isLocal = (row.tag == localTag);
-        row.alive = (pl->status == 0);
+        row.alive = (pl->status == 0 || pl->status == 2);
         row.gold = pl->money;
         row.mana = pl->mana;
         row.maxMana = std::max(1, pl->maxMana);
@@ -208,9 +213,10 @@ namespace {
                     int lvl = std::max(1, (int) c->level);
                     lvSum += lvl;
                     int baseWage = (int) (uint16_t) c->creatureData->f69A;
-                    int lvlIdx = std::clamp(lvl, 0, 8);
+                    static_assert(offsetof(dk2::Obj6F2550, healthMultiplier_byLevel) == 0xE1);
                     int mult = (lvl > 1 && dk2::g_pObj6F2550)
-                               ? (int) dk2::g_pObj6F2550->field_129__money_byLevel[lvlIdx]
+                               ? (int) reinterpret_cast<const int16_t *>(
+                                     reinterpret_cast<const uint8_t *>(dk2::g_pObj6F2550) + 0x12Du)[std::clamp(lvl, 2, 10) - 2]
                                : 100;
                     int w = (lvl <= 1) ? baseWage : (baseWage * mult) / 100;
                     row.wage += std::max(0, w) + std::max(0, c->paymentNeeded);
@@ -486,6 +492,7 @@ namespace {
     ) {
         static HDC s_memDc = nullptr;
         static HBITMAP s_dib = nullptr;
+        static HGDIOBJ s_oldBmp = nullptr;
         static uint32_t *s_bits = nullptr;
         static int s_dibW = 0;
         static int s_dibH = 0;
@@ -496,6 +503,10 @@ namespace {
         }
         if (!s_dib || s_dibW < panelW || s_dibH < panelH) {
             if (s_dib) {
+                if (s_oldBmp) {
+                    SelectObject(s_memDc, s_oldBmp);
+                    s_oldBmp = nullptr;
+                }
                 DeleteObject(s_dib);
                 s_dib = nullptr;
                 s_bits = nullptr;
@@ -512,7 +523,7 @@ namespace {
             void *bits = nullptr;
             s_dib = CreateDIBSection(s_memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
             if (!s_dib || !bits) return false;
-            SelectObject(s_memDc, s_dib);
+            s_oldBmp = SelectObject(s_memDc, s_dib);
             s_bits = (uint32_t *) bits;
             s_dibW = allocW;
             s_dibH = allocH;
@@ -555,31 +566,54 @@ namespace {
             }
         }
 
-        ddSurf->Unlock(nullptr);
+        ddSurf->Unlock(ddsd.lpSurface);
         return (bpp == 32 || bpp == 16);
     }
 
 }  // namespace
 
-    void patch::live_hud::onMatchStart(dk2::CWorld *world) {
+    void patch::live_hud::onMatchStart(dk2::CWorld *world, bool isLoadedSave) {
+    bool wasSpectator = g_spectatorActive;
     g_spectatorActive = false;
     g_lastRenderSpectatorMode = false;
     g_spectatorFocusIdx = 0;
     g_pendingCameraJump = false;
-    if (!world) return;
+    g_cachedRows.clear();
+    g_lastRowsMs = 0;
+    g_lastRowsWorld = nullptr;
+    g_cachedLocalAliveHuman = false;
+    if (!world) {
+        if (wasSpectator) g_hudVisible = o_live_hud_default.get();
+        return;
+    }
 
     auto &cfg = dk2::MyResources_instance.gameCfg;
     // Strictly Single Player Skirmish only for Spectator Mode (useFe_playMode == 2 is Skirmish, 1=Campaign, 3=MP);
     // Player-Only No Fog of War allowed in SP Skirmish & Campaign, never MP or menu diorama or AI sandbox!
-    if (cfg.useFe_playMode == 3 || cfg.useFe3d || cfg.useFe2d_unk1) return;
+    if (cfg.useFe_playMode == 3 || cfg.useFe3d || cfg.useFe2d_unk1) {
+        if (wasSpectator) g_hudVisible = o_live_hud_default.get();
+        return;
+    }
     if (patch::ai_sandbox::enabled()) return;
 
-    if (o_spectator_mode.get() && cfg.useFe_playMode == 2) {
+    // v29.0 Stage 0 (#29): Never hijack a human-controlled loaded save into AI Spectator Mode!
+    bool activateSpectator = (o_spectator_mode.get() && cfg.useFe_playMode == 2);
+    if (activateSpectator && isLoadedSave) {
+        uint16_t meTagChk = world->v_getMEPlayerTagId();
+        if (meTagChk > 0u && meTagChk < 4096u && dk2::sceneObjectsPresent[meTagChk]) {
+            auto *meChk = (dk2::CPlayer *) dk2::sceneObjects[meTagChk];
+            if (meChk && meChk->computerPlayerOn == 0) {
+                activateSpectator = false;
+            }
+        }
+    }
+
+    if (activateSpectator) {
         // 1) Hand over Player 1 cleanly to Smart AI (Ded_AI_v28) so all Keepers play AI vs AI live!
         uint16_t meTag = world->v_getMEPlayerTagId();
         if (meTag > 0u && meTag < 4096u && dk2::sceneObjectsPresent[meTag]) {
             auto *me = (dk2::CPlayer *) dk2::sceneObjects[meTag];
-            if (me && me->computerPlayerOn == 0) {
+            if (me && me->computerPlayerOn == 0 && !isLoadedSave) {
                 me->initAsAiPlayer();
                 me->setAiLevel(0);
             }
@@ -591,9 +625,13 @@ namespace {
         g_hudInitialized = true;
         g_hudVisible = o_live_hud_default.get();
         patch::log::dbg("[live_hud] Interactive Spectator Mode ACTIVE (P1->AI, full vision for viewer, read-only camera, F9=HUD, F10=Jump Keeper)");
-    } else if (o_player_no_fog_of_war.get()) {
-        revealMapForHumanOnly(world);
-        patch::log::dbg("[live_hud] player-only No Fog of War applied (SP only; AI visGrid remains 100%% fair)");
+    } else {
+        // v29.0 Stage 0 (#29): Reset g_hudVisible only when exiting Spectator Mode (keeps normal F9 toggle intact!).
+        if (wasSpectator) g_hudVisible = o_live_hud_default.get();
+        if (o_player_no_fog_of_war.get()) {
+            revealMapForHumanOnly(world);
+            patch::log::dbg("[live_hud] player-only No Fog of War applied (SP only; AI visGrid remains 100%% fair)");
+        }
     }
 }
 
@@ -606,12 +644,13 @@ bool patch::live_hud::isSpectatorModeActive() {
 void patch::live_hud::filterSpectatorActions(dk2::CWorld *world, dk2::GameActionCtx &actions) {
     (void) world;
     if (!isSpectatorModeActive() || actions.actionArr_count == 0u) return;
-    // Allow ONLY non-gameplay session/UI actions (Quit=1, Pause/Speed/Menu=116, Resync=117);
+    // Allow ONLY non-gameplay session/UI actions (Quit=1, Pause/ESC=92, Restart=102, Pause/Speed/Menu=116, Resync=117, Exit=125);
     // drop ALL world-mutating actions (dig, build, sell, pickup, drop, slap, spells, doors, traps, possession)!
     uint32_t outCnt = 0u;
     for (uint32_t i = 0u; i < actions.actionArr_count && i < 16u; ++i) {
         const dk2::GameAction &act = actions.actionArr[i];
-        bool allow = (act.actionKind == 1u || act.actionKind == 116u || act.actionKind == 117u);
+        bool allow = (act.actionKind == 1u || act.actionKind == 92u || act.actionKind == 102u
+                      || act.actionKind == 116u || act.actionKind == 117u || act.actionKind == 125u);
         if (allow) {
             if (outCnt != i) {
                 actions.actionArr[outCnt] = act;
@@ -665,27 +704,45 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
     int localTag = world->v_getMEPlayerTagId();
     bool isMp = (cfg.useFe_playMode == 3);
 
-    std::vector<KeeperRow> rows;
-    rows.reserve(4);
-    bool localIsAliveHuman = false;
-    int pGuard = 0;
-    for (uint16_t pTag = world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
-        if (pTag >= 4096u || !dk2::sceneObjectsPresent[pTag]) break;
-        auto *pl = (dk2::CPlayer *) dk2::sceneObjects[pTag];
-        if (!pl) break;
-        pTag = pl->nextIdx;
-        if (pl->f0_tagId == dk2::g_neutralPlayerId || pl->f0_tagId == dk2::g_goodPlayerId) continue;
-        KeeperRow r = collectKeeperRow(pl, localTag);
-        if (r.isLocal && r.alive && !patch::ai_sandbox::enabled() && !g_spectatorActive) {
-            localIsAliveHuman = true;
+    // v29.0 Stage 2 (#37) + A5-1 (#6): 20 Hz row-collection cache (50ms), cleared on match start!
+    bool needRefreshRows = g_pendingCameraJump
+                           || g_cachedRows.empty()
+                           || g_lastRowsWorld != world
+                           || (nowMs - g_lastRowsMs) >= 50u;
+    if (needRefreshRows) {
+        g_cachedRows.clear();
+        g_cachedLocalAliveHuman = false;
+        bool wantAllKeepers = (!isMp && (g_spectatorActive || patch::ai_sandbox::enabled()));
+        // Also check local player alive status first so defeated SP player still gets Spectator rows
+        if (!wantAllKeepers && localTag > 0 && localTag < 4096 && dk2::sceneObjectsPresent[localTag]) {
+            auto *mePl = (dk2::CPlayer *) dk2::sceneObjects[localTag];
+            if (mePl && mePl->status != 0 && mePl->status != 2 && !isMp) {
+                wantAllKeepers = true;
+            }
         }
-        rows.push_back(r);
+        int pGuard = 0;
+        for (uint16_t pTag = world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
+            if (pTag >= 4096u || !dk2::sceneObjectsPresent[pTag]) break;
+            auto *pl = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+            if (!pl) break;
+            pTag = pl->nextIdx;
+            if (pl->f0_tagId == dk2::g_neutralPlayerId || pl->f0_tagId == dk2::g_goodPlayerId) continue;
+            if (!wantAllKeepers && (int) pl->f0_tagId != localTag) continue;
+            KeeperRow r = collectKeeperRow(pl, localTag);
+            if (r.isLocal && (r.alive || pl->status == 2) && !patch::ai_sandbox::enabled() && !g_spectatorActive) {
+                g_cachedLocalAliveHuman = true;
+            }
+            g_cachedRows.push_back(r);
+        }
+        std::sort(g_cachedRows.begin(), g_cachedRows.end(), [](const KeeperRow &a, const KeeperRow &b) {
+            return a.tag < b.tag;
+        });
+        g_lastRowsMs = nowMs;
+        g_lastRowsWorld = world;
     }
+    const std::vector<KeeperRow> &rows = g_cachedRows;
+    bool localIsAliveHuman = g_cachedLocalAliveHuman;
     if (rows.empty()) return;
-
-    std::sort(rows.begin(), rows.end(), [](const KeeperRow &a, const KeeperRow &b) {
-        return a.tag < b.tag;
-    });
 
     bool spectatorMode = (!isMp && (g_spectatorActive || !localIsAliveHuman));
     g_lastRenderSpectatorMode = spectatorMode;

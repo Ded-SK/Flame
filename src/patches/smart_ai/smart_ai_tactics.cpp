@@ -478,7 +478,8 @@ namespace patch::smart_ai::detail {
             case PlayerTactics::KeeperArchetype::TempoAggressor:
             case PlayerTactics::KeeperArchetype::ShadowRaider:
             case PlayerTactics::KeeperArchetype::CrimsonAssassin:
-                pick = tactics.passport.isIslandMap
+            case PlayerTactics::KeeperArchetype::RiftTactician:
+                pick = (tactics.passport.isIslandMap || tactics.archetype == PlayerTactics::KeeperArchetype::RiftTactician)
                        ? PlayerTactics::GambitKind::FlankVectorShift
                        : ((h % 3u != 0u) ? PlayerTactics::GambitKind::EarlyTempoSpike
                                          : PlayerTactics::GambitKind::FlankVectorShift);
@@ -486,8 +487,14 @@ namespace patch::smart_ai::detail {
             case PlayerTactics::KeeperArchetype::ArcaneOverlord:
             case PlayerTactics::KeeperArchetype::IronBastion:
             case PlayerTactics::KeeperArchetype::Trapmaster:
-                pick = (h % 2u == 0u) ? PlayerTactics::GambitKind::MagicFortressShift
-                                      : PlayerTactics::GambitKind::ElitePowerSpike;
+            case PlayerTactics::KeeperArchetype::DarkTemplar:
+                pick = (h % 2u == 0u || tactics.archetype == PlayerTactics::KeeperArchetype::DarkTemplar)
+                       ? PlayerTactics::GambitKind::MagicFortressShift
+                       : PlayerTactics::GambitKind::ElitePowerSpike;
+                break;
+            case PlayerTactics::KeeperArchetype::JuggernautTide:
+            case PlayerTactics::KeeperArchetype::HeroCrusader:
+                pick = PlayerTactics::GambitKind::ElitePowerSpike;
                 break;
             case PlayerTactics::KeeperArchetype::SiegeBreaker:
             case PlayerTactics::KeeperArchetype::PyroDespot:
@@ -568,18 +575,31 @@ namespace patch::smart_ai::detail {
                 triggerMet = (tactics.eliteAttractedMask != 0u || bb.avgCombatLevelX10 >= 42)
                              && bb.livingCombatCount >= 10 && hasHeal;
                 break;
-            case PlayerTactics::GambitKind::EarlyTempoSpike:
-                triggerMet = hasHeal && bb.livingCombatCount >= 8 && stats.avgHpPercent >= 72
+            case PlayerTactics::GambitKind::EarlyTempoSpike: {
+                // v29.0 A6-10: Sync EarlyTempoSpike with avgLv>=2.2 (unless no training facility, broke, or t>=6000!)
+                dk2::CRoom *pitG = nullptr, *trnG = nullptr;
+                bool hasTrainFac = (cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitG) != 0 && pitG && !pitG->destroyed)
+                                   || (cp->cplayer->findRoomOfType(CRoom_typeId_unk_7, &trnG) != 0 && trnG && !trnG->destroyed);
+                bool tempoLvOk = (bb.avgCombatLevelX10 >= 22) || !hasTrainFac || tactics.safeEcoDeficitMode || tick >= 6000u;
+                triggerMet = hasHeal && bb.livingCombatCount >= 8 && tempoLvOk && stats.avgHpPercent >= 72
                              && countSeenEnemyContacts(tactics) > 0;
                 break;
+            }
             case PlayerTactics::GambitKind::FlankVectorShift:
                 triggerMet = (hasTremor || tactics.influence.bestFlankScore >= 85)
                              && bb.livingCombatCount >= 10 && mana >= 45000;
                 break;
-            case PlayerTactics::GambitKind::MagicFortressShift:
+            case PlayerTactics::GambitKind::MagicFortressShift: {
+                dk2::CRoom *wkChkG = nullptr;
+                bool hasWkspG = (cp->cplayer->findRoomOfType(CRoom_typeId_Workshop, &wkChkG) != 0
+                                 && wkChkG && !wkChkG->destroyed && !wkChkG->beingDeleted);
+                bool fortReady = (patch::smart_ai::enableTraps() && hasWkspG)
+                                 ? (stats.doorCount >= 2 && stats.trapCount >= 4)
+                                 : (bb.avgCombatLevelX10 >= 42);
                 triggerMet = (hasHorny && mana >= 115000)
-                             || (bb.livingCombatCount >= 14 && stats.doorCount >= 2 && stats.trapCount >= 4 && tick >= 12000u);
+                             || (bb.livingCombatCount >= 14 && fortReady && tick >= 12000u);
                 break;
+            }
             }
             if (triggerMet) {
                 tactics.activeGambitPhase = PlayerTactics::GambitPhase::Trigger;
@@ -627,7 +647,10 @@ namespace patch::smart_ai::detail {
         int ownPwr = bb.ownCombatPower;
 
         uint32_t sinceAttack = (tick >= tactics.lastMajorAttackTick) ? (tick - tactics.lastMajorAttackTick) : 0u;
+        bool ironBastionSteamroller = (tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion
+                                       && bb.avgCombatLevelX10 >= 50 && bb.livingCombatCount >= 16);
         bool bypassLanchester = (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor)
+                                || ironBastionSteamroller
                                 || (tactics.activeGambit == PlayerTactics::GambitKind::EarlyTempoSpike
                                     && tactics.activeGambitPhase != PlayerTactics::GambitPhase::Completed);
 
@@ -846,14 +869,26 @@ namespace patch::smart_ai::detail {
         addIfNeeded(CRoom_typeId_Graveyard,   inv.graveyard.rooms, 18000);
         if (inv.combatPit.rooms > 0 && inv.combatPit.slabs < 25 && !tactics.pitExpandBlocked) pendingBuild += 8000;
         if (inv.library.rooms > 0 && inv.library.slabs < 25 && !tactics.libExpandBlocked) pendingBuild += 6000;
-        if (inv.temple.rooms == 0
-            && cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 3
-            && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Temple)
-            && tactics.roomBuildFailCount[CRoom_typeId_Temple] < 2u) {
-            pendingBuild += 27000;
+        bool templeAvailGem = (cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 3
+                               && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Temple)
+                               && tactics.roomBuildFailCount[CRoom_typeId_Temple] < 2u);
+        bool temple5x5Arch = (tactics.archetype == PlayerTactics::KeeperArchetype::DarkTemplar
+                              || tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                              || tactics.archetype == PlayerTactics::KeeperArchetype::GoldenTycoon);
+        bool needs5x5Temple = false;
+        if (templeAvailGem) {
+            if (inv.temple.rooms == 0) {
+                pendingBuild += 27000;
+            } else if (inv.temple.slabs < 25 && temple5x5Arch && inv.combatPit.slabs >= 25
+                       && st.combatCount >= 14 && st.avgLevelTenths >= 38) {
+                pendingBuild += (25 - inv.temple.slabs) * 3000;
+                needs5x5Temple = true;
+            }
         }
 
-        int stopCap = std::clamp(paydayReserve + pendingBuild + 10000, 28000, 95000);
+        // v29.0 A11-19 + A12-12: Raise SmartGemCap to 82k ONLY for Temple-5x5 archetypes with finished Pit5x5 & Lv>=3.8!
+        int maxGemCap = needs5x5Temple ? 82000 : 58000;
+        int stopCap = std::clamp(paydayReserve + pendingBuild + 10000, 28000, maxGemCap);
         int resumeFloor = (stopCap * 65) / 100;
         tactics.gemStopCap = stopCap;
         tactics.gemResumeFloor = resumeFloor;
@@ -866,6 +901,37 @@ namespace patch::smart_ai::detail {
             tactics.gemMiningPaused = false;
         } else if (tactics.gemEconomyOnline && (curMoney >= stopCap || vaultAlmostFull)) {
             tactics.gemMiningPaused = true;
+        }
+
+        // v29.0 A11-19 (remark_gems): On transition true -> false, immediately re-tag safe adjacent Gems near gemSeam!
+        if (!tactics.gemMiningPaused && prevPaused && cp->cplayer->taskStack
+            && cp->cplayer->taskStack->numberOfFreeTasks > 16u
+            && tactics.gemSeamX > 1 && tactics.gemSeamY > 1) {
+            int mapWG = cp->world->v_getCMapWidth_508FA0();
+            int mapHG = cp->world->v_getCMapHeight_508FB0();
+            uint16_t myTagG = cp->cplayer->f0_tagId;
+            int remarked = 0;
+            for (int dy = -3; dy <= 3 && remarked < 6; ++dy) {
+                for (int dx = -3; dx <= 3 && remarked < 6; ++dx) {
+                    int gx = (int) tactics.gemSeamX + dx;
+                    int gy = (int) tactics.gemSeamY + dy;
+                    if (gx < 2 || gy < 2 || gx >= mapWG - 2 || gy >= mapHG - 2) continue;
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(gx, gy);
+                    if (!me || me->arr6DA4A8_idx != kTerrainGems) continue;
+                    if (hasTileDigTask(cp->cplayer, gx, gy)) continue;
+                    if (isTileOrWorkPosInFiringZone(tactics, gx, gy, tick)) continue;
+                    dk2::GameAction act{};
+                    act.data1 = ((uint32_t) (uint16_t) gy << 16) | (uint16_t) gx;
+                    act.data2 = act.data1;
+                    act.actionKind = 40;
+                    act.playerTagId = myTagG;
+                    if (cp->world->callActionHandler(&act) != 0) ++remarked;
+                }
+            }
+            if (remarked > 0) {
+                aiLog("[smart_ai] smart-gem-cap: player=%d tick=%u RESUMED gem mining (remarked=%d gold=%d resume=%d)",
+                      (int) myTagG, tick, remarked, curMoney, resumeFloor);
+            }
         }
 
         // On transition false -> true, untag ONLY kTerrainGems in taskList[2] via MP-safe GameAction { actionKind = 41 }!
@@ -951,11 +1017,14 @@ namespace patch::smart_ai::detail {
             auto arch = tactics.archetype;
             bool aggroArch = (arch == PlayerTactics::KeeperArchetype::TempoAggressor
                               || arch == PlayerTactics::KeeperArchetype::CrimsonAssassin
-                              || arch == PlayerTactics::KeeperArchetype::ShadowRaider);
+                              || arch == PlayerTactics::KeeperArchetype::ShadowRaider
+                              || arch == PlayerTactics::KeeperArchetype::RiftTactician);
             bool lateArch = (arch == PlayerTactics::KeeperArchetype::GoldenTycoon
                              || arch == PlayerTactics::KeeperArchetype::ArcaneOverlord
                              || arch == PlayerTactics::KeeperArchetype::IronBastion
-                             || arch == PlayerTactics::KeeperArchetype::NecroLord);
+                             || arch == PlayerTactics::KeeperArchetype::NecroLord
+                             || arch == PlayerTactics::KeeperArchetype::DarkTemplar
+                             || arch == PlayerTactics::KeeperArchetype::JuggernautTide);
             bool smallMap = (tactics.passport.computed && std::max(tactics.passport.mapW, tactics.passport.mapH) <= 58);
 
             // v28.0 Phase F9 (#50b): Gently tune readiness targets (-0.4 Lv) & decay start (t=3600) so 3P/4P
@@ -985,7 +1054,9 @@ namespace patch::smart_ai::detail {
             collectRoomInventory(cp, arInv);
             bool pitDisabled = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) != 3
                                 || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
-            bool levelSpikeOk = pitDisabled || hasDarkAngelOrHorny
+            bool ironBastionSteamroller = (arch == PlayerTactics::KeeperArchetype::IronBastion
+                                           && top6Tenths >= 50 && combatCnt >= 16);
+            bool levelSpikeOk = pitDisabled || hasDarkAngelOrHorny || ironBastionSteamroller
                                 || (top6Tenths >= targetTenths && lv4Plus >= reqLv4);
             bool powerSpike = levelSpikeOk && (hasHeal || tick >= 6000u)
                               && manaPct >= 35 && avgHp >= 75;
@@ -1057,8 +1128,9 @@ namespace patch::smart_ai::detail {
             if (pl->f0_tagId != dk2::g_goodPlayerId) continue;
             forEachOwnedCreatureSafe(pl, [&](dk2::CCreature *hc) -> bool {
                 if (!hc || !hc->creatureData || hc->f3C_health <= 0) return true;
-                if (hc->cstate.currentStateId == 0xD8 || hc->cstate.currentStateId == 0x4C) return true;
+                if (isUnconsciousBody(hc) || hc->cstate.currentStateId == 0x4C) return true;
                 if (hc->beingDragged != 0 || (hc->stateFlags & 0x00200001u) != 0u) return true;
+                if (isEnemyHiddenOrCaptive(hc)) return true;
                 int hx = (int) (hc->f16_pos.x >> 12);
                 int hy = (int) (hc->f16_pos.y >> 12);
                 if (!isGridCellVisible(visGrid, visW, visH, hx, hy)) return true;
@@ -1109,6 +1181,11 @@ namespace patch::smart_ai::detail {
             return false;
         }
         if (inv.prison.rooms > 0) return true;
+        // v29.0 A8-3: HeroCrusader wants early Prison immediately once Library + CombatPit are up!
+        if (tactics.archetype == PlayerTactics::KeeperArchetype::HeroCrusader
+            && inv.library.rooms > 0 && inv.combatPit.rooms > 0) {
+            return true;
+        }
         // 1. Live combat / open enemy contact / Siege
         if (hasRealCombatImpl(cp) || tactics.situation.heartInDanger || countSeenEnemyContacts(tactics) > 0) {
             return true;
@@ -1138,6 +1215,12 @@ namespace patch::smart_ai::detail {
         bool pitAvail = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
                          && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
         if (!pitAvail) return true;
+        // v29.0 A8-4 + A11-15: RiftTactician builds early TrainingRoom (3x3) strictly AFTER Library + Pit (4x4+) + Workshop!
+        if (tactics.archetype == PlayerTactics::KeeperArchetype::RiftTactician
+            && inv.library.rooms > 0 && inv.combatPit.slabs >= 16 && inv.workshop.rooms > 0
+            && inv.lair.rooms > 0 && inv.hatchery.rooms > 0) {
+            return true;
+        }
         // Otherwise strictly AFTER basic core (Library + Pit + Lair + Hatchery + Workshop)
         bool coreDone = (inv.library.rooms > 0 && inv.combatPit.rooms > 0
                          && inv.lair.rooms > 0 && inv.hatchery.rooms > 0 && inv.workshop.rooms > 0);
@@ -1164,11 +1247,11 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
         return tendancySpeedLeft;
     }
+    syncMapState();
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics || (!tactics->hornySpearheadActive && !tactics->feintActive)) {
         return tendancySpeedLeft;
     }
-    syncMapState();
     uint32_t tick = cp->world->getGameTick();
     if (isPeaceTruceActive(tick)) return tendancySpeedLeft;
     if (tactics->situation.heartInDanger) {
@@ -1260,12 +1343,6 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
         }
         return tendancySpeedLeft;
     }
-
-    // Pause starting BRAND-NEW Feint during SurvivalSiege (while allowing active Phase-2 / Spearhead above to finish!)
-    if (tactics->activePriority == PlayerTactics::TacticalPriority::SurvivalSiege) {
-        return tendancySpeedLeft;
-    }
-    // Start new Feint & Pincer only when army >= 15, stalemateBreak / active FlankVectorShift Execute / ExposedRear,
     return tendancySpeedLeft;
 }
 
@@ -1283,9 +1360,13 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
         tactics->hornySpearheadActive = false;
         return tendancySpeedLeft;
     }
+    // v29.0 Stage 0 (#22): Unconditionally return active Breach follow-through (never fall through to BREACH C),
+    // and guard BRAND-NEW Feints during SurvivalSiege right before BREACH C!
     if (tactics->hornySpearheadActive || tactics->feintActive) {
-        char afterFollow = tickActiveBreachFollowThrough(cp, tendancySpeedLeft);
-        if (afterFollow != tendancySpeedLeft) return afterFollow;
+        return tickActiveBreachFollowThrough(cp, tendancySpeedLeft);
+    }
+    if (tactics->activePriority == PlayerTactics::TacticalPriority::SurvivalSiege) {
+        return tendancySpeedLeft;
     }
     int mapW = cp->world->v_getCMapWidth_508FA0();
     int mapH = cp->world->v_getCMapHeight_508FB0();
@@ -1402,6 +1483,8 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     int dropped = 0;
     for (int di = 0; di < decoyCount && tendancySpeedLeft > 0; ++di) {
         if (safeMoveCreatureToTile(cp, decoys[di], decoyX[di], decoyY[di], "feint-front-decoy")) {
+            recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                              tactics->combatMicroCooldownNext, decoys[di]->f0_tagId, tick, true);
             dropX = decoyX[di];
             dropY = decoyY[di];
             ++dropped;

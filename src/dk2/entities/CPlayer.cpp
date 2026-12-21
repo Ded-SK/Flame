@@ -13,6 +13,7 @@
 #include "dk2/entities/CRoom.h"
 #include "dk2/entities/data/MyObjectDataObj.h"
 #include "dk2_globals.h"
+#include "patches/ai_sandbox.h"
 #include "patches/micro_patches.h"
 #include "patches/smart_ai.h"
 
@@ -124,6 +125,9 @@ int dk2::CPlayer::act4_dropThingFromHand() {
 }
 
 int dk2::CPlayer::setAiLevel(int level) {
+    // v29.0 Stage 0 (#27): Scope vanilla-mask evaluation right at entry (covers both
+    // disableMapAiLevelOverride AND both smart_ai::apply() calls across ALL slots 0..3!).
+    patch::ai_sandbox::ScopedPlayerEval sandboxEval(this);
     if (!this->pComputerPlayer) return 0;
     if (patch::smart_ai::enabled() && patch::smart_ai::disableMapAiLevelOverride()) {
         CWorld *world = this->pComputerPlayer->world;

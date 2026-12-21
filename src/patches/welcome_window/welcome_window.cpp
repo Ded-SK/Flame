@@ -545,21 +545,21 @@ struct WelcomeWindow {
         quickBoolCheckbox("Skip Intro Movies", "flame:skip-intro",
                           "Skip Bullfrog / EA intro videos straight to the Main Menu.");
 
-        dk2_ui::drawSectionHeader(titleFont(), "SMART AI & FLAME v28.0");
+        dk2_ui::drawSectionHeader(titleFont(), "SMART AI & FLAME v29.0");
         // Non-destructive 1-click presets: switches ONLY flame:ai:enabled without touching custom [flame.ai] settings!
         bool aiOn = getOptBool("flame:ai:enabled");
         ImGui::TextDisabled("Active Preset:");
         ImGui::SameLine();
         ImGui::TextColored(aiOn ? ImVec4(0.96f, 0.78f, 0.38f, 1.0f) : ImVec4(0.68f, 0.74f, 0.80f, 1.0f),
-                           "%s", aiOn ? "Smart AI v28 (100% Fair)" : "Pure Fix (Vanilla AI)");
-        if (ImGui::Button("Preset: Smart AI v28", ImVec2(170, 26))) {
+                           "%s", aiOn ? "Smart AI v29 (100% Fair)" : "Pure Fix (Vanilla AI)");
+        if (ImGui::Button("Preset: Smart AI v29", ImVec2(170, 26))) {
             auto it = _opt._options.find("flame:ai:enabled");
             if (it != _opt._options.end() && it->second) {
                 it->second->value.bool_value = true;
                 _opt.update_changes();
             }
         }
-        Tooltip("Enables fair Ded_AI_v28 Skirmish/MP AI (keeps all your [flame.ai] settings).");
+        Tooltip("Enables fair Ded_AI_v29 Skirmish/MP AI (keeps all your [flame.ai] settings).");
         ImGui::SameLine();
         if (ImGui::Button("Preset: Pure Fix", ImVec2(150, 26))) {
             auto it = _opt._options.find("flame:ai:enabled");
@@ -591,7 +591,7 @@ struct WelcomeWindow {
         quickBoolCheckbox("No Fog of War (Player Only, SP)", "flame:player-no-fog-of-war",
                           "Reveals the dungeon & minimap strictly for the human player in Single Player. Auto-disabled in Multiplayer; Smart AI stays 100% blind behind its own fair fog-of-war.");
         quickBoolCheckbox("Spectator Mode (Watch AI vs AI, Free Camera)", "flame:spectator-mode",
-                          "Hands Player 1 to Ded_AI_v28 in SP Skirmish, reveals full map for you (AI stays 100% fair), unlocks free camera + F10 Keeper jump, and blocks all interference clicks! Press F9 anytime to toggle Live HUD.");
+                          "Hands Player 1 to Ded_AI_v29 in SP Skirmish, reveals full map for you (AI stays 100% fair), unlocks free camera + F10 Keeper jump, and blocks all interference clicks! Press F9 anytime to toggle Live HUD.");
         quickBoolCheckbox("Show Live HUD on Start [F9]", "flame:live-hud",
                           "Show the Obsidian & Forged Gold FLAME LIVE HUD automatically at match start (DirectDraw / D3D renderer; auto-hidden under OpenGL). Toggle anytime in-game with F9.");
 
@@ -747,7 +747,7 @@ struct WelcomeWindow {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5.0f);
-        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v28.0");
+        ImGui::TextColored(ImVec4(0.68f, 0.58f, 0.46f, 0.9f), "  |  Flame \xE2\x80\xA2 Smart AI v29.0");
         ImGui::Spacing();
 
         if (ImGui::BeginTabBar("Settings", ImGuiTabBarFlags_None)) {
@@ -793,7 +793,7 @@ struct WelcomeWindow {
         if (dk2_ui::forgedButton("##btn_def", "DEFAULTS", {102.0f, btnH}, titleFont(), 13.0f, false, false, anim_time)) {
             confirm_defaults = true;
         }
-        Tooltip("Restore our recommended Flame & Smart AI v28.0 default setup (asks Yes / No).");
+        Tooltip("Restore our recommended Flame & Smart AI v29.0 default setup (asks Yes / No).");
     }
 
     void drawConfirmDefaultsModal() {
@@ -831,7 +831,7 @@ struct WelcomeWindow {
             ImGui::BeginGroup();
             ImGui::PushTextWrapPos(p1.x - 22.0f);
             ImGui::TextColored(ImVec4(0.92f, 0.85f, 0.74f, 1.0f),
-                               "Reset graphics, Flame and Smart AI settings back to our curated v28.0 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
+                               "Reset graphics, Flame and Smart AI settings back to our curated v29.0 setup (1024x768, 32-Bit, AF, Sine-Wave Water)?");
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(0.68f, 0.60f, 0.48f, 1.0f),
                                "Your hotkeys, audio volume and player name will remain intact.");
@@ -966,7 +966,7 @@ struct WelcomeWindow {
                                        "DUNGEON KEEPER 2", dk2_ui::kColGoldBright, 2.2f);
         dk2_ui::drawOrnateDivider(dl, vp.x * 0.14f, vp.x * 0.86f, 54.0f);
         dk2_ui::drawCenteredShadowText(dl, titleFont(), 12.5f, vp.x * 0.5f, 62.0f,
-                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v28.0", dk2_ui::kColBronzeMuted, 1.4f);
+                                       "FLAME EDITION   \xE2\x80\xA2   SMART AI v29.0", dk2_ui::kColBronzeMuted, 1.4f);
 
         // Bottom forged control cluster
         float panelW = vp.x - 48.0f;

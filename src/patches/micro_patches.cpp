@@ -15,6 +15,7 @@
 #include "dk2_globals.h"
 #include "dk2_functions.h"
 #include "logging.h"
+#include "ai_sandbox.h"
 #include "tools/command_line.h"
 #include "inspect_tools.h"
 
@@ -112,7 +113,9 @@ void patch::fix_keyboard_state_on_alt_tab::window_proc(HWND hWnd, UINT Msg, WPAR
 void patch::bring_to_foreground::window_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
     switch(Msg) {
         case WM_CREATE: {
-            SetForegroundWindow(hWnd);
+            if (!patch::ai_sandbox::isHiddenWindow()) {
+                SetForegroundWindow(hWnd);
+            }
             break;
         }
     }

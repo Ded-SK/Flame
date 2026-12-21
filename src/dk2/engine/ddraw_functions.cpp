@@ -12,6 +12,7 @@
 #include "gog_exports.h"
 #include "gog_patch.h"
 #include "patches/logging.h"
+#include "patches/ai_sandbox.h"
 #include "patches/opengl/opengl_patch.h"
 #include "dk2/resources/file/MyFile.h"
 #include "dk2/engine/scene/MyDdSurface_flags.h"
@@ -326,7 +327,9 @@ namespace dk2 {
         if (!g_hBullfrogWindow)
             HWindow = getHWindow();
         g_hWnd = HWindow;
-        ShowWindow(HWindow, 5);
+        if (!patch::ai_sandbox::isHiddenWindow()) {
+            ShowWindow(HWindow, 5);
+        }
         if (g_hWnd) {
             MSG msg;
             while (PeekMessageA(&msg, NULL, 0, 0, 1u)) {
@@ -594,7 +597,7 @@ dk2::MySurface *dk2::MyDdSurfaceEx::updateDesc() {
         patch::opengl_patch::getDesc(*this, desc);
         this->fillDesc(&desc);
     } else {
-        if (this->dd_surf.dd_surface->GetSurfaceDesc(&desc) >= 0) {
+        if (this->dd_surf.dd_surface && this->dd_surf.dd_surface->GetSurfaceDesc(&desc) >= 0) {
             if (!desc.lpSurface)
                 desc.lpSurface = this->surf.lpSurface;
             this->fillDesc(&desc);

@@ -25,8 +25,10 @@
 #include "patches/replace_mouse_dinput_to_user32.h"
 #include "patches/protocol_dump.h"
 #include "patches/smart_ai.h"
+#include "patches/ai_sandbox.h"
 #include "patches/live_hud.h"
 #include "dk2/engine/game_engine.h"
+#include "patches/flame_main.h"
 #include "patches/opengl/opengl_patch.h"
 
 #if __has_include(<dk2_research.h>)
@@ -38,6 +40,7 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
     // A new game session means a new map (or a restarted one). Forget all
     // per-keeper overlay state so bonuses are never applied twice.
     patch::smart_ai::reset();
+    patch::resetEngineGameplayFixes();
     patch::log::dbg("enter CGameComponent");
     GUID zero = {0};
     if (memcmp(&MyResources_instance.video_settings.deviceGuid, &zero, sizeof(GUID)) == 0) {
@@ -149,7 +152,7 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
     if (!gameCfg.useFe2d_unk1 && !gameCfg.useFe3d) {
         const char *loadedSavName = gameCfg.hasSaveFile ? gameCfg.getSavFile() : nullptr;
         patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0, loadedSavName);
-        patch::live_hud::onMatchStart(this->gameSession.pWorld);
+        patch::live_hud::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0);
     }
     if (!gameCfg.useFe2d_unk1) {
         CWorld* cworld = this->gameSession.pWorld;
@@ -289,16 +292,21 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
                 }
             }
         }
-        if (needBlt) {
+        if (needBlt && !patch::ai_sandbox::isHiddenWindow()) {
             // draw cursor is here
             // flip is here
             MyWindow_instance.prepareScreen();
             if (MyResources_instance.video_settings.selected_3D_engine != 4)
                 MyWindow_instance.surf_Blt();
         }
-        patch::autosave::Autosave_tick();
+        // v29.0 Stage 0 (#29): Never overwrite user autosaves while Spectator Mode has AI control & No-Fog active!
+        if (!patch::live_hud::isSpectatorModeActive() && !patch::ai_sandbox::enabled()) {
+            patch::autosave::Autosave_tick();
+        }
         ++this->fpsCalc_drawCount;
-        patch::limit_tps::call();
+        if (!patch::ai_sandbox::enabled()) {
+            patch::limit_tps::call();
+        }
         // calc fps
         DWORD deltaTimeMs = getTimeMs() - this->fpsCalc_lastTimeMs;
         if (deltaTimeMs > 1000) {

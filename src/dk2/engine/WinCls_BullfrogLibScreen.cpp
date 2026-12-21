@@ -15,12 +15,20 @@
 #include "patches/use_wheel_to_zoom.h"
 #include "patches/opengl/opengl_patch.h"
 #include "patches/logging.h"
+#include "patches/ai_sandbox.h"
 #include "dk2/engine/scene/MyDdSurface_flags.h"
 
 
 namespace dk2 {
 
     LRESULT CALLBACK BullfrogWindow_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {  // fullscreen proc
+        if (patch::ai_sandbox::isHiddenWindow() && Msg == WM_WINDOWPOSCHANGING) {
+            auto *wp = (WINDOWPOS *) lParam;
+            if (wp) {
+                wp->flags &= ~SWP_SHOWWINDOW;
+                wp->flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW;
+            }
+        }
         if(patch::opengl_patch::handleInput(hWnd, Msg, wParam, lParam)) return 1;
         patch::replace_mouse_dinput_to_user32::emulate_dinput_from_user32(hWnd, Msg, wParam, lParam);
         patch::use_wheel_to_zoom::window_proc(hWnd, Msg, wParam, lParam);
@@ -108,11 +116,13 @@ namespace dk2 {
             int height = GetSystemMetrics(SM_CYSCREEN);
             patch::log::dbg("BullfrogWindow_create: CreateWindow(cls=\"%s\", name=\"%s\", sz=%dx%d)",
                             g_bullfrogClassName, getWindowName(), width, height);
+            bool hiddenSb = patch::ai_sandbox::isHiddenWindow();
             HWND hWindow = CreateWindowExA(
-                    8u,
+                    hiddenSb ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 8u,
                     g_bullfrogClassName,
                     getWindowName(),
-                    0x80080000, 0, 0,
+                    hiddenSb ? (0x80080000u & ~WS_VISIBLE) : 0x80080000u,
+                    hiddenSb ? -32000 : 0, hiddenSb ? -32000 : 0,
                     width, height,
                     NULL, NULL, getHInstance(), NULL);
             g_hBullfrogWindow = hWindow;

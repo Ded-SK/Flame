@@ -12,6 +12,7 @@
 #include "gog_patch.h"
 #include "patches/big_resolution_fix/big_resolution_fix.h"
 #include "patches/logging.h"
+#include "patches/ai_sandbox.h"
 #include "patches/micro_patches.h"
 #include "patches/remember_window_location_and_size.h"
 #include "patches/replace_mouse_dinput_to_user32.h"
@@ -74,6 +75,13 @@ namespace dk2 {
     }
 
     LRESULT CALLBACK CWindowTest_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {  // windowed proc
+        if (patch::ai_sandbox::isHiddenWindow() && Msg == WM_WINDOWPOSCHANGING) {
+            auto *wp = (WINDOWPOS *) lParam;
+            if (wp) {
+                wp->flags &= ~SWP_SHOWWINDOW;
+                wp->flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW;
+            }
+        }
 #if __has_include(<dk2_research.h>)
         research::windowProc(hWnd, Msg, wParam, lParam);
 #endif
@@ -174,9 +182,12 @@ int *dk2::CWindowTest::create(int *pstatus, AABB *rect) {
     LONG nHeight = windowRect.bottom - windowRect.top;
     patch::log::dbg("CWindowTest::create: CreateWindow(cls=\"%s\", name=\"%s\", sz=%dx%d)",
                     CWindowTest_class, windowName.buf, nWidth, nHeight);
+    bool hiddenSb = patch::ai_sandbox::isHiddenWindow();
     HWND hWnd = CreateWindowExA(
-        0, CWindowTest_class, windowName.buf,
-        0xCF0000u, minX, minY,
+        hiddenSb ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0,
+        CWindowTest_class, windowName.buf,
+        hiddenSb ? (0xCF0000u & ~WS_VISIBLE) : 0xCF0000u,
+        hiddenSb ? -32000 : minX, hiddenSb ? -32000 : minY,
         nWidth, nHeight,
         NULL, NULL, getHInstance(), NULL
     );
@@ -188,9 +199,11 @@ int *dk2::CWindowTest::create(int *pstatus, AABB *rect) {
     HMENU SystemMenu = GetSystemMenu(hWnd, 0);
     EnableMenuItem(SystemMenu, 3u, 0x402u);
     EnableMenuItem(SystemMenu, 5u, 0x402u);
-    ShowWindow(hWnd, 5);
-    UpdateWindow(hWnd);
-    SetFocus(hWnd);
+    if (!hiddenSb) {
+        ShowWindow(hWnd, 5);
+        UpdateWindow(hWnd);
+        SetFocus(hWnd);
+    }
     this->hWnd = hWnd;
     this->created = 1;
 

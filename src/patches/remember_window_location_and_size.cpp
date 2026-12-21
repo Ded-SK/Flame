@@ -4,6 +4,7 @@
 
 #include "remember_window_location_and_size.h"
 #include "tools/flame_config.h"
+#include "patches/ai_sandbox.h"
 
 
 flame_config::define_flame_option<bool> o_no_initial_size(
@@ -66,6 +67,7 @@ void patch::remember_window_location_and_size::patchWinLoc(int &xPos, int &yPos)
     yPos = window_pos.y;
 }
 void patch::remember_window_location_and_size::resizeWindow(HWND hWnd, uint32_t w, uint32_t h) {
+    if (patch::ai_sandbox::isHiddenWindow()) return;
     initWindowSize(w, h);
     if(window_size.x != 0 && window_size.y != 0) {
         SetWindowPos(hWnd, NULL, 0, 0, window_size.x, window_size.y, SWP_NOMOVE | SWP_NOZORDER);

@@ -223,14 +223,21 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                     ++this->f292;
                     this->saveTick288 += 30 * this->gameTicksPerSecond;
                 }
+                bool hadRestartAction = false;
+                uint32_t preTickVal = this->pWorld ? this->pWorld->getGameTick() : 0u;
                 if (patch::live_hud::isSpectatorModeActive()) {
                     patch::live_hud::filterSpectatorActions(this->pWorld, actions);
                 }
                 for (unsigned int i = 0; i < actions.actionArr_count; ++i) {
+                    if (actions.actionArr[i].actionKind == 102u) hadRestartAction = true;
                     patch::smart_ai::noteHumanGameAction(this->pWorld, actions.actionArr[i]);
                 }
                 DWORD v25 = getTimeMs();
                 unsigned int v26 = this->pWorld->v_tick(&actions);
+                if (this->pWorld && (hadRestartAction || (preTickVal > 5u && this->pWorld->getGameTick() <= 1u))) {
+                    patch::resetEngineGameplayFixes();
+                    patch::live_hud::onMatchStart(this->pWorld, false);
+                }
                 patch::tickEngineGameplayFixes(this->pWorld);
                 patch::smart_ai::tickHumanPlayerTelemetry(this->pWorld);
                 patch::ai_sandbox::onWorldTick(this->pWorld);
@@ -312,6 +319,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                     for_each_destruct<GameAction, true>(ffActions.actionArr, 16);
                     return 0;
                 }
+                patch::tickEngineGameplayFixes(this->pWorld);
                 ++this->gameTick;
                 patch::ai_sandbox::onWorldTick(this->pWorld);
             }

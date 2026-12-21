@@ -166,6 +166,10 @@ namespace {
         for (const TrackedKeeper &k : g_sb.keepers) {
             if (k.tagId == p->f0_tagId) return k.slotIdx;
         }
+        // v29.0 Stage 0 (#27): Fallback during CWorld::loadLevel before onWorldTick populates g_sb.keepers!
+        if (g_sb.keepers.empty() && p->playerNumber >= 3) {
+            return (int) p->playerNumber - 3;
+        }
         return -1;
     }
 
@@ -447,6 +451,21 @@ bool patch::ai_sandbox::enabled() {
     return o_sandbox_enabled.get();
 }
 
+static int s_hiddenWindowCached = -1;
+
+void patch::ai_sandbox::setHiddenWindow(bool hidden) {
+    s_hiddenWindowCached = hidden ? 1 : 0;
+}
+
+bool patch::ai_sandbox::isHiddenWindow() {
+    if (s_hiddenWindowCached < 0) {
+        // Use GetCommandLineW() (stock MyResources::getExePath mutates GetCommandLineA() in-place!)
+        const wchar_t *wcmd = GetCommandLineW();
+        s_hiddenWindowCached = (wcmd && wcsstr(wcmd, L"-hidden-sandbox") != nullptr) ? 1 : 0;
+    }
+    return s_hiddenWindowCached != 0;
+}
+
 bool patch::ai_sandbox::skipIntro() {
     return o_skip_intro.get() || o_sandbox_enabled.get();
 }
@@ -457,7 +476,7 @@ bool patch::ai_sandbox::fairPaymentAll() {
 
 int patch::ai_sandbox::fastForwardTicks() {
     if (!enabled()) return 1;
-    return std::clamp(o_sandbox_fast_forward.get(), 1, 60);
+    return std::clamp(o_sandbox_fast_forward.get(), 1, 120);
 }
 
 int patch::ai_sandbox::maxMatchTicks() {
@@ -541,19 +560,11 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
         g_sb.initialSeed = world->gameSeed;
         g_sb.mapName = curMap;
 
-        uint16_t meTag = world->v_getMEPlayerTagId();
-        if (meTag > 0 && meTag < 4096u && dk2::sceneObjects[meTag]) {
-            dk2::CPlayer *me = (dk2::CPlayer *) dk2::sceneObjects[meTag];
-            if (me && me->computerPlayerOn == 0) {
-                me->initAsAiPlayer();
-                me->setAiLevel(std::clamp(o_sandbox_p1_ai_level.get(), 0, 7));
-            }
-        }
-
+        // v29.0 Stage 0 (#27): Populate g_sb.keepers FIRST (sorted by tagId) so slot 0..3 forcedVanilla flags
+        // are already set before converting local Player 1 via me->setAiLevel()!
         g_sb.matchInitialized = true;
         g_sb.keepers.clear();
 
-        // Record all participating Keepers (skip Neutral & Good/Heroes).
         int slot = 0;
         int pGuard = 0;
         for (uint16_t pTag = world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
@@ -575,14 +586,27 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
             pTag = nextTag;
         }
 
-        // Sort keepers by ascending tagId so slot 0 is always Player 3, slot 1 is Player 4, etc.
+        // Sort keepers by ascending playerNum/tagId; keep slotIdx aligned with findKeeperSlot's (playerNum - 3)
+        // so non-contiguous playerNumber maps (e.g. 3 & 5) match vanilla-player-mask identically in loadLevel & onWorldTick!
         std::sort(g_sb.keepers.begin(), g_sb.keepers.end(),
                   [](const TrackedKeeper &a, const TrackedKeeper &b) {
-                      return a.tagId < b.tagId;
+                      return (a.playerNum != b.playerNum) ? (a.playerNum < b.playerNum) : (a.tagId < b.tagId);
                   });
         for (size_t ki = 0; ki < g_sb.keepers.size(); ++ki) {
-            g_sb.keepers[ki].slotIdx = (int) ki;
-            g_sb.keepers[ki].forcedVanilla = isKeeperVanillaBySlot((int) ki);
+            int mappedSlot = (g_sb.keepers[ki].playerNum >= 3)
+                             ? (g_sb.keepers[ki].playerNum - 3)
+                             : (int) ki;
+            g_sb.keepers[ki].slotIdx = mappedSlot;
+            g_sb.keepers[ki].forcedVanilla = isKeeperVanillaBySlot(mappedSlot);
+        }
+
+        uint16_t meTag = world->v_getMEPlayerTagId();
+        if (meTag > 0 && meTag < 4096u && dk2::sceneObjects[meTag]) {
+            dk2::CPlayer *me = (dk2::CPlayer *) dk2::sceneObjects[meTag];
+            if (me && me->computerPlayerOn == 0) {
+                me->initAsAiPlayer();
+                me->setAiLevel(std::clamp(o_sandbox_p1_ai_level.get(), 0, 7));
+            }
         }
 
         // Optional 1v3 team challenge: ally all forced-vanilla Keepers into one united team!
@@ -600,9 +624,9 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
                     dk2::CPlayer *pB = (dk2::CPlayer *) dk2::sceneObjects[g_sb.keepers[j].tagId];
                     if (!pB) continue;
                     uint8_t idxB = *((const uint8_t *) pB + 0x10FC);
-                    if (idxA < 6 && idxB < 6) {
-                        pA->ally[idxB] = 1;
-                        pB->ally[idxA] = 1;
+                    if (idxA < 8u && idxB < 8u) {
+                        reinterpret_cast<uint8_t *>(pA)[0x1AEu + idxB] = 1u;
+                        reinterpret_cast<uint8_t *>(pB)[0x1AEu + idxA] = 1u;
                         ++alliedPairs;
                     }
                 }
@@ -640,7 +664,15 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
         }
     }
 
-    bool teamEnd = o_sandbox_ally_vanilla_team.get() && g_sb.keepers.size() >= 2u
+    int initialSmart = 0;
+    int initialVanilla = 0;
+    for (const TrackedKeeper &tk : g_sb.keepers) {
+        if (tk.forcedVanilla) ++initialVanilla;
+        else ++initialSmart;
+    }
+    bool teamEnd = o_sandbox_ally_vanilla_team.get() && o_sandbox_vanilla_mask.get() != 0
+                   && initialSmart > 0 && initialVanilla > 0
+                   && g_sb.keepers.size() >= 2u
                    && (aliveSmart == 0 || aliveVanilla == 0);
     if ((g_sb.keepers.size() >= 2u && aliveCount <= 1) || teamEnd) {
         writeMatchResultAndExit(world, tick, false);

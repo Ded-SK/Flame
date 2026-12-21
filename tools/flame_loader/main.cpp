@@ -700,7 +700,8 @@ static bool isProgressDisabled(LPSTR lpCmdLine) {
 
     char* token = strtok(cmd, " \t");
     while (token) {
-        if (strcmp(token, "--no-progress") == 0 || strcmp(token, "/no-progress") == 0) {
+        if (strcmp(token, "--no-progress") == 0 || strcmp(token, "/no-progress") == 0 ||
+            strcmp(token, "-hidden-sandbox") == 0) {
             return true;
         }
         token = strtok(nullptr, " \t");

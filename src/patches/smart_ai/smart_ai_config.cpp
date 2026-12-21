@@ -232,8 +232,8 @@ namespace patch::smart_ai::detail {
         "After a successful low-health evacuation keep the creature out of battle\n"
         "and do not evacuate it again for this many game ticks\n"
         "The defender scanner still commits it as a last resort when no other\n"
-        "creature is available. 0 disables the recovery grace\n",
-        0
+        "creature is available. 0 disables new grace recordings\n",
+        600
     );
     flame_config::define_flame_option<int> o_reserve_min_creatures(
         "flame:ai:reserve-min-creatures", flame_config::OG_Config,
@@ -1615,7 +1615,7 @@ namespace patch::smart_ai::detail {
         }
         std::fputs(msg, g_aiLogFp);
         std::fputc('\n', g_aiLogFp);
-        if (++g_aiLogLinesSinceFlush >= 64u) {
+        if (++g_aiLogLinesSinceFlush >= 256u) {
             std::fflush(g_aiLogFp);
             g_aiLogLinesSinceFlush = 0;
         }
@@ -1635,22 +1635,15 @@ namespace patch::smart_ai::detail {
         return distanceSq <= (int64_t) radius * radius;
     }
 
-    /**
-     * The level-indexed multiplier tables have 9 entries. The original code
-     * indexes them with the raw level byte, so clamp here instead of reading
-     * past the table for a level value outside the expected range.
-     */
-    int levelIndex(const dk2::CCreature *creature) {
-        return std::clamp((int) creature->level, 0, 8);
-    }
-
+    // v29.0 A5-1 (#3): Real Obj6F2550 Lv 2..10 tables live at +0xE5 (HP) and +0x109 (threat).
     int maxHealthFor(const dk2::CCreature *creature) {
         if (!creature || !creature->creatureData) return 1;
         int base = (int) creature->creatureData->health;
         if (base <= 0) base = 1;
-        if ((int) creature->level > 1 && dk2::g_pObj6F2550) {
+        int lvl = (int) creature->level;
+        if (lvl > 1 && dk2::g_pObj6F2550) {
             int64_t scaled = (int64_t) base
-                             * dk2::g_pObj6F2550->healthMultiplier_byLevel[levelIndex(creature)] / 100;
+                             * readObj6F2550LevelMult(dk2::g_pObj6F2550, 0xE5u, lvl) / 100;
             if (scaled > 0) base = (int) std::min<int64_t>(scaled, INT32_MAX);
         }
         return std::max(1, base);
@@ -1659,9 +1652,10 @@ namespace patch::smart_ai::detail {
     int defenceFor(const dk2::CCreature *creature) {
         if (!creature || !creature->creatureData) return 0;
         int base = (int) creature->creatureData->_threatLevel;
-        if ((int) creature->level > 1 && dk2::g_pObj6F2550) {
-            base = base
-                   * dk2::g_pObj6F2550->_threatLevelMultiplier[levelIndex(creature)] / 100;
+        int lvl = (int) creature->level;
+        if (lvl > 1 && dk2::g_pObj6F2550) {
+            base = (int) (((int64_t) base
+                           * readObj6F2550LevelMult(dk2::g_pObj6F2550, 0x109u, lvl)) / 100);
         }
         return std::max(0, base);
     }

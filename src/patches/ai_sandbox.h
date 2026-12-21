@@ -12,6 +12,8 @@ namespace dk2 {
 namespace patch::ai_sandbox {
 
     bool enabled();
+    bool isHiddenWindow();
+    void setHiddenWindow(bool hidden);
     bool skipIntro();
     bool fairPaymentAll();
     int fastForwardTicks();
