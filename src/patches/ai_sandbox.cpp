@@ -440,6 +440,13 @@ namespace {
             }
         }
 
+        uint32_t deadTagMask = 0u;
+        for (const KeeperSnapshot &s : snaps) {
+            if (!s.alive && s.tagId < 32u) {
+                deadTagMask |= (1u << (unsigned) s.tagId);
+            }
+        }
+        patch::smart_ai::emitMatchEndSummary(deadTagMask);
         patch::log::dbg("[ai_sandbox] finished map=%s tick=%u timeout=%d winner=slot%d(%s)",
                         g_sb.mapName.c_str(), tick, (int) timedOut, winnerSlot, winnerMode.c_str());
         ExitProcess(0);

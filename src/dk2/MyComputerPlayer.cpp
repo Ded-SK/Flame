@@ -114,6 +114,11 @@ namespace dk2 {
         }
         std::vector<CCreature *> attempted;
         while (a2_tendancySpeed) {
+            // v29.0 A15-7 (P0 #4): Early exit BEFORE picking/dropping a defender if threat already reached <= 0!
+            if (cp->respondToAttack[getCurrentEventTask(cp)]._threatLevel <= 0) {
+                updateFlags_finishTask(cp);
+                return std::min(origBudget, a2_tendancySpeed);
+            }
             int totalNumberOfOwnedCreatures = cp->cplayer->totalNumberOfOwnedThings[0];
             if (!totalNumberOfOwnedCreatures) {
                 updateFlags_finishTask(cp);
@@ -214,6 +219,10 @@ namespace dk2 {
                 if (nearest) {
                     ++scan.considered;
                     int distanceSq = patch::smart_ai::distanceToThreatSq(i_creature, threatTileX, threatTileY);
+                    // v29.0 A15-1 (P0 #20): Never self-stun fighters already on the frontline (walk-aware for walls!).
+                    if (patch::smart_ai::isAlreadyOnThreatFrontline(cp, i_creature, threatTileX, threatTileY, distanceSq)) {
+                        continue;
+                    }
                     // Full mobilization on Dungeon Heart attack: never withhold reserves,
                     // garrison, recovery units or distant fighters while the Heart is threatened.
                     if (!heartUnderAttack && patch::smart_ai::shouldHoldReserve(cp, i_creature, threatTileX, threatTileY)) {
@@ -241,18 +250,16 @@ namespace dk2 {
                             }
                         }
                     }
-                    // v28.0 Phase F11 (#54): Even during heartUnderAttack (while Heart HP >= 35%), hold freshly
-                    // pulled-out <=35% HP veterans in lastResortCreature so pull-out -> threat stops throwing
-                    // 19-25% HP casters straight back to die unless zero healthier defenders exist!
-                    if (heartUnderAttack && heartHpPctDef >= 35
-                        && patch::smart_ai::creatureHealthPercent(i_creature) <= 35
-                        && patch::smart_ai::isRecentlyPulledOutWounded(cp, i_creature)) {
-                        ++scan.recoveryHeld;
-                        if (distanceSq < lastResortDistanceSq) {
-                            lastResortDistanceSq = distanceSq;
-                            lastResortCreature = i_creature;
+                    // v28.0 Phase F11 (#54) + v29.0 A15-3 (P0 #1): While Heart HP >= 35%, NEVER throw half-dead
+                    // (<=30% HP) or freshly pulled-out <=35% HP fighters straight back into drop-stun death via
+                    // lastResortCreature (kills 6-35t pull-out -> held-back fallback suicide loop!).
+                    if (heartUnderAttack && heartHpPctDef >= 35) {
+                        int curHpPctDef = patch::smart_ai::creatureHealthPercent(i_creature);
+                        if (curHpPctDef <= 30
+                            || (curHpPctDef <= 35 && patch::smart_ai::isRecentlyPulledOutWounded(cp, i_creature))) {
+                            ++scan.recoveryHeld;
+                            continue;
                         }
-                        continue;
                     }
                     if (!heartUnderAttack && patch::smart_ai::shouldHoldWoundedRecovery(cp, i_creature)) {
                         ++scan.recoveryHeld;
@@ -637,6 +644,12 @@ namespace dk2 {
             bool woundedPriority = woundedBest != nullptr;
             if (woundedPriority) {
                 i_creature = woundedBest;
+            } else if (patch::smart_ai::enabled() && effectiveWoundedThreshold > 0) {
+                // v29.0 A16-88 (P0 Healthy-Unit Retreat Vacuum Fix): moveCreaturesBack is ONLY invoked when
+                // mrta->_threatLevel < 0 (meaning we already outnumber threats at mrta->x,y!). Never pick up
+                // healthy 60-100% HP fighters off enemy territory / enemy Heart (13x full-HP evacuation bug on
+                // AI_MireDelta t=8631!) — only evacuate genuinely wounded units, then cleanly zero _threatLevel!
+                i_creature = nullptr;
             } else {
                 i_creature = firstEligible;
             }
@@ -644,6 +657,9 @@ namespace dk2 {
             if (!i_creature) {
                 MyRespondToAttack *mrta = &cp->respondToAttack[getCurrentEventTask(cp)];
                 patch::smart_ai::logRetreatNone(cp, mrta->x, mrta->y, radius, inRadiusCount);
+                if (patch::smart_ai::enabled() && effectiveWoundedThreshold > 0 && mrta->_threatLevel < 0) {
+                    mrta->_threatLevel = 0;
+                }
                 updateFlags_finishTask(cp);
                 return;
             }
@@ -665,8 +681,15 @@ namespace dk2 {
                         Vec3i dropLoc = {0, 0, 0};
                         {
                             Pos2us *dungeonHeartPosition = cp->cplayer->getDungeonHeartPosition();
-                            dropLoc.x = (dungeonHeartPosition->x << 12) + 2048;
-                            dropLoc.y = (dungeonHeartPosition->y << 12) + 2048;
+                            uint16_t snapX = dungeonHeartPosition->x;
+                            uint16_t snapY = dungeonHeartPosition->y;
+                            // v29.0 A15+-8: Drop onto valid safe floor tile around Heart (kills fair-hand-drops redirects!)
+                            if (patch::smart_ai::enabled()) {
+                                patch::smart_ai::findNearestSafeOwnDropTile(
+                                        cp, i_creature, dungeonHeartPosition->x, dungeonHeartPosition->y, 3, snapX, snapY);
+                            }
+                            dropLoc.x = (snapX << 12) + 2048;
+                            dropLoc.y = (snapY << 12) + 2048;
                             dropLoc.z = 0;
                         }
                         dropLoc.x += 256;
@@ -909,10 +932,15 @@ int dk2::MyComputerPlayer::tick() {
     if (tendancySpeedLeft) {
         bool fairCta = patch::smart_ai::enabled() && patch::smart_ai::fairCallToArms();
         if (fairCta) {
-            // v28.0 Phase F9 (#48): Active Breach Phase-2 / Horny Spearhead follow-through before CTA start!
+            // v28.0 Phase F9 (#48) + v29.0 A15-23: Give Breach Orchestrator (Feint/Split-Push/Horny Spearhead)
+            // a clean window BEFORE regular tickFairCallToArmsStart consumes the CTA slot!
             {
-                char breachSlotO = 1;
-                (void) patch::smart_ai::tickActiveBreachFollowThrough(this, breachSlotO);
+                char breachSlotO = (char) std::min<int>(3, (int) tendancySpeedLeft);
+                char afterBreach = patch::smart_ai::tickSmartBreachOrchestrator(this, breachSlotO);
+                int spentB = (int) breachSlotO - (int) afterBreach;
+                if (spentB > 0) {
+                    tendancySpeedLeft = (uint8_t) std::max(0, (int) tendancySpeedLeft - spentB);
+                }
             }
             if (this->playersAttackedFlags || (this->flags & MCPF_CallToArmsInUse) != 0) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickFairCallToArmsStart(
@@ -936,7 +964,11 @@ int dk2::MyComputerPlayer::tick() {
         }
     }
 
-    this->fun_500520();
+    // v29.0 A16-103 (BIN 0x00500520): Vanilla fun_500520() blindly fires ALL Specials (8, 117..126, 128, 129)
+    // the exact tick an Imp drops them in Library, bypassing tickSmartSpecialActivation! Disable when smart_ai is on.
+    if (!patch::smart_ai::enabled()) {
+        this->fun_500520();
+    }
     uint32_t rand64 = randomInt(
             0x64u, &this->world->gameSeed,
             "D:\\Dev\\DK2\\Projects\\Source\\Game\\ComputerPlayer.cpp", 5751);
@@ -1044,9 +1076,14 @@ int dk2::MyComputerPlayer::tick() {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(
                         this, (char) tendancySpeedLeft);
             }
-            if (tendancySpeedLeft && patch::smart_ai::enabled()) {
-                tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartSpecialActivation(
-                        this, (char) tendancySpeedLeft);
+            // v29.0 A16-103: Guaranteed 1-slot budget for smart Special box activation (HealAll / ManaBoost /
+            // IncreaseLevel / KillCreatures) even during intense combat when tendancySpeedLeft == 0! O(1) when empty.
+            if (patch::smart_ai::enabled()) {
+                char spSlot = (tendancySpeedLeft > 0) ? (char) tendancySpeedLeft : 1;
+                char spAfter = (char) patch::smart_ai::tickSmartSpecialActivation(this, spSlot);
+                if (tendancySpeedLeft > 0 && spAfter < spSlot) {
+                    tendancySpeedLeft = (uint8_t) std::max<int>(0, (int) tendancySpeedLeft - ((int) spSlot - (int) spAfter));
+                }
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartBridgeTrap(

@@ -675,6 +675,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                 || (healManaPctAll < 35 && isMapGoldExhausted(cp, *tactics, tick))));
         for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
             if (ally->f3C_health <= 0 || !ally->creatureData) continue;
+            // v29.0 A15-6 (P0 #22): Never waste 5,000 mana healing an unconscious (0xD8/0xD9) or 0% HP dying unit!
+            if (isUnconsciousBody(ally)) continue;
             if (isWorker(ally)) continue;  // Strictly never waste Heal mana on Imps
             // v27.0 Wave 0B: Never try to Heal or raise urgent heal alarms for an invulnerable Horned Reaper!
             if (isCreatureHornedReaper(cp->world, ally)) continue;
@@ -685,7 +687,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             if (isHeldCaptiveByEnemy(cp->cplayer, ally)) continue;
             if (isCreatureInCombatPit(ally) && !isRealCombatFighter(cp->cplayer, ally)) continue;
             int hp = creatureHealthPercent(ally);
-            if (hp > healThreshold) continue;
+            if (hp < 1 || hp > healThreshold) continue;
             bool nearFight = false;
             if (anchorCount > 0) {
                 for (int a = 0; a < anchorCount; ++a) {
@@ -736,6 +738,17 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                        || (isVipHeal && hp <= 30);
                 if (!allowDoubleHeal) continue;
             }
+            bool healCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive;
+            // v29.0 A16-18: Escape the 0%-4% mana pit in prolonged non-CTA skirmishes!
+            // Below 20k mana without Heart danger or active CTA, save Heal strictly for critical saves
+            // (VIP <= 32% HP, regular Lv >= 4 <= 25% HP) so mana climbs to CTA / Turncoat / Inferno / Horny!
+            if (cp->cplayer->mana < 20000 && !tactics->situation.heartInDanger && !healCtaActive) {
+                if (isVipHeal) {
+                    if (hp > 32) continue;
+                } else {
+                    if (hp > 25 || ally->level < 4) continue;
+                }
+            }
             if (cp->cplayer->mana < 50000 && !hornyManaBank) {
                 if (!inActiveBattle) continue;  // Strictly combat-only Heal under 50k mana!
                 int midManaFloor = tactics->situation.heartInDanger ? 8000 : 22000;
@@ -778,6 +791,49 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             cand.combatScore = creatureCombatScore(ally);
             cand.role = creatureDropRole(ally);
             cand.priority = (100 - hp) * 10 + cand.combatScore;
+            // v29.0 A15-17 (P2 #15): Populate real nearbyEnemies & allyCluster for Heal telemetry!
+            {
+                int axH = (int) (ally->f16_pos.x >> 12);
+                int ayH = (int) (ally->f16_pos.y >> 12);
+                int nearEnH = 0, nearAlH = 0;
+                for (int pe = 0; pe < enemyPlayerCount; ++pe) {
+                    if (!enemyPlayers[pe]) continue;
+                    for (dk2::CCreature *ec : safeOwnedCreatures(enemyPlayers[pe])) {
+                        if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || isEnemyHiddenOrCaptive(ec)) continue;
+                        int exH = (int) (ec->f16_pos.x >> 12), eyH = (int) (ec->f16_pos.y >> 12);
+                        if (std::max(std::abs(exH - axH), std::abs(eyH - ayH)) <= 4
+                            && isGridCellVisible(visGrid, visW, visH, exH, eyH)) {
+                            ++nearEnH;
+                        }
+                    }
+                }
+                for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
+                    if (ac == ally || !isLivingCombatCreature(ac) || ac->f3C_health <= 0) continue;
+                    int ocx = (int) (ac->f16_pos.x >> 12), ocy = (int) (ac->f16_pos.y >> 12);
+                    if (std::max(std::abs(ocx - axH), std::abs(ocy - ayH)) <= 4) ++nearAlH;
+                }
+                cand.nearbyEnemies = nearEnH;
+                cand.allyCluster = nearAlH;
+            }
+            // v29.0 A16-30: Cut quiet-Heal & high-HP heal-stall waste!
+            // Skip >35% HP units outside battle & melee, >45% ranged with nearby==0, and >48% regular (>55% VIP)
+            // below 100k mana (or >38% regular below 35k mana) so battles resolve decisively via Turncoat/Inferno/Bolt/Horny!
+            if (!tactics->situation.heartInDanger) {
+                if (cand.nearbyEnemies == 0 && ally->isInBattleFlag == 0
+                    && hp > 35 && cp->cplayer->mana < 130000) {
+                    continue;
+                }
+                if (cand.nearbyEnemies == 0 && ally->isInBattleFlag != 0
+                    && hp > 45 && !isVipHeal && cp->cplayer->mana < 90000) {
+                    continue;
+                }
+                if (cp->cplayer->mana < 100000 && hp > (isVipHeal ? 55 : 48)) {
+                    continue;
+                }
+                if (cp->cplayer->mana < 35000 && !healCtaActive && hp > (isVipHeal ? 45 : 38)) {
+                    continue;
+                }
+            }
             healCandidates.push_back(cand);
         }
         std::sort(healCandidates.begin(), healCandidates.end(),
@@ -855,6 +911,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             cand.hpPercent = creatureHealthPercent(enemy);
             cand.level = (int) enemy->level;
             cand.combatScore = creatureCombatScore(enemy);
+            cand.role = creatureDropRole(enemy);
+            cand.isWorkerUnit = isWorker(enemy);
             cand.isPossessed = (enemyPlayer->creaturePossessed != 0u
                                 && enemyPlayer->creaturePossessed == enemy->f0_tagId);
             if (cp->world->v_testCoordsInBounds_509090((uint32_t) ex, (uint32_t) ey)) {
@@ -937,13 +995,16 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
 
     for (size_t i = 0; i < enemyCandidates.size(); ++i) {
         int cluster = 1;
+        int combatCluster = enemyCandidates[i].isWorkerUnit ? 0 : 1;
         for (size_t j = 0; j < enemyCandidates.size(); ++j) {
             if (i == j) continue;
             if (combatDistSqQ12(enemyCandidates[i].creature, enemyCandidates[j].creature) < kClusterRadiusSqQ12) {
                 ++cluster;
+                if (!enemyCandidates[j].isWorkerUnit) ++combatCluster;
             }
         }
         enemyCandidates[i].nearbyEnemies = cluster;
+        enemyCandidates[i].nearbyCombatEnemies = combatCluster;
         if (valueMode) {
             int allyClust = 0;
             if (anchorCount > 0) {
@@ -973,34 +1034,75 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     if (healCandidates.empty() && enemyCandidates.empty()) {
         return tendancySpeedLeft;
     }
-    // v29.0 A6-11: Pre-compute Smart Heal-vs-Kill Arbitrage (key enemy execute <=30% HP & effVal>=1500
-    // beats healing a weak <700 ally on BOTH fast-tick and normal spell passes!).
-    int bestHealEffVal = 0;
+    // v29.0 A6-11 + A16-29/30/31: Unified integer ECS/1k-Mana ROI Engine for Heal (5k) vs Thunderbolt (6k)!
+    constexpr int kBoltDmgEst = 550;  // Empirically verified DK2 v1.70 Thunderbolt net HP drop (~500 Lv1 / ~650 Lv2)
+    auto computeHealEcs1k = [&](const SpellCandidate &hc) -> int {
+        if (!hc.creature) return 0;
+        int effVal = effectiveUnitValue(hc.creature->typeId, hc.level);
+        int maxHp = std::max(1, maxHealthFor(hc.creature));
+        int missingHp = std::max(0, maxHp - hc.creature->f3C_health);
+        bool inBat = (hc.creature->isInBattleFlag != 0);
+        int danger100 = 80;
+        if (hc.hpPercent <= 22 && (hc.nearbyEnemies >= 1 || inBat)) danger100 = 240;
+        else if (hc.hpPercent <= 35 && (hc.nearbyEnemies >= 1 || inBat)) danger100 = 170;
+        else if (hc.hpPercent <= 50 && hc.nearbyEnemies >= 1) danger100 = 110;
+        else if (hc.nearbyEnemies == 0 && hc.hpPercent > 35) danger100 = 35;
+        int tank100 = std::clamp((int) ((int64_t) missingHp * 100 / 2000), 60, 180);
+        int64_t rawEcs = (int64_t) effVal * (100 - hc.hpPercent) * danger100 * tank100 / 5000000LL;
+        return (int) std::min<int64_t>(2600, rawEcs);
+    };
+    auto computeBoltEcs1k = [&](const SpellCandidate &ec, bool lavaKill, bool possIntruder, bool capBonus) -> int {
+        if (!ec.creature) return 0;
+        int effVal = effectiveUnitValue(ec.creature->typeId, ec.level);
+        int bRaw = rawPower1v1(ec.creature->typeId, ec.level);
+        int bRng = rangedThreatValue(ec.creature->typeId, ec.level);
+        bool glassC = (bRng >= 600 && bRaw < 2000 && !isWorker(ec.creature));
+        int curHp = ec.creature->f3C_health;
+        // Effective kill window = direct Thunderbolt damage (~550) + free ally burst during ~1.8s stun!
+        int effBurst = kBoltDmgEst + std::min(ec.allyCluster, 4) * 450;
+        int killProb100 = 25;
+        if (curHp <= 750 || ec.hpPercent <= 25) killProb100 = 160;
+        else if (curHp <= effBurst || (ec.hpPercent <= 45 && ec.allyCluster >= 2)) killProb100 = 105;
+        else if (glassC && ec.allyCluster >= 2 && ec.hpPercent <= 70) killProb100 = 65;
+        int64_t num = (int64_t) effVal * killProb100 / 100;
+        if (lavaKill) num += (int64_t) effVal * 180 / 100;
+        if (possIntruder) num += 2500;
+        if (capBonus && (curHp <= effBurst || ec.hpPercent <= 45)) num += (int64_t) effVal * 45 / 100;
+        return (int) std::min<int64_t>(3000, num / 6);
+    };
+
+    int bestHealEcsPre = 0;
     for (const SpellCandidate &hc : healCandidates) {
-        if (hc.creature) {
-            bestHealEffVal = std::max(bestHealEffVal, effectiveUnitValue(hc.creature->typeId, hc.level));
-        }
+        bestHealEcsPre = std::max(bestHealEcsPre, computeHealEcs1k(hc));
     }
     RoomInventory spPrisInvPre;
     collectRoomInventory(cp, spPrisInvPre);
     bool spareHeroModePre = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                              && spPrisInvPre.prison.rooms > 0 && spPrisInvPre.prison.used < spPrisInvPre.prison.capacity);
+    int bestBoltEcsPre = 0;
     bool hasKeyExecuteTarget = false;
     if (!enemyCandidates.empty() && cp->cplayer->fun_4BAFA0(kSpellThunderbolt) == 3
         && cp->cplayer->sub_4BE390(kSpellThunderbolt) == 0 && cp->cplayer->mana >= 12000) {
         for (const SpellCandidate &ec : enemyCandidates) {
-            if (!ec.creature || isWorker(ec.creature) || ec.hpPercent > 30 || ec.hpPercent <= 3) continue;
+            if (!ec.creature || isWorker(ec.creature) || ec.hpPercent <= 3) continue;
             if (spareHeroModePre && ec.creature->f24_playerId == dk2::g_goodPlayerId && ec.hpPercent < 25) continue;
-            if (effectiveUnitValue(ec.creature->typeId, ec.level) < 1500) continue;
+            bool isPossPre = (ec.isPossessed && !isWorker(ec.creature));
+            int curHpPre = ec.creature->f3C_health;
+            int effBurstPre = kBoltDmgEst + std::min(ec.allyCluster, 4) * 450;
+            bool isOneShotPre = (curHpPre <= 750 || ec.hpPercent <= 25);
+            bool isFocusKillPre = (curHpPre <= effBurstPre || (ec.hpPercent <= 40 && ec.allyCluster >= 2));
+            if (!isPossPre && !isOneShotPre && !isFocusKillPre) continue;
+            if (!isPossPre && effectiveUnitValue(ec.creature->typeId, ec.level) < 1200) continue;
             dk2::Vec3i epos = ec.creature->f16_pos;
             if (cp->cplayer->sub_4BBA40(kSpellThunderbolt, ec.creature->f0_tagId, 0)
                 || cp->cplayer->sub_4BB8A0(kSpellThunderbolt, (int) (uintptr_t) &epos, 0)) {
+                int bEcs = computeBoltEcs1k(ec, false, isPossPre, false);
+                if (bEcs > bestBoltEcsPre) bestBoltEcsPre = bEcs;
                 hasKeyExecuteTarget = true;
-                break;
             }
         }
     }
-    bool killBeatsWeakHeal = (hasKeyExecuteTarget && bestHealEffVal < 700 && !tactics->situation.heartInDanger);
+    bool killBeatsWeakHeal = (hasKeyExecuteTarget && bestBoltEcsPre > bestHealEcsPre && !tactics->situation.heartInDanger);
 
     if (emergencyHealOnly) {
         // v29.0 Stage 0 (#20) + A5-4 (#4) + A6-11: Use ManaConsumer::EmergencyHeal AND never discard
@@ -1103,6 +1205,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     hadReserveBlock = true;
                     lastSkipReason = "mana-reserve";
                     lastSkipSpellId = spellId;
+                } else if (availReason && strcmp(availReason, "insufficient-mana") == 0 && !hadReserveBlock) {
+                    lastSkipReason = "insufficient-mana";
+                    lastSkipSpellId = spellId;
+                } else if (availReason && !hadReserveBlock && lastSkipSpellId == 0) {
+                    lastSkipReason = availReason;
+                    lastSkipSpellId = spellId;
                 }
                 return;
             }
@@ -1110,7 +1218,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             int manaPen = calcManaPenalty(spellId, cost);
             struct PairItem {
                 SpellCandidate c;
-                int s;
+                int s = 0;
             };
             // v18.5: Pre-check read-only engine spell eligibility (sub_4BBA40 / sub_4BB8A0)
             // BEFORE truncating to top-3 targets so spells like Thunderbolt (which require
@@ -1130,7 +1238,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 }
                 scored.push_back({cand, sc});
             }
-            if (scored.empty()) return;
+            if (scored.empty()) {
+                // v29.0 A15-18 (P2 #16): Record real skip reason/spellId when all targets were filtered out!
+                if (!hadReserveBlock && std::strcmp(lastSkipReason, "no-ready-spell") == 0) {
+                    lastSkipReason = "no-valid-target";
+                    lastSkipSpellId = spellId;
+                }
+                return;
+            }
             std::sort(scored.begin(), scored.end(),
                       [](const PairItem &a, const PairItem &b) { return a.s > b.s; });
             ScoredSpellOption opt;
@@ -1208,21 +1323,16 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                         && (int) enemyCandidates.size() >= std::max(6, (int) healCandidates.size() * 3)) {
                         return INT32_MIN;
                     }
-                    int healLawBonus = 0;
-                    if (healFirstEco) {
-                        if (c.hpPercent <= 45) healLawBonus += 180;
-                        else if (c.level >= 3 && c.hpPercent <= 68) healLawBonus += 120;
-                        else if (c.hpPercent <= 75) healLawBonus += 60;
+                    // v29.0 A16-30/31: Unified ECS/1k-Mana Heal scorer (scaled *75/100 into 250..1900 to harmonize
+                    // cleanly with Thunderbolt, Chicken, Turncoat & Inferno without drowning out AOE/Turncoat!).
+                    int healEcs = computeHealEcs1k(c);
+                    int val = std::min(1900, (healEcs * 75) / 100)
+                              + (c.hpPercent <= 22 ? 220 : (c.hpPercent <= 35 ? 120 : 0))
+                              + (tactics->situation.heartInDanger ? 140 : 0)
+                              + (regroupBonus ? 30 : 0) - manaPen / 2;
+                    if (c.hpPercent <= 35 && (c.nearbyEnemies >= 1 || (c.creature && c.creature->isInBattleFlag != 0))) {
+                        val = std::max(val, healLightSyn ? 320 : 220);
                     }
-                    int rawPwrHeal = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 0;
-                    int titanRoiBonus = std::min(480, rawPwrHeal / 25);  // Lv8-10 titans (6k-35k) get massive Heal ROI priority!
-                    int val = (100 - c.hpPercent) * 4 + c.level * 45 + c.combatScore / 2 + titanRoiBonus
-                              + (c.role == DropRole::RangedOrMagic ? 35 : 20)
-                              + (c.hpPercent <= 25 ? 180 : 0)
-                              + (healLightSyn ? (60 + (c.hpPercent <= 40 ? 95 : 0)) : 0)
-                              + healLawBonus
-                              + (regroupBonus ? 35 : 0) - manaPen / 2;
-                    if (c.hpPercent <= 35) val = std::max(val, healLightSyn ? 320 : 220);
                     return val;
                 },
                 "save-ally");
@@ -1263,19 +1373,27 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     }
                     int ecRaw = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 0;
                     int ecRng = c.creature ? rangedThreatValue(c.creature->typeId, c.level) : 0;
-                    bool glassCannonSnipe = (ecRng >= 600 && ecRaw < 2000 && c.hpPercent <= 85 && !isWorker(c.creature));
-                    bool keyExec = (c.hpPercent <= 30 && std::max(ecRaw, ecRng) >= 1500 && !isWorker(c.creature));
+                    int curHpVip = c.creature ? c.creature->f3C_health : 99999;
+                    int effBurstVip = kBoltDmgEst + std::min(c.allyCluster, 4) * 450;
+                    bool isOneShotVip = ((curHpVip <= 750 || c.hpPercent <= 25) && !isWorker(c.creature));
+                    bool isFocusKillVip = ((curHpVip <= effBurstVip || (c.hpPercent <= 45 && c.allyCluster >= 2)) && !isWorker(c.creature));
+                    bool glassCannonSnipe = (ecRng >= 600 && ecRaw < 2000 && !isWorker(c.creature)
+                                             && (isOneShotVip || (c.allyCluster >= 2 && c.hpPercent <= 70)));
+                    bool keyExec = ((isOneShotVip || isFocusKillVip) && std::max(ecRaw, ecRng) >= 1200);
                     if (!possessedIntruder && !tactics->situation.heartInDanger && !keyExec && combatManaPct < 30) {
                         return INT32_MIN;
                     }
-                    if (!possessedIntruder && !glassCannonSnipe && !keyExec
-                        && (c.level < 4 || c.hpPercent <= 5 || c.hpPercent > 58 || isWorker(c.creature))) {
+                    if (!possessedIntruder && !glassCannonSnipe && !keyExec) {
                         return INT32_MIN;
                     }
-                    if (!possessedIntruder && ecRaw > 2500 && c.hpPercent > 50) return INT32_MIN;  // Don't tickle full-HP titans!
+                    if (!possessedIntruder && cp->cplayer->mana < 20000 && c.hpPercent > 55) {
+                        return INT32_MIN;
+                    }
+                    if (!possessedIntruder && ecRaw > 2500 && c.hpPercent > 48) return INT32_MIN;
                     if (shouldSpareHeroForPrison(c)) return INT32_MIN;
-                    return c.combatScore + c.level * 55 + (possessedIntruder ? 400 : 160)
-                           + (glassCannonSnipe ? 180 : 0) + (keyExec && killBeatsWeakHeal ? 350 : 0) - manaPen;
+                    int boltEcsVip = computeBoltEcs1k(c, false, possessedIntruder, false);
+                    return std::min(2200, (boltEcsVip * 90) / 100) + (isOneShotVip ? 240 : (isFocusKillVip ? 120 : 0))
+                           + (possessedIntruder ? 280 : 0) - manaPen;
                 },
                 "vip-double-bolt");
         }
@@ -1357,11 +1475,17 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 addSpellOption(
                     kSpellInferno, effInfernoReserve, enemyCandidates,
                     [&](const SpellCandidate &c, int manaPen) -> int {
+                        // v29.0 A16-60/61: NEVER center Inferno on a worker (Imp/Dwarf — caused 29% Lv1 casts!)
+                        // and respect critical Heal reserve (10k post-cast unless lastStandDump)!
+                        if (c.isWorkerUnit) return INT32_MIN;
+                        if (hasCriticalAllyHeal && !lastStandDump && (cp->cplayer->mana - 50000) < 10000) {
+                            return INT32_MIN;
+                        }
                         int cx = (int) (c.creature->f16_pos.x >> 12);
                         int cy = (int) (c.creature->f16_pos.y >> 12);
                         // v29.0 A6-11: NEVER Inferno near a live turncoated titan (or 15t projectile flight)!
                         for (int ti = 0; ti < activeTurncoats && ti < 4; ++ti) {
-                            if (std::max(std::abs(cx - turncoatX[ti]), std::abs(cy - turncoatY[ti])) <= 3) {
+                            if (std::max(std::abs(cx - turncoatX[ti]), std::abs(cy - turncoatY[ti])) <= 4) {
                                 return INT32_MIN;
                             }
                         }
@@ -1370,35 +1494,58 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             && c.creature->f0_tagId == tactics->lastTurncoatTargetTag) {
                             return INT32_MIN;
                         }
-                        // Net cluster value in r<=3 blast radius: enemyClusterPower - allyClusterPower * 2.5
-                        int enemyClusterPwr = 0;
+                        // v29.0 A16-61: Exact binary-verified DKII.EXE CShot::sub_4AF660 (0x004AF7AB) physics:
+                        // Circular R = 4.0 tiles (dx^2+dy^2 <= 16), 100% FULL FRIENDLY FIRE to ALL non-fire-immune
+                        // creatures (Salamanders & Furnace are immune -> 0 friendly-fire penalty = Salamander anvil!).
+                        constexpr int kInfernoDmgEst = 1250;
+                        int enemyFireSwing = 0;
+                        int fireEnemyCount = 0;
+                        int expectedFireKills = 0;
                         int rangedInBlast = 0;
+                        int stunnedDroppedInBlast = 0;
                         for (const SpellCandidate &ec : enemyCandidates) {
-                            if (!ec.creature) continue;
-                            int ex = (int) (ec.creature->f16_pos.x >> 12), ey = (int) (ec.creature->f16_pos.y >> 12);
-                            if (std::max(std::abs(ex - cx), std::abs(ey - cy)) <= 3) {
-                                enemyClusterPwr += effectiveUnitValue(ec.creature->typeId, ec.level);
+                            if (!ec.creature || ec.isWorkerUnit || isCreatureImmuneToInferno(ec.creature)) continue;
+                            int dxE = (int) (ec.creature->f16_pos.x >> 12) - cx;
+                            int dyE = (int) (ec.creature->f16_pos.y >> 12) - cy;
+                            if (dxE * dxE + dyE * dyE <= 16) {
+                                ++fireEnemyCount;
+                                int eHp = std::max(1, ec.creature->f3C_health);
+                                int dmgPct = std::min(100, kInfernoDmgEst * 100 / eHp);
+                                enemyFireSwing += effectiveUnitValue(ec.creature->typeId, ec.level) * dmgPct / 100;
+                                if (eHp <= kInfernoDmgEst) ++expectedFireKills;
                                 if (rangedThreatValue(ec.creature->typeId, ec.level) >= 600) ++rangedInBlast;
+                                if (ec.creature->lastDroppedCounter < 35u) ++stunnedDroppedInBlast;
                             }
                         }
-                        int allyClusterPwr = 0;
+                        // v29.0 A16-78 (Drop-Stun Punish Window): Enemy hand-dropped stack (>=3 units immobile in 40t drop-stun!)
+                        // cannot dodge Inferno -> +35% effective fire swing & bypass allyCluster==0 anti-Heal hold!
+                        bool dropStunPunishInf = (stunnedDroppedInBlast >= 3);
+                        if (dropStunPunishInf) {
+                            enemyFireSwing = (enemyFireSwing * 135) / 100;
+                        }
+                        int allyFireLoss = 0;
+                        int allyNonFireCnt = 0;
                         for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
                             if (!isLivingCombatCreature(ac) || ac->f3C_health <= 0) continue;
-                            int ax = (int) (ac->f16_pos.x >> 12), ay = (int) (ac->f16_pos.y >> 12);
-                            if (std::max(std::abs(ax - cx), std::abs(ay - cy)) <= 3) {
-                                allyClusterPwr += effectiveUnitValue(ac->typeId, (int) ac->level);
+                            if (isCreatureImmuneToInferno(ac)) continue;  // Salamanders tank Inferno for FREE!
+                            int dxA = (int) (ac->f16_pos.x >> 12) - cx;
+                            int dyA = (int) (ac->f16_pos.y >> 12) - cy;
+                            if (dxA * dxA + dyA * dyA <= 16) {
+                                ++allyNonFireCnt;
+                                int aHp = std::max(1, ac->f3C_health);
+                                int aDmgPct = std::min(100, kInfernoDmgEst * 100 / aHp);
+                                allyFireLoss += effectiveUnitValue(ac->typeId, (int) ac->level) * aDmgPct / 100;
                             }
                         }
-                        int maxAllies = (c.nearbyEnemies >= 4) ? (c.nearbyEnemies + 2) : (c.nearbyEnemies + 1);
-                        bool safeAllyRatio = (c.allyCluster <= maxAllies);
-                        if (pyroOrArcaneInfernoOverride && hornyManaBank && !lastStandDump && !infernoManaAboveHorny) {
-                            if (c.nearbyEnemies < 4 || enemyClusterPwr < 6000 || !safeAllyRatio) return INT32_MIN;
-                        }
-                        bool clusterQualifies = (safeAllyRatio && c.nearbyEnemies >= 3 && enemyClusterPwr >= 3000)
-                                                || (c.nearbyEnemies == 2 && c.allyCluster == 0 && enemyClusterPwr >= 4000)
-                                                || (lastStandDump && c.nearbyEnemies >= 3 && enemyClusterPwr >= 2500);
-                        if (!clusterQualifies) return INT32_MIN;
-                        if (c.nearbyEnemies <= 2 && shouldSpareHeroForPrison(c)) return INT32_MIN;
+                        // v29.0 A16-61b (Calibrated ECS/1k Inferno): 50k AOE across exact circular R=4.0 with 100% FF.
+                        // Realistic breakeven for 4-6 Lv4-6 fighters: netFireSwing >= 3500 (2500 lastStand/CTA),
+                        // enemyFireSwing >= 2x allyFireLoss & <= 2 non-fire-immune allies (Salamanders = 0 loss!).
+                        int netFireSwing = enemyFireSwing - (allyFireLoss * 135) / 100;
+                        if (allyFireLoss * 2 > enemyFireSwing || allyNonFireCnt >= 3) return INT32_MIN;
+                        // v29.0 A16-138 (HARD ZERO #35 wasted_aoe == 0): Never burn 50,000 mana Inferno on <= 2 enemies
+                        // (M20_Caverns:L6510 & M24_Gonzalez:L16994; 2x Thunderbolt = 20k kills 2 targets for 60% less!).
+                        if (fireEnemyCount < 3 || c.nearbyEnemies < 3) return INT32_MIN;
+                        if (fireEnemyCount < 4 && rangedInBlast < 3 && expectedFireKills < 2) return INT32_MIN;
                         bool nearEnemyCta = false;
                         for (int fi = 0; fi < enemyCtaCount; ++fi) {
                             if (std::max(std::abs(cx - enemyCtaX[fi]), std::abs(cy - enemyCtaY[fi])) <= 4) {
@@ -1406,72 +1553,36 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                 break;
                             }
                         }
-                        bool ctaDeathballPunish = (c.nearbyEnemies >= 4 && c.allyCluster <= 2
-                                                   && (nearEnemyCta || c.onOwnTile));
-                        int effPen = (ctaDeathballPunish || lastStandDump) ? (manaPen / 4)
-                                     : ((c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? (manaPen / 3)
-                                        : ((c.nearbyEnemies >= 3 && c.allyCluster <= 1) ? (manaPen / 2) : manaPen));
-                        int roiBonus = std::min(550, std::max(0, enemyClusterPwr - allyClusterPwr / 3) / 30);
-                        int crowdBonus = (c.nearbyEnemies >= 3 && c.allyCluster <= 2) ? 260 : 0;
-                        int ctaPunishBonus = ctaDeathballPunish ? (nearEnemyCta ? 360 : 240) : 0;
-                        int pyroBonus = (isPyroOrArcane && c.nearbyEnemies >= 3) ? 240 : 0;
-                        int rangedBonus = rangedInBlast * 85;
+                        int minFireSwing = (lastStandDump || nearEnemyCta) ? 2500 : 3500;
+                        if (netFireSwing < minFireSwing) return INT32_MIN;
+                        if (pyroOrArcaneInfernoOverride && hornyManaBank && !lastStandDump && !infernoManaAboveHorny) {
+                            if (fireEnemyCount < 4 || netFireSwing < 4500) return INT32_MIN;
+                        }
+                        // Anti-Heal-trap: when allyCluster == 0, don't burn 50k on full-HP tanks that enemy will Heal for 15k!
+                        if (c.allyCluster == 0 && !dropStunPunishInf && expectedFireKills < 2
+                            && rangedInBlast < 3 && !nearEnemyCta) {
+                            return INT32_MIN;
+                        }
+                        if (fireEnemyCount <= 2 && shouldSpareHeroForPrison(c)) return INT32_MIN;
+                        int effPen = (nearEnemyCta || lastStandDump) ? (manaPen / 4)
+                                     : ((fireEnemyCount >= 5 && allyNonFireCnt <= 1) ? (manaPen / 3)
+                                        : ((fireEnemyCount >= 4 && allyNonFireCnt <= 1) ? (manaPen / 2) : manaPen));
                         int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
                                       && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2 && !nearEnemyCta) ? 160 : 0;
-                        return c.nearbyEnemies * 220 + roiBonus + rangedBonus + (c.nearChoke ? 60 : 0)
-                               + crowdBonus + ctaPunishBonus + pyroBonus
-                               - capPen - c.allyCluster * 95 + offenseMod - effPen;
+                        // Harmonized ECS/1k scale: netFireSwing 4k..16k -> val 450..1800 (aligned with Heal 250..1900!).
+                        int infEcs1k = netFireSwing / 8;
+                        return std::min(1950, (infEcs1k * 85) / 100)
+                               + (nearEnemyCta ? 220 : 0)
+                               + (isPyroOrArcane ? 140 : 0)
+                               + (c.nearChoke ? 55 : 0)
+                               + offenseMod - capPen - effPen;
                     },
                     enemyCtaCount > 0 ? "inferno-cta-punish" : "aoe-cluster");
             }
 
-            uint32_t tremorCd = lastStandDump ? 60u : 320u;
-            bool tremorSpamBlocked = (tactics->lastTremorCastTick != 0u
-                                      && tick >= tactics->lastTremorCastTick
-                                      && (tick - tactics->lastTremorCastTick) < tremorCd);
-            if (spellAllowTremor() && (!hornyManaBank || lastStandDump) && !tremorSpamBlocked) {
-                // v29.0 A6-11: True POST-CAST reserve (25k normal; 38k when Inferno is unlocked & ready so Tremor
-                // leaves plenty of warchest for Inferno(50k) & Horny(100k)!).
-                int baseTremorResv = (infernoUnlocked && !infernoSpamBlocked) ? 38000 : 25000;
-                int tremorReserve = (tactics->situation.heartInDanger || lastStandDump)
-                                    ? 2000
-                                    : (holdHornyWarchest ? hornyWarchestFloor : baseTremorResv);
-                addSpellOption(
-                    kSpellTremor, tremorReserve, enemyCandidates,
-                    [&](const SpellCandidate &c, int manaPen) -> int {
-                        // v29.0 A10-4: Strict ban on empty allyCluster < 2 Tremors (kills 76x 2.28M mana waste!),
-                        // preserving lastStandDump AND heartInDanger strictly when enemies are within r<=10 of Heart!
-                        int cx = (int) (c.creature->f16_pos.x >> 12), cy = (int) (c.creature->f16_pos.y >> 12);
-                        bool heartCloseTremor = false;
-                        if (tactics->situation.heartInDanger || lastStandDump) {
-                            if (dk2::Pos2us *th = cp->cplayer->getDungeonHeartPosition()) {
-                                heartCloseTremor = (std::max(std::abs(cx - (int) th->x),
-                                                             std::abs(cy - (int) th->y)) <= 12);
-                            }
-                        }
-                        if (c.allyCluster < 2 && !heartCloseTremor) return INT32_MIN;
-                        if (c.nearbyEnemies < 4) return INT32_MIN;
-                        int sumEnemyPwr = 0;
-                        for (const SpellCandidate &ec : enemyCandidates) {
-                            if (!ec.creature) continue;
-                            int ex = (int) (ec.creature->f16_pos.x >> 12), ey = (int) (ec.creature->f16_pos.y >> 12);
-                            if (std::max(std::abs(ex - cx), std::abs(ey - cy)) <= 4) {
-                                sumEnemyPwr += effectiveUnitValue(ec.creature->typeId, ec.level);
-                            }
-                        }
-                        if (!lastStandDump && sumEnemyPwr < 10000) return INT32_MIN;
-                        int crowdBonus = (c.nearbyEnemies >= 5) ? 160 : 80;
-                        int pwrBonus = std::min(300, sumEnemyPwr / 70);
-                        int capPen = (tactics->synergy.captureModeActive && !tactics->situation.heartInDanger
-                                      && c.onOwnTile && c.hpPercent <= 45 && c.allyCluster >= 2) ? 140 : 0;
-                        int fortBonus = (tactics->synergy.siegeWeight >= 55) ? 95 : 35;
-                        int yieldToInferno = (infernoUnlocked && !infernoSpamBlocked && playerManaBefore >= 65000
-                                              && c.nearbyEnemies >= 4 && c.allyCluster <= 1) ? 220 : 0;
-                        return c.nearbyEnemies * 125 + pwrBonus + (c.nearChoke ? 80 : 0)
-                               + crowdBonus + fortBonus - capPen - yieldToInferno - c.allyCluster * 55 + offenseMod - manaPen / 2;
-                    },
-                    "choke-disrupt");
-            }
+            // v29.0 A16-3: DK2 v1.70 canon — Tremor (30,000 mana) deals negligible creature damage and exists
+            // strictly to turn enemy Reinforced Walls into diggable earth (handled by tickSmartOffensiveCloser
+            // in smart_ai_doors.cpp). Never burn 30k combat mana casting Tremor at creatures!
 
             if (spellAllowTurncoat()) {
                 // v15.5 Virtuoso Turncoat (20k mana): protect Heal mana reserve (>= 18k except Heart siege),
@@ -1495,47 +1606,59 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     addSpellOption(
                         kSpellTurncoat, tcMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
-                            if (isCreatureImmuneToTurncoat(c.creature)) return INT32_MIN;
+                            if (c.isWorkerUnit || isCreatureImmuneToTurncoat(c.creature)) return INT32_MIN;
                             bool heartClutch = ((tactics->situation.heartInDanger || lastStandDump) && c.onOwnTile);
                             // v26.0 Wave 4F (#40): Turncoat a Possessed non-worker fighter when surrounded by >=2 allies!
-                            bool possessedPack = (c.isPossessed && !isWorker(c.creature) && c.nearbyEnemies >= 2);
+                            bool possessedPack = (c.isPossessed && !c.isWorkerUnit && c.nearbyCombatEnemies >= 2);
                             if (hornyManaBank && !possessedPack && !lastStandDump) return INT32_MIN;
                             if (holdHornyWarchest && !possessedPack && !tactics->situation.heartInDanger && !lastStandDump
                                 && (cp->cplayer->mana - 20000) < hornyWarchestFloor) {
                                 return INT32_MIN;
                             }
-                            // v26.0 Wave 4H-B (#9): Stop burning 20k mana per Turncoat in lost field skirmishes
-                            // with < 35% mana & < 2 allies nearby (fixes G05 P4 360k Turncoat mana drain!).
+                            // v29.0 A16-63b: Protect critical Heal (<=35% HP) with 15k post-cast reserve & require allyCluster>=1 when mana<40k!
+                            if (hasCriticalAllyHeal && !possessedPack && !lastStandDump && (cp->cplayer->mana - 20000) < 15000) {
+                                return INT32_MIN;
+                            }
+                            if (!possessedPack && c.allyCluster == 0 && (!heartClutch || cp->cplayer->mana < 40000)) {
+                                return INT32_MIN;
+                            }
+                            if (!possessedPack && !heartClutch && cp->cplayer->mana < 50000
+                                && tactics->lastControlSpellTick > 0u && tick >= tactics->lastControlSpellTick
+                                && (tick - tactics->lastControlSpellTick) < 60u
+                                && tactics->controlSpellId == kSpellChicken) {
+                                return INT32_MIN;
+                            }
+                            // v29.0 A16-62: Exact mathematical breakeven vs Chicken (10k): Turncoat (20k) beats Chicken
+                            // strictly at >= 4 COMBAT enemies (1.0 + 0.35*(n-1) > 1.80) AND >= 1 ally nearby to capitalize!
                             if (!heartClutch && !possessedPack && combatManaPct < 35 && c.allyCluster < 2) {
                                 return INT32_MIN;
                             }
-                            int minCluster = (heartClutch || possessedPack) ? 2 : 3;
-                            if (c.hpPercent < 55 || c.nearbyEnemies < minCluster) return INT32_MIN;
-                            // v29.0 A4-1 (#56 + #66): Target high creaturePowerTier (>= 3000, ideally 4000..10000!)
-                            // and give huge Deathball-breaker bonus when turning a Lv6-8 tank inside 5+ enemies!
+                            int minCluster = (heartClutch || possessedPack) ? 3 : 4;
+                            if (c.hpPercent < 55 || c.nearbyCombatEnemies < minCluster) return INT32_MIN;
                             int tcRawPwr = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 500;
-                            if (!possessedPack && tcRawPwr < 3000) return INT32_MIN;
-                            int deathballTurnBonus = (c.nearbyEnemies >= 4 && tcRawPwr >= 6000) ? std::min(550, tcRawPwr / 28)
-                                                     : std::min(300, tcRawPwr / 35);
-                            // v26.0 Wave 4H-C (#12 DarkInquisitor): Only hold Turncoat for Prison capture when we
-                            // ACTUALLY have a TortureRoom AND hold local advantage (allyCluster >= nearbyEnemies)!
+                            // v29.0 A16-138 (HARD ZERO #36 wasted_turncoat == 0): Require level >= 3 for non-possessed Turncoat!
+                            if (!possessedPack && (tcRawPwr < 3000 || c.level < 3)) return INT32_MIN;
                             dk2::CRoom *torChkTc = nullptr;
                             bool hasTorForCap = (cp->cplayer->findRoomOfType(CRoom_typeId_TortureRoom, &torChkTc) != 0
                                                  && torChkTc && !torChkTc->destroyed);
-                            if (wantPrisonCapture && hasTorForCap && c.onOwnTile && c.nearbyEnemies <= 2
-                                && c.allyCluster >= c.nearbyEnemies && !heartClutch && !possessedPack) {
+                            if (wantPrisonCapture && hasTorForCap && c.onOwnTile && c.nearbyCombatEnemies <= 2
+                                && c.allyCluster >= c.nearbyCombatEnemies && !heartClutch && !possessedPack) {
                                 return INT32_MIN;
                             }
+                            int effValTc = c.creature ? effectiveUnitValue(c.creature->typeId, c.level) : tcRawPwr;
+                            int kTank100 = (c.role == DropRole::Melee && tcRawPwr >= 3500) ? 125 : 75;
+                            int kAlly100 = (c.allyCluster >= 2) ? 100 : (heartClutch ? 85 : 60);
+                            int mult100 = 100 + 35 * std::min(std::max(0, c.nearbyCombatEnemies - 1), 5);
+                            int tcEcs1k = (int) std::min<int64_t>(
+                                2200, (int64_t) effValTc * c.hpPercent * mult100 * kTank100 * kAlly100 / 2000000000LL);
+                            // v29.0 A16-78: +20% Turncoat priority on freshly hand-dropped tank (immobile in 40t drop-stun!)
+                            if (c.creature && c.creature->lastDroppedCounter < 35u) {
+                                tcEcs1k = std::min(2200, (tcEcs1k * 120) / 100);
+                            }
                             int stackPen = (activeTurncoats >= 2) ? 240 : (activeTurncoats == 1 ? 90 : 0);
-                            int hpBonus = (c.hpPercent >= 80) ? 80 : 25;
-                            int eliteBonus = (c.level >= 5) ? ((c.nearbyEnemies >= 4) ? 230 : 120) : 0;
-                            int roleBonus = (c.role == DropRole::Melee) ? 55 : 40;
-                            int chokeBonus = c.nearChoke ? 75 : 0;
-                            int clutchBonus = heartClutch ? 140 : 0;
-                            int possPackBonus = possessedPack ? 180 : 0;
-                            int effPen = (c.nearbyEnemies >= 4) ? (manaPen / 2) : manaPen;
-                            return 260 + c.level * 75 + deathballTurnBonus + (c.nearbyEnemies - 1) * 90
-                                   + hpBonus + eliteBonus + roleBonus + chokeBonus + clutchBonus + possPackBonus
+                            int effPen = (c.nearbyCombatEnemies >= 5) ? (manaPen / 2) : manaPen;
+                            return std::min(1650, (tcEcs1k * 75) / 100)
+                                   + (possessedPack ? 320 : 0) + (heartClutch ? 90 : 0) + (c.nearChoke ? 50 : 0)
                                    + tcArchBonus + offenseMod + oppBias - effPen - stackPen;
                         },
                         "chaos-elite-turncoat");
@@ -1543,7 +1666,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             }
 
             {
-                // v15.5 + v18.0 Virtuoso Chicken (10k mana): shut down enemy Lv4+ tanks & uncontested casters!
+                // v15.5 + v18.0 + v29.0 A16-62/63 Unified ECS/1k Chicken (10k mana, 60-90s disable):
                 int chickenReserve = tactics->situation.heartInDanger
                                      ? minReserve
                                      : std::max(minReserve, 10000);
@@ -1552,23 +1675,31 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                   || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                              ? 45 : 0;
                 int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
-                                   || tactics->synergy.assassinWeight >= 55) ? 125 : 40;
+                                   || tactics->synergy.assassinWeight >= 55) ? 90 : 30;
                 bool allowChickenNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
                                        && (!minorSkirmishManaSave || tactics->situation.heartInDanger);
                 if (allowChickenNow) {
-                    // v29.0 Stage 2 (#35): Post-cast reserve only (canPlayerCastSpellNow already subtracts 10k cost!).
-                    int chPostFloor = tactics->situation.heartInDanger ? 5000 : 6000;
+                    int chPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
                     int chMinMana = std::max(chickenReserve, chPostFloor);
                     addSpellOption(
                         kSpellChicken, chMinMana, enemyCandidates,
                         [&](const SpellCandidate &c, int manaPen) -> int {
-                            if (isCreatureImmuneToChicken(c.creature)) return INT32_MIN;
-                            // v26.0 Wave 4F (#40): Surgical Chicken on ANY visible non-worker Possessed combatant
-                            // instantly kicks the human out of Possession & shuts down kiting (never waste 10k on a Possessed Imp!).
-                            bool possessedIntruder = (c.isPossessed && !isWorker(c.creature));
+                            if (c.isWorkerUnit || isCreatureImmuneToChicken(c.creature)) return INT32_MIN;
+                            bool possessedIntruder = (c.isPossessed && !c.isWorkerUnit);
                             if (hornyManaBank && !possessedIntruder && !lastStandDump) return INT32_MIN;
                             if (holdHornyWarchest && !possessedIntruder && !tactics->situation.heartInDanger && !lastStandDump
                                 && (cp->cplayer->mana - 10000) < hornyWarchestFloor) {
+                                return INT32_MIN;
+                            }
+                            // v29.0 A16-63: Protect critical Heal (<=35% HP) & prevent Chicken<->Turncoat cross-spam (<50k mana)!
+                            if (hasCriticalAllyHeal && !possessedIntruder && !lastStandDump
+                                && (cp->cplayer->mana - 10000) < 10000) {
+                                return INT32_MIN;
+                            }
+                            if (!possessedIntruder && !tactics->situation.heartInDanger && cp->cplayer->mana < 50000
+                                && tactics->lastControlSpellTick > 0u && tick >= tactics->lastControlSpellTick
+                                && (tick - tactics->lastControlSpellTick) < 60u
+                                && tactics->controlSpellId == kSpellTurncoat) {
                                 return INT32_MIN;
                             }
                             int chRawPwr = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 0;
@@ -1581,23 +1712,23 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                 if (c.hpPercent < 55) return INT32_MIN;
                             }
                             bool heartClutch = (tactics->situation.heartInDanger && c.onOwnTile);
-                            if (c.allyCluster == 0 && !heartClutch && !backlineShut && !possessedIntruder) {
+                            // v29.0 A16-62b: Never waste 10k Chicken at allyCluster == 0 unless Possessed (or rich Heart siege >= 30k)!
+                            if (c.allyCluster == 0 && !possessedIntruder && (!heartClutch || cp->cplayer->mana < 30000)) {
                                 return INT32_MIN;
                             }
                             if (wantPrisonCapture && c.onOwnTile && c.hpPercent <= 50 && !heartClutch && !possessedIntruder) {
                                 return INT32_MIN;
                             }
-                            int titanShutBonus = std::min(420, chRawPwr / 35);
-                            int fullHpBonus = (c.hpPercent >= 70) ? 105 : 35;
-                            int tankShutdown = (c.role == DropRole::Melee && chRawPwr >= 3000) ? 95 : 0;
-                            int killSetupBonus = std::min(c.allyCluster, 4) * 80
-                                                 + (c.attackersOnTarget >= 1 ? 75 : 0);
-                            int backlineBonus = backlineShut ? 90 : 0;
-                            int clutchBonus = heartClutch ? 130 : 0;
-                            int possBonus = possessedIntruder ? 450 : 0;
-                            int mobPen = (c.nearbyEnemies >= 6 && c.allyCluster <= 1) ? 130 : 0;
-                            return c.level * 70 + titanShutBonus + c.combatScore / 2 + fullHpBonus + tankShutdown + killSetupBonus
-                                   + backlineBonus + clutchBonus + possBonus + chArchBonus + offenseMod + chBias - manaPen - mobPen;
+                            int effValCh = std::max(chRawPwr, chRngPwr);
+                            int kFocus100 = possessedIntruder ? 150
+                                            : ((c.allyCluster >= 2) ? 100
+                                               : ((c.allyCluster == 1 || backlineShut) ? 70 : 40));
+                            int chEcs1k = (int) std::min<int64_t>(
+                                2200, (int64_t) effValCh * c.hpPercent * kFocus100 / 100000LL);
+                            int mobPen = (c.nearbyCombatEnemies >= 6 && c.allyCluster <= 1) ? 130 : 0;
+                            return std::min(1900, (chEcs1k * 85) / 100)
+                                   + (possessedIntruder ? 520 : 0) + (heartClutch ? 110 : 0) + (backlineShut ? 70 : 0)
+                                   + chArchBonus + offenseMod + chBias - manaPen - mobPen;
                         },
                         "surgical-chicken-kill");
                 }
@@ -1645,63 +1776,64 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             }
                         }
                     }
-                    // v29.0 A6-11 (Mana ROI Thunderbolt): Sniper glass cannons (Warlock/DarkElf/Wizard/Fairy/Elf) from 35k mana,
-                    // execute wounded elites (<=35% HP, raw>=2000), NEVER waste 6k tickling full-HP (>50%) titans (raw>2500)!
+                    // v29.0 A6-11 + A16-29/31 (Unified Stun+Burst Thunderbolt ROI Engine):
+                    // Kill 80-100% HP solo harass while preserving lethal executes & focused stun-burst kills!
                     int boltRaw = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 0;
                     int boltRng = c.creature ? rangedThreatValue(c.creature->typeId, c.level) : 0;
                     int boltEff = std::max(boltRaw, boltRng);
+                    int curHpB = c.creature ? c.creature->f3C_health : 99999;
+                    int effBurstB = kBoltDmgEst + std::min(c.allyCluster, 4) * 450;
+                    bool isOneShotBolt = ((curHpB <= 750 || c.hpPercent <= 25) && !isWorker(c.creature));
+                    bool isFocusKillBolt = ((curHpB <= effBurstB || (c.hpPercent <= 45 && c.allyCluster >= 2)) && !isWorker(c.creature));
                     bool glassCannonBolt = (boltRng >= 600 && boltRaw < 2000 && !isWorker(c.creature));
-                    bool eliteExecBolt = (c.hpPercent <= 35 && boltEff >= 1500 && !isWorker(c.creature));
-                    if (!tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
-                        && boltRaw > 2500 && c.hpPercent > 50) {
-                        return INT32_MIN;
+                    bool eliteExecBolt = ((isOneShotBolt || isFocusKillBolt) && boltEff >= 1200);
+                    bool allowRichStandBolt = (lastStandDump && cp->cplayer->mana >= 60000);
+                    bool overcapManaBolt = (cp->cplayer->mana >= 140000);
+                    // Strict mathematical ROI gates (eliminates 41% full-HP & 78% solo-harass waste!):
+                    if (!possessedIntruder && lavaKnockbackBonus == 0 && !allowRichStandBolt && !overcapManaBolt) {
+                        if (boltRaw > 2500 && c.hpPercent > 48) {
+                            return INT32_MIN;  // Don't tickle healthy titans (>2500 raw) — enemy Heal wins 1:5!
+                        }
+                        if (!isOneShotBolt && c.allyCluster == 0 && !c.onOwnTile) {
+                            return INT32_MIN;  // Never solo-harass a non-lethal enemy with 0 allies nearby!
+                        }
+                        if (c.hpPercent > 65 && !(glassCannonBolt && c.allyCluster >= 2 && c.hpPercent <= 75)) {
+                            return INT32_MIN;  // Never bolt >65% HP except focused glass-cannon <=75% HP!
+                        }
+                        if (glassCannonBolt && !isOneShotBolt && c.allyCluster < 2 && c.hpPercent > 50) {
+                            return INT32_MIN;  // Only snipe >50% HP glass cannons when focused by >=2 allies!
+                        }
                     }
-                    // v29.0 A10-4 + A10-12: Stop burning 8M+ mana Bolting full-HP targets (keeps Monk Lv1-2 via glassCannonBolt,
-                    // lava knockbacks, Possessed, heartInDanger, and lastStandDump!).
-                    if (!tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
-                        && !lastStandDump && !glassCannonBolt) {
-                        if (c.level <= 2 && c.hpPercent >= 55) return INT32_MIN;
-                        if (c.hpPercent > 65 && cp->cplayer->mana < 130000) return INT32_MIN;
-                    }
-                    if (!tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
-                        && !glassCannonBolt && !eliteExecBolt && boltEff < 450
-                        && (c.hpPercent > 35 || isWorker(c.creature))
-                        && combatManaPct < 75) {
-                        return INT32_MIN;
-                    }
-                    // v14.0 + v29.0 A6-11: Allow sniper glass-cannon Bolt from 35k mana & Smart Heal-vs-Kill execute!
-                    if (healFirstEco && !tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
-                        && !lastStandDump
-                        && (combatManaPct < 55 || hasUrgentAllyHeal)) {
-                        bool isExecute = (c.hpPercent <= 30 && boltEff >= 1500) || (c.hpPercent <= 24 && c.level >= 3);
-                        bool isSniperOk = (glassCannonBolt && !holdHornyWarchest && cp->cplayer->mana >= 55000
-                                           && (!hasUrgentAllyHeal || killBeatsWeakHeal));
-                        bool isOwnCapture = (wantPrisonCapture && c.onOwnTile && c.level >= 2
-                                             && !isWorker(c.creature) && c.hpPercent <= 45);
-                        if (!isExecute && !isSniperOk && !isOwnCapture) {
+                    // HARD ZERO invariant (A16-1): Below 20k mana NEVER bolt >55% HP outside Possessed/Lava!
+                    if (!possessedIntruder && lavaKnockbackBonus == 0 && cp->cplayer->mana < 20000) {
+                        if (c.hpPercent > 55) return INT32_MIN;
+                        if (!eliteExecBolt && !(glassCannonBolt && (isOneShotBolt || c.allyCluster >= 2))) {
                             return INT32_MIN;
                         }
                     }
-                    int overkillPen = (c.hpPercent <= 20 && c.attackersOnTarget >= 2 && c.level <= 4) ? 220 : 0;
-                    int synMod = 0;
-                    if (healLightSyn) {
-                        if (c.hpPercent <= 40) synMod += 160;
-                        if (wantPrisonCapture && c.onOwnTile && !isWorker(c.creature)
-                            && (c.hpPercent <= 65 || c.nearbyEnemies <= 2)) {
-                            synMod += 135;
-                        }
-                        if (!c.onOwnTile && c.hpPercent > 75 && !healCandidates.empty() && !glassCannonBolt) {
-                            synMod -= 110;
+                    if (!tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
+                        && !lastStandDump && !overcapManaBolt && !isOneShotBolt) {
+                        if (c.level <= 2 && c.hpPercent >= 55) return INT32_MIN;
+                        if (boltEff < 450 && (c.hpPercent > 35 || isWorker(c.creature)) && combatManaPct < 75) {
+                            return INT32_MIN;
                         }
                     }
-                    int sniperBonus = glassCannonBolt ? (170 + std::min(180, boltRng / 12)) : 0;
-                    int healVsKillBonus = (killBeatsWeakHeal && eliteExecBolt && c.hpPercent <= 30) ? 350 : 0;
-                    int vipExec = (eliteExecBolt && c.hpPercent <= 30) ? 185
-                                  : ((tactics->synergy.assassinWeight >= 55 && c.level >= 3 && c.hpPercent <= 40 && !isWorker(c.creature)) ? 120 : 0);
-                    int possBonus = possessedIntruder ? 380 : 0;
-                    return c.combatScore + c.level * 30 + (c.hpPercent <= 50 ? 110 : 0) + sniperBonus + healVsKillBonus
-                           + vipExec + possBonus + lavaKnockbackBonus + (c.attackersOnTarget == 0 ? 40 : 0)
-                           + offenseMod + synMod - manaPen - overkillPen;
+                    bool ownCaptureBolt = (wantPrisonCapture && c.onOwnTile && c.level >= 2
+                                           && !isWorker(c.creature) && (curHpB <= effBurstB || c.hpPercent <= 45));
+                    if (healFirstEco && !tactics->situation.heartInDanger && !possessedIntruder && lavaKnockbackBonus == 0
+                        && !lastStandDump && !overcapManaBolt
+                        && (combatManaPct < 50 || hasUrgentAllyHeal)) {
+                        bool isSniperOk = (glassCannonBolt && !holdHornyWarchest && cp->cplayer->mana >= 45000
+                                           && c.allyCluster >= 2 && c.hpPercent <= 70
+                                           && (!hasUrgentAllyHeal || killBeatsWeakHeal));
+                        if (!eliteExecBolt && !isSniperOk && !ownCaptureBolt) {
+                            return INT32_MIN;
+                        }
+                    }
+                    int overkillPen = (c.hpPercent <= 12 && curHpB <= 200 && c.attackersOnTarget >= 2 && c.level <= 4) ? 240 : 0;
+                    int boltEcs = computeBoltEcs1k(c, lavaKnockbackBonus > 0, possessedIntruder, ownCaptureBolt);
+                    return std::min(2200, (boltEcs * 90) / 100) + (isOneShotBolt ? 240 : (isFocusKillBolt ? 120 : 0))
+                           + offenseMod - manaPen - overkillPen;
                 },
                 wantPrisonCapture ? "finish-or-capture" : "focus-nuke");
         }
@@ -1815,9 +1947,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     // v18.3 cleanup: Removed duplicate heal-fallback-lair pullout here because tickProCombatUnitMicro()
     // handles low-HP pull-out with unified cooldowns, Hatchery/Lair selection & frontline guard (zero ping-pong!).
 
-    if (shouldLogThrottled(tactics->spellSkipLogged, tactics->lastSpellSkipLogTick, tick, 300u)) {
+    if ((lastSkipSpellId != 0 || hadReadySpell || hadReserveBlock)
+        && (!healCandidates.empty() || !enemyCandidates.empty())
+        && shouldLogThrottled(tactics->spellSkipLogged, tactics->lastSpellSkipLogTick, tick, 300u)) {
         const char *reason = hadReadySpell ? lastSkipReason
                              : hadReserveBlock ? "mana-reserve"
+                             : (lastSkipSpellId != 0 && lastSkipReason) ? lastSkipReason
                              : "no-ready-spell";
         aiLog("[smart_ai] spell skip: player=%d tick=%u reason=%s spell=%d(%s) "
               "mana=%d reserve=%d alliesWounded=%d enemies=%d",
@@ -1827,6 +1962,112 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     }
     return tendancySpeedLeft;
 }
+// ============================================================================
+// v29.0 A16-21: Smart Horned Reaper Auto-Dismiss via Slap (GameAction 62 -> state 0xF2)
+// Binary verified (DKII-DX.exe 0x0048B8A0 & 0x004C0F80): one SlapCreature on own Horned Reaper
+// immediately transitions him to state 0xF2 (return to Underworld) on ANY tile, stopping mana drain!
+// ============================================================================
+static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tactics,
+                                   uint32_t tick, char tendancySpeedLeft) {
+    if (!cp || !cp->cplayer || !cp->world || !tactics || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    dk2::CCreature *reaper = nullptr;
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+        if (c && c->f3C_health > 0 && isCreatureHornedReaper(cp->world, c)) {
+            reaper = c;
+            break;
+        }
+    }
+    if (!reaper) {
+        tactics->reaperIdleSinceTick = 0u;
+        return tendancySpeedLeft;
+    }
+    // Already returning to Underworld (0xF2) or still in summon animation / unslappable
+    if (reaper->cstate.currentStateId == 0xF2 || !reaper->sub_4918B0(myTag)) {
+        return tendancySpeedLeft;
+    }
+    // Let Horny finish summon & engage for at least 80 ticks (4 seconds) before considering dismiss
+    if (tactics->hornyAttempted && tick >= tactics->lastHornyTick && (tick - tactics->lastHornyTick) < 80u) {
+        tactics->reaperIdleSinceTick = 0u;
+        return tendancySpeedLeft;
+    }
+    if (tactics->lastReaperDismissTick != 0u && tick >= tactics->lastReaperDismissTick
+        && (tick - tactics->lastReaperDismissTick) < 40u) {
+        return tendancySpeedLeft;
+    }
+    int rx = (int) (reaper->f16_pos.x >> 12);
+    int ry = (int) (reaper->f16_pos.y >> 12);
+    int mapW = cp->world->v_getCMapWidth_508FA0();
+    int mapH = cp->world->v_getCMapHeight_508FB0();
+    if (rx < 1 || ry < 1 || rx >= mapW - 1 || ry >= mapH - 1) return tendancySpeedLeft;
+
+    int visW = 0, visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    int visEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, rx, ry, 10);
+    bool visEnemyDoorNear = hasVisibleEnemyDoorOrTrapInBox(cp, visGrid, visW, visH, rx, ry, 8, false);
+    bool visEnemyRoomNear = false;
+    bool visEnemyHeartNear = false;
+    for (int dy = -8; dy <= 8 && !visEnemyHeartNear; dy += 2) {
+        int qy = ry + dy;
+        if (qy < 1 || qy >= mapH - 1) continue;
+        for (int dx = -8; dx <= 8 && !visEnemyHeartNear; dx += 2) {
+            int qx = rx + dx;
+            if (qx < 1 || qx >= mapW - 1) continue;
+            if (!isGridCellVisible(visGrid, visW, visH, qx, qy)) continue;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(qx, qy);
+            if (!me) continue;
+            uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+            if (rTag == 0u || !isValidRoomTag(rTag)) continue;
+            dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+            if (!rm || rm->destroyed || rm->beingDeleted) continue;
+            if (rm->playerId == myTag || !isHostileKeeperId(cp, rm->playerId)) continue;
+            if (rm->typeId == CRoom_typeId_WoodenBridge || rm->typeId == CRoom_typeId__StoneBridge) continue;
+            if (rm->typeId == CRoom_typeId_DungeonHeart) {
+                visEnemyHeartNear = true;
+            } else {
+                visEnemyRoomNear = true;
+            }
+        }
+    }
+
+    bool noTargets = (visEnemiesNear == 0 && !visEnemyHeartNear && !visEnemyRoomNear
+                      && !visEnemyDoorNear && reaper->isInBattleFlag == 0);
+    if (noTargets) {
+        if (tactics->reaperIdleSinceTick == 0u || tick < tactics->reaperIdleSinceTick) {
+            tactics->reaperIdleSinceTick = tick;
+        }
+    } else {
+        tactics->reaperIdleSinceTick = 0u;
+    }
+
+    const char *dismissReason = nullptr;
+    if (noTargets && tactics->reaperIdleSinceTick > 0u && (tick - tactics->reaperIdleSinceTick) >= 50u) {
+        dismissReason = "no-targets-idle";
+    } else if (cp->cplayer->mana < 12000 && !visEnemyHeartNear && !visEnemyRoomNear && visEnemiesNear < 2
+               && !tactics->situation.heartInDanger) {
+        dismissReason = "low-mana-preserve";
+    }
+    if (!dismissReason) return tendancySpeedLeft;
+
+    dk2::GameAction act{};
+    act.data1 = reaper->f0_tagId;
+    act.data2 = 0;
+    act.data3 = 0;
+    act.actionKind = 62;  // SlapCreature (0x3E) -> Horned Reaper state 0xF2 despawn!
+    act.playerTagId = myTag;
+    if (cp->world->callActionHandler(&act) != 0) {
+        tactics->lastReaperDismissTick = tick;
+        tactics->reaperIdleSinceTick = 0u;
+        aiLog("[smart_ai] horny-dismiss: player=%d tick=%u slapped reaper tag=%d at (%d,%d) "
+              "reason=%s mana=%d visEn=%d room=%d heart=%d age=%ut",
+              (int) myTag, tick, (int) reaper->f0_tagId, rx, ry, dismissReason,
+              cp->cplayer->mana, visEnemiesNear, (int) visEnemyRoomNear, (int) visEnemyHeartNear,
+              (tick >= tactics->lastHornyTick) ? (tick - tactics->lastHornyTick) : 0u);
+        return (char) std::max(0, (int) tendancySpeedLeft - 1);
+    }
+    return tendancySpeedLeft;
+}
+
 char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !summonHorny()) return tendancySpeedLeft;
     if (!cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
@@ -1837,6 +2078,12 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
+    // v29.0 A16-21: Always monitor live Horned Reaper BEFORE cooldown check so we dismiss him via slap
+    // as soon as combat ends / enemy evacuates, saving 20k-80k mana!
+    if (playerHasHornedReaper(cp->cplayer)) {
+        return tickSmartReaperDismiss(cp, tactics, tick, tendancySpeedLeft);
+    }
+    tactics->reaperIdleSinceTick = 0u;
     if (!g_aiState.summonHornyInitLogged) {
         g_aiState.summonHornyInitLogged = true;
         aiLog("[smart_ai] summon-horny enabled: spellId=5(SummonHorny), validate=0x004BB8A0, "
@@ -1947,6 +2194,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     // or stalemateBreakActive + mana>=150k), allow summoning Horny right on our own floor next to a visible
     // openly-reachable enemy Door (bypasses early return 1660, no-visible-enemies 1747, and threat-below-threshold 1770!).
     bool siegeDoorBreachReady = false;
+    bool realLockedDoorBreach = false;
     {
         bool siegeCond = ((tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
                            && countLivingCombatCreatures(cp) >= 18 && tactics->situation.avgHpPct >= 80)
@@ -2007,12 +2255,76 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                                 if (reachOk) {
                                     bestDoorX = drx;
                                     bestDoorY = dry;
+                                    realLockedDoorBreach = true;
                                 }
                             }
                         }
                     }
                     if (nextD == dTag) break;
                     dTag = nextD;
+                }
+            }
+            bool lateStalemateHornyB = (tick >= 10000u
+                                        && (tactics->passport.playerCount >= 3u
+                                            || tactics->activeTempoMode == PlayerTactics::TempoModeKind::TimingPush
+                                            || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear));
+            int doorlessHornyManaGate = lateStalemateHornyB ? 115000 : 130000;
+            if (bestDoorX < 0 && (cp->flags & MCPF_CallToArmsInUse) == 0 && cp->cplayer->mana >= doorlessHornyManaGate) {
+                // v29.0 A14-18 + A16-22: Doorless Bunker-Breach Horny Summon — strictly ONLY on a visible
+                // enemy DungeonHeart OR a contested enemy room with >=3 visible enemies & >=5 own fighters nearby
+                // (eliminates 5/5 zero-kill empty-room Horny summons on Alcatraz!).
+                int pGuardR = 0;
+                for (uint16_t pTag = cp->world->playerList.allocatedList;
+                     pTag != 0 && pTag < 4096u && pGuardR < 32 && bestDoorX < 0; ++pGuardR) {
+                    auto *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                    if (!other) break;
+                    pTag = other->nextIdx;
+                    if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
+                    uint16_t rTagR = other->roomList;
+                    for (int rg = 0; rg < 64 && isValidRoomTag(rTagR) && bestDoorX < 0; ++rg) {
+                        auto *rm = (dk2::CRoom *) dk2::sceneObjects[rTagR];
+                        uint16_t nextR = rm->playerRoomListNodeY;
+                        if (!rm->destroyed && !rm->beingDeleted
+                            && rm->typeId != CRoom_typeId_WoodenBridge && rm->typeId != CRoom_typeId__StoneBridge) {
+                            // v29.0 A15-23: Check either centrePos OR firstSlab visible (doesn't miss partially visible enemy rooms!)
+                            int rx = (int) rm->centrePos.x, ry = (int) rm->centrePos.y;
+                            if (!isGridCellVisible(visB, visWB, visHB, rx, ry)
+                                && rm->firstSlab.x >= 2 && rm->firstSlab.y >= 2
+                                && isGridCellVisible(visB, visWB, visHB, (int) rm->firstSlab.x, (int) rm->firstSlab.y)) {
+                                rx = (int) rm->firstSlab.x;
+                                ry = (int) rm->firstSlab.y;
+                            }
+                            if (rx >= 2 && ry >= 2 && rx < mapWB - 2 && ry < mapHB - 2
+                                && isGridCellVisible(visB, visWB, visHB, rx, ry)) {
+                                bool roomWorthHorny = (rm->typeId == CRoom_typeId_DungeonHeart)
+                                                      || (countFairEnemyCombatNearTile(cp, visB, visWB, visHB, rx, ry, 8) >= 3
+                                                          && countOwnCombatNearTile(cp, rx, ry, 14) >= 5);
+                                if (!roomWorthHorny) {
+                                    if (nextR == rTagR) break;
+                                    rTagR = nextR;
+                                    continue;
+                                }
+                                bool hasOwnFloorR = false;
+                                for (int oy = -6; oy <= 6 && !hasOwnFloorR; oy += 2) {
+                                    for (int ox = -6; ox <= 6; ox += 2) {
+                                        int fx = rx + ox, fy = ry + oy;
+                                        if (fx < 2 || fy < 2 || fx >= mapWB - 2 || fy >= mapHB - 2) continue;
+                                        dk2::MyMapElement *fme = cp->world->v_getMapElem(fx, fy);
+                                        if (fme && (fme->_playerIdFFF & 0x0FFFu) == myTagB
+                                            && isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(fme->arr6DA4A8_idx))) {
+                                            hasOwnFloorR = true; break;
+                                        }
+                                    }
+                                }
+                                if (hasOwnFloorR && isTileReachableByOpenGrid(cp, visB, visWB, visHB, (uint16_t) rx, (uint16_t) ry)) {
+                                    bestDoorX = rx;
+                                    bestDoorY = ry;
+                                }
+                            }
+                        }
+                        if (nextR == rTagR) break;
+                        rTagR = nextR;
+                    }
                 }
             }
             if (bestDoorX > 0) {
@@ -2135,16 +2447,20 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     }
 
     int minThreat = summonHornyMinThreat();
-    // v29.0 A6-12 + A9-6 (Horny Overcap Trigger — strictly NO bare fightingCount>=2!):
-    // When mana >= 175k (88%+ cap), summon immediately on any real reachable contact (visEnemiesAtAnchor>=2 or enemy room/heart/door)!
+    int ownNearHornyAnchor = countOwnCombatNearTile(cp, (int) chkX, (int) chkY, 14);
+    bool ownArmyCommitted = (fightingCount >= 3 || ownNearHornyAnchor >= 4);
+    // v29.0 A6-12 + A9-6 + A16-22 (Horny Overcap & Anti-Empty-Summon Gate):
+    // Require real enemy mass OR direct enemy Heart/locked-door breach, AND local army commitment outside Heart defense!
     bool overcapHornyReady = (cp->cplayer->mana >= 175000
-                              && (visEnemiesAtAnchor >= 2 || hasReachableEnemyRoomNear
-                                  || hasReachableEnemyHeartNear || siegeDoorBreachReady));
+                              && ((visEnemiesAtAnchor >= 2 && ownArmyCommitted)
+                                  || hasReachableEnemyHeartNear
+                                  || realLockedDoorBreach
+                                  || (hasReachableEnemyRoomNear && ownNearHornyAnchor >= 5)));
     bool highValueAnchorClash = overcapHornyReady
-                                || (visEnemiesAtAnchor >= 4)
-                                || (visEnemiesAtAnchor >= 3 && visEnemyPowerAtAnchor >= 4500)
+                                || (visEnemiesAtAnchor >= 4 && (ownArmyCommitted || tactics->situation.heartInDanger))
+                                || (visEnemiesAtAnchor >= 3 && visEnemyPowerAtAnchor >= 4500 && (ownArmyCommitted || tactics->situation.heartInDanger))
                                 || (visEnemiesAtAnchor >= 2 && fightingCount >= 3
-                                    && (visEnemyPowerAtAnchor >= 3500 || maxThreat >= 1200))
+                                    && visEnemyPowerAtAnchor >= 3500 && maxThreat >= 1200)
                                 || hasReachableEnemyHeartNear
                                 || siegeDoorBreachReady;
     bool fightSatisfiesThreshold = highValueAnchorClash
@@ -2166,12 +2482,36 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     int spellCost = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellSummonHorny);
     const char *arbReason = nullptr;
     int arbReserve = computeArbitratedManaReserve(cp, tactics, ManaConsumer::SummonHorny, &arbReason);
-    // v22.9: During a real Heart siege / heart-in-danger, summon Horny as soon as we can afford
-    // spellCost + 5k (don't die with 112k mana waiting for the 120k peacetime luxury floor!).
+    // v22.9 + v29.0 A16-23: Stepped mana floor so Horny ALWAYS has post-cast work mana!
+    // Offensive: spellCost + 30k (130k, clamped by maxMana-5k) | Defense: spellCost + 15k (115k)
+    // True Heart Crisis (Heart < 90% HP or >=4 enemies at Heart): spellCost + 5k (105k).
+    int ownHeartHpPctH = 100;
+    {
+        dk2::CRoom *hRm = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &hRm) && hRm && !hRm->destroyed) {
+            int refMaxH = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
+            ownHeartHpPctH = std::clamp((int) ((int64_t) hRm->health * 100 / std::max(1, refMaxH)), 0, 100);
+        }
+    }
     bool emergencyHorny = (siegeAlarm || tactics->situation.heartInDanger);
-    int requiredMana = emergencyHorny
+    bool trueHeartCrisis = (ownHeartHpPctH < 90 || visEnemiesAtHeart >= 4
+                            || (tactics->situation.heartInDanger && visEnemiesAtAnchor >= 5));
+    // v29.0 A16-124: In lategame 3P/4P stalemates or active finisher tempo (>=10k), allow offensive Horny
+    // at spellCost + 15k (115k, still leaving 15k work mana + 0xF2 slap-dismiss!) instead of holding to 130k!
+    bool lateStalemateHorny = (tick >= 10000u
+                               && (tactics->passport.playerCount >= 3u
+                                   || tactics->activeTempoMode == PlayerTactics::TempoModeKind::TimingPush
+                                   || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear));
+    int offensiveExtraWork = lateStalemateHorny ? 15000 : 30000;
+    int maxWorkFloor = std::max(spellCost + 5000, cp->cplayer->maxMana - 5000);
+    int requiredMana = trueHeartCrisis
                        ? (spellCost + 5000)
-                       : std::max({spellCost, summonHornyMinMana(), smartManaArbitrage() ? arbReserve : 0});
+                       : (emergencyHorny
+                          ? std::min(spellCost + 15000, maxWorkFloor)
+                          : std::min(std::max({spellCost + offensiveExtraWork,
+                                               lateStalemateHorny ? (spellCost + 15000) : summonHornyMinMana(),
+                                               smartManaArbitrage() ? arbReserve : 0}),
+                                     maxWorkFloor));
     if (cp->cplayer->mana < requiredMana || !cp->cplayer->fun_4C1740(spellCost)) {
         if (smartManaArbitrage() && cp->cplayer->mana >= std::max(spellCost, summonHornyMinMana())
             && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
@@ -2196,7 +2536,8 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     bool foundTile = false;
     // v29.0 Stage 1 (#10): Prefer open corridor axis / adjacent-to-door tiles over dead-end wall corners
     // next to locked doors so Horned Reaper never spawns trapped in a side pocket!
-    auto searchRing = [&](uint16_t cx, uint16_t cy, int minR, int maxR) {
+    auto searchRing = [&](uint16_t cx, uint16_t cy, int minR, int maxR) -> bool {
+        bool foundLocal = false;
         int bestCandScore = INT32_MIN;
         for (int r = minR; r <= maxR; ++r) {
             for (int dy = -r; dy <= r; ++dy) {
@@ -2251,18 +2592,19 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                     if (sc > bestCandScore) {
                         bestCandScore = sc;
                         summonPos = candidate;
-                        foundTile = true;
+                        foundLocal = true;
                     }
                 }
             }
-            if (foundTile && bestCandScore >= 0) break;
+            if (foundLocal && bestCandScore >= 0) break;
         }
+        return foundLocal;
     };
 
-    // v29.0 Stage 0 (#21): Wider searchRing(0..7) around battle anchor; ONLY fall back to own Heart
+    // v29.0 Stage 0 (#21) + A16-108: Wider searchRing(0..7) around battle anchor; ONLY fall back to own Heart
     // during emergencyHorny or when battle is already within r<=16 of our Heart (never summon Horny at home
     // for a far-away attack and drop an offensive CTA on our own Heart!).
-    searchRing(anchorX, anchorY, 0, 7);
+    foundTile = searchRing(anchorX, anchorY, 0, 7);
     bool summonedAtOwnHeartFallback = false;
     if (!foundTile) {
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
@@ -2270,7 +2612,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             int dxH = (int) anchorX - (int) heart->x;
             int dyH = (int) anchorY - (int) heart->y;
             if (emergencyHorny || (dxH * dxH + dyH * dyH) <= 16 * 16) {
-                searchRing(heart->x, heart->y, 1, 3);
+                foundTile = searchRing(heart->x, heart->y, 1, 3);
                 if (foundTile) summonedAtOwnHeartFallback = true;
             }
         }
@@ -2295,6 +2637,9 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     int manaBefore = cp->cplayer->mana;
     int castOk = cp->cplayer->fun_4BBD30(kSpellSummonHorny, &summonPos, nullptr);
     if (castOk) {
+        ++tactics->hornyCastCount;
+    }
+    if (castOk) {
         invalidateTickCaches(cp);
         // v26.0 + v27.0 Wave 2 (Horny Spearhead Breach):
         // If Horny is summoned offensively in front of a visible fortified enemy door/choke, let Horny
@@ -2306,10 +2651,11 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             int sy = (int) (summonPos.y >> 12);
             int visWSh = 0, visHSh = 0;
             const std::vector<uint8_t> &visSh = getFairVisibilityGrid(cp, *tactics, 3, 5, visWSh, visHSh);
-            // P0 #4: Detect real built enemy Doors/Traps in wider r<=7 around Horny summon point!
-            // If CTA isn't already running, hold army CTA for Horny Spearhead until Horny breaches the door!
-            if ((cp->flags & MCPF_CallToArmsInUse) == 0
-                && hasVisibleEnemyDoorOrTrapInBox(cp, visSh, visWSh, visHSh, sx, sy, 7, false)) {
+            // P0 #4 + v29.0 A16-24: Hold army CTA for Horny Spearhead STRICTLY when a real built enemy Door/Trap
+            // is visibly blocking (NEVER pause 180t on an open room or Heart when enable-doors=false!).
+            if (!summonedAtOwnHeartFallback && (cp->flags & MCPF_CallToArmsInUse) == 0
+                && (realLockedDoorBreach
+                    || hasVisibleEnemyDoorOrTrapInBox(cp, visSh, visWSh, visHSh, sx, sy, 6, false))) {
                 spearheadFortified = true;
                 recordHornySpearheadSummon(*tactics, (uint16_t) sx, (uint16_t) sy, tick);
             }
@@ -2319,7 +2665,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             && !tactics->situation.heartInDanger && (cp->flags & MCPF_CallToArmsInUse) == 0
             && cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3
             && cp->cplayer->sub_4BE390(kSpellCallToArms) == 0
-            && cp->cplayer->mana >= 12000) {
+            && cp->cplayer->mana >= 8000) {
             if (cp->cplayer->fun_4BBD30(kSpellCallToArms, &summonPos, nullptr)) {
                 invalidateTickCaches(cp);
                 cp->flags |= MCPF_CallToArmsInUse;

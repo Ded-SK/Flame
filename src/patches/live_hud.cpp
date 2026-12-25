@@ -764,9 +764,23 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
         }
     }
 
-    if (!g_hudVisible) return;
     if (!offScreenSurf || !offScreenSurf->dd_surf.dd_surface) return;
     if (patch::opengl_patch::enabled) return;
+
+    uint32_t tick = world->getGameTick();
+    // v29.0 A14-4: Spectator Mode winner banner (strictly visual, never auto-closes, zero sandbox impact!)
+    const KeeperRow *spectatorWinner = nullptr;
+    if (spectatorMode && !patch::ai_sandbox::enabled() && tick >= 300u && rows.size() >= 2) {
+        int aliveKeepers = 0;
+        for (const KeeperRow &r : rows) {
+            if (r.alive) {
+                ++aliveKeepers;
+                spectatorWinner = &r;
+            }
+        }
+        if (aliveKeepers != 1) spectatorWinner = nullptr;
+    }
+    if (!g_hudVisible && !spectatorWinner) return;
 
     int surfW = offScreenSurf->surf.size.w;
     int surfH = offScreenSurf->surf.size.h;
@@ -780,7 +794,6 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
     }
     surfW = std::max(640, surfW);
     surfH = std::max(480, surfH);
-    uint32_t tick = world->getGameTick();
 
     HDC hdc = nullptr;
     if (SUCCEEDED(offScreenSurf->dd_surf.dd_surface->GetDC(&hdc)) && hdc) {
@@ -788,16 +801,57 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
         if (GetClipBox(hdc, &clipRc) != ERROR && (clipRc.right - clipRc.left) >= 640) {
             surfW = std::min(surfW, (int) (clipRc.right - clipRc.left));
         }
-        int panelW = spectatorMode ? std::min(510, surfW - 24) : 320;
-        int panelH = spectatorMode ? (58 + (int) rows.size() * 20 + 72) : 138;
-        int x0 = std::max(10, surfW - panelW - 14);
-        int y0 = 12;
-        if (y0 + panelH <= surfH) {
-            paintHudPanel(hdc, x0, y0, panelW, panelH, spectatorMode, tick, rows);
+        if (g_hudVisible) {
+            int panelW = spectatorMode ? std::min(510, surfW - 24) : 320;
+            int panelH = spectatorMode ? (58 + (int) rows.size() * 20 + 72) : 138;
+            int x0 = std::max(10, surfW - panelW - 14);
+            int y0 = 12;
+            if (y0 + panelH <= surfH) {
+                paintHudPanel(hdc, x0, y0, panelW, panelH, spectatorMode, tick, rows);
+            }
+        }
+        if (spectatorWinner) {
+            int bw = std::min(560, surfW - 40);
+            int bh = 54;
+            int bx = (surfW - bw) / 2;
+            int by = 18;
+            RECT brc{bx, by, bx + bw, by + bh};
+            HBRUSH bgBr = CreateSolidBrush(RGB(18, 14, 10));
+            FillRect(hdc, &brc, bgBr);
+            DeleteObject(bgBr);
+            HPEN bPen = CreatePen(PS_SOLID, 2, RGB(225, 185, 70));
+            HGDIOBJ oldP = SelectObject(hdc, bPen);
+            HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, bx, by, bx + bw, by + bh);
+            SelectObject(hdc, oldB);
+            SelectObject(hdc, oldP);
+            DeleteObject(bPen);
+            SetBkMode(hdc, TRANSPARENT);
+            static HFONT s_bannerFont = nullptr;
+            if (!s_bannerFont) {
+                s_bannerFont = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
+                                           DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+            }
+            HGDIOBJ oldF = s_bannerFont ? SelectObject(hdc, s_bannerFont) : nullptr;
+            char msg[180];
+            const char *wArch = nullptr, *wGam = nullptr, *wPh = nullptr, *wTmp = nullptr;
+            if (patch::smart_ai::getKeeperLiveBrief((uint16_t) spectatorWinner->tag, wArch, wGam, wPh, wTmp) && wArch) {
+                std::snprintf(msg, sizeof(msg), "MATCH FINISHED  -  WINNER: Keeper P%d (%s)  |  Press ESC to exit",
+                              spectatorWinner->playerNum, wArch);
+            } else {
+                std::snprintf(msg, sizeof(msg), "MATCH FINISHED  -  WINNER: Keeper P%d  |  Press ESC to exit",
+                              spectatorWinner->playerNum);
+            }
+            SetTextColor(hdc, RGB(255, 220, 96));
+            DrawTextA(hdc, msg, -1, &brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (oldF) SelectObject(hdc, oldF);
         }
         offScreenSurf->dd_surf.dd_surface->ReleaseDC(hdc);
         return;
     }
+
+    if (!g_hudVisible) return;
 
     int panelW = spectatorMode ? std::min(510, surfW - 24) : 320;
     int panelH = spectatorMode ? (58 + (int) rows.size() * 20 + 72) : 138;

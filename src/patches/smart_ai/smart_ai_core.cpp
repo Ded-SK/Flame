@@ -1,15 +1,11 @@
 #include "smart_ai_internal.h"
+#include "patches/live_hud.h"
 #include <random>
 
 using namespace patch::smart_ai::detail;
 
 namespace patch::smart_ai::detail {
     AiState g_aiState;
-
-    // v21.5 + v29.0 A5-2 (#4): Global SP match-level anti-repeat shift (never shifts only pSlot==0 -> 0% dupes on 4P!)
-    static uint32_t g_lastSpMatchSeed = 0u;
-    static uint32_t g_lastSpMatchShift = 0u;
-    static int8_t g_lastSpSlot0Arch = -1;
 
     inline uint32_t hashArchetypeSeed(uint32_t seed) {
         uint32_t h = seed ^ 0x9E3779B9u;
@@ -42,7 +38,7 @@ namespace patch::smart_ai::detail {
             pool[n++] = KA::TempoAggressor;
             pool[n++] = KA::ShadowRaider;
             pool[n++] = KA::Trapmaster;
-            pool[n++] = KA::NecroLord;
+            pool[n++] = KA::SiegeBreaker;
             if (roomAvail(CRoom_typeId_WoodenBridge) || roomAvail(CRoom_typeId__StoneBridge)) {
                 pool[n++] = KA::RiftTactician;
                 if (tactics && tactics->passport.computed
@@ -88,11 +84,11 @@ namespace patch::smart_ai::detail {
             }
         } else {
             pool[n++] = KA::GoldenTycoon;
-            pool[n++] = KA::SiegeBreaker;
             pool[n++] = KA::PyroDespot;
             pool[n++] = KA::ArcaneOverlord;
             if (roomAvail(CRoom_typeId_CombatPit)) pool[n++] = KA::JuggernautTide;
             if (roomAvail(CRoom_typeId_Temple))    pool[n++] = KA::DarkTemplar;
+            if (n < 4) pool[n++] = KA::JuggernautTide;  // Rich-exclusive fallback (never collides with Mid!)
         }
         if (n <= 0) return KA::TempoAggressor;
 
@@ -154,7 +150,13 @@ namespace patch::smart_ai::detail {
 
     void clearAllAiState(const std::wstring &newMapName) {
         flushAiLogs();
+        uint32_t prevSpSeed = g_aiState.spLastMatchSeed;
+        uint32_t prevSpShift = g_aiState.spLastMatchShift;
+        int8_t prevSpArch = g_aiState.spLastSlot0Arch;
         g_aiState = AiState();
+        g_aiState.spLastMatchSeed = prevSpSeed;
+        g_aiState.spLastMatchShift = prevSpShift;
+        g_aiState.spLastSlot0Arch = prevSpArch;
         g_aiState.tactics.reserve(16);
         g_aiState.mapName = newMapName;
         // v20.3/v21.5: In single-player Skirmish/Campaign, stock DK2 resets CWorld::gameSeed to a fixed
@@ -175,8 +177,13 @@ namespace patch::smart_ai::detail {
             int sbSeed = patch::ai_sandbox::seedOverride();
             if (sbSeed != 0) return (uint32_t) sbSeed;
         }
-        uint32_t base = (cp && cp->world) ? cp->world->gameSeed : 0u;
-        return base ^ g_aiState.matchEntropy;
+        // v29.0 A16-83: Capture CWorld::gameSeed once per match (reset in clearAllAiState) so all Keepers
+        // in live Skirmish/MP share one deterministic match seed -> guaranteed 0% duplicate initialArch!
+        if (!g_aiState.initialWorldSeedSet && cp && cp->world) {
+            g_aiState.initialWorldSeed = cp->world->gameSeed;
+            g_aiState.initialWorldSeedSet = true;
+        }
+        return g_aiState.initialWorldSeed ^ g_aiState.matchEntropy;
     }
 
     void syncMapState() {
@@ -240,7 +247,7 @@ namespace patch::smart_ai::detail {
         case PlayerTactics::KeeperArchetype::ArcaneOverlord:  return "ArcaneOverlord";
         case PlayerTactics::KeeperArchetype::BloodWarlord:    return "BloodWarlord";
         case PlayerTactics::KeeperArchetype::ShadowRaider:    return "ShadowRaider";
-        case PlayerTactics::KeeperArchetype::NecroLord:       return "NecroLord";
+        case PlayerTactics::KeeperArchetype::Deprecated_Unused6: return "Deprecated";
         case PlayerTactics::KeeperArchetype::IronBastion:     return "IronBastion";
         case PlayerTactics::KeeperArchetype::CrimsonAssassin: return "CrimsonAssassin";
         case PlayerTactics::KeeperArchetype::PyroDespot:      return "PyroDespot";
@@ -265,16 +272,16 @@ namespace patch::smart_ai::detail {
         uint32_t maskedH = baseH & 0xCFFFFFFFu;
         bool isMp = (dk2::MyResources_instance.gameCfg.useFe_playMode == 3);
         if (!isMp && !patch::ai_sandbox::enabled()) {
-            if (seed != g_lastSpMatchSeed) {
+            if (seed != g_aiState.spLastMatchSeed) {
                 PlayerTactics::KeeperArchetype s0 = pickBudgetTierArchetype(
                     cp, nullptr, PlayerTactics::EconomyTier::Mid, maskedH, 0u, 0u);
-                g_lastSpMatchShift = ((int8_t) s0 == g_lastSpSlot0Arch) ? 1u : 0u;
-                uint32_t shiftedSeed = maskedH | ((g_lastSpMatchShift & 3u) << 28);
-                g_lastSpSlot0Arch = (int8_t) pickBudgetTierArchetype(
-                    cp, nullptr, PlayerTactics::EconomyTier::Mid, shiftedSeed, 0u, g_lastSpMatchShift);
-                g_lastSpMatchSeed = seed;
+                g_aiState.spLastMatchShift = ((int8_t) s0 == g_aiState.spLastSlot0Arch) ? 1u : 0u;
+                uint32_t shiftedSeed = maskedH | ((g_aiState.spLastMatchShift & 3u) << 28);
+                g_aiState.spLastSlot0Arch = (int8_t) pickBudgetTierArchetype(
+                    cp, nullptr, PlayerTactics::EconomyTier::Mid, shiftedSeed, 0u, g_aiState.spLastMatchShift);
+                g_aiState.spLastMatchSeed = seed;
             }
-            matchShift = g_lastSpMatchShift;
+            matchShift = g_aiState.spLastMatchShift;
         }
         // Encode unified hashed seed + matchShift (bit 28..29) so Phase 1 & Phase 2 produce identical Mid picks!
         outSeed = maskedH | ((matchShift & 3u) << 28);
@@ -303,7 +310,7 @@ namespace patch::smart_ai::detail {
     PortalSpeciesBudget computePortalSpeciesBudget(dk2::MyComputerPlayer *cp, const RoomInventory &inv) {
         PortalSpeciesBudget b{};
         if (!cp || !cp->cplayer || !cp->world) return b;
-        b.portalCap = (cp->cplayer->maxCreatures > 0) ? (int) cp->cplayer->maxCreatures : 15;
+        b.portalCap = computeEffectivePortalCap(cp);
         b.ownedPortals = 0;
         uint16_t myTag = cp->cplayer->f0_tagId;
         int w = cp->world->v_getCMapWidth_508FA0();
@@ -385,31 +392,41 @@ namespace patch::smart_ai::detail {
         int ownedPortals = countRoomsOfType(cp, CRoom_typeId_Entrance);
         int totalWealth = cp->cplayer->money + (int) cp->cplayer->statictics.goldMined;
         bool knownGemRich = tactics.gemEconomyOnline || tactics.hasSafeGem;
-        // v29.0 A11-15: Map-fair Poor/Mid/Rich thresholds! Under fairStaticMapBriefing(), inspect map-wide
-        // briefingPois (Gem/Portal abundance) so Poor-tier maps give ALL players Poor pool (not just lagging slots!);
-        // under Strict-Fog (!fairStaticMapBriefing()), rely STRICTLY on explored/observed economy!
+        // v29.0 A11-15 + A16-102: Symmetric map-fair Poor/Mid/Rich thresholds! Under fairStaticMapBriefing(),
+        // inspect map-wide briefingPois & briefingGoldVeins for BOTH Poor AND Rich (ownHalfGems>=1 or abundant mapGems),
+        // restoring canonical ~25-30% Rich[5] variety (ArcaneOverlord/GoldenTycoon/PyroDespot/JuggernautTide/DarkTemplar)
+        // after core4x4-first sped up CombatPit (724t) ahead of first Gem mine! Zero dupes (disjoint 5/5/5 pools).
         bool briefingPoorMap = false;
+        bool briefingRichMap = false;
         if (patch::smart_ai::fairStaticMapBriefing() && (!tactics.briefingPois.empty() || !tactics.briefingGoldVeins.empty())) {
-            int mapGems = 0, mapPortals = 0;
-            // v29.0 A12-3: Correct StaticPoi::kind (1=Portal, 2=NeutralRoom, 3=ManaVault, 4=GoldHint) & briefingGoldVeins for Gems!
+            int mapGems = 0, ownHalfGems = 0, mapPortals = 0;
             for (const auto &poi : tactics.briefingPois) {
-                if (poi.kind == 1u) ++mapPortals;
+                if (poi.kind == PlayerTactics::StaticPoi::kPortal) ++mapPortals;
             }
             for (const auto &v : tactics.briefingGoldVeins) {
-                if (v.isGem) ++mapGems;
+                if (v.isGem) {
+                    ++mapGems;
+                    if (v.ownHalf) ++ownHalfGems;
+                }
             }
-            if (mapGems == 0 && mapPortals <= std::max(2, tactics.passport.playerCount)) {
+            int pCnt = std::max(2, (int) tactics.passport.playerCount);
+            if (mapGems == 0 && mapPortals <= pCnt) {
                 briefingPoorMap = true;
             }
+            // v29.0 A16-126: Balanced 3-tier calibration (~33% Rich / ~37% Mid / ~30% Poor instead of 58/29/13%!)
+            if (ownHalfGems >= 2 || (mapGems >= pCnt + 2 && mapPortals >= pCnt)) {
+                briefingRichMap = true;
+            }
         }
-        bool richSignals = tactics.gemEconomyOnline
+        bool richSignals = (tactics.gemEconomyOnline && totalWealth >= 95000)
+                           || briefingRichMap
                            || (tactics.hasSafeGem && ownedPortals >= 2)
-                           || totalWealth >= 85000;
+                           || totalWealth >= 115000;
         bool poorSignals = !richSignals && !tactics.hasSafeGem && ownedPortals <= 1
                            && (briefingPoorMap
                                || tactics.passport.isIslandMap
                                || tactics.safeEcoDeficitMode
-                               || (tactics.safeEcoComputed && tactics.safeGoldRemaining < 55000 && cp->cplayer->money < 22000));
+                               || (tactics.safeEcoComputed && tactics.safeGoldRemaining < 65000 && cp->cplayer->money < 26000));
         PlayerTactics::EconomyTier evalTier = richSignals ? PlayerTactics::EconomyTier::Rich
                                                           : (poorSignals ? PlayerTactics::EconomyTier::Poor
                                                                          : PlayerTactics::EconomyTier::Mid);
@@ -478,15 +495,22 @@ namespace patch::smart_ai::detail {
                   (int) cp->cplayer->f0_tagId, openingBranchName(t.openingBranch),
                   keeperArchetypeName(t.archetype), (unsigned) t.midgameGambit, seed, (unsigned) pSlot);
         };
+        const wchar_t *curLvlName = dk2::MyResources_instance.gameCfg.levelName;
+        bool realMatchMapReady = (g_aiState.matchStarted && cp->world != nullptr && g_aiState.lastWorldPtr == cp->world
+                                  && dk2::MyResources_instance.gameCfg.useFe_playMode != 0
+                                  && curLvlName != nullptr && curLvlName[0] != L'\0'
+                                  && std::wcscmp(curLvlName, L"FrontEnd3DLevel") != 0);
         if (existing) {
-            if (!existing->archetypeInitialized && cp->cplayer && cp->world) {
+            // v29.0 A15+-12 + A16-1: Defer initTacticsArch until real match map (never FrontEnd3DLevel!) & tick >= 3u!
+            if (!existing->archetypeInitialized && realMatchMapReady && cp->cplayer && cp->world
+                && cp->world->getGameTick() >= 3u) {
                 initTacticsArch(*existing);
             }
             return existing;
         }
         PlayerTactics entry;
         entry.cp = cp;
-        if (cp->cplayer && cp->world) {
+        if (realMatchMapReady && cp->cplayer && cp->world && cp->world->getGameTick() >= 3u) {
             initTacticsArch(entry);
         }
         g_aiState.tactics.push_back(entry);
@@ -1027,9 +1051,9 @@ namespace patch::smart_ai::detail {
             }
         });
 
-        // 4) Up to 2 live directional expansion reserves (lazily refreshed by room-geometry-fix, 900t TTL!)
+        // 4) Up to 4 live directional expansion reserves (lazily refreshed by room-geometry-fix, 900t TTL!)
         uint32_t resvTick = cp->world ? cp->world->getGameTick() : 0u;
-        for (int s = 0; s < 2 && count < 16; ++s) {
+        for (int s = 0; s < 4 && count < 16; ++s) {
             ExpansionReserveSlot &slot = tactics.expansionReserves[s];
             if (slot.roomTag == 0u || slot.w < 3 || slot.h < 3) continue;
             bool slotExpired = (slot.updatedTick > 0u && resvTick >= slot.updatedTick
@@ -1062,6 +1086,29 @@ namespace patch::smart_ai::detail {
             if (eMaxX >= eMinX && eMaxY >= eMinY) {
                 addRect(eMinX, eMinY, eMaxX - eMinX + 1, eMaxY - eMinY + 1,
                         tactics.eliteBaseRoomTag, tactics.eliteBaseRoomType, false);
+            }
+        }
+
+        // 5b) Active room-pocket-carve / starter-revision footprint reserve (450t TTL, auto-clears once room built!)
+        if (tactics.pocketReserve.roomType != 0u && tactics.pocketReserve.w >= 3u
+            && tactics.pocketReserve.h >= 3u && count < 16) {
+            bool expired = (resvTick >= tactics.pocketReserve.expireTick);
+            bool alreadyBuilt = false;
+            if (!expired) {
+                forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *pr) {
+                    if (alreadyBuilt || !pr || pr->destroyed || pr->beingDeleted) return;
+                    if (pr->typeId == tactics.pocketReserve.roomType
+                        && (!isRoomRequiring3x3Core((int) pr->typeId) || (pr->functional != 0 && pr->size >= 9u))) {
+                        alreadyBuilt = true;
+                    }
+                });
+            }
+            if (expired || alreadyBuilt) {
+                tactics.pocketReserve = PlayerTactics::PocketReserve{};
+            } else {
+                addRect((int) tactics.pocketReserve.x0, (int) tactics.pocketReserve.y0,
+                        (int) tactics.pocketReserve.w, (int) tactics.pocketReserve.h,
+                        0u, tactics.pocketReserve.roomType, false);
             }
         }
         return count;
@@ -1292,10 +1339,12 @@ namespace patch::smart_ai::detail {
         return cnt;
     }
 
-    // v29.0 Block A6-0: Unified Horny Warchest predicate shared across Prison-Heal, CreateGold & Combat Spells!
+    // v29.0 Block A6-0 + A16-23: Unified Horny Warchest predicate shared across Prison-Heal, CreateGold & Combat Spells!
     bool isHornyWarchestHeld(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
                              uint32_t tick, int *outFloor) {
-        int hornyTarget = std::max(100000, patch::smart_ai::summonHornyMinMana());
+        int rawTarget = std::max(130000, patch::smart_ai::summonHornyMinMana());
+        int maxM = (cp && cp->cplayer && cp->cplayer->maxMana > 105000) ? cp->cplayer->maxMana : 200000;
+        int hornyTarget = std::min(rawTarget, std::max(105000, maxM - 5000));
         int floor = hornyTarget + 5000;
         if (outFloor) *outFloor = floor;
         if (!cp || !cp->cplayer || !tactics || !patch::smart_ai::summonHorny()) return false;
@@ -1315,12 +1364,11 @@ namespace patch::smart_ai::detail {
                                    const dk2::CCreature *c) {
         if (!cp || !cp->cplayer || !tactics || !c) return false;
         if (c->typeId != 9u && c->typeId != 37u) return false;
-        bool poorOrNecro = (tactics->synergy.necroWeight >= 55)
-                           || (!tactics->gemEconomyOnline && !tactics->hasSafeGem
-                               && (tactics->economyTier == PlayerTactics::EconomyTier::Poor
-                                   || tactics->safeEcoDeficitMode
-                                   || cp->cplayer->money < 6000));
-        if (!poorOrNecro) return false;
+        bool poorNonGem = (!tactics->gemEconomyOnline && !tactics->hasSafeGem
+                           && (tactics->economyTier == PlayerTactics::EconomyTier::Poor
+                               || tactics->safeEcoDeficitMode
+                               || cp->cplayer->money < 6000));
+        if (!poorNonGem) return false;
         if (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3 || cp->cplayer->mana < 35000) return false;
         if ((int) c->level >= 8) return false;
         return patch::smart_ai::creatureHealthPercent(c) >= 80;
@@ -1354,8 +1402,9 @@ namespace patch::smart_ai::detail {
             tactics->hornyBankStartTick = 0u;
             return false;
         }
-        int hornyReq = std::max(100000, patch::smart_ai::summonHornyMinMana());
-        if (cp->cplayer->maxMana < hornyReq) return false;
+        int rawHornyReq = std::max(130000, patch::smart_ai::summonHornyMinMana());
+        int hornyReq = std::min(rawHornyReq, std::max(105000, cp->cplayer->maxMana - 5000));
+        if (cp->cplayer->maxMana < 105000) return false;
         int bankLow = (calmWindow && multiFrontDom) ? 45000 : (calmWindow ? 55000 : (int) ((int64_t) hornyReq * 60 / 100));
         int bankHigh = hornyReq + 4000;
         int mana = cp->cplayer->mana;
@@ -1414,15 +1463,13 @@ namespace patch::smart_ai::detail {
         if (!player) return 0;
         int cnt = 0;
         uint16_t myTag = player->f0_tagId;
+        dk2::CWorld *world = dk2::g_pCWorld;
         forEachOwnedCreatureSafe(player, [&](dk2::CCreature *c) -> bool {
             if (!c || !c->creatureData || !isLivingCombatCreature(c)) return true;
             if (c->f24_playerId != (int16_t) myTag) return true;
             if (c->isInBattleFlag != 0 || player->hasThingInHand(c->f0_tagId)) return true;
             if (!creatureHasJob(c, kJobResearch)) return true;
-            if (!isValidRoomTag(c->roomId)) return true;
-            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (rm && !rm->destroyed && !rm->beingDeleted
-                && rm->typeId == kRoomLibrary && rm->playerId == myTag) {
+            if (isCreatureInOwnLibrary(world, myTag, c)) {
                 ++cnt;
             }
             return true;
@@ -1430,9 +1477,101 @@ namespace patch::smart_ai::detail {
         return std::max(cnt, std::max(0, player->numberOfResearchingCreatures));
     }
 
-    // v26.0 Wave 4B (#19/#20): Single source of truth protecting active Library researchers across ALL 4
-    // call sites (tickSmartRoleMicro, dispatchSmartArenaTraining, moveCreaturesToThreat/burst-wave-drop,
-    // and wave proxy-drop), eliminating inter-subsystem Warlock ping-pong!
+    // v29.0 A16-43: Single Source of Truth for Warlock Library vs CombatPit parity quota (Tier 1/2/3)!
+    // Backed by GlobalVariables.kwd (65,17): Lv1=1.0x, Lv4=2.5x (+75% peak jump, 47s payback!), Lv8=4.5x.
+    int computeDesiredLibraryResearchers(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics) {
+        if (!cp || !cp->cplayer || !cp->world) return 0;
+        if (!playerHasPendingResearch(cp)) return 0;
+        int shelves = countLibraryBookcaseTiles(cp->world, cp->cplayer);
+        if (shelves <= 0) return 0;
+        int totalResUnits = 0;
+        int noviceWarlocks = 0;
+        int lv4PlusResearchers = 0;
+        for (dk2::CCreature *rc : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(rc) || !creatureHasJob(rc, kJobResearch)) continue;
+            ++totalResUnits;
+            if ((int) rc->level >= 4) {
+                ++lv4PlusResearchers;
+            } else if (isWarlockCreature(rc) || isHeroWizard(rc)) {
+                ++noviceWarlocks;
+            }
+        }
+        if (totalResUnits <= 0) return 0;
+        bool hasWorkingPit = false;
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *rm) {
+            if (!rm || rm->destroyed || rm->beingDeleted || rm->functional == 0) return;
+            if (rm->typeId == CRoom_typeId_CombatPit && rm->size >= 12u) hasWorkingPit = true;
+        });
+        auto isSpPend = [&](int sid) -> bool { return cp->cplayer->fun_4BAFA0(sid) == 2; };
+        bool tier1Core = isSpPend(kSpellHeal) || isSpPend(kSpellThunderbolt);
+        // v29.0 A16-96: On non-Gem / island maps after opening (t>=2400), if CreateGold is still pending and gold is
+        // running dry (<5k with tight payday / low mining / high banked mana), elevate CreateGold to Tier 1 so
+        // Islands/Pressure never lock into 200k-mana bankruptcy (MANA-PARALYSIS)!
+        bool createGoldCrisis = (cp->world->getGameTick() >= 2400u
+                                 && isSpPend(kSpellCreateGold)
+                                 && cp->cplayer->money < 5000
+                                 && (!tactics || !tactics->gemEconomyOnline)
+                                 && (!tactics || tactics->paydayTight
+                                     || tactics->goldMinedWindow < 3000
+                                     || cp->cplayer->mana >= 80000));
+        bool stoneBridgeIsl = (tactics && tactics->passport.computed && tactics->passport.isIslandMap
+                               && tactics->passport.hasLava
+                               && cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 2);
+        bool tier2Crit = stoneBridgeIsl
+                         || isSpPend(kSpellTurncoat)
+                         || isSpPend(kSpellInferno)
+                         || isSpPend(kSpellSummonHorny)
+                         || isSpPend(kSpellCreateGold)
+                         || isSpPend(kSpellChicken)
+                         || isSpPend(kSpellTremor)
+                         || (cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 2);
+        int quota = 1;
+        // v29.0 A16-109 (Binary-Verified Lv4 2.50x Warlock Research Pipeline — Obj6F2550+0x201):
+        // Warlock Lv1->4 takes ~94s (Warlock vs Warlock) and jumps research speed 1.00x -> 2.50x (+75% at Lv3->4,
+        // Break-Even=157s, +63%..+85% net research gain!). Because [A16-101] requires a PAIR of novice Warlocks
+        // in CombatPit, release EXACTLY 2 Lv1-3 Warlocks when totalResUnits >= 3 & lv4PlusResearchers < 2
+        // (keeping >= 1 researcher in Library at all times so dead_library% never rises!).
+        bool pairWarlockLv4Boost = (hasWorkingPit && noviceWarlocks >= 2 && lv4PlusResearchers < 2
+                                    && totalResUnits >= 3
+                                    && (cp->flags & MCPF_CallToArmsInUse) == 0
+                                    && (!tactics || !tactics->situation.heartInDanger)
+                                    && !createGoldCrisis && !stoneBridgeIsl
+                                    && !(cp->world->getGameTick() >= 900u
+                                         && cp->cplayer->statictics.numberOfThingsResearched == 0u));
+        if (tier1Core || createGoldCrisis) {
+            if (pairWarlockLv4Boost) {
+                // Keep >=1 researching Heal/Bolt while releasing a full pair (2) of Lv1-3 Warlocks to CombatPit!
+                quota = std::max(1, totalResUnits - 2);
+            } else {
+                quota = hasWorkingPit ? std::min(totalResUnits, (totalResUnits >= 3 ? 2 : totalResUnits))
+                                      : totalResUnits;
+            }
+        } else if (tier2Crit) {
+            // Tier 2 (Turncoat / Inferno / Horny / CreateGold / Temple): Lv1->4 pair pipeline!
+            // v29.0 A16-118c: With only 2 researchers (totalResUnits <= 2) we cannot form a Warlock Pit pair
+            // anyway (A16-101 forbids solo Lv1 Warlock vs melee!) — keep both researching (quota=2) so
+            // Dead Library (rsch==0) never spikes while one eats/sleeps!
+            if (pairWarlockLv4Boost) {
+                quota = std::clamp(totalResUnits - 2, 1, 3);
+            } else if (totalResUnits <= 2) {
+                quota = totalResUnits;
+            } else if (totalResUnits <= 4) {
+                quota = 2;
+            } else {
+                quota = 3;
+            }
+        } else {
+            // Tier 3 (secondary / Lv2 upgrades): keep 2 when >=4 researchers exist (prevents eat/sleep rsch==0), else 1.
+            quota = (totalResUnits >= 4) ? 2 : 1;
+        }
+        // v29.0 A16-118c: Emergency res==0 floor applies across ALL tiers (including Clover where Heal isn't Tier 1!)
+        if (cp->world->getGameTick() >= 900u && cp->cplayer->statictics.numberOfThingsResearched == 0u) {
+            quota = std::max(quota, std::min(totalResUnits, 2));
+        }
+        return std::clamp(quota, 1, std::min(totalResUnits, shelves));
+    }
+
+    // v26.0 Wave 4B (#19/#20) + v29.0 A16-43/45: Single source of truth protecting active Library researchers!
     bool isProtectedResearcher(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature) {
         if (!cp || !cp->world || !cp->cplayer || !creature || !creature->creatureData) return false;
         uint8_t tid = creature->typeId;
@@ -1506,8 +1645,27 @@ namespace patch::smart_ai::detail {
         bool coreSpellPending = isSpellPendingResearch(cp, kSpellHeal)
                                 || isSpellPendingResearch(cp, kSpellThunderbolt)
                                 || stoneBridgePendingIsland;
-        bool emergencyNoResearch = (tick >= 900u && cp->cplayer->statictics.numberOfThingsResearched == 0u);
-        int protectQuota = (coreSpellPending && (totalWarlocksNow >= 3 || emergencyNoResearch)) ? 2 : 1;
+        // v29.0 A16-43/45 + A16-118: Sync protectQuota with unified computeDesiredLibraryResearchers!
+        int unifiedLibQuota = computeDesiredLibraryResearchers(cp, tactics);
+        int protectQuota = std::max(1, unifiedLibQuota);
+        // Protect 1 Lv4+ researcher in Library even during distant skirmishes while Tier 1/2 tech is pending (A16-45)!
+        if (inOwnLibrary && (int) creature->level >= 4 && totalWarlocksNow >= 3 && unifiedLibQuota >= 1) {
+            int higherInLib = 0;
+            uint16_t myTagL4 = cp->cplayer->f0_tagId;
+            forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
+                if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
+                if (c->f24_playerId != (int16_t) myTagL4 || c->isInBattleFlag != 0) return true;
+                if (c->typeId != 5 && c->typeId != 34 && c->typeId != 16) return true;
+                if (!isValidRoomTag(c->roomId)) return true;
+                const dk2::CRoom *cr = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                if (!cr || cr->destroyed || cr->typeId != CRoom_typeId_Library) return true;
+                if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
+                    ++higherInLib;
+                }
+                return higherInLib < protectQuota;
+            });
+            if (higherInLib < protectQuota) return true;
+        }
         if (usablePitForWarlock && (int) creature->level <= 3
             && (!coreSpellPending || totalWarlocksNow > protectQuota)) {
             int higherRank = 0;
@@ -1535,7 +1693,8 @@ namespace patch::smart_ai::detail {
             if (resDone >= 8 && !playerHasPendingResearch(cp)) return false;
             if (countLivingCombatCreatures(cp) < 5) return false;
             int activeRes = countActiveResearchers(cp->cplayer);
-            int targetKeepOff = (resDone >= 8 && !stoneBridgePendingIsland) ? 1 : 2;
+            // v29.0 A16-118: Obey SSOT unifiedLibQuota in off-room protection instead of hardcoded 2!
+            int targetKeepOff = std::min(2, unifiedLibQuota);
             int wantOffRoom = targetKeepOff - activeRes;
             if (wantOffRoom <= 0) return false;
             int offRank = 0;
@@ -1557,41 +1716,10 @@ namespace patch::smart_ai::detail {
             return offRank < wantOffRoom;
         }
 
-        auto isSpellPending = [&](int spId) -> bool {
-            return cp->cplayer->fun_4BAFA0(spId) == 2;
-        };
-        // Pre-Heal / Lava-Island StoneBridge: always protect Library researchers while critical tech is pending!
-        if (isSpellPending(kSpellHeal) || stoneBridgePendingIsland) return true;
-
-        // v26.0 Wave 4H-C (#7): Full sync with tickSmartRoleMicro — include Chicken/Turncoat/Horny in
-        // midSpellsPending, close living==5 -> cap=0 hole, keep cap>=1 while pendingRes>0, and hold >=2
-        // researchers for ArcaneOverlord until Horny is unlocked!
-        int cap = 0;
-        bool midSpellsPending = (isSpellPending(kSpellChicken)
-                                 || isSpellPending(kSpellTurncoat)
-                                 || isSpellPending(kSpellSummonHorny)
-                                 || isSpellPending(kSpellCreateGold)
-                                 || isSpellPending(kSpellTremor));
-        bool fullCoreSpells = (!isSpellPending(kSpellHeal)
-                               && !isSpellPending(kSpellThunderbolt)
-                               && !isSpellPending(kSpellInferno)
-                               && !midSpellsPending);
-        int livingRes = countLivingCombatCreatures(cp);
-        if (fullCoreSpells) {
-            int totalCasters = (int) cp->cplayer->GetNumberOfCreaturesOfType(5u)
-                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(34u)
-                               + (int) cp->cplayer->GetNumberOfCreaturesOfType(16u);
-            cap = (totalCasters >= 1 && pendingRes > 0) ? 1 : 0;
-        } else if (cp->cplayer->statictics.numberOfThingsResearched <= 4) {
-            cap = (livingRes >= 4) ? 2 : 1;
-        } else {
-            cap = (livingRes >= 6) ? 2 : 1;
-        }
-        if (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
-            && livingRes >= 4 && pendingRes > 0
-            && cp->cplayer->fun_4BAFA0(kSpellSummonHorny) != 3) {
-            cap = std::max(cap, 2);
-        }
+        // v29.0 A16-118 (SSOT Shadow-Gate Sweep): Unconditionally derive in-Library protection cap from
+        // unifiedLibQuota = computeDesiredLibraryResearchers(cp, tactics) (which already accounts for
+        // Heal/Bolt, StoneBridge, CreateGoldCrisis, res==0 emergency, and A16-109 pairWarlockLv4Boost!).
+        int cap = protectQuota;
         if (cap <= 0) return false;
 
         // Ranked prefix protection (rank < cap, deterministic by higher level then smaller f0_tagId!):
@@ -1897,9 +2025,6 @@ namespace patch::smart_ai::detail {
     int countPendingResearch(dk2::CWorld *world, dk2::CPlayer *player);
     void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
                               uint32_t &sampleTick, int &netPer300Ticks);
-    void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,
-                                 uint32_t &windowTick, int &baseMined, int &baseSpent,
-                                 int &outMinedWindow, int &outSpentWindow);
     void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
     bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
     int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
@@ -1926,7 +2051,7 @@ namespace patch::smart_ai::detail {
                                 uint16_t destX, uint16_t destY, const char *reason);
     bool hasTileDigTask(dk2::CPlayer *player, int x, int y);
     bool isTileDiggableForPlayer(dk2::CWorld *world, uint16_t myTag, int x, int y, int w, int h,
-                                 bool allowOwnReinforcedWall = false);
+                                 bool allowOwnReinforcedWall, bool allowEnemyReinforcedWall);
     void updateMacroStrategy(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
                              const PlayerEconomyStats *cachedStats = nullptr,
                              const RoomInventory *cachedInv = nullptr);
@@ -2050,9 +2175,25 @@ namespace patch::smart_ai::detail {
     }
 
     bool hasActiveThreat(dk2::MyComputerPlayer *cp) {
-        if (!cp) return false;
+        if (!cp || !cp->cplayer) return false;
+        // v29.0 A16-129b (Shadow-Gate Sweep!): Mirror collectHotPoints SSOT — DK2 leaves stale
+        // respondToAttack[i]._threatLevel > 0 for thousands of ticks after combat ends (paralyzing
+        // hasRealCombatImpl & dispatchSmartArenaTraining for 2,761t on M10_SK_FireAndWater!).
+        PlayerTactics *thTactics = findTactics(cp);
+        int visWT = 0, visHT = 0;
+        const std::vector<uint8_t> *visTPtr = thTactics
+                                              ? &getFairVisibilityGrid(cp, *thTactics, 3, 5, visWT, visHT)
+                                              : nullptr;
         for (int i = 0; i < 3; ++i) {
-            if (cp->respondToAttack[i]._threatLevel > 0) return true;
+            if (cp->respondToAttack[i]._threatLevel > 0) {
+                uint16_t rx = cp->respondToAttack[i].x;
+                uint16_t ry = cp->respondToAttack[i].y;
+                if (visTPtr && visWT > 0 && visHT > 0
+                    && countFairEnemyCombatNearTile(cp, *visTPtr, visWT, visHT, (int) rx, (int) ry, 8) <= 0) {
+                    continue;
+                }
+                return true;
+            }
         }
         return false;
     }
@@ -2110,10 +2251,24 @@ namespace patch::smart_ai::detail {
     int collectHotPoints(dk2::MyComputerPlayer *cp, HotPoint *points, int capacity) {
         if (!cp || !cp->cplayer || !points || capacity <= 0) return 0;
         int count = 0;
+        // v29.0 A16-129: DK2 leaves cp->respondToAttack[i]._threatLevel > 0 for thousands of ticks after a
+        // skirmish ends (banning CombatPit for 2,700t on M10_SK_FireAndWater!). Validate strictly against
+        // live visible hostile fighters (100% visGrid-only) before treating respondToAttack[i] as a live hotPoint!
+        PlayerTactics *hpTactics = findTactics(cp);
+        int visWH = 0, visHH = 0;
+        const std::vector<uint8_t> *visHPtr = hpTactics
+                                              ? &getFairVisibilityGrid(cp, *hpTactics, 3, 5, visWH, visHH)
+                                              : nullptr;
         for (int i = 0; i < 3 && count < capacity; ++i) {
             if (cp->respondToAttack[i]._threatLevel > 0) {
-                points[count].x = cp->respondToAttack[i].x;
-                points[count].y = cp->respondToAttack[i].y;
+                uint16_t rx = cp->respondToAttack[i].x;
+                uint16_t ry = cp->respondToAttack[i].y;
+                if (visHPtr && visWH > 0 && visHH > 0
+                    && countFairEnemyCombatNearTile(cp, *visHPtr, visWH, visHH, (int) rx, (int) ry, 7) <= 0) {
+                    continue;
+                }
+                points[count].x = rx;
+                points[count].y = ry;
                 ++count;
             }
         }
@@ -2626,7 +2781,31 @@ bool patch::smart_ai::isHumanControlledPlayer(const dk2::CPlayer *player) {
     return player != nullptr && player->computerPlayerOn == 0;
 }
 
+void patch::smart_ai::emitMatchEndSummary(uint32_t deadPlayerTagMask) {
+    if (g_aiState.matchEndSummaryLogged || !g_aiState.matchStarted
+        || g_aiState.lastObservedWorldTick < 600u || g_aiState.tactics.empty()) {
+        return;
+    }
+    g_aiState.matchEndSummaryLogged = true;
+    uint32_t endTick = g_aiState.lastObservedWorldTick;
+    for (const PlayerTactics &t : g_aiState.tactics) {
+        if (t.summaryPlayerTag == 0u) continue;
+        int finalHeartPct = t.lastSummaryHeartHpPct;
+        if (t.summaryPlayerTag < 32u && (deadPlayerTagMask & (1u << (unsigned) t.summaryPlayerTag)) != 0u) {
+            finalHeartPct = 0;
+        }
+        aiLog("[smart_ai] MATCH_END_SUMMARY tick=%u player=%u arch=%s heart=%d%% army=%d avgLv=%.1f "
+              "kills=%d loss=%d conv=%d cg=%d horny=%d",
+              endTick, (unsigned) t.summaryPlayerTag, keeperArchetypeName(t.archetype),
+              finalHeartPct, t.lastSummaryArmy, t.lastSummaryAvgLv10 / 10.0,
+              t.lastSummaryKills, t.totalArmyLosses, t.lastSummaryConv,
+              t.createGoldCastCount, t.hornyCastCount);
+    }
+    flushAiLogs();
+}
+
 void patch::smart_ai::reset() {
+    emitMatchEndSummary();
     patch::ai_sandbox::reset();
     if (!g_aiState.tuned.empty() || !g_aiState.tactics.empty()) {
         aiLog("[smart_ai] state reset on new game: %d tuned players and %d tactical states dropped",
@@ -2637,20 +2816,28 @@ void patch::smart_ai::reset() {
 }
 
 void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const char *savePath) {
+    emitMatchEndSummary();
     std::wstring currentMap;
     if (dk2::MyResources_instance.gameCfg.levelName) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
     }
     clearAllAiState(currentMap);
+    g_aiState.matchStarted = (!currentMap.empty() && currentMap != L"FrontEnd3DLevel");
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
     beginMatchLogFile(currentMap, isLoadedSave, savePath);
     int playMode = (int) dk2::MyResources_instance.gameCfg.useFe_playMode;
-    aiLog("[smart_ai] match-start: version=Ded_AI_v29.0 (%s %s) map=%ls playMode=%d loadedSave=%d save=%s tick=%u entropy=%u (worldSeed=%u)",
+    // v29.0 A16-112: Embed active launcher/config profile directly in match-start: (+0 extra lines!)
+    aiLog("[smart_ai] match-start: version=Ded_AI_v29.0 (%s %s) map=%ls playMode=%d loadedSave=%d save=%s tick=%u entropy=%u (worldSeed=%u) "
+          "cfg=(doors=%d traps=%d heroes=%d brief=%d arenaSep=%d compat=%d truce=%d spec=%d)",
           __DATE__, __TIME__, currentMap.c_str(), playMode, (int) isLoadedSave,
           (savePath && savePath[0]) ? savePath : "-",
           world ? world->getGameTick() : 0u,
-          g_aiState.matchEntropy, world ? world->gameSeed : 0u);
+          g_aiState.matchEntropy, world ? world->gameSeed : 0u,
+          (int) o_enable_doors.get(), (int) o_enable_traps.get(), (int) o_living_heroes.get(),
+          (int) o_fair_static_map_briefing.get(), (int) o_arena_separate_roles.get(),
+          (int) patch::original_compatible::enable, o_peace_truce_ticks.get(),
+          (int) patch::live_hud::isSpectatorModeActive());
     flushAiLogs();
 }
 
@@ -2936,6 +3123,17 @@ bool patch::smart_ai::isRoomBuildDisabled(dk2::MyComputerPlayer *cp, int roomTyp
         return false;
     }
     if (disableCasino() && baseType == CRoom_typeId_Casino) return true;
+    // v29.0 A14-0c: Block vanilla Training Room whenever CombatPit is available on the map!
+    if (baseType == CRoom_typeId_unk_7 && smartArenaFirstEconomy()
+        && isCombatPitAvailableOnMap(cp)) {
+        return true;
+    }
+    // v29.0 A14-14: Never rebuild a starter unneeded room (Casino/Training/GuardPost) that we intentionally sold!
+    if (baseType == CRoom_typeId_Casino || baseType == CRoom_typeId_unk_7 || baseType == CRoom_typeId_GuardPost) {
+        if (PlayerTactics *tSold = findTactics(cp)) {
+            if ((tSold->starterSoldMask & (1u << (uint32_t) baseType)) != 0u) return true;
+        }
+    }
     return isRoomTypeInDisableList(baseType);
 }
 
@@ -3136,6 +3334,12 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (creature->cstate.currentStateId == 0xC5 /*197: Portal dismissal in progress*/) {
         return true;
     }
+    // v29.0 A16-38: Never yank a slap-speed-buffed Mistress into 40t drop-stun (defender/proxy-drop)!
+    if (creature->speedChangeTimer != 0
+        || (creature->lastSlapTick > 0 && tick >= (uint32_t) creature->lastSlapTick
+            && (tick - (uint32_t) creature->lastSlapTick) < 80u)) {
+        return true;
+    }
     // v18.5/v24.5: Unified cross-module anti-ping-pong guard so vanilla defender/role-drop does not
     // immediately overwrite a fresh self-preserve (120t), combat-micro (90t), or role-micro (120t) drop!
     if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, creature->f0_tagId, tick, 120u)) {
@@ -3172,9 +3376,17 @@ void patch::smart_ai::noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return;
     uint32_t tick = cp->world->getGameTick();
-    // v28.0 Phase F8 (#30): Protect freshly dropped defenders from immediate straggler-self-preserve bounce-back!
+    // v28.0 Phase F8 (#30) + v29.0 A15+-4: Protect freshly dropped defenders from immediate
+    // straggler-self-preserve, anti-bait-pull & split-push pull-out bounce-back during drop-stun!
     recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                       tactics->selfPreserveCooldownNext, creature->f0_tagId, tick, true);
+    recordTagCooldown(tactics->sniperDropImmunity,
+                      tactics->sniperDropImmunityNext, creature->f0_tagId, tick, true);
+    for (int sri = 0; sri < 3; ++sri) {
+        if (tactics->splitRaidTags[sri] == creature->f0_tagId) {
+            tactics->splitRaidTags[sri] = 0u;
+        }
+    }
 }
 
 bool patch::smart_ai::isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
@@ -3606,16 +3818,16 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
             bool scalingOnOurSide = tactics.gemEconomyOnline || tactics.hasSafeGem || ownedPortals >= 2;
             bool timeAgainstUs = !scalingOnOurSide && tactics.safeEcoDeficitMode
                                  && tick >= 3600u && armyCnt >= 10 && avgLv10 >= 30;
-            // v29.0 A5-2 (#6) + A6-12 + A6-10: Unified defenceFor scale Dominant Force + IronBastion Steamroller!
+            // v29.0 A5-2 (#6) + A6-12 + A6-10 + A16-108: int64_t overflow-safe Dominant Force & Weak Enemy checks!
             bool dominantForce = (minFreshEnemyObsPwr < INT32_MAX
-                                  && bb.ownCombatPower >= minFreshEnemyObsPwr * 2);
+                                  && (int64_t) bb.ownCombatPower >= (int64_t) minFreshEnemyObsPwr * 2LL);
             bool dominantPeakReady = (seenEnemies > 0 && armyCnt >= 14 && avgLv10 >= 60
                                       && cp->cplayer->mana >= 15000);
             bool ironBastionSteamroller = (tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion
                                            && avgLv10 >= 50 && armyCnt >= 16);
             bool weakEnemyFound = (minEnemyObsPwr < INT32_MAX && minEnemyObsPwr >= 250
                                    && bb.ownCombatPower >= 1200
-                                   && minEnemyObsPwr * 100 < bb.ownCombatPower * 70);
+                                   && (int64_t) minEnemyObsPwr * 100LL < (int64_t) bb.ownCombatPower * 70LL);
             bool peakKillReady = (armyCnt >= 14 && avgLv10 >= 45 && cp->cplayer->mana >= 70000
                                   && (tactics.ticksToPayday <= 0 || tactics.ticksToPayday > 300 || cp->cplayer->money >= tactics.totalArmyWage));
 
@@ -3925,9 +4137,10 @@ int patch::smart_ai::creatureHealthPercent(const dk2::CCreature *creature) {
     int maxHealth = maxHealthFor(creature);
     if (maxHealth <= 0) return 0;
     int health = creature->f3C_health;
-    if (health < 0) health = 0;
+    if (health <= 0) return 0;
     if (health > maxHealth) health = maxHealth;
-    return std::clamp(health * 100 / maxHealth, 0, 100);
+    // v29.0 A16-127: Living creatures (f3C_health > 0) report >= 1% HP so 0% strictly means dead/0 HP!
+    return std::clamp(std::max(1, health * 100 / maxHealth), 1, 100);
 }
 
 int patch::smart_ai::creatureCombatScore(const dk2::CCreature *creature) {
@@ -4196,6 +4409,35 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
     int allyVecY = (allyNearCount > 0) ? (allySumY / allyNearCount - threatY) : 0;
     bool waveRallyStage = smartWaveDefense() && enemyCount >= 4 && allyNearCount < 2
                           && !isThreatNearHeart(cp, baseX, baseY);
+    // v29.0 A16-80 (Possessed Intercept-Ahead): Detect visible non-worker Possessed intruder on our own tiles
+    // near threat -> reward tiles 2-4 steps AWAY from Heart (blocking kiter's exit corridor!).
+    bool possessedOnOwnNear = false;
+    {
+        dk2::MyMapElement *tmeP = cp->world->v_getMapElem(threatX, threatY);
+        bool threatOnOwn = (tmeP && (uint16_t) (tmeP->_playerIdFFF & 0x0FFFu) == myTag);
+        if (threatOnOwn && tactics) {
+            int visWP = 0, visHP = 0;
+            const std::vector<uint8_t> &visGridP = getFairVisibilityGrid(cp, *tactics, 3, 5, visWP, visHP);
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0u; ) {
+                dk2::CPlayer *othP = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                if (!othP) break;
+                pTag = othP->nextIdx;
+                if (othP == cp->cplayer || othP->status != 0 || !isHostileKeeperId(cp, othP->f0_tagId)) continue;
+                if (othP->creaturePossessed > 0u && othP->creaturePossessed < 4096u
+                    && dk2::sceneObjectsPresent[othP->creaturePossessed]) {
+                    dk2::CCreature *pcP = (dk2::CCreature *) dk2::sceneObjects[othP->creaturePossessed];
+                    if (pcP && pcP->f3C_health > 0 && !isWorker(pcP)) {
+                        int px = (int) (pcP->f16_pos.x >> 12), py = (int) (pcP->f16_pos.y >> 12);
+                        if (std::max(std::abs(px - threatX), std::abs(py - threatY)) <= 5
+                            && isGridCellVisible(visGridP, visWP, visHP, px, py)) {
+                            possessedOnOwnNear = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     // v28.0 Phase A (A1) + F11 (#59): Reject drop tiles in adjacent parallel tunnels separated by walls,
     // allowing up to 12 walk steps for RangedOrMagic on scanR=5 (around room corners) so casters don't fallback!
     int maxDropWalk = (role == DropRole::RangedOrMagic) ? 12 : 10;
@@ -4283,12 +4525,29 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
                     else if (distFromThreat == 0) score -= 450;
                     if (towardHeart) score += 150;
                 } else {
-                    // Melee: drop 1-2 tiles off the enemy so get-up completes safely before contact.
-                    if (distFromThreat == 1) score += 150;
-                    else if (distFromThreat == 2) score += 120;
-                    else if (distFromThreat == 0) score -= 350;
-                    if (adjEnemy >= 3) score -= 180;  // avoid dropping solo melee straight into enemy crowd
-                    if (towardHeart) score += 70;
+                    // v29.0 A16-37 (Safe Drop Inequality): NEVER drop a melee defender into r<=2 of >=3 enemies!
+                    // 40t drop-stun inside 3+ enemies melts 100% -> 9-22% HP before swinging once (346x in random30)!
+                    int enR2 = enemyCountAtDist(tx, ty, 2);
+                    if (enR2 >= 3) {
+                        score -= 420 * (enR2 - 2);
+                        if (adjEnemy > 0) score -= 360 * adjEnemy;
+                        if (distFromThreat == 3 || distFromThreat == 4) score += 240;
+                        else if (distFromThreat <= 1) score -= 220;
+                        if (towardHeart) score += 160;
+                    } else {
+                        // v29.0 A16-52: Prefer adjEnemy == 0 && distFromThreat 2..3 (+180) over touching enemy melee
+                        // (adjEnemy >= 1 -> -260) so 40t drop-stun finishes cleanly before first enemy swing!
+                        if (adjEnemy == 0 && (distFromThreat == 2 || distFromThreat == 3)) score += 180;
+                        else if (distFromThreat == 1) score += 90;
+                        else if (distFromThreat == 2) score += 120;
+                        else if (distFromThreat == 0) score -= 350;
+                        if (adjEnemy >= 1) score -= 260 * adjEnemy;
+                        if (possessedOnOwnNear && !towardHeart && distFromThreat >= 2 && distFromThreat <= 4) {
+                            score += 220;  // v29.0 A16-80: Cut off Possessed kiter's retreat vector!
+                        } else if (towardHeart) {
+                            score += 90;
+                        }
+                    }
 
                     // Pincer / flank / cut-off bonus: if allies already engage from one side,
                     // drop on the opposite side or narrow corridor to block enemy retreat.
@@ -4622,6 +4881,28 @@ int patch::smart_ai::distanceToThreatSq(const dk2::CCreature *creature, uint16_t
     int64_t deltaY = (int64_t) creature->f16_pos.y - centerY;
     int64_t distanceSq = ((deltaX * deltaX) >> 24) + ((deltaY * deltaY) >> 24);
     return (int) std::min<int64_t>(distanceSq, INT32_MAX);
+}
+
+// v29.0 A15-1 (P0 #20): Never pick up our own frontline fighters already right at the threat and slam
+// them into a 2-second drop-stun! Checks real walkDist <= 6 for 4 < distanceSq <= 16 so fighters behind
+// solid walls can still be mobilized cleanly.
+bool patch::smart_ai::isAlreadyOnThreatFrontline(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                                                uint16_t threatX, uint16_t threatY, int distanceSq) {
+    if (!creature) return false;
+    if (distanceSq <= 4) return true;  // Already <= 2 tiles from threat!
+    if (creature->isInBattleFlag != 0 && distanceSq <= 49) return true;  // Actively fighting within 7 tiles!
+    if (distanceSq <= 16 && cp && cp->world) {
+        PlayerTactics *tactics = findOrCreateTactics(cp);
+        if (tactics) {
+            const uint8_t *wGrid = computeLocalWalkDist(cp, *tactics, (int) threatX, (int) threatY, 6);
+            int cx = (int) (creature->f16_pos.x >> 12);
+            int cy = (int) (creature->f16_pos.y >> 12);
+            if (sampleLocalWalkDist(wGrid, (int) threatX, (int) threatY, cx, cy) <= 6u) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool patch::smart_ai::isGarrisonReserve(dk2::MyComputerPlayer *cp, const dk2::CCreature *candidate,

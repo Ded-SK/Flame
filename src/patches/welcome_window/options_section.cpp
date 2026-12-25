@@ -412,6 +412,7 @@ void OptionsSection::reset_to_keeper_defaults() {
         "flame:ai:smart-operational-planner",
         "flame:ai:smart-outcome-reflection",
         "flame:ai:smart-payday-room-budget",
+        "flame:ai:living-heroes",
         "flame:ai:smart-prison-torture-priority",
         "flame:ai:smart-prisoner-haul",
         "flame:ai:smart-proactive-strategy",

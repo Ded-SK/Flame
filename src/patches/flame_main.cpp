@@ -80,6 +80,36 @@ namespace {
         }
     }
 
+    // BIN(DKII-DX.EXE 0x00512E60): sub_512D20 +0x140 loads ecx = [player + 0x1105] (computerPlayer)
+    // and dereferences word ptr [ecx + 0x4650] without NULL check -> 0xC0000005 @ 0x4650 (AI_IronCrossroad).
+    const uintptr_t kSub512E60Ok = 0x00512E68u;
+    __declspec(naked) void sub_512E60_nullGuard() {
+        __asm {
+            test ecx, ecx
+            jz null_cp
+            cmp word ptr [ecx + 0x4650], 0x14
+            jmp dword ptr [kSub512E60Ok]
+        null_cp:
+            jmp dword ptr [kSub512Null]
+        }
+    }
+
+    // BIN(DKII-DX.EXE 0x00512CA6): sub_512A20 +0x286 loads eax = arr6DA4A8[dl] without NULL check
+    // before `test byte ptr [eax + 0x17B], 8; je 0x512CE8` -> 0xC0000005 @ 0x17B (Clover, SK_VolcanicTriad).
+    const uintptr_t kSub512CA6Ok   = 0x00512CAFu;
+    const uintptr_t kSub512CA6Skip = 0x00512CE8u;
+    __declspec(naked) void sub_512CA6_nullGuard() {
+        __asm {
+            test eax, eax
+            jz null_terr
+            test byte ptr [eax + 0x17B], 8
+            jz null_terr
+            jmp dword ptr [kSub512CA6Ok]
+        null_terr:
+            jmp dword ptr [kSub512CA6Skip]
+        }
+    }
+
     const uintptr_t kTask5082Next = 0x00508219u;
     const uintptr_t kTask5082Null = 0x00508279u;
     __declspec(naked) void myTaskStack_508200_nullGuard() {
@@ -423,6 +453,58 @@ namespace {
         }
     }
 
+    //  7k) v29.0 A16-123: Stock DKII-DX.exe MyComputerPlayer_502230 wall-hugger infinite loop fix
+    //      @ 0x005024F8 / 0x00502514 (caught live on M59_Frosty_s_Lair_3P t=2830: 192s 100% CPU hang):
+    //      The perimeter walker loop 0x00502514..0x00502712 walks until (cx,cy)==([edi+0x7a],[edi+0x7c])
+    //      with ZERO step limit; on island/disconnected geometry it loops forever. Reset a deterministic
+    //      step counter at 0x005024F8 and cleanly exit via 0x00502756 (return 0) after 4096 steps!
+    uint32_t g_wallLoop502230Steps = 0u;
+    const uintptr_t kWl5024Ok   = 0x005024FEu;
+    const uintptr_t kWl5025Ok   = 0x00502519u;
+    const uintptr_t kWl5025Fail = 0x00502756u;
+    __declspec(naked) void myComputerPlayer_5024F8_wallLoopInit() {
+        __asm {
+            mov dword ptr [g_wallLoop502230Steps], 0
+            mov bl, byte ptr [edi + 0x8E]
+            jmp dword ptr [kWl5024Ok]
+        }
+    }
+    __declspec(naked) void myComputerPlayer_502514_wallLoopGuard() {
+        __asm {
+            inc dword ptr [g_wallLoop502230Steps]
+            cmp dword ptr [g_wallLoop502230Steps], 4096
+            ja wl5025_abort
+            mov dx, word ptr [esp + 0x28]
+            jmp dword ptr [kWl5025Ok]
+        wl5025_abort:
+            jmp dword ptr [kWl5025Fail]
+        }
+    }
+
+    //  7b2) v29.0 A16-139 (Pre-Release 160-match Sweep): sub_4CFFD0 @ 0x004D0078..0x004D0086
+    //      Stock DKII-DX.EXE computes Q14 line-intersection t = (num << 14) / den using 32-bit `idiv` BEFORE
+    //      checking `t < -0x4000 || t > +0x4000` -> crashes with 0xC0000095 (STATUS_INTEGER_OVERFLOW) on
+    //      nearly-parallel segments (AI_FourLegacies t=21093 & Swiss Cheese)!
+    //      Exact 64-bit signed division returning 0x7FFF/-0x7FFF when out-of-range (triggers vanilla 0x4D0138 exit).
+    static int32_t __stdcall sub_4D0084_divQ14Safe(int32_t num, int32_t den) {
+        if (den == 0) return 0x7FFF;
+        int64_t q = (static_cast<int64_t>(num) << 14) / static_cast<int64_t>(den);
+        if (q < -0x4000LL) return -0x7FFF;
+        if (q >  0x4000LL) return  0x7FFF;
+        return static_cast<int32_t>(q);
+    }
+    const uintptr_t kDiv4D0087 = 0x004D0087u;
+    __declspec(naked) void sub_4D0084_safeDivQ14() {
+        __asm {
+            push ecx
+            push dword ptr [ebp + 8]
+            push dword ptr [ebp + 0xC]
+            call sub_4D0084_divQ14Safe
+            pop  ecx
+            jmp  dword ptr [kDiv4D0087]
+        }
+    }
+
     //  7c) v27.0 #12 CWorld::sub_5090C0 @ 0x005090C0 (bounds guard for out-of-bounds particle/effect pos):
     //      Stock DKII-DX.exe indexes [mapGrid + (y>>12)*w + (x>>12)] without checking 0<=x<w, 0<=y<h.
     static int __fastcall cWorld_5090C0_safe(uint8_t *pWorld, int32_t *posXY) {
@@ -625,8 +707,20 @@ namespace {
         static const uint8_t kExpAnger24[7] = {0xF6, 0x81, 0x8A, 0x06, 0x00, 0x00, 0x04};
         static const uint8_t kExpPay11[9]   = {0xE8, 0xB5, 0xA6, 0xFC, 0xFF, 0x85, 0xC0, 0x75, 0x2A};
         static const uint8_t kExpBr5023[6]  = {0x8B, 0x5C, 0x24, 0x12, 0x33, 0xC9};
+        static const uint8_t kExpWl5024[6]  = {0x8A, 0x9F, 0x8E, 0x00, 0x00, 0x00};
+        static const uint8_t kExpWl5025[5]  = {0x66, 0x8B, 0x54, 0x24, 0x28};
+        static const uint8_t kExpDiv4D00[15] = {
+            0x8B, 0x45, 0x0C, 0x33, 0xD2, 0x0F, 0xA4, 0xC2,
+            0x0E, 0xC1, 0xE0, 0x0E, 0xF7, 0x7D, 0x08
+        };
+        static const uint8_t kExpSub512E60[8] = {0x66, 0x83, 0xB9, 0x50, 0x46, 0x00, 0x00, 0x14};
+        static const uint8_t kExpSub512CA6[9] = {0xF6, 0x80, 0x7B, 0x01, 0x00, 0x00, 0x08, 0x74, 0x39};
         bool okLeave   = patchNByteJmp(0x0045A055u, kExpLeave,   sizeof(kExpLeave),   (void *) &leavingDungeon_195_nullGuard);
         bool okSub512  = patchNByteJmp(0x00512DD6u, kExpSub512,  sizeof(kExpSub512),  (void *) &sub_512D20_nullGuard);
+        bool okSub512E = patchNByteJmp(0x00512E60u, kExpSub512E60, sizeof(kExpSub512E60), (void *) &sub_512E60_nullGuard);
+        bool okSub512C = patchNByteJmp(0x00512CA6u, kExpSub512CA6, sizeof(kExpSub512CA6), (void *) &sub_512CA6_nullGuard);
+        (void) okSub512E;
+        (void) okSub512C;
         bool okTask508 = patchNByteJmp(0x00508210u, kExpTask508, sizeof(kExpTask508), (void *) &myTaskStack_508200_nullGuard);
         bool okMap454  = patchNByteJmp(0x0045407Bu, kExpMap454,  sizeof(kExpMap454),  (void *) &myMapElement_454040_nullGuard);
         bool okRoom4E7 = patchNByteJmp(0x004E7CDCu, kExpRoom4E7, sizeof(kExpRoom4E7), (void *) &cRoom_4E7CD0_nullGuard);
@@ -642,6 +736,12 @@ namespace {
         bool okBr4484  = patchNByteJmp(0x004484BEu, kExpBr4484,   sizeof(kExpBr4484),   (void *) &cBridge_4484BE_oobTileGuard);
         bool okCr469C  = patchNByteJmp(0x00469CBBu, kExpCrea469C, sizeof(kExpCrea469C), (void *) &cCreature_469CBB_oobTileGuard);
         bool okBr5023  = patchNByteJmp(0x00502353u, kExpBr5023,   sizeof(kExpBr5023),   (void *) &myComputerPlayer_502353_bridgeLoopGuard);
+        bool okWl5024  = patchNByteJmp(0x005024F8u, kExpWl5024,   sizeof(kExpWl5024),   (void *) &myComputerPlayer_5024F8_wallLoopInit);
+        bool okWl5025  = patchNByteJmp(0x00502514u, kExpWl5025,   sizeof(kExpWl5025),   (void *) &myComputerPlayer_502514_wallLoopGuard);
+        bool okDiv4D00 = patchNByteJmp(0x004D0078u, kExpDiv4D00,  sizeof(kExpDiv4D00),  (void *) &sub_4D0084_safeDivQ14);
+        (void) okWl5024;
+        (void) okWl5025;
+        (void) okDiv4D00;
         bool okW5090   = patchNByteJmp(0x005090C0u, kExpW5090,   sizeof(kExpW5090),   (void *) &cWorld_5090C0_boundsGuard);
         bool okTask507 = patchNByteJmp(0x00507E40u, kExpTask507, sizeof(kExpTask507), (void *) &playerTaskStack_507E40_nullGuard);
         bool okTask507B = patchNByteJmp(0x00507BBBu, kExpTask507B, sizeof(kExpTask507B), (void *) &playerTaskStack_507BB0_nullGuard);

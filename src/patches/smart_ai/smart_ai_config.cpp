@@ -301,6 +301,12 @@ namespace patch::smart_ai::detail {
         "Turncoat has flags 0x00 in KeeperSpells.kwd and is never cast by original AI\n",
         false
     );
+    flame_config::define_flame_option<bool> o_living_heroes(
+        "flame:ai:living-heroes", flame_config::OG_Config,
+        "Skirmish-only Living Good Heroes AI (Garrison Alarm, Hero Counter-Raid, Prison Break, Dwarf Breach).\n"
+        "Strictly disabled in Campaign (playMode != 2) and enabled by default in Skirmish.\n",
+        true
+    );
     flame_config::define_flame_option<bool> o_spell_allow_tremor(
         "flame:ai:spell-allow-tremor", flame_config::OG_Config,
         "Allow AI players with smart-spells to cast Tremor (spell ID 8)\n"
@@ -460,8 +466,8 @@ namespace patch::smart_ai::detail {
     flame_config::define_flame_option<int> o_arena_low_hp_percent(
         "flame:ai:arena-low-hp-percent", flame_config::OG_Config,
         "Health percentage at or below which creatures in Combat Pit or Training Room\n"
-        "are healed or evacuated to a Lair/Temple/Heart. 0 disables arena low-HP care\n",
-        30
+        "are evacuated by hand to a Lair/Temple/Heart if Heal did not fire. 0 disables arena low-HP care\n",
+        15
     );
     flame_config::define_flame_option<int> o_arena_care_interval_ticks(
         "flame:ai:arena-care-interval-ticks", flame_config::OG_Config,

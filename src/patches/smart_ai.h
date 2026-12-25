@@ -43,6 +43,7 @@ namespace patch::smart_ai {
      * that bonuses cannot be applied twice to a restarted dungeon keeper.
      */
     void reset();
+    void emitMatchEndSummary(uint32_t deadPlayerTagMask = 0u);
     void onMatchStart(dk2::CWorld *world, bool isLoadedSave, const char *savePath = nullptr);
     void onSaveGame(dk2::CWorld *world, const char *savePath);
     void onLoadGame(dk2::CWorld *world, const char *savePath);
@@ -371,6 +372,8 @@ namespace patch::smart_ai {
      * measured in tiles (1 tile == 1).
      */
     int distanceToThreatSq(const dk2::CCreature *creature, uint16_t threatX, uint16_t threatY);
+    bool isAlreadyOnThreatFrontline(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
+                                    uint16_t threatX, uint16_t threatY, int distanceSq);
 
     /**
      * True when the candidate belongs to the reserve kept near the dungeon

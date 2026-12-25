@@ -94,11 +94,14 @@ namespace patch::smart_ai::detail {
                 }
             }
         }
+        int lavaPct = (sampled > 0) ? (lavaCnt * 100) / sampled : 0;
         if (sampled > 0) {
             tactics.passport.lavaWaterRatioPct = (liquidCnt * 100) / sampled;
             tactics.passport.opennessPct = (openCnt * 100) / sampled;
         }
-        tactics.passport.hasLava = (lavaCnt >= 2);
+        // v29.0 hotfix: Require genuine lava presence (>=32 step-2 samples ~128 tiles AND >=2% of map)
+        // so decorative 2x2 lava pockets (e.g. SK_FloodedGorge 8 tiles) never trigger false Lava-map rules!
+        tactics.passport.hasLava = (lavaCnt >= 32 && lavaPct >= 2);
         tactics.passport.isIslandMap = (tactics.passport.lavaWaterRatioPct >= 18);
         tactics.passport.isCrampedMap = (tactics.passport.opennessPct <= 18);
 
@@ -498,7 +501,6 @@ namespace patch::smart_ai::detail {
                 break;
             case PlayerTactics::KeeperArchetype::SiegeBreaker:
             case PlayerTactics::KeeperArchetype::PyroDespot:
-            case PlayerTactics::KeeperArchetype::NecroLord:
                 pick = (h % 2u == 0u) ? PlayerTactics::GambitKind::FlankVectorShift
                                       : PlayerTactics::GambitKind::MagicFortressShift;
                 break;
@@ -818,8 +820,9 @@ namespace patch::smart_ai::detail {
                     }
                 }
                 if (sL >= 16) {
+                    int lavPctL = (lavL * 100) / sL;
                     tactics.passport.lavaWaterRatioPct = (liqL * 100) / sL;
-                    tactics.passport.hasLava = (lavL >= 2);
+                    tactics.passport.hasLava = (lavL >= 8 && lavPctL >= 2);
                     tactics.passport.isIslandMap = (tactics.passport.lavaWaterRatioPct >= 18);
                 }
             }
@@ -1022,7 +1025,6 @@ namespace patch::smart_ai::detail {
             bool lateArch = (arch == PlayerTactics::KeeperArchetype::GoldenTycoon
                              || arch == PlayerTactics::KeeperArchetype::ArcaneOverlord
                              || arch == PlayerTactics::KeeperArchetype::IronBastion
-                             || arch == PlayerTactics::KeeperArchetype::NecroLord
                              || arch == PlayerTactics::KeeperArchetype::DarkTemplar
                              || arch == PlayerTactics::KeeperArchetype::JuggernautTide);
             bool smallMap = (tactics.passport.computed && std::max(tactics.passport.mapW, tactics.passport.mapH) <= 58);
@@ -1206,32 +1208,17 @@ namespace patch::smart_ai::detail {
     }
 
     bool isTrainingRoomWantedNow(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics, const RoomInventory &inv, int money) {
+        (void) tactics;
         if (!cp || !cp->cplayer) return false;
         if (cp->cplayer->fun_4BAB20(CRoom_typeId_unk_7) != 3
             || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_unk_7)) {
             return false;
         }
-        // Always allow immediately if CombatPit is disabled on this custom map!
-        bool pitAvail = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
-                         && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
-        if (!pitAvail) return true;
-        // v29.0 A8-4 + A11-15: RiftTactician builds early TrainingRoom (3x3) strictly AFTER Library + Pit (4x4+) + Workshop!
-        if (tactics.archetype == PlayerTactics::KeeperArchetype::RiftTactician
-            && inv.library.rooms > 0 && inv.combatPit.slabs >= 16 && inv.workshop.rooms > 0
-            && inv.lair.rooms > 0 && inv.hatchery.rooms > 0) {
-            return true;
-        }
-        // Otherwise strictly AFTER basic core (Library + Pit + Lair + Hatchery + Workshop)
-        bool coreDone = (inv.library.rooms > 0 && inv.combatPit.rooms > 0
-                         && inv.lair.rooms > 0 && inv.hatchery.rooms > 0 && inv.workshop.rooms > 0);
-        if (!coreDone) return false;
-        // Needed for Salamanders on Lava maps, Undead leveling (Skeleton/Vampire Lv1-3), or Lv4 Teleport Imps when rich!
-        bool hasUndeadNeedingTrain = (cp->cplayer->GetNumberOfCreaturesOfType(9u) > 0u
-                                      || cp->cplayer->GetNumberOfCreaturesOfType(8u) > 0u);
-        if (tactics.passport.hasLava || hasUndeadNeedingTrain || money >= 18000) {
-            return true;
-        }
-        return false;
+        // v29.0 A14-0c: Pure vanilla DK2 Training Room is NEVER built by Smart AI when CombatPit is
+        // available on the map (CombatPit is free, faster, and levels to Lv8!). Keep a clean fallback
+        // ONLY for custom/campaign maps where CombatPit is disabled.
+        if (isCombatPitAvailableOnMap(cp)) return false;
+        return (inv.library.rooms > 0 && money >= 6000);
     }
 
 }  // namespace patch::smart_ai::detail
@@ -1265,19 +1252,19 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
     uint16_t myTag = cp->cplayer->f0_tagId;
 
     // ------------------------------------------------------------------------
-    // BREACH A: Horny Spearhead Follow-Through (dynamic door-down / 180t CTA!)
+    // BREACH A: Horny Spearhead Follow-Through (dynamic door-down / 70t CTA — v29.0 A16-24!)
     // P0 #4: Matching r<=6 door/trap check; keep hornySpearheadActive alive until CTA succeeds or timeout!
     // ------------------------------------------------------------------------
     if (tactics->hornySpearheadActive) {
         uint32_t age = (tick >= tactics->hornySpearheadStartTick) ? (tick - tactics->hornySpearheadStartTick) : 0u;
-        if (age > 260u) {
+        if (age > 130u) {
             tactics->hornySpearheadActive = false;
-        } else if (age >= 30u && (cp->flags & MCPF_CallToArmsInUse) == 0) {
+        } else if (age >= 25u && (cp->flags & MCPF_CallToArmsInUse) == 0) {
             int visW = 0, visH = 0;
             const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
             bool enemyDoorStillBlocking = hasVisibleEnemyDoorOrTrapInBox(
                 cp, visGrid, visW, visH, (int) tactics->hornySpearheadX, (int) tactics->hornySpearheadY, 6, true);
-            if (!enemyDoorStillBlocking || age >= 180u) {
+            if (!enemyDoorStillBlocking || age >= 70u) {
                 if (cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3) {
                     tactics->fairCtaTargetX = tactics->hornySpearheadX;
                     tactics->fairCtaTargetY = tactics->hornySpearheadY;
@@ -1303,12 +1290,12 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
     // ------------------------------------------------------------------------
     if (tactics->feintActive) {
         uint32_t fAge = (tick >= tactics->feintStartTick) ? (tick - tactics->feintStartTick) : 0u;
-        if (fAge > 140u) {
+        if (fAge > 120u) {
             tactics->feintActive = false;
             aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u expired without Phase-2 CTA (flank=(%u,%u) mana=%d ctaInUse=%d)",
                   (int) myTag, tick, (unsigned) tactics->feintFlankX, (unsigned) tactics->feintFlankY,
                   cp->cplayer->mana, (int) ((cp->flags & MCPF_CallToArmsInUse) != 0));
-        } else if (fAge >= 80u && (cp->flags & MCPF_CallToArmsInUse) == 0
+        } else if (fAge >= 45u && (cp->flags & MCPF_CallToArmsInUse) == 0
                    && cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3) {
             tactics->fairCtaTargetX = tactics->feintFlankX;
             tactics->fairCtaTargetY = tactics->feintFlankY;
@@ -1323,9 +1310,8 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
                       fAge, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY);
                 return afterCta;
             }
-            // v28.0 Phase F11 (#56): If flank CTA couldn't fire by fAge >= 120t, give 1 fallback CTA attempt
-            // on the front vector (if valid & unblocked) instead of letting the feint silently rot!
-            if (fAge >= 120u && tactics->feintFrontX > 2u && tactics->feintFrontY > 2u
+            // v28.0 Phase F11 (#56) + A14-16: Fallback CTA attempt on front vector at fAge >= 90t
+            if (fAge >= 90u && tactics->feintFrontX > 2u && tactics->feintFrontY > 2u
                 && !isCtaTargetBlocked(*tactics, tactics->feintFrontX, tactics->feintFrontY, tick)) {
                 tactics->fairCtaTargetX = tactics->feintFrontX;
                 tactics->fairCtaTargetY = tactics->feintFrontY;
@@ -1373,25 +1359,243 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     uint16_t myTag = cp->cplayer->f0_tagId;
 
     // ------------------------------------------------------------------------
-    // BREACH C: Initiate Feint & Pincer (Phase 1 — drop 2-3 melee decoys on front, NO CTA!)
-    // NOT while banking mana for Summon Horny (preserves 4P Horny Spearheads!), cooldown 2,400t.
+    // v29.0 A14-17 + A15+-1: Strictly fair (visGrid-only via enemyMemory!) Anti-Bunker Economic Strangle.
+    // Compares lastSeenHeartHealth against real refMaxHeartHp (initialHeartHealth or 250,000 -> 85% = 212,500)
+    // and checks uncaptured POIs fairly without ever reading enemy Heart/tiles through fog of war!
     const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
+    {
+        int refMaxHeartHp = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
+        int hp85Threshold = (int) ((int64_t) refMaxHeartHp * 85 / 100);
+        bool anyEnemyHeartHealthy = false;
+        int bestEnemyArmy = 0, bestEnemyMaxLv = 1;
+        for (int i = 0; i < 16; ++i) {
+            const auto &mem = tactics->enemyMemory[i];
+            if (!mem.seen) continue;
+            int memObsCombat = mem.obsMelee + mem.obsRanged + mem.obsMagic;
+            if (memObsCombat > bestEnemyArmy) bestEnemyArmy = memObsCombat;
+            if (mem.obsMaxLevel > bestEnemyMaxLv) bestEnemyMaxLv = mem.obsMaxLevel;
+            if (mem.hasDiscoveredHeart) {
+                if (mem.lastSeenHeartTick == 0u || mem.lastSeenHeartHealth >= hp85Threshold) {
+                    anyEnemyHeartHealthy = true;
+                }
+            }
+        }
+        int estEnemyAvgLv10 = std::max(10, bestEnemyMaxLv * 7);
+        bool decisiveOvermatch = (bb.livingCombatCount >= std::max(14, bestEnemyArmy * 14 / 10)
+                                  && bb.avgCombatLevelX10 >= estEnemyAvgLv10 + 12);
+        bool hasUncapturedPoi = false;
+        if (tactics->repeatedPushStallCount >= 2u && anyEnemyHeartHealthy && !decisiveOvermatch) {
+            int visWSt = 0, visHSt = 0;
+            const std::vector<uint8_t> &visSt = getFairVisibilityGrid(cp, *tactics, 3, 5, visWSt, visHSt);
+            for (const auto &poi : tactics->briefingPois) {
+                if (poi.kind == PlayerTactics::StaticPoi::kPortal
+                    || poi.kind == PlayerTactics::StaticPoi::kNeutralRoom
+                    || poi.kind == PlayerTactics::StaticPoi::kManaVault) {
+                    if (!isTileExplored(*tactics, poi.x, poi.y)) {
+                        hasUncapturedPoi = true;
+                        break;
+                    }
+                    if (isGridCellVisible(visSt, visWSt, visHSt, poi.x, poi.y)) {
+                        dk2::MyMapElement *pme = cp->world->v_getMapElem(poi.x, poi.y);
+                        if (pme && (pme->_playerIdFFF & 0x0FFFu) != myTag) {
+                            hasUncapturedPoi = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (tactics->chokeStrangleActive) {
+            if (tick >= tactics->chokeStrangleUntilTick || decisiveOvermatch || !anyEnemyHeartHealthy) {
+                tactics->chokeStrangleActive = false;
+                tactics->repeatedPushStallCount = 0u;
+            }
+        } else if (tactics->repeatedPushStallCount >= 2u && anyEnemyHeartHealthy && hasUncapturedPoi
+                   && !decisiveOvermatch && tick >= tactics->chokeStrangleCooldownUntil) {
+            tactics->chokeStrangleActive = true;
+            tactics->chokeStrangleUntilTick = tick + 1200u;
+            tactics->chokeStrangleCooldownUntil = tick + 1800u;
+            aiLog("[smart_ai] anti-bunker-strangle: player=%d tick=%u ACTIVATED (1200t, stalls=%u army=%d avgLv=%.1f)",
+                  (int) myTag, tick, (unsigned) tactics->repeatedPushStallCount,
+                  bb.livingCombatCount, bb.avgCombatLevelX10 * 0.1f);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // v29.0 A14-15 + A15+-2: Strictly fair (visGrid-only!), walk-verified Split-Push Mini-Raid without CTA!
+    // Cooldown 900t (600t during chokeStrangle), army >= 14, single computeLocalWalkDist(rx,ry,12) per room!
+    uint32_t splitCd = tactics->chokeStrangleActive ? 600u : 900u;
+    bool mainClashActive = ((cp->flags & MCPF_CallToArmsInUse) != 0)
+                           || (tactics->lastFightAnchorTick > 0u && tick >= tactics->lastFightAnchorTick
+                               && (tick - tactics->lastFightAnchorTick) <= 180u);
+    if (tick >= 3600u && mainClashActive && bb.livingCombatCount >= 14 && tendancySpeedLeft >= 2
+        && (tactics->lastSplitPushTick == 0u || tick < tactics->lastSplitPushTick
+            || (tick - tactics->lastSplitPushTick) >= splitCd)) {
+        int mainX = ((cp->flags & MCPF_CallToArmsInUse) != 0) ? (cp->callToArmsPos.x >> 12) : (int) tactics->lastFightAnchorX;
+        int mainY = ((cp->flags & MCPF_CallToArmsInUse) != 0) ? (cp->callToArmsPos.y >> 12) : (int) tactics->lastFightAnchorY;
+        if (mainX > 2 && mainY > 2) {
+            int visWS = 0, visHS = 0;
+            const std::vector<uint8_t> &visS = getFairVisibilityGrid(cp, *tactics, 3, 5, visWS, visHS);
+            uint16_t tgtX = 0u, tgtY = 0u;
+            uint16_t dropBaseX = 0u, dropBaseY = 0u;
+            int bestRaidSc = INT32_MIN;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+                dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+                if (!other) break;
+                pTag = other->nextIdx;
+                if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
+                uint16_t rTag = other->roomList;
+                for (int rg = 0; rg < 96 && isValidRoomTag(rTag); ++rg) {
+                    dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                    uint16_t nextR = rm->playerRoomListNodeY;
+                    if (!rm->destroyed && !rm->beingDeleted && rm->size >= 4u
+                        && rm->typeId != CRoom_typeId_DungeonHeart
+                        && rm->typeId != CRoom_typeId_WoodenBridge && rm->typeId != CRoom_typeId__StoneBridge) {
+                        int rx = (int) rm->centrePos.x, ry = (int) rm->centrePos.y;
+                        // Strictly live visGrid visibility (centrePos or firstSlab) — ZERO fog-of-war leaks!
+                        bool fairlyVisibleRoom = isGridCellVisible(visS, visWS, visHS, rx, ry);
+                        if (!fairlyVisibleRoom && rm->firstSlab.x >= 2 && rm->firstSlab.y >= 2
+                            && isGridCellVisible(visS, visWS, visHS, (int) rm->firstSlab.x, (int) rm->firstSlab.y)) {
+                            rx = (int) rm->firstSlab.x;
+                            ry = (int) rm->firstSlab.y;
+                            fairlyVisibleRoom = true;
+                        }
+                        int distMain = std::max(std::abs(rx - mainX), std::abs(ry - mainY));
+                        if (distMain >= 12 && fairlyVisibleRoom) {
+                            // Require <= 2 visible hostile combat creatures within r<=10!
+                            int nearEn = 0;
+                            for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
+                                if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || isEnemyHiddenOrCaptive(ec)) continue;
+                                int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
+                                if (std::max(std::abs(ex - rx), std::abs(ey - ry)) <= 10
+                                    && isGridCellVisible(visS, visWS, visHS, ex, ey)) {
+                                    ++nearEn;
+                                }
+                            }
+                            if (nearEn <= 2) {
+                                // Compute local walk distance ONCE per candidate room (verifies real open path
+                                // from drop tile (tx,ty) to target (rx,ry) without walls, lava, or locked doors!)
+                                const uint8_t *raidWalk = computeLocalWalkDist(cp, *tactics, rx, ry, 12);
+                                uint16_t fx = 0u, fy = 0u;
+                                int bestDropD = 999;
+                                for (int dy = -9; dy <= 9; ++dy) {
+                                    for (int dx = -9; dx <= 9; ++dx) {
+                                        int tx = rx + dx, ty = ry + dy;
+                                        if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                                        uint8_t wd = sampleLocalWalkDist(raidWalk, rx, ry, tx, ty);
+                                        if (wd > 12u || (int) wd >= bestDropD) continue;
+                                        dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                                        if (me && (me->_playerIdFFF & 0x0FFFu) == myTag
+                                            && isTerrainWalkableFloor(cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx))
+                                            && countFairEnemyCombatNearTile(cp, visS, visWS, visHS, tx, ty, 4) == 0) {
+                                            bestDropD = (int) wd;
+                                            fx = (uint16_t) tx; fy = (uint16_t) ty;
+                                        }
+                                    }
+                                }
+                                if (bestDropD < 999) {
+                                    int sc = (rm->typeId == CRoom_typeId_Entrance ? 300
+                                              : (rm->typeId == CRoom_typeId_Library ? 260
+                                                 : (rm->typeId == CRoom_typeId_Treasury ? 240 : 180)))
+                                             - nearEn * 80 + std::min(distMain, 35) * 4;
+                                    if (sc > bestRaidSc) {
+                                        bestRaidSc = sc;
+                                        tgtX = (uint16_t) rx; tgtY = (uint16_t) ry;
+                                        dropBaseX = fx; dropBaseY = fy;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (nextR == rTag) break;
+                    rTag = nextR;
+                }
+            }
+            if (tgtX > 0u) {
+                dk2::CCreature *raiders[3] = {};
+                int rCnt = 0;
+                int maxRaiders = std::min<int>(3, (int) tendancySpeedLeft);
+                for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+                    if (rCnt >= maxRaiders) break;
+                    if (!isLivingCombatCreature(c) || isWorker(c) || isCreatureHornedReaper(cp->world, c)) continue;
+                    if (c->level < 4 || creatureHealthPercent(c) < 85 || c->isInBattleFlag != 0) continue;
+                    if (!c->_belongsTo((int16_t) myTag) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+                    if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) continue;
+                    // Correct DK2 creature typeIds: Mistress=4, DarkElf=6, Vampire=8, Salamander=11, BlackKnight=22, Rogue=24!
+                    bool fastRaider = (c->typeId == 4u || c->typeId == 6u || c->typeId == 8u
+                                       || c->typeId == 11u || c->typeId == 22u || c->typeId == 24u);
+                    if (!fastRaider) continue;
+                    raiders[rCnt++] = c;
+                }
+                if (rCnt >= 2) {
+                    int droppedR = 0;
+                    tactics->splitRaidTags[0] = tactics->splitRaidTags[1] = tactics->splitRaidTags[2] = 0u;
+                    for (int ri = 0; ri < rCnt && tendancySpeedLeft > 0; ++ri) {
+                        uint16_t dx = 0u, dy = 0u;
+                        if (findValidDropTileAroundPoint(cp->world, myTag, raiders[ri], dropBaseX, dropBaseY, 3, dx, dy)
+                            && safeMoveCreatureToTile(cp, raiders[ri], dx, dy, "split-push-raider")) {
+                            recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                              tactics->combatMicroCooldownNext, raiders[ri]->f0_tagId, tick, true);
+                            recordTagCooldown(tactics->sniperDropImmunity,
+                                              tactics->sniperDropImmunityNext, raiders[ri]->f0_tagId, tick, true);
+                            tactics->splitRaidTags[droppedR++] = raiders[ri]->f0_tagId;
+                            --tendancySpeedLeft;
+                        }
+                    }
+                    if (droppedR >= 2) {
+                        // Also drop 1 free Imp right beside raiders to capture the enemy room immediately (if budget remains)!
+                        for (dk2::CCreature *ic : safeOwnedCreatures(cp->cplayer)) {
+                            if (tendancySpeedLeft <= 0) break;
+                            if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || ic->isInBattleFlag != 0) continue;
+                            if (ic->carryingId != 0 || ic->draggingId != 0 || cp->cplayer->hasThingInHand(ic->f0_tagId)) continue;
+                            uint16_t idx = 0u, idy = 0u;
+                            if (findValidDropTileAroundPoint(cp->world, myTag, ic, dropBaseX, dropBaseY, 3, idx, idy)
+                                && safeMoveCreatureToTile(cp, ic, idx, idy, "split-push-imp")) {
+                                rememberImpMove(*tactics, ic->f0_tagId, tick, true, 120);
+                                --tendancySpeedLeft;
+                                break;
+                            }
+                        }
+                        tactics->lastSplitPushTick = tick;
+                        tactics->splitRaidUntilTick = tick + 360u;
+                        tactics->splitTargetX = tgtX;
+                        tactics->splitTargetY = tgtY;
+                        aiLog("[smart_ai] split-push-raid: player=%d tick=%u dropped=%d fast Lv4+ raiders at (%u,%u) targeting (%u,%u) while main=(%d,%d)",
+                              (int) myTag, tick, droppedR, (unsigned) dropBaseX, (unsigned) dropBaseY,
+                              (unsigned) tgtX, (unsigned) tgtY, mainX, mainY);
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // BREACH C: Initiate Feint & Pincer (v29.0 A14-16: mana>=20k, army>=10, flank>=9 or fresh flank dig, CD 1500t!)
+    bool hasFreshFlankDig = (tactics->flankCommitX > 2 && tactics->flankCommitY > 2);
+    bool hornyImminent = (isHornyManaBankingActive(cp, tactics, tick) && cp->cplayer->mana >= 80000);
     bool wantFeint = (tactics->stalemateBreakActive
+                      || tactics->chokeStrangleActive
+                      || hasFreshFlankDig
+                      || tactics->activeOpPlan == PlayerTactics::OpPlan::FlankProbe
+                      || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
                       || (tactics->activeGambit == PlayerTactics::GambitKind::FlankVectorShift
                           && tactics->activeGambitPhase == PlayerTactics::GambitPhase::Execute)
                       || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear)
-                     && !isHornyManaBankingActive(cp, tactics, tick)
-                     && cp->cplayer->mana >= 15000
-                     && bb.livingCombatCount >= 15
+                     && !hornyImminent
+                     && cp->cplayer->fun_4BAFA0(kSpellCallToArms) == 3
+                     && tactics->backstabDefenseUntilTick <= tick
+                     && cp->cplayer->mana >= 20000
+                     && bb.livingCombatCount >= 10
                      && tactics->situation.avgHpPct >= 72
                      && tendancySpeedLeft >= 2
                      && (cp->flags & MCPF_CallToArmsInUse) == 0
                      && cp->cannotAttackCounter == 0
                      && (tactics->lastFeintTick == 0u || tick < tactics->lastFeintTick
-                         || (tick - tactics->lastFeintTick) >= 2400u);
+                         || (tick - tactics->lastFeintTick) >= 1500u);
     if (!wantFeint || !tactics->influence.valid) return tendancySpeedLeft;
 
-    // Pick a high-threat front contact and a distinct (>=12 tiles away) low-threat high-Vulnerability flank!
+    // Pick a high-threat front contact and a distinct (>=9 tiles away, angle>=55deg or fresh flank dig) flank!
     int frontX = 0, frontY = 0;
     int maxFrontThr = 0;
     for (int i = 0; i < 16; ++i) {
@@ -1410,7 +1614,17 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     }
     uint16_t flankX = 0, flankY = 0;
     int flankSc = 0;
-    if (frontX <= 0 || !findBestVulnerabilityFlankTarget(*tactics, frontX, frontY, 12, flankX, flankY, flankSc)) {
+    bool gotFlank = (frontX > 0 && findBestVulnerabilityFlankTarget(*tactics, frontX, frontY, 9, flankX, flankY, flankSc));
+    if (!gotFlank && frontX > 0 && hasFreshFlankDig) {
+        int df = std::max(std::abs((int) tactics->flankCommitX - frontX), std::abs((int) tactics->flankCommitY - frontY));
+        if (df >= 9) {
+            flankX = (uint16_t) tactics->flankCommitX;
+            flankY = (uint16_t) tactics->flankCommitY;
+            flankSc = 200;
+            gotFlank = true;
+        }
+    }
+    if (!gotFlank) {
         return tendancySpeedLeft;
     }
 
