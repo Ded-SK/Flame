@@ -541,6 +541,10 @@ toml_value loadGameProgress_impl() {
     }
     return out;
 }
+const std::string &flame_config::configFilePath() {
+    return toml_config_file;
+}
+
 void flame_config::load(std::string &file) {
     toml_config_file = file;
     try {

@@ -129,6 +129,9 @@ int dk2::CPlayer::setAiLevel(int level) {
     // disableMapAiLevelOverride AND both smart_ai::apply() calls across ALL slots 0..3!).
     patch::ai_sandbox::ScopedPlayerEval sandboxEval(this);
     if (!this->pComputerPlayer) return 0;
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this)) {
+        return patch::ai_sandbox::setLegacyAiLevel(this, level);
+    }
     if (patch::smart_ai::enabled() && patch::smart_ai::disableMapAiLevelOverride()) {
         CWorld *world = this->pComputerPlayer->world;
         if (world) {

@@ -40,6 +40,7 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
     // A new game session means a new map (or a restarted one). Forget all
     // per-keeper overlay state so bonuses are never applied twice.
     patch::smart_ai::reset();
+    patch::ai_sandbox::onLegacyReset();
     patch::resetEngineGameplayFixes();
     patch::log::dbg("enter CGameComponent");
     GUID zero = {0};
@@ -152,6 +153,7 @@ dk2::CComponent *dk2::CGameComponent::mainGuiLoop() {
     if (!gameCfg.useFe2d_unk1 && !gameCfg.useFe3d) {
         const char *loadedSavName = gameCfg.hasSaveFile ? gameCfg.getSavFile() : nullptr;
         patch::smart_ai::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0, loadedSavName);
+        patch::ai_sandbox::onLegacyMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0, loadedSavName);
         patch::live_hud::onMatchStart(this->gameSession.pWorld, gameCfg.hasSaveFile != 0);
     }
     if (!gameCfg.useFe2d_unk1) {

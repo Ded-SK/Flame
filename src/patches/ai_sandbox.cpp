@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <dk2/CWorld.h>
@@ -18,11 +20,14 @@
 #include <dk2/entities/CDoor.h>
 #include <dk2/entities/CPlayer.h>
 #include <dk2/entities/CRoom.h>
+#include <dk2/entities/CThing.h>
 #include <dk2/entities/CTrap.h>
 #include <dk2/entities/data/MyCreatureDataObj.h>
+#include <dk2/utils/Vec3i.h>
 #include <dk2/room_type.h>
 #include <dk2_functions.h>
 #include <dk2_globals.h>
+#include <patches/legacy_brain_abi.h>
 #include <patches/logging.h>
 #include <patches/smart_ai.h>
 #include <tools/flame_config.h>
@@ -90,12 +95,238 @@ namespace {
         "Ally all forced-vanilla AI Keepers into a single team against Smart AI (for 1v3 team challenges)\n",
         false
     );
+    flame_config::define_flame_option<std::string> o_sandbox_legacy_dll(
+        "flame:sandbox:legacy-brain-dll", flame_config::OG_Config,
+        "Optional path to external LegacyAI_*.dll for Dual-Brain A/B Arena (empty = disabled, 0 overhead)\n",
+        ""
+    );
+    flame_config::define_flame_option<int> o_sandbox_legacy_mask(
+        "flame:sandbox:legacy-player-mask", flame_config::OG_Config,
+        "Bitmask of Keeper slot indices routed to external LegacyAI DLL (priority: vanilla > legacy > current)\n",
+        0
+    );
+    flame_config::define_flame_option<bool> o_sandbox_ally_brain_teams(
+        "flame:sandbox:ally-brain-teams", flame_config::OG_Config,
+        "In 4P Dual-Brain matches, ally Current Keepers together and Legacy Keepers together (2v2 team arena)\n",
+        false
+    );
+
+    struct LegacyHostState {
+        HMODULE hModule = nullptr;
+        bool attempted = false;
+        bool loaded = false;
+        std::string loadedPath;
+        std::string brainTag = "legacy";
+        std::mutex logMutex;
+        FnLegacyAiInit fnInit = nullptr;
+        FnLegacyAiShutdown fnShutdown = nullptr;
+        FnLegacyAiReset fnReset = nullptr;
+        FnLegacyAiOnMatchStart fnOnMatchStart = nullptr;
+        FnLegacyAiTick fnTick = nullptr;
+        FnLegacyAiTickRespondToAttack fnTickRespond = nullptr;
+        FnLegacyAiScanGold fnScanGold = nullptr;
+        FnLegacyAiIsRoomBuildDisabled fnIsRoomBuildDisabled = nullptr;
+        FnLegacyAiNoteRoomPaymentShortfall fnNoteShortfall = nullptr;
+        FnLegacyAiResolveFairHandDrop fnResolveDrop = nullptr;
+        FnLegacyAiSelectNextRoom fnSelectNextRoom = nullptr;
+        FnLegacyAiSetAiLevel fnSetAiLevel = nullptr;
+    };
+
+    LegacyHostState g_legacy;
+
+    void __cdecl hostLegacyLogCallback(const char *line) {
+        if (!line || !line[0]) return;
+        std::lock_guard<std::mutex> lock(g_legacy.logMutex);
+        patch::smart_ai::appendExternalAiLogLine(line);
+    }
+
+    std::string deriveLegacyBrainTag(const std::string &dllPath) {
+        size_t slash = dllPath.find_last_of("/\\");
+        std::string base = (slash == std::string::npos) ? dllPath : dllPath.substr(slash + 1);
+        size_t dot = base.rfind('.');
+        if (dot != std::string::npos) base = base.substr(0, dot);
+        if (base.rfind("LegacyAI_", 0) == 0 && base.size() > 9) {
+            return base.substr(9);
+        }
+        return base.empty() ? "legacy" : base;
+    }
+
+    void shutdownLegacyBrainInternal() {
+        if (g_legacy.loaded && g_legacy.fnShutdown) {
+            g_legacy.fnShutdown();
+        }
+        if (g_legacy.hModule) {
+            FreeLibrary(g_legacy.hModule);
+            g_legacy.hModule = nullptr;
+        }
+        g_legacy.loaded = false;
+        g_legacy.attempted = false;
+        g_legacy.loadedPath.clear();
+        g_legacy.fnInit = nullptr;
+        g_legacy.fnShutdown = nullptr;
+        g_legacy.fnReset = nullptr;
+        g_legacy.fnOnMatchStart = nullptr;
+        g_legacy.fnTick = nullptr;
+        g_legacy.fnTickRespond = nullptr;
+        g_legacy.fnScanGold = nullptr;
+        g_legacy.fnIsRoomBuildDisabled = nullptr;
+        g_legacy.fnNoteShortfall = nullptr;
+        g_legacy.fnResolveDrop = nullptr;
+        g_legacy.fnSelectNextRoom = nullptr;
+        g_legacy.fnSetAiLevel = nullptr;
+    }
+
+    // Mirror PATCH.dll's DKII.dll IAT patching from Flame.dll into the dynamically loaded LegacyAI DLL!
+    // DKII.dll on disk is only a link stub; PATCH.dll rewrites Flame.dll's DKII.dll IAT entries to real
+    // DKII-DX.EXE VAs at startup. Copying those live VAs into guestMod connects all 78 DKII.dll imports
+    // (CWorld_instance, sceneObjects[], CPlayer/CCreature methods) to the exact same live engine process!
+    bool patchGuestDkiiImports(HMODULE guestMod, int &outPatched, int &outMissing) {
+        outPatched = 0;
+        outMissing = 0;
+        if (!guestMod) return false;
+        HMODULE flameMod = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR) &patchGuestDkiiImports, &flameMod) || !flameMod) {
+            return false;
+        }
+        auto collectDkiiIat = [](HMODULE mod, std::unordered_map<std::string, uint32_t *> &outSlots) {
+            auto *base = (uint8_t *) mod;
+            auto *dos = (IMAGE_DOS_HEADER *) base;
+            if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+            auto *nt = (IMAGE_NT_HEADERS *) (base + dos->e_lfanew);
+            if (!nt || nt->Signature != IMAGE_NT_SIGNATURE) return;
+            DWORD impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            if (!impRva) return;
+            for (auto *imp = (IMAGE_IMPORT_DESCRIPTOR *) (base + impRva); imp->FirstThunk; ++imp) {
+                const char *dllName = (const char *) (base + imp->Name);
+                if (!dllName || _stricmp(dllName, "DKII.dll") != 0) continue;
+                DWORD origRva = imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk;
+                auto *thunk = (IMAGE_THUNK_DATA *) (base + imp->FirstThunk);
+                auto *othunk = (IMAGE_THUNK_DATA *) (base + origRva);
+                for (; thunk->u1.AddressOfData && othunk->u1.AddressOfData; ++thunk, ++othunk) {
+                    if (othunk->u1.AddressOfData & IMAGE_ORDINAL_FLAG) continue;
+                    auto *byName = (IMAGE_IMPORT_BY_NAME *) (base + othunk->u1.AddressOfData);
+                    if (byName && byName->Name[0]) {
+                        outSlots[(const char *) byName->Name] = (uint32_t *) &thunk->u1.Function;
+                    }
+                }
+            }
+        };
+
+        std::unordered_map<std::string, uint32_t *> hostSlots;
+        std::unordered_map<std::string, uint32_t *> guestSlots;
+        collectDkiiIat(flameMod, hostSlots);
+        collectDkiiIat(guestMod, guestSlots);
+        if (hostSlots.empty() || guestSlots.empty()) return false;
+
+        for (auto &kv : guestSlots) {
+            uint32_t targetVa = 0u;
+            auto it = hostSlots.find(kv.first);
+            if (it != hostSlots.end() && it->second) {
+                targetVa = *(it->second);
+            } else {
+                FARPROC expFn = GetProcAddress(flameMod, kv.first.c_str());
+                if (expFn) targetVa = (uint32_t) (uintptr_t) expFn;
+            }
+            if (targetVa == 0u) {
+                patch::log::err("[ai_sandbox] legacy-brain: unresolved DKII.dll import '%s'", kv.first.c_str());
+                ++outMissing;
+                continue;
+            }
+            DWORD oldProt = 0;
+            if (VirtualProtect((LPVOID) kv.second, sizeof(uint32_t), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                *(kv.second) = targetVa;
+                VirtualProtect((LPVOID) kv.second, sizeof(uint32_t), oldProt, &oldProt);
+                ++outPatched;
+            } else {
+                ++outMissing;
+            }
+        }
+        return (outMissing == 0 && outPatched > 0);
+    }
+
+    bool ensureLegacyBrainLoaded() {
+        const std::string dllPath = o_sandbox_legacy_dll.get();
+        if (dllPath.empty()) return false;
+        if (g_legacy.attempted && g_legacy.loadedPath == dllPath) {
+            return g_legacy.loaded;
+        }
+        if (g_legacy.hModule) {
+            shutdownLegacyBrainInternal();
+        }
+        g_legacy.attempted = true;
+        g_legacy.loadedPath = dllPath;
+        g_legacy.brainTag = deriveLegacyBrainTag(dllPath);
+
+        HMODULE mod = LoadLibraryA(dllPath.c_str());
+        if (!mod) {
+            patch::log::err("[ai_sandbox] legacy-brain: LoadLibraryA failed for '%s' (err=%lu)",
+                            dllPath.c_str(), (unsigned long) GetLastError());
+            return false;
+        }
+        g_legacy.hModule = mod;
+        int iatPatched = 0, iatMissing = 0;
+        if (!patchGuestDkiiImports(mod, iatPatched, iatMissing)) {
+            patch::log::err("[ai_sandbox] legacy-brain: DKII.dll IAT patch failed (patched=%d missing=%d) for '%s'",
+                            iatPatched, iatMissing, dllPath.c_str());
+            shutdownLegacyBrainInternal();
+            g_legacy.attempted = true;
+            g_legacy.loadedPath = dllPath;
+            return false;
+        }
+        g_legacy.fnInit = (FnLegacyAiInit) GetProcAddress(mod, "legacy_ai_init");
+        g_legacy.fnShutdown = (FnLegacyAiShutdown) GetProcAddress(mod, "legacy_ai_shutdown");
+        g_legacy.fnReset = (FnLegacyAiReset) GetProcAddress(mod, "legacy_ai_reset");
+        g_legacy.fnOnMatchStart = (FnLegacyAiOnMatchStart) GetProcAddress(mod, "legacy_ai_on_match_start");
+        g_legacy.fnTick = (FnLegacyAiTick) GetProcAddress(mod, "legacy_ai_tick");
+        g_legacy.fnTickRespond = (FnLegacyAiTickRespondToAttack) GetProcAddress(mod, "legacy_ai_tick_respond_to_attack");
+        g_legacy.fnScanGold = (FnLegacyAiScanGold) GetProcAddress(mod, "legacy_ai_scan_gold");
+        g_legacy.fnIsRoomBuildDisabled = (FnLegacyAiIsRoomBuildDisabled) GetProcAddress(mod, "legacy_ai_is_room_build_disabled");
+        g_legacy.fnNoteShortfall = (FnLegacyAiNoteRoomPaymentShortfall) GetProcAddress(mod, "legacy_ai_note_room_payment_shortfall");
+        g_legacy.fnResolveDrop = (FnLegacyAiResolveFairHandDrop) GetProcAddress(mod, "legacy_ai_resolve_fair_hand_drop");
+        g_legacy.fnSelectNextRoom = (FnLegacyAiSelectNextRoom) GetProcAddress(mod, "legacy_ai_select_next_room");
+        g_legacy.fnSetAiLevel = (FnLegacyAiSetAiLevel) GetProcAddress(mod, "legacy_ai_set_ai_level");
+
+        if (!g_legacy.fnInit || !g_legacy.fnShutdown || !g_legacy.fnReset || !g_legacy.fnOnMatchStart
+            || !g_legacy.fnTick || !g_legacy.fnTickRespond || !g_legacy.fnScanGold
+            || !g_legacy.fnIsRoomBuildDisabled || !g_legacy.fnNoteShortfall || !g_legacy.fnResolveDrop
+            || !g_legacy.fnSelectNextRoom || !g_legacy.fnSetAiLevel) {
+            patch::log::err("[ai_sandbox] legacy-brain: missing required C-ABI exports in '%s'", dllPath.c_str());
+            shutdownLegacyBrainInternal();
+            g_legacy.attempted = true;
+            g_legacy.loadedPath = dllPath;
+            return false;
+        }
+
+        LegacyBrainHostApi hostApi;
+        hostApi.abiVersion = kLegacyBrainAbiVersion;
+        hostApi.logLine = &hostLegacyLogCallback;
+        const std::string &cfgPath = flame_config::configFilePath();
+        hostApi.configTomlPath = cfgPath.empty() ? nullptr : cfgPath.c_str();
+        hostApi.brainTag = g_legacy.brainTag.c_str();
+        hostApi.seedOverride = (int32_t) o_sandbox_seed.get();
+        if (!g_legacy.fnInit(&hostApi)) {
+            patch::log::err("[ai_sandbox] legacy-brain: legacy_ai_init() rejected ABI v%u for '%s'",
+                            (unsigned) kLegacyBrainAbiVersion, dllPath.c_str());
+            shutdownLegacyBrainInternal();
+            g_legacy.attempted = true;
+            g_legacy.loadedPath = dllPath;
+            return false;
+        }
+        g_legacy.loaded = true;
+        patch::smart_ai::appendExternalAiLogLine(
+                ("[smart_ai] legacy-brain: loaded tag=" + g_legacy.brainTag
+                 + " mask=0x" + std::to_string((unsigned) o_sandbox_legacy_mask.get())
+                 + " dll=" + dllPath).c_str());
+        return true;
+    }
 
     struct TrackedKeeper {
         uint16_t tagId = 0;
         uint8_t playerNum = 0;
         int slotIdx = 0;
         bool forcedVanilla = false;
+        bool legacyBrain = false;
         bool alive = true;
         uint32_t eliminatedTick = 0;
     };
@@ -163,6 +394,15 @@ namespace {
         return (mask & (1 << slotIdx)) != 0;
     }
 
+    // Strict slot priority (0 overlap): vanilla-player-mask > legacy-player-mask > current Smart AI!
+    bool isKeeperLegacyBySlot(int slotIdx) {
+        if (slotIdx < 0 || slotIdx >= 16) return false;
+        if (isKeeperVanillaBySlot(slotIdx)) return false;
+        if (!g_legacy.loaded) return false;
+        int mask = o_sandbox_legacy_mask.get();
+        return (mask & (1 << slotIdx)) != 0;
+    }
+
     int findKeeperSlot(const dk2::CPlayer *p) {
         if (!p) return -1;
         for (const TrackedKeeper &k : g_sb.keepers) {
@@ -203,8 +443,11 @@ namespace {
         uint16_t tagId = 0;
         int slotIdx = 0;
         bool vanilla = false;
+        bool legacyBrain = false;
+        std::string brain = "current";
         bool alive = false;
         uint32_t elimTick = 0;
+        int heartHpPct = 0;
         int gold = 0;
         int goldMined = 0;
         int goldSpent = 0;
@@ -240,6 +483,8 @@ namespace {
         s.tagId = tk.tagId;
         s.slotIdx = tk.slotIdx;
         s.vanilla = tk.forcedVanilla;
+        s.legacyBrain = tk.legacyBrain;
+        s.brain = tk.forcedVanilla ? "vanilla" : (tk.legacyBrain ? ("legacy:" + g_legacy.brainTag) : "current");
         s.alive = tk.alive;
         s.elimTick = tk.eliminatedTick;
         if (!world || tk.tagId == 0 || tk.tagId >= 4096u || !dk2::sceneObjectsPresent[tk.tagId]) {
@@ -291,7 +536,9 @@ namespace {
             if (!r->destroyed && !r->beingDeleted && r->playerId == p->f0_tagId) {
                 ++s.rooms;
                 s.slabs += (int) r->size;
-                if (r->typeId == CRoom_typeId_Library) s.hasLib = true;
+                if (r->typeId == CRoom_typeId_DungeonHeart && r->health > 0) {
+                    s.heartHpPct = std::clamp((int) ((int64_t) r->health * 100 / 250000), 1, 100);
+                } else if (r->typeId == CRoom_typeId_Library) s.hasLib = true;
                 else if (r->typeId == CRoom_typeId_CombatPit) s.hasPit = true;
                 else if (r->typeId == CRoom_typeId_Workshop) s.hasWksp = true;
                 else if (r->typeId == CRoom_typeId_Prison) s.hasPrison = true;
@@ -353,6 +600,7 @@ namespace {
         int winnerSlot = -1;
         uint16_t winnerTag = 0;
         std::string winnerMode = "none";
+        std::string winnerBrain = "none";
         const KeeperSnapshot *bestSnap = nullptr;
         for (const KeeperSnapshot &s : snaps) {
             bool better = (!bestSnap);
@@ -373,6 +621,7 @@ namespace {
                 winnerSlot = s.slotIdx;
                 winnerTag = s.tagId;
                 winnerMode = s.vanilla ? "vanilla" : "smart";
+                winnerBrain = s.brain;
             }
         }
 
@@ -396,6 +645,7 @@ namespace {
                     << "\"winnerSlot\":" << winnerSlot << ","
                     << "\"winnerTag\":" << (unsigned) winnerTag << ","
                     << "\"winnerMode\":\"" << winnerMode << "\","
+                    << "\"winnerBrain\":\"" << escapeJson(winnerBrain) << "\","
                     << "\"keepers\":[";
                 for (size_t i = 0; i < snaps.size(); ++i) {
                     const KeeperSnapshot &s = snaps[i];
@@ -406,8 +656,10 @@ namespace {
                         << "\"slot\":" << s.slotIdx << ","
                         << "\"tag\":" << (unsigned) s.tagId << ","
                         << "\"mode\":\"" << (s.vanilla ? "vanilla" : "smart") << "\","
+                        << "\"brain\":\"" << escapeJson(s.brain) << "\","
                         << "\"alive\":" << (s.alive ? "true" : "false") << ","
                         << "\"elimTick\":" << s.elimTick << ","
+                        << "\"heartHpPct\":" << s.heartHpPct << ","
                         << "\"gold\":" << s.gold << ","
                         << "\"mined\":" << s.goldMined << ","
                         << "\"spent\":" << s.goldSpent << ","
@@ -449,8 +701,10 @@ namespace {
             }
         }
         patch::smart_ai::emitMatchEndSummary(deadTagMask);
-        patch::log::dbg("[ai_sandbox] finished map=%s tick=%u timeout=%d winner=slot%d(%s)",
-                        g_sb.mapName.c_str(), tick, (int) timedOut, winnerSlot, winnerMode.c_str());
+        patch::log::dbg("[ai_sandbox] finished map=%s tick=%u timeout=%d winner=slot%d(%s/%s)",
+                        g_sb.mapName.c_str(), tick, (int) timedOut, winnerSlot,
+                        winnerMode.c_str(), winnerBrain.c_str());
+        shutdownLegacyBrainInternal();
         ExitProcess(0);
     }
 
@@ -601,12 +855,15 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
                   [](const TrackedKeeper &a, const TrackedKeeper &b) {
                       return (a.playerNum != b.playerNum) ? (a.playerNum < b.playerNum) : (a.tagId < b.tagId);
                   });
+        // Ensure external LegacyAI DLL (if configured) is loaded before mapping slots!
+        (void) ensureLegacyBrainLoaded();
         for (size_t ki = 0; ki < g_sb.keepers.size(); ++ki) {
             int mappedSlot = (g_sb.keepers[ki].playerNum >= 3)
                              ? (g_sb.keepers[ki].playerNum - 3)
                              : (int) ki;
             g_sb.keepers[ki].slotIdx = mappedSlot;
             g_sb.keepers[ki].forcedVanilla = isKeeperVanillaBySlot(mappedSlot);
+            g_sb.keepers[ki].legacyBrain = isKeeperLegacyBySlot(mappedSlot);
         }
 
         uint16_t meTag = world->v_getMEPlayerTagId();
@@ -643,9 +900,36 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
             patch::log::dbg("[ai_sandbox] ally-vanilla-team enabled: %d allied pairs locked", alliedPairs);
         }
 
-        patch::log::dbg("[ai_sandbox] match init: map=%s seed=%u keepers=%zu vanillaMask=0x%X ff=%d maxTicks=%d",
+        // Optional 2v2 Dual-Brain team arena: ally Current Keepers together & Legacy Keepers together!
+        if (o_sandbox_ally_brain_teams.get() && g_legacy.loaded && o_sandbox_legacy_mask.get() != 0) {
+            int brainPairs = 0;
+            for (size_t i = 0; i < g_sb.keepers.size(); ++i) {
+                if (g_sb.keepers[i].forcedVanilla) continue;
+                dk2::CPlayer *pA = (dk2::CPlayer *) dk2::sceneObjects[g_sb.keepers[i].tagId];
+                if (!pA) continue;
+                uint8_t idxA = *((const uint8_t *) pA + 0x10FC);
+                for (size_t j = i + 1; j < g_sb.keepers.size(); ++j) {
+                    if (g_sb.keepers[j].forcedVanilla) continue;
+                    if (g_sb.keepers[i].legacyBrain != g_sb.keepers[j].legacyBrain) continue;
+                    dk2::CPlayer *pB = (dk2::CPlayer *) dk2::sceneObjects[g_sb.keepers[j].tagId];
+                    if (!pB) continue;
+                    uint8_t idxB = *((const uint8_t *) pB + 0x10FC);
+                    if (idxA < 8u && idxB < 8u) {
+                        reinterpret_cast<uint8_t *>(pA)[0x1AEu + idxB] = 1u;
+                        reinterpret_cast<uint8_t *>(pB)[0x1AEu + idxA] = 1u;
+                        ++brainPairs;
+                    }
+                }
+            }
+            patch::log::dbg("[ai_sandbox] ally-brain-teams enabled: %d allied pairs locked (tag=%s)",
+                            brainPairs, g_legacy.brainTag.c_str());
+        }
+
+        patch::log::dbg("[ai_sandbox] match init: map=%s seed=%u keepers=%zu vanillaMask=0x%X legacyMask=0x%X(%s) ff=%d maxTicks=%d",
                         g_sb.mapName.c_str(), g_sb.initialSeed, g_sb.keepers.size(),
-                        (unsigned) o_sandbox_vanilla_mask.get(), fastForwardTicks(), maxMatchTicks());
+                        (unsigned) o_sandbox_vanilla_mask.get(), (unsigned) o_sandbox_legacy_mask.get(),
+                        g_legacy.loaded ? g_legacy.brainTag.c_str() : "off",
+                        fastForwardTicks(), maxMatchTicks());
         return;
     }
 
@@ -658,6 +942,8 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
     int aliveCount = 0;
     int aliveSmart = 0;
     int aliveVanilla = 0;
+    int aliveCurrent = 0;
+    int aliveLegacy = 0;
     for (TrackedKeeper &tk : g_sb.keepers) {
         if (!tk.alive) continue;
         dk2::CPlayer *p = (tk.tagId > 0 && tk.tagId < 4096u && dk2::sceneObjectsPresent[tk.tagId])
@@ -668,22 +954,38 @@ void patch::ai_sandbox::onWorldTick(dk2::CWorld *world) {
             tk.eliminatedTick = tick;
         } else {
             ++aliveCount;
-            if (tk.forcedVanilla) ++aliveVanilla;
-            else ++aliveSmart;
+            if (tk.forcedVanilla) {
+                ++aliveVanilla;
+            } else {
+                ++aliveSmart;
+                if (tk.legacyBrain) ++aliveLegacy;
+                else ++aliveCurrent;
+            }
         }
     }
 
     int initialSmart = 0;
     int initialVanilla = 0;
+    int initialCurrent = 0;
+    int initialLegacy = 0;
     for (const TrackedKeeper &tk : g_sb.keepers) {
-        if (tk.forcedVanilla) ++initialVanilla;
-        else ++initialSmart;
+        if (tk.forcedVanilla) {
+            ++initialVanilla;
+        } else {
+            ++initialSmart;
+            if (tk.legacyBrain) ++initialLegacy;
+            else ++initialCurrent;
+        }
     }
     bool teamEnd = o_sandbox_ally_vanilla_team.get() && o_sandbox_vanilla_mask.get() != 0
                    && initialSmart > 0 && initialVanilla > 0
                    && g_sb.keepers.size() >= 2u
                    && (aliveSmart == 0 || aliveVanilla == 0);
-    if ((g_sb.keepers.size() >= 2u && aliveCount <= 1) || teamEnd) {
+    bool brainTeamEnd = o_sandbox_ally_brain_teams.get() && g_legacy.loaded
+                        && initialCurrent > 0 && initialLegacy > 0
+                        && g_sb.keepers.size() >= 2u
+                        && (aliveCurrent == 0 || aliveLegacy == 0);
+    if ((g_sb.keepers.size() >= 2u && aliveCount <= 1) || teamEnd || brainTeamEnd) {
         writeMatchResultAndExit(world, tick, false);
         return;
     }
@@ -726,4 +1028,70 @@ patch::ai_sandbox::ScopedPlayerEval::ScopedPlayerEval(const dk2::CPlayer *player
 
 patch::ai_sandbox::ScopedPlayerEval::~ScopedPlayerEval() {
     g_forcedVanillaEval = prevForcedVanilla_;
+}
+
+bool patch::ai_sandbox::isLegacyBrainLoaded() {
+    return g_legacy.loaded;
+}
+
+bool patch::ai_sandbox::isLegacyBrainPlayer(const dk2::CPlayer *player) {
+    if (!g_legacy.loaded || o_sandbox_legacy_mask.get() == 0 || !player) return false;
+    int slot = findKeeperSlot(player);
+    return (slot >= 0) && isKeeperLegacyBySlot(slot);
+}
+
+void patch::ai_sandbox::onLegacyReset() {
+    if (ensureLegacyBrainLoaded() && g_legacy.fnReset) {
+        g_legacy.fnReset();
+    }
+}
+
+void patch::ai_sandbox::onLegacyMatchStart(dk2::CWorld *world, bool isLoadedSave, const char *savePath) {
+    if (ensureLegacyBrainLoaded() && g_legacy.fnOnMatchStart) {
+        g_legacy.fnOnMatchStart(world, isLoadedSave ? 1 : 0, savePath);
+    }
+}
+
+int patch::ai_sandbox::tickLegacyBrain(dk2::MyComputerPlayer *cp) {
+    return (g_legacy.loaded && g_legacy.fnTick && cp) ? g_legacy.fnTick(cp) : 0;
+}
+
+char patch::ai_sandbox::tickLegacyRespondToAttack(dk2::MyComputerPlayer *cp, char tendancySpeed) {
+    return (g_legacy.loaded && g_legacy.fnTickRespond && cp) ? g_legacy.fnTickRespond(cp, tendancySpeed) : 0;
+}
+
+void patch::ai_sandbox::scanLegacyGold(dk2::MyComputerPlayer *cp) {
+    if (g_legacy.loaded && g_legacy.fnScanGold && cp) {
+        g_legacy.fnScanGold(cp);
+    }
+}
+
+bool patch::ai_sandbox::isLegacyRoomBuildDisabled(dk2::MyComputerPlayer *cp, int roomTypeId) {
+    return (g_legacy.loaded && g_legacy.fnIsRoomBuildDisabled && cp)
+           ? (g_legacy.fnIsRoomBuildDisabled(cp, roomTypeId) != 0)
+           : false;
+}
+
+void patch::ai_sandbox::noteLegacyRoomPaymentShortfall(dk2::CPlayer *player, int roomTypeId, int x, int y) {
+    if (g_legacy.loaded && g_legacy.fnNoteShortfall && player) {
+        g_legacy.fnNoteShortfall(player, roomTypeId, x, y);
+    }
+}
+
+bool patch::ai_sandbox::resolveLegacyFairHandDrop(dk2::CPlayer *player, dk2::CThing *thing,
+                                                  const dk2::Vec3i &inPos, dk2::Vec3i &outPos) {
+    if (g_legacy.loaded && g_legacy.fnResolveDrop && player && thing) {
+        return g_legacy.fnResolveDrop(player, thing, &inPos, &outPos) != 0;
+    }
+    outPos = inPos;
+    return true;
+}
+
+int patch::ai_sandbox::selectLegacyNextRoom(dk2::MyComputerPlayer *cp) {
+    return (g_legacy.loaded && g_legacy.fnSelectNextRoom && cp) ? g_legacy.fnSelectNextRoom(cp) : 0;
+}
+
+int patch::ai_sandbox::setLegacyAiLevel(dk2::CPlayer *player, int level) {
+    if (!ensureLegacyBrainLoaded()) return 0;
+    return (g_legacy.loaded && g_legacy.fnSetAiLevel && player) ? g_legacy.fnSetAiLevel(player, level) : 0;
 }

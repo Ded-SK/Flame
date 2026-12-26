@@ -114,6 +114,7 @@ namespace flame_config {
     void save();
     bool changed();
     std::string shortDump();
+    const std::string &configFilePath();
 
     enum OptionGroup {
         OG_Config,

@@ -1031,6 +1031,12 @@ namespace patch::smart_ai {
                                  dk2::CCreature *creature,
                                  uint16_t origX, uint16_t origY,
                                  const char *reason);
+
+    /**
+     * Thread-safe helper used by Dual-Brain A/B Arena host to append lines emitted
+     * by an external LegacyAI guest DLL into the unified match log file.
+     */
+    void appendExternalAiLogLine(const char *line);
 }
 
 #endif //FLAME_PATCH_SMART_AI_H

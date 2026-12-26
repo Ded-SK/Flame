@@ -1677,3 +1677,8 @@ std::wstring patch::smart_ai::getMatchLogsDirW() {
     return detail::resolveMatchLogsDirFs().wstring();
 }
 
+void patch::smart_ai::appendExternalAiLogLine(const char *line) {
+    if (!line || !line[0]) return;
+    detail::aiLog("%s", line);
+}
+

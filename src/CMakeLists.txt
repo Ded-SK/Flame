@@ -318,6 +318,45 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 set_target_properties(${TARGET} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/flame")
 
+if(FLAME_BUILD_LEGACY_BRAIN)
+    file(GLOB SMART_AI_LEGACY_SOURCES "${CMAKE_CURRENT_LIST_DIR}/patches/smart_ai/*.cpp")
+    add_library(flame_legacy_brain SHARED
+            legacy_brain/legacy_brain_api.cpp
+            dk2/MyComputerPlayer.cpp
+            dk2/MyComputerPlayer_drop_condition.cpp
+            dk2/computer_player_flags.cpp
+            dk2/entities/CCreatureExtended.cpp
+            tools/flame_config.cpp
+            ${SMART_AI_LEGACY_SOURCES}
+    )
+    target_include_directories(flame_legacy_brain PRIVATE ${CMAKE_CURRENT_LIST_DIR} gog_patch_dll)
+    target_compile_definitions(flame_legacy_brain PRIVATE
+            FLAME_LEGACY_BRAIN_DLL=1
+            DIRECTINPUT_VERSION=0x0500
+            DIRECT3D_VERSION=0x0600
+            NOMINMAX=1
+    )
+    target_link_libraries(flame_legacy_brain PRIVATE
+            dkii_genlib
+            dkii_exe_api
+            toml
+    )
+    target_compile_options(flame_legacy_brain PRIVATE
+            /Gy
+            /Gw
+            /GS-
+            /Gz
+            /wd4624
+            /Zc:threadSafeInit-
+            /Zi
+    )
+    target_link_options(flame_legacy_brain PRIVATE /debug)
+    set_target_properties(flame_legacy_brain PROPERTIES
+            OUTPUT_NAME "LegacyAI"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/legacy_brain"
+    )
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../dev")
     include(../dev/dev.cmake)
 endif ()

@@ -459,10 +459,15 @@ int dk2::CPlayer::dropThingFromHand(Vec3i *a2_pos, uint16_t *a3_pDirection) {
     Vec3i resolvedPos = *a2_pos;
     uint16_t v5_tagId = thingsInHand[this->thingsInHand_count - 1];
     CThing *v6_thing = (CThing *) sceneObjects[v5_tagId];
-    if (patch::smart_ai::isActiveComputerPlayer(this)
-        && patch::smart_ai::enabled()
-        && patch::smart_ai::fairHandDrops()
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this)
         && v6_thing && v6_thing->fE_type == 0) {
+        if (!patch::ai_sandbox::resolveLegacyFairHandDrop(this, v6_thing, *a2_pos, resolvedPos)) {
+            return 0;
+        }
+    } else if (patch::smart_ai::isActiveComputerPlayer(this)
+               && patch::smart_ai::enabled()
+               && patch::smart_ai::fairHandDrops()
+               && v6_thing && v6_thing->fE_type == 0) {
         if (!patch::smart_ai::resolveFairHandDropPos(this, v6_thing, *a2_pos, resolvedPos)) {
             return 0;
         }

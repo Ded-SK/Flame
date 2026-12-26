@@ -11,6 +11,7 @@ endif()
 option(USE_CONFIGURE_DATE "Add configure date marker in output build")
 option(DK2_DIR "Dungeon Keeper 2 directory (for comfortable development)")
 option(DK2_OPENGL "Experimental try to replace render engine from directx6 to opengl" OFF)
+option(FLAME_BUILD_LEGACY_BRAIN "Build standalone LegacyAI DLL for Dual-Brain A/B Arena" OFF)
 
 message(STATUS "CMAKE_SYSTEM_VERSION: ${CMAKE_SYSTEM_VERSION}")
 message(STATUS "CMAKE_RC_COMPILER: ${CMAKE_RC_COMPILER}")

@@ -736,6 +736,11 @@ namespace dk2 {
     }
 }
 char dk2::MyComputerPlayer::tickRespondToAttack(char a2_tendancySpeed) {
+#ifndef FLAME_LEGACY_BRAIN_DLL
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this->cplayer)) {
+        return patch::ai_sandbox::tickLegacyRespondToAttack(this, a2_tendancySpeed);
+    }
+#endif
     if (this->respondToAttack[getCurrentEventTask(this)]._threatLevel >= 0) {
         if (!a2_tendancySpeed) return 0;
         return moveCreaturesToThreat(this, a2_tendancySpeed);
@@ -746,6 +751,11 @@ char dk2::MyComputerPlayer::tickRespondToAttack(char a2_tendancySpeed) {
 
 int dk2::MyComputerPlayer::tick() {
     if (this->cplayer->status == 1 || this->cplayer->status == 3) return 0;
+#ifndef FLAME_LEGACY_BRAIN_DLL
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this->cplayer)) {
+        return patch::ai_sandbox::tickLegacyBrain(this);
+    }
+#endif
     patch::ai_sandbox::ScopedPlayerEval sandboxEval(this->cplayer);
     patch::smart_ai::TickScope aiTactics(this);
     uint8_t tendancySpeedLeft = this->tendancySpeed;
@@ -1350,6 +1360,11 @@ namespace dk2 {
 }
 
 int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
+#ifndef FLAME_LEGACY_BRAIN_DLL
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this->cplayer)) {
+        return patch::ai_sandbox::selectLegacyNextRoom(this);
+    }
+#endif
     if ((this->flags & 0x10) != 0) return 0;
 
     if (patch::smart_ai::enabled() && patch::smart_ai::smartRoomPlanning()) {
@@ -1424,6 +1439,12 @@ int __thiscall dk2::MyComputerPlayer::fun_4F93B0() {
 }
 
 void dk2::MyComputerPlayer::fun_501C10() {
+#ifndef FLAME_LEGACY_BRAIN_DLL
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this->cplayer)) {
+        patch::ai_sandbox::scanLegacyGold(this);
+        return;
+    }
+#endif
     if (patch::smart_ai::enabled() && patch::smart_ai::fairVisionGold()) {
         patch::smart_ai::scanFairGoldDeposits(this);
         return;

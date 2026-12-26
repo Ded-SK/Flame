@@ -282,9 +282,11 @@ int dk2::CPlayer::fun_4C5B40(
             (uint8_t) a4_roomTypeId)->moneyCost;
     int freeFlag = a5_freeFlag;
     if (moneyCost > (uint32_t) this->money) {
-        if (patch::smart_ai::isActiveComputerPlayer(this)
-            && patch::smart_ai::enabled()
-            && patch::smart_ai::fairRoomPayment()) {
+        if (patch::ai_sandbox::isLegacyBrainPlayer(this)) {
+            patch::ai_sandbox::noteLegacyRoomPaymentShortfall(this, a4_roomTypeId, (int) a2_x, (int) a3_y);
+        } else if (patch::smart_ai::isActiveComputerPlayer(this)
+                   && patch::smart_ai::enabled()
+                   && patch::smart_ai::fairRoomPayment()) {
             patch::smart_ai::noteFairRoomPaymentShortfall(
                     this->pComputerPlayer, a4_roomTypeId, moneyCost,
                     (uint32_t) (this->money > 0 ? this->money : 0));
@@ -318,8 +320,12 @@ int dk2::CPlayer::fun_4C5C30_buildRoom(
     // Casino, but any other path that still asks an active AI player to build
     // it is rejected here with the same false return value as a failed
     // placement. Human players (computerPlayerOn == 0) are never affected.
-    if (patch::smart_ai::isActiveComputerPlayer(this)
-        && patch::smart_ai::isRoomBuildDisabled(this->pComputerPlayer, a4_roomTypeId)) {
+    if (patch::ai_sandbox::isLegacyBrainPlayer(this)) {
+        if (patch::ai_sandbox::isLegacyRoomBuildDisabled(this->pComputerPlayer, a4_roomTypeId)) {
+            return 0;
+        }
+    } else if (patch::smart_ai::isActiveComputerPlayer(this)
+               && patch::smart_ai::isRoomBuildDisabled(this->pComputerPlayer, a4_roomTypeId)) {
         patch::smart_ai::logRoomBuildBlocked(this->pComputerPlayer, a4_roomTypeId, "build");
         return 0;
     }
