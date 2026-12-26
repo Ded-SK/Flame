@@ -297,10 +297,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     //  2) Idle Lv8+ Arena Graduates -> Temple prayer (strictly when creaturePrayerMana(c) > 0 && mana < 85%!)
     {
         uint16_t myTagPre = cp->cplayer->f0_tagId;
+        // v30.0 Wave E4a-1 (S6-01): Sync minPitHpPre strictly with main dispatch loop (40/48% at >=25% mana)
+        // so arena-spectator-recover never tug-of-wars 41..62% HP fighters back out of CombatPit!
         bool hasPitHealManaPre = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3)
                                  && cp->cplayer->maxMana > 0
-                                 && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 30;
-        int minPitHpPre = hasPitHealManaPre ? 55 : 62;
+                                 && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 25;
+        int minPitHpPre = hasPitHealManaPre ? 40 : 48;
         bool healOnDeck = (!distantSkirmish && !tactics->situation.heartInDanger
                            && cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
                            && !isHornyManaBankingActive(cp, tactics, tick)
@@ -398,10 +400,24 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     continue;  // Async CShot: NEVER fall through to Branch B on same tick!
                 }
             }
-            // Branch B: Express ferry to Hatchery (hp >= 25%, non-undead) or Lair -> quick return to Pit!
-            dk2::CRoom *recRm = (!isSkeletonCreature(c) && !isVampireCreature(c) && chp >= 25 && safeHatchPre)
-                                ? safeHatchPre : safeLairPre;
-            if (recRm && c->roomId != recRm->f0_tagId) {
+            // v30.0 Wave E4a-1 (S6-01): Branch B — NEVER send Skeletons to Lair (Lair does not heal Skeletons!),
+            // send to Hatchery ONLY when actually hungry (fun_478050() == 13), otherwise Lair, AND check physical tile!
+            if (isSkeletonCreature(c)) continue;
+            bool hungryPre = (!isVampireCreature(c) && c->cstate.fun_478050() == 13);
+            dk2::CRoom *recRm = (hungryPre && safeHatchPre) ? safeHatchPre : safeLairPre;
+            if (recRm) {
+                bool alreadyInRec = (c->roomId == recRm->f0_tagId);
+                if (!alreadyInRec) {
+                    int cxR = (int) (c->f16_pos.x >> 12);
+                    int cyR = (int) (c->f16_pos.y >> 12);
+                    if (cp->world->v_testCoordsInBounds_509090((uint32_t) cxR, (uint32_t) cyR)) {
+                        dk2::MyMapElement *meR = cp->world->v_getMapElem(cxR, cyR);
+                        if (meR && (uint16_t) (meR->_roomIdFFF & 0x0FFFu) == recRm->f0_tagId) {
+                            alreadyInRec = true;
+                        }
+                    }
+                }
+                if (alreadyInRec) continue;
                 uint16_t rx = 0, ry = 0;
                 if (findValidRoomDropTile(cp->world, myTagPre, c, recRm, rx, ry)
                     && safeMoveCreatureToTile(cp, c, rx, ry, "arena-spectator-recover")) {
@@ -921,8 +937,6 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         int waitingRangedAll = 0;
         int waitingMeleeNovices = 0;
         int waitingHighLvl = 0;
-        int waitingMeleeByLevel[11] = {};
-        int waitingRangedByLevel[11] = {};
         for (const TraineeCandidate &c : candidates) {
             if (!c.preferPit) continue;
             if (c.role == DropRole::RangedOrMagic) ++waitingRangedAll;
@@ -932,10 +946,6 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 else ++waitingMeleeNovices;
             }
             if (c.level >= 5) ++waitingHighLvl;
-            if (c.level >= 1 && c.level <= 10) {
-                if (c.role == DropRole::RangedOrMagic) ++waitingRangedByLevel[c.level];
-                else ++waitingMeleeByLevel[c.level];
-            }
         }
 
         // v27.0 Live-Spectator Fix: Shorter pull-out window (60t = 3s) and faster Melee<->Warlock batch swap
@@ -966,30 +976,26 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     tactics->pitSoloSinceTick[pi] = 0u;
                     tactics->pitSoloRoomTag[pi] = 0u;
                 }
-                // Strictly check SAME-ROLE waiting partner when separateRoles is ON!
-                // Previously counting Melee knights as "partners" for a solo Warlock left the lone Warlock
-                // stuck inside the CombatPit forever blocking all Melee fighters!
+                // v30.0 Wave E4a-3 (S6-03): Exact partner check using actual soloOccupant (via isActiveOrFreshPitOccupant)
+                // + areCombatPitBuddiesCompatible SSOT over real candidates — eliminates 2,148t PIT-SOLO-LOCKOUT!
                 bool hasPartnerWaiting = false;
-                // v29.0 A16-101 + A16-131: Sync hasPartnerWaiting strictly with compatible levels!
-                // A lone Lv1-3 fragile caster in Pit ONLY counts Lv1-3 waiting ranged/magic partners (NEVER Lv4+
-                // Warlocks protected in Library!), so tag=445 (Lv1) never locks out 17 Melee fighters for 678t!
-                bool loneFragileCaster = (totalInPit == 1 && rangedCnt == 1 && meleeCnt == 0 && pitMaxLvl <= 3);
-                int maxLvChk = loneFragileCaster ? 3 : std::min(10, pitMaxLvl + 4);
-                int minLvChk = loneFragileCaster ? 1 : std::max(1, pitMaxLvl - 4);
-                for (int lv = minLvChk; lv <= maxLvChk; ++lv) {
-                    int eligibleCount = 0;
-                    if (loneFragileCaster) {
-                        eligibleCount = waitingRangedByLevel[lv];
-                    } else if (!separateRoles) {
-                        eligibleCount = waitingMeleeByLevel[lv] + waitingRangedByLevel[lv];
-                    } else if (rangedCnt > 0 && meleeCnt == 0) {
-                        eligibleCount = waitingRangedByLevel[lv];
-                    } else if (meleeCnt > 0 && rangedCnt == 0) {
-                        eligibleCount = waitingMeleeByLevel[lv];
-                    }
-                    if (eligibleCount > 0) {
-                        hasPartnerWaiting = true;
+                if (totalInPit == 1) {
+                    dk2::CCreature *soloOccupant = nullptr;
+                    for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                        if (!isActiveOrFreshPitOccupant(cp, pc, pit)) continue;
+                        soloOccupant = pc;
                         break;
+                    }
+                    if (soloOccupant) {
+                        DropRole soloRole = creatureDropRole(soloOccupant);
+                        for (const TraineeCandidate &cand : candidates) {
+                            if (!cand.preferPit || !cand.creature || cand.creature == soloOccupant) continue;
+                            if (separateRoles && cand.role != soloRole) continue;
+                            if (areCombatPitBuddiesCompatible(cand.creature, soloOccupant, true)) {
+                                hasPartnerWaiting = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 // v29.0 A16-131: When no partner is waiting and >=2 trainees wait outside, fast-evict solo blocker
@@ -1814,6 +1820,8 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
             });
             int unloaded = 0;
             int maxUnload = std::min<int>(4, (int) tendancySpeedLeft);
+            dk2::CCreature *sameTickPitDrops[4] = {};
+            int sameTickPitDropCount = 0;
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (unloaded >= maxUnload || tendancySpeedLeft <= 0) break;
                 if (!c || !c->creatureData || c->f3C_health <= 0) continue;
@@ -1843,24 +1851,33 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                                && (int) c->level < std::min(8, arenaMaxLevel())
                                && creatureHealthPercent(c) >= 65);
                 if (canPit) {
-                    // v29.0 Stage 2 (#36) + A16-119: ALWAYS enforce areCombatPitBuddiesCompatible &
-                    // isActiveOrFreshPitOccupant regardless of arenaSeparateRoles()! Never drop a lone
-                    // Lv1-3 fragile caster into an empty Pit without a paired buddy.
+                    // v29.0 Stage 2 (#36) + A16-119 + v30.0 Wave E4a-5 (S6-05):
+                    // NEVER solo-drop into an empty Pit (mCnt + rCnt == 0 — only dispatchSmartArenaTraining forms
+                    // atomic pairs!), and check BOTH existing occupants AND sameTickPitDrops via SSOT!
                     int mCnt = 0, rCnt = 0;
                     inspectRoomRoles(cp, freePit, mCnt, rCnt, nullptr, nullptr);
                     DropRole cr = creatureDropRole(c);
-                    if (arenaSeparateRoles()
-                        && ((cr == DropRole::Melee && (rCnt > 0 || mCnt == 0))
-                            || (cr == DropRole::RangedOrMagic && (mCnt > 0 || rCnt == 0)))) {
+                    if (mCnt + rCnt == 0) {
                         canPit = false;
                     }
-                    if (canPit && isFragileNoviceCaster(c->typeId, (int) c->level) && (mCnt + rCnt == 0)) {
+                    if (canPit && arenaSeparateRoles()
+                        && ((cr == DropRole::Melee && rCnt > 0)
+                            || (cr == DropRole::RangedOrMagic && mCnt > 0))) {
                         canPit = false;
                     }
-                    if (canPit && (mCnt + rCnt > 0)) {
+                    if (canPit) {
                         for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
                             if (!isActiveOrFreshPitOccupant(cp, pc, freePit)) continue;
                             if (!areCombatPitBuddiesCompatible(c, pc, true)) {
+                                canPit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (canPit) {
+                        for (int si = 0; si < sameTickPitDropCount; ++si) {
+                            if ((arenaSeparateRoles() && creatureDropRole(sameTickPitDrops[si]) != cr)
+                                || !areCombatPitBuddiesCompatible(c, sameTickPitDrops[si], true)) {
                                 canPit = false;
                                 break;
                             }
@@ -1889,6 +1906,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                 if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, c, dest, dx, dy)
                     && safeMoveCreatureToTile(cp, c, dx, dy, "low-gold-train-unload")) {
                     if (dest == freePit) {
+                        if (sameTickPitDropCount < 4) sameTickPitDrops[sameTickPitDropCount++] = c;
                         recordTagCooldown(tactics->arenaRotateCooldowns,
                                           (int) (sizeof(tactics->arenaRotateCooldowns) / sizeof(tactics->arenaRotateCooldowns[0])),
                                           tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);
@@ -3411,6 +3429,8 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
 
     int maxMoves = std::min<int>(2, (int) tendancySpeedLeft);
     int moved = 0;
+    dk2::CCreature *sameTickPitDrops[4] = {};
+    int sameTickPitDropCount = 0;
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (moved >= maxMoves || tendancySpeedLeft <= 0) break;
         if (!c || !isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
@@ -3463,24 +3483,32 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
                                && (!isVampireCreature(c) || c->level >= 4)
                                && (int) c->level < std::min(8, arenaMaxLevel()));
                 if (canPit) {
-                    // v29.0 A16-119: ALWAYS enforce areCombatPitBuddiesCompatible & isActiveOrFreshPitOccupant
-                    // in post-cta-redist regardless of arenaSeparateRoles(), and never drop a lone Lv1-3 fragile
-                    // caster into an empty Pit without a paired buddy!
+                    // v29.0 A16-119 + v30.0 Wave E4a-5 (S6-05): NEVER solo-drop into an empty Pit (mCnt + rCnt == 0),
+                    // and validate against BOTH existing occupants AND sameTickPitDrops via SSOT!
                     int mCnt = 0, rCnt = 0;
                     inspectRoomRoles(cp, freePit, mCnt, rCnt, nullptr, nullptr);
                     DropRole cr = creatureDropRole(c);
-                    if (arenaSeparateRoles()
-                        && ((cr == DropRole::Melee && (rCnt > 0 || mCnt == 0))
-                            || (cr == DropRole::RangedOrMagic && (mCnt > 0 || rCnt == 0)))) {
+                    if (mCnt + rCnt == 0) {
                         canPit = false;
                     }
-                    if (canPit && isFragileNoviceCaster(c->typeId, (int) c->level) && (mCnt + rCnt == 0)) {
+                    if (canPit && arenaSeparateRoles()
+                        && ((cr == DropRole::Melee && rCnt > 0)
+                            || (cr == DropRole::RangedOrMagic && mCnt > 0))) {
                         canPit = false;
                     }
-                    if (canPit && (mCnt + rCnt > 0)) {
+                    if (canPit) {
                         for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
                             if (!isActiveOrFreshPitOccupant(cp, pc, freePit)) continue;
                             if (!areCombatPitBuddiesCompatible(c, pc, true)) {
+                                canPit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (canPit) {
+                        for (int si = 0; si < sameTickPitDropCount; ++si) {
+                            if ((arenaSeparateRoles() && creatureDropRole(sameTickPitDrops[si]) != cr)
+                                || !areCombatPitBuddiesCompatible(c, sameTickPitDrops[si], true)) {
                                 canPit = false;
                                 break;
                             }
@@ -3518,6 +3546,7 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
                               (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
                               tactics->roleMicroCooldownNext, c->f0_tagId, tick, true);
             if (isPitDrop) {
+                if (sameTickPitDropCount < 4) sameTickPitDrops[sameTickPitDropCount++] = c;
                 recordTagCooldown(tactics->arenaRotateCooldowns,
                                   (int) (sizeof(tactics->arenaRotateCooldowns) / sizeof(tactics->arenaRotateCooldowns[0])),
                                   tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);

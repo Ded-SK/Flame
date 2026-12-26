@@ -268,8 +268,11 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
         if (c->fun_48F350()) return false;
         if (c->fun_4888C0_checkState()) return false;
         if (!c->fun_45A6D0(0)) return false;
-        // v29.0 A16-121: Unified basic-need protection (never yank eating/sleeping/Payday creatures!)
+        // v29.0 A16-121 + v30.0 Wave E4a-2 (S6-02): Unified basic-need & mood-care protection
+        // (never yank eating/sleeping/Payday OR angry/recently mood-cared creatures back into Library/Workshop!)
         if (isCreatureSatisfyingBasicNeed(cp, c)) return false;
+        if (c->cstate.anger.state > 0
+            || wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 240u)) return false;
         if (isWoundedRecoveryActive(cp, c)) return false;
         if (!allowProtectedResearcher && isProtectedResearcher(cp, c)) return false;
         // v29.0 A16-137: Keep roleMicroCooldown >= 240u for idle common drops (eliminates Workshop
@@ -407,8 +410,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             if (!bestResearcher) break;
 
             dk2::CRoom *targetLib = nullptr;
+            // v30.0 Wave E4a-4 (S6-04): Require actual free bookcase slot (roomHasFreeBookcaseSlot) when >=2 Libraries exist!
             for (int i = 0; i < libraryCount; ++i) {
-                if (roomHasFreeSpot(libraries[i])) {
+                if (roomHasFreeSpot(libraries[i]) && roomHasFreeBookcaseSlot(cp->world, libraries[i])) {
                     targetLib = libraries[i];
                     break;
                 }
@@ -432,6 +436,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
 
             ++movesDone;
             ++libMovesDone;
+            ++activeResearchers;
             --tendancySpeedLeft;
             tactics->lastRoleMicroWasLibrary = true;
             recordFocusAction(*tactics, PlayerTactics::FocusKind::Research, tick);
@@ -746,9 +751,11 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                     || c->cstate.currentStateId == 193 || c->cstate.currentStateId == 0xBB) continue;
                 if (c->lastDroppedCounter < 60u) continue;
                 if (creatureHealthPercent(c) < 55 || isWoundedRecoveryActive(cp, c)) continue;
-                // v29.0 A16-121c (Engine-First CState.h): Allow ONLY genuine idle/wander states
-                // (sub_478A20==5 OR idle_1..5 / idle_71..78 / idle_90), NEVER enRoute 6..9 walkers!
+                // v29.0 A16-121c + v30.0 Wave E4a-2 (S6-02): Allow ONLY genuine idle/wander states
+                // AND respect anger.state > 0 / moodCareCooldowns(240u) so idle-router never fights MoodCare!
                 if (isCreatureSatisfyingBasicNeed(cp, c)) continue;
+                if (c->cstate.anger.state > 0
+                    || wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 240u)) continue;
                 uint32_t stIdle = c->cstate.currentStateId;
                 bool isGenuineIdle = (c->cstate.sub_478A20() == 5)
                                      || (stIdle >= 1u && stIdle <= 5u)
@@ -2723,8 +2730,10 @@ char patch::smart_ai::tickRearLibraryDuringDistantCombat(dk2::MyComputerPlayer *
         // v29.0 A16-84 (P0 Warlock Re-Drop Fix): Never yank a Warlock who is ALREADY physically standing
         // inside own Library (even if c->roomId == 0!), still in drop-stun, or eating/sleeping/getting paid!
         if (c->lastDroppedCounter < 60u) continue;
-        // v29.0 A16-121: Unified basic-need protection (never yank eating/sleeping/Payday Warlocks back to Library!)
+        // v29.0 A16-121 + v30.0 Wave E4a-2 (S6-02): Unified basic-need & mood-care protection!
         if (isCreatureSatisfyingBasicNeed(cp, c)) continue;
+        if (c->cstate.anger.state > 0
+            || wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 240u)) continue;
         if (c->roomId == safeLib->f0_tagId || isCreatureInOwnLibrary(cp->world, myTag, c)) continue;
         if (creatureHealthPercent(c) < minRearLibHp) continue;
         if (isWoundedRecoveryActive(cp, c) || wasRecentlyEvacuated(*tactics, c->f0_tagId, tick)) continue;

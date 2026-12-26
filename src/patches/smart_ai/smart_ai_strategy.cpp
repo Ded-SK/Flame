@@ -2715,6 +2715,14 @@ namespace patch::smart_ai::detail {
             if (!cr || !rm) return false;
             if (cr->roomId == rm->f0_tagId) return true;
             int tx = (int) (cr->f16_pos.x >> 12), ty = (int) (cr->f16_pos.y >> 12);
+            // v30.0 Wave E4a-7 (S8-01): DungeonHeart drops land in r<=3 around centrePos (outside 3x3 Heart tiles),
+            // so treat chebDist <= 4 from Heart centre as already at DungeonHeart (eliminates 270x repeat drops!).
+            if (rm->typeId == CRoom_typeId_DungeonHeart) {
+                if (std::max(std::abs(tx - (int) rm->centrePos.x),
+                             std::abs(ty - (int) rm->centrePos.y)) <= 4) {
+                    return true;
+                }
+            }
             if (cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) {
                 dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
                 if (me && (uint16_t) (me->_roomIdFFF & 0x0FFFu) == rm->f0_tagId) return true;
@@ -2792,9 +2800,11 @@ namespace patch::smart_ai::detail {
                 }
                 if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) {
                     bool isUndead = isSkeletonCreature(c) || isVampireCreature(c);
-                    // v29.0 A7-2 + A11-17: Priority #1 — unpaid creature (even anger==0 with paymentAttempts>0!) -> Treasury/Heart!
+                    // v29.0 A7-2 + A11-17 + v30.0 Wave E4a-7 (S8-01): Priority #1 — unpaid creature -> Treasury/Heart,
+                    // respecting active CTA unless creature is near mutiny (anger.state >= 2)!
                     dk2::CRoom *payRmFallback = pickFundedPayRoom(std::max(100, (int) c->paymentNeeded));
                     if (!isSkeletonCreature(c) && c->paymentNeeded > 0
+                        && ((cp->flags & MCPF_CallToArmsInUse) == 0 || c->cstate.anger.state >= 2)
                         && (c->paymentAttempts > 0 || c->cstate.anger.state >= 1)
                         && cp->cplayer->money >= std::max(100, (int) c->paymentNeeded)
                         && payRmFallback && !isPhysicallyInRoom(c, payRmFallback)) {
@@ -2804,22 +2814,24 @@ namespace patch::smart_ai::detail {
                         }
                         continue;
                     }
-                    // v29.0 Stage 2 (#36): Early continue if creature is ALREADY calming down in Temple or TortureRoom!
-                    if ((temple && c->roomId == temple->f0_tagId)
-                        || (torture && isMistressCreature(c) && c->roomId == torture->f0_tagId)) {
+                    // v29.0 Stage 2 (#36) + v30.0 Wave E4a-7 (S8-01): Use physical tile check isPhysicallyInRoom
+                    // for ALL mood rooms (Temple/Torture/Hatchery/Casino/Lair) — fixes c->roomId == 0 2,084x loop!
+                    if ((temple && isPhysicallyInRoom(c, temple))
+                        || (torture && isMistressCreature(c) && isPhysicallyInRoom(c, torture))) {
                         continue;
                     }
                     dk2::CRoom *candRm = nullptr;
                     const char *candLbl = "mood care";
-                    if (!isUndead && c->cstate.fun_478050() == 13 && hatch && c->roomId != hatch->f0_tagId) {
+                    if (!isUndead && c->cstate.fun_478050() == 13 && hatch && !isPhysicallyInRoom(c, hatch)) {
                         candRm = hatch; candLbl = "mood-feed";
-                    } else if (isMistressCreature(c) && torture && c->roomId != torture->f0_tagId) {
+                    } else if (isMistressCreature(c) && torture && !isPhysicallyInRoom(c, torture)) {
                         candRm = torture; candLbl = "mistress-torture-mood";
-                    } else if (temple && c->roomId != temple->f0_tagId) {
+                    } else if (temple && !isPhysicallyInRoom(c, temple)) {
                         candRm = temple; candLbl = "mood care";
-                    } else if (casino && c->roomId != casino->f0_tagId) {
+                    } else if (casino && !isPhysicallyInRoom(c, casino)) {
                         candRm = casino; candLbl = "mood-casino";
-                    } else if (!isSkeletonCreature(c) && freeLair && c->roomId != freeLair->f0_tagId) {
+                    } else if (!isSkeletonCreature(c) && freeLair && !isPhysicallyInRoom(c, freeLair)
+                               && (c->lairId == 0u || c->cstate.fun_478050() == 16 || creatureHealthPercent(c) < 85)) {
                         candRm = freeLair; candLbl = "mood-lair";
                     }
                     if (candRm) {

@@ -1578,14 +1578,9 @@ namespace patch::smart_ai::detail {
         if (tid != 5 /*Warlock*/ && tid != 34 /*Almeric*/ && tid != 16 /*Wizard*/) return false;
         PlayerTactics *tactics = findTactics(cp);
         if (tactics && tactics->situation.heartInDanger) return false;
-        bool inOwnLibrary = false;
-        if (isValidRoomTag(creature->roomId)) {
-            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
-            if (rm && !rm->destroyed && !rm->beingDeleted
-                && rm->typeId == kRoomLibrary && rm->playerId == cp->cplayer->f0_tagId) {
-                inOwnLibrary = true;
-            }
-        }
+        // v30.0 Wave E4a-6 (BUG-S2-03): Use SSOT isCreatureInOwnLibrary across all 4 checks (fixes c->roomId == 0!).
+        uint16_t myTagSelf = cp->cplayer->f0_tagId;
+        bool inOwnLibrary = isCreatureInOwnLibrary(cp->world, myTagSelf, creature);
         // Per-tick cache for pendingResearch & hasFreeLibraryBookcaseSlot (eliminates O(C * Slabs * Objects)!)
         uint32_t tick = cp->world->getGameTick();
         int pendingRes = 0;
@@ -1656,9 +1651,7 @@ namespace patch::smart_ai::detail {
                 if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
                 if (c->f24_playerId != (int16_t) myTagL4 || c->isInBattleFlag != 0) return true;
                 if (c->typeId != 5 && c->typeId != 34 && c->typeId != 16) return true;
-                if (!isValidRoomTag(c->roomId)) return true;
-                const dk2::CRoom *cr = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-                if (!cr || cr->destroyed || cr->typeId != CRoom_typeId_Library) return true;
+                if (!isCreatureInOwnLibrary(cp->world, myTagL4, c)) return true;
                 if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
                     ++higherInLib;
                 }
@@ -1702,10 +1695,7 @@ namespace patch::smart_ai::detail {
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
                 if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
                 if (c->f24_playerId != (int16_t) myTagOff || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
-                if (isValidRoomTag(c->roomId)) {
-                    const dk2::CRoom *cr = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-                    if (cr && !cr->destroyed && cr->typeId == CRoom_typeId_Library && cr->playerId == myTagOff) return true;
-                }
+                if (isCreatureInOwnLibrary(cp->world, myTagOff, c)) return true;
                 uint8_t ct = c->typeId;
                 if (ct != 5 && ct != 34 && ct != 16) return true;
                 if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
@@ -1731,12 +1721,7 @@ namespace patch::smart_ai::detail {
             if (c->f24_playerId != (int16_t) myTag || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
             uint8_t ctid = c->typeId;
             if (ctid != 5 && ctid != 34 && ctid != 16) return true;
-            if (!isValidRoomTag(c->roomId)) return true;
-            const dk2::CRoom *crm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (!crm || crm->destroyed || crm->beingDeleted
-                || crm->typeId != kRoomLibrary || crm->playerId != myTag) {
-                return true;
-            }
+            if (!isCreatureInOwnLibrary(cp->world, myTag, c)) return true;
             if (c->level > creature->level || (c->level == creature->level && c->f0_tagId < creature->f0_tagId)) {
                 ++rank;
             }
@@ -1745,21 +1730,19 @@ namespace patch::smart_ai::detail {
         return rank < cap;
     }
 
-    // v26.0 Wave 4D (#33): True active Workshop crafter counter (mirrors countActiveResearchers — never
-    // trusts potentially-zero engine counters!) & unified ranked crafter guard capped at min(2, queue)!
+    // v26.0 Wave 4D (#33) + v30.0 Wave E4a-6 (BUG-S2-03): True active Workshop crafter counter via SSOT
+    // isCreatureInOwnWorkshop (never misses crafting Trolls/BileDemons with c->roomId == 0!)
     int countActiveCrafters(dk2::CPlayer *player) {
         if (!player) return 0;
         int cnt = 0;
         uint16_t myTag = player->f0_tagId;
+        dk2::CWorld *world = dk2::g_pCWorld;
         forEachOwnedCreatureSafe(player, [&](dk2::CCreature *c) -> bool {
             if (!c || !c->creatureData || !isLivingCombatCreature(c)) return true;
             if (c->f24_playerId != (int16_t) myTag) return true;
             if (c->isInBattleFlag != 0 || player->hasThingInHand(c->f0_tagId)) return true;
             if (!creatureHasJob(c, kJobManufacture)) return true;
-            if (!isValidRoomTag(c->roomId)) return true;
-            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (rm && !rm->destroyed && !rm->beingDeleted
-                && rm->typeId == CRoom_typeId_Workshop && rm->playerId == myTag) {
+            if (isCreatureInOwnWorkshop(world, myTag, c)) {
                 ++cnt;
             }
             return true;
@@ -1777,14 +1760,8 @@ namespace patch::smart_ai::detail {
         }
         PlayerTactics *tactics = findTactics(cp);
         if (tactics && tactics->situation.heartInDanger) return false;
-        bool inOwnWorkshop = false;
-        if (isValidRoomTag(creature->roomId)) {
-            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[creature->roomId];
-            if (rm && !rm->destroyed && !rm->beingDeleted
-                && rm->typeId == CRoom_typeId_Workshop && rm->playerId == cp->cplayer->f0_tagId) {
-                inOwnWorkshop = true;
-            }
-        }
+        uint16_t myTagSelf = cp->cplayer->f0_tagId;
+        bool inOwnWorkshop = isCreatureInOwnWorkshop(cp->world, myTagSelf, creature);
         // v27.0 Forensic Fix (#3): Also protect 1 off-room Troll/BileDemon when mfgQueue >= 2, activeCrafters == 0,
         // !CTA, !inBattle so proxy-drop/burst-wave-drop don't keep Workshop empty at q=5..7!
         if (!inOwnWorkshop) {
@@ -1796,6 +1773,7 @@ namespace patch::smart_ai::detail {
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
                 if (!c || c == creature || !c->creatureData || !isLivingCombatCreature(c)) return true;
                 if (c->f24_playerId != (int16_t) myTagOff || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
+                if (isCreatureInOwnWorkshop(cp->world, myTagOff, c)) return true;
                 uint8_t ct = c->typeId;
                 if (ct != 10 && ct != 35 && ct != 3 && ct != 41) return true;
                 int cs = ((ct == 10 || ct == 35) ? 100 : 0) + (int) c->level;
@@ -1817,12 +1795,7 @@ namespace patch::smart_ai::detail {
             if (c->f24_playerId != (int16_t) myTag || c->isInBattleFlag != 0 || cp->cplayer->hasThingInHand(c->f0_tagId)) return true;
             uint8_t ctid = c->typeId;
             if (ctid != 10 && ctid != 35 && ctid != 3 && ctid != 41) return true;
-            if (!isValidRoomTag(c->roomId)) return true;
-            const dk2::CRoom *crm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (!crm || crm->destroyed || crm->beingDeleted
-                || crm->typeId != CRoom_typeId_Workshop || crm->playerId != myTag) {
-                return true;
-            }
+            if (!isCreatureInOwnWorkshop(cp->world, myTag, c)) return true;
             int cScore = ((ctid == 10 || ctid == 35) ? 100 : 0) + (int) c->level;
             if (cScore > myScore || (cScore == myScore && c->f0_tagId < creature->f0_tagId)) {
                 ++rank;

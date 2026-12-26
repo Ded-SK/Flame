@@ -2876,6 +2876,36 @@ namespace patch::smart_ai::detail {
         }
         return false;
     }
+    // v30.0 Wave E4a-6 (BUG-S2-03): Symmetric SSOT for own Workshop (checks BOTH c->roomId AND tile under feet,
+    // mirroring isCreatureInOwnLibrary so crafting Trolls/BileDemons with c->roomId == 0 are protected & counted!).
+    inline bool isCreatureInOwnWorkshop(dk2::CWorld *world, uint16_t myTag, const dk2::CCreature *c) {
+        if (!c) return false;
+        if (isValidRoomTag(c->roomId)) {
+            const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+            if (rm && !rm->destroyed && !rm->beingDeleted
+                && rm->typeId == CRoom_typeId_Workshop && rm->playerId == myTag) {
+                return true;
+            }
+        }
+        if (world) {
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            if (world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) {
+                dk2::MyMapElement *me = world->v_getMapElem(cx, cy);
+                if (me) {
+                    uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                    if (rTag != 0u && isValidRoomTag(rTag)) {
+                        const dk2::CRoom *trm = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+                        if (trm && !trm->destroyed && !trm->beingDeleted
+                            && trm->typeId == CRoom_typeId_Workshop && trm->playerId == myTag) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
     // v29.0 A16-86 (P0 CombatPit CTA Ban): Single Source of Truth checking whether tile (x, y) belongs to an
     // active CombatPit (which is recessed behind a rim in DK2 v1.70 and unwalkable from outside floors!).
     inline bool isTileInCombatPitRoom(dk2::CWorld *world, int x, int y) {
