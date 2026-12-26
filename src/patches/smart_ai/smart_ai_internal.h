@@ -2906,6 +2906,36 @@ namespace patch::smart_ai::detail {
         }
         return false;
     }
+    // v30.0 Wave E6-1 (Model M1): Dedicated SSOT for rooms that actually regenerate HP for FREE in DK2 v1.70.
+    // Checks BOTH c->roomId AND tile _roomIdFFF (handles roomId==0 at dt=0..60t after pull-out).
+    // NEVER includes Temple (0 HP regen in DK2), NEVER treats Skeleton in Lair/Hatchery or Vampire in Hatchery
+    // as healing! Keeps creatureAlreadyInRecoveryRoom() untouched (0 blast-radius on ai.inRecovery micro!).
+    inline bool isCreatureInOwnHealingRoom(dk2::CWorld *world, uint16_t myTag, const dk2::CCreature *c) {
+        if (!c || isSkeletonCreature(c)) return false;
+        auto isFreeHealRoom = [&](const dk2::CRoom *rm) -> bool {
+            if (!rm || rm->destroyed || rm->beingDeleted || rm->playerId != myTag) return false;
+            if (rm->typeId == kRoomLair) return true;
+            if (rm->typeId == kRoomHatchery && !isVampireCreature(c)) return true;
+            return false;
+        };
+        if (isValidRoomTag(c->roomId)) {
+            if (isFreeHealRoom((const dk2::CRoom *) dk2::sceneObjects[c->roomId])) return true;
+        }
+        if (world) {
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            if (world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) {
+                dk2::MyMapElement *me = world->v_getMapElem(cx, cy);
+                if (me) {
+                    uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                    if (rTag != 0u && isValidRoomTag(rTag)) {
+                        if (isFreeHealRoom((const dk2::CRoom *) dk2::sceneObjects[rTag])) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     // v29.0 A16-86 (P0 CombatPit CTA Ban): Single Source of Truth checking whether tile (x, y) belongs to an
     // active CombatPit (which is recessed behind a rim in DK2 v1.70 and unwalkable from outside floors!).
     inline bool isTileInCombatPitRoom(dk2::CWorld *world, int x, int y) {

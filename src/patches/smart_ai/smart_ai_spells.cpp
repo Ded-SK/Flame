@@ -710,13 +710,6 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 }
             }
             bool inActiveBattle = (ally->isInBattleFlag != 0) || nearFight;
-            // v29.0 A4-1 (#48 + #69, Mine #3): NEVER waste 5,000 mana healing rear-room units resting in
-            // Lair/Hatchery/Temple (free natural healing!) while mana < 140k! Cuts ~40% of 69.77M Heal burn!
-            if (!inActiveBattle && cp->cplayer->mana < 140000) {
-                if (creatureAlreadyInRecoveryRoom(ally) || isWoundedRecoveryActive(cp, ally)) {
-                    continue;
-                }
-            }
             int allyRaw1v1 = rawPower1v1(ally->typeId, (int) ally->level);
             int allyEffVal = effectiveUnitValue(ally->typeId, (int) ally->level);
             bool isVipHeal = isVipHealUnit(ally->typeId) || allyRaw1v1 >= 3000 || isHeroBossCreature(ally)
@@ -815,6 +808,17 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 }
                 cand.nearbyEnemies = nearEnH;
                 cand.allyCluster = nearAlH;
+            }
+            // v30.0 Wave E6-1 (Model M1): Never burn 5,000 mana healing a creature already safely
+            // regenerating in own Lair/Hatchery OR walking to its own bed/chicken under woundedRecovery
+            // with 0 visible enemies in r<=4 and !inBattle (if it re-enters combat, nearbyEnemies>0 or
+            // isInBattleFlag!=0 immediately unlocks Heal!); exempt Skeletons and overcap dump (>=90%).
+            int healManaPct = (cp->cplayer->maxMana > 0)
+                              ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) : 100;
+            if (cand.nearbyEnemies == 0 && ally->isInBattleFlag == 0 && healManaPct < 90
+                && (isCreatureInOwnHealingRoom(cp->world, cp->cplayer->f0_tagId, ally)
+                    || (!isSkeletonCreature(ally) && isWoundedRecoveryActive(cp, ally)))) {
+                continue;
             }
             // v29.0 A16-30: Cut quiet-Heal & high-HP heal-stall waste!
             // Skip >35% HP units outside battle & melee, >45% ranged with nearby==0, and >48% regular (>55% VIP)

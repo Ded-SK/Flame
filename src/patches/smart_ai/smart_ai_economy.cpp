@@ -3293,6 +3293,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (c->turncoatTimer != 0 || c->chickenTimer != 0) continue;
                 // v24.1: NEVER peace-heal our own captured creatures inside enemy Prison / TortureRoom!
                 if (isHeldCaptiveByEnemy(cp->cplayer, c)) continue;
+                // v30.0 Wave E6-1 (Model M1): Let units already inside own Lair/Hatchery heal for free unless near overcap (>=88%)!
+                if (manaPct < 88 && isCreatureInOwnHealingRoom(cp->world, cp->cplayer->f0_tagId, c)) continue;
 
                 int hp = creatureHealthPercent(c);
                 if (hp > healThreshold) continue;

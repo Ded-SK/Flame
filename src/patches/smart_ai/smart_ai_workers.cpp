@@ -1514,23 +1514,38 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         return tendancySpeedLeft;
     }
 
-    // v26.0 Wave 4H-B (#4): Dynamic-Imp Mana Discipline (closes the #1 mana vampire: 17.7M mana burned!).
+    // v26.0 Wave 4H-B (#4) + v30.0 Wave E6-2 (Model M1 CreateImp Engine-Cost Discipline):
+    // DK2 v1.70 CreateImp scales linearly as 1500 * max(1, N-3) (up to 15,000-16,500m per Imp!).
     // 1) During Horny Mana-Banking, pause Imp creation above critical floor (currentImps > 4).
-    // 2) For >= 10th Imp (cost >= 10.5k!), require mana >= 60% AND zero recent Imp bleeding (dynLosses300 == 0).
-    // 3) For >= 8th Imp, enforce post-cast combat reserve >= min(25000, maxMana * 25 / 100).
+    // 2) Keep early Imps (cost <= 4,500m / imps 0..6) 100% untouched (0 lowImpSkips!).
+    // 3) For >= 6,000m: never spawn mid-battle; >= 7,500m: require peace + 0 losses + >=70% mana + scaled reserve;
+    //    >= 10,500m: strictly anti-overcap (>=88% mana, peace, tasks>=6, imps<12).
     int dynManaPct = (cp->cplayer->maxMana > 0)
                      ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana)
                      : 100;
     if (isHornyManaBankingActive(cp, tactics, tick) && currentImps > 4 && !criticalLowImpBypass) {
         return tendancySpeedLeft;
     }
-    bool richParallelImpBoost = (cp->cplayer->money >= 15000 && cp->cplayer->mana >= 20000
-                                 && netMana >= 150 && activeTasks >= 6 && currentImps < 12 && !dynFighting);
-    if (currentImps >= 10 && (dynLosses300 > 0
-                              || (dynManaPct < 60
-                                  && !(dynManaPct >= 45 && currentImps < 13 && activeTasks >= 4)
-                                  && !richParallelImpBoost))) {
-        return tendancySpeedLeft;
+    int impSpellCostMana = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateImp);
+    int impCostReserveMana = std::min(80000, (int) ((int64_t) std::max(1, cp->cplayer->maxMana) * 50 / 100));
+    if (!criticalLowImpBypass && impSpellCostMana > 0) {
+        bool blockedByImpCost = false;
+        if (impSpellCostMana >= 10500) {
+            blockedByImpCost = !(!dynFighting && dynLosses300 == 0 && dynManaPct >= 88
+                                 && activeTasks >= 6 && currentImps < 12);
+        } else if (impSpellCostMana >= 7500) {
+            blockedByImpCost = (dynFighting || dynLosses300 > 0 || dynManaPct < 70);
+        } else if (impSpellCostMana >= 6000) {
+            blockedByImpCost = dynFighting;
+        }
+        if (blockedByImpCost) {
+            if (shouldLogThrottled(tactics->dynamicImpSkipLogged, tactics->lastDynamicImpSkipLogTick, tick, 600u)) {
+                aiLog("[smart_ai] dynamic-imp: skip player=%d tick=%u reason=high-imp-cost imps=%d/%d mana=%d cost=%d reserve=%d",
+                      cp->cplayer->f0_tagId, tick, currentImps, desiredImps,
+                      cp->cplayer->mana, impSpellCostMana, impCostReserveMana);
+            }
+            return tendancySpeedLeft;
+        }
     }
 
     const char *impArbReason = nullptr;
@@ -1563,11 +1578,10 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
             }
         }
     }
-    // v26.0 Wave 4H-B (#4): Enforce post-cast combat reserve floor AFTER smartManaArbitrage()
-    // so computeArbitratedManaReserve never overwrites impCombatFloor for >= 8th Imp!
-    if (currentImps >= 8) {
-        int impCombatFloor = std::min(25000, (int) ((int64_t) std::max(1, cp->cplayer->maxMana) * 25 / 100));
-        reserve = std::max(reserve, impCombatFloor);
+    // v30.0 Wave E6-2 (Model M1): Enforce scaled post-cast battle bank AFTER computeArbitratedManaReserve
+    // for expensive Imps (>= 7,500m) so opening-imp-ramp never overrides it!
+    if (!criticalLowImpBypass && impSpellCostMana >= 7500) {
+        reserve = std::max(reserve, impCostReserveMana);
     }
     int spellCost = 0;
     const char *availReason = nullptr;
