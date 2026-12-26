@@ -1475,9 +1475,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     // Prioritize novices so two novices pair up immediately and raise avgLv.
                     cand.score += 300 + (4 - cand.level) * 40;
                 } else if (cand.level >= 5 && waitingHighLvl < 2) {
-                    // v30.0 Wave E7-6: Lift the -350 penalty for Lv5 veterans when a compatible Lv3..6 peer waits!
+                    // v30.0 Wave E7-6 + Wave E8-2: Lift the -350 penalty for Lv5 veterans ONLY in Quiet peace
+                    // (adaptedPressureLevel < 1) when a compatible Lv3..6 peer waits; in war keep Lv5+ battle-ready!
                     bool hasLv5CompatPeer = false;
-                    if (cand.level == 5 && cand.creature) {
+                    if (cand.level == 5 && cand.creature && tactics->adaptedPressureLevel < 1) {
                         for (const TraineeCandidate &peer5 : candidates) {
                             if (!peer5.preferPit || !peer5.creature || peer5.creature == cand.creature) continue;
                             if (peer5.level < 3 || peer5.level > 6) continue;
@@ -1511,16 +1512,16 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                               ? std::min<int>(4, (int) tendancySpeedLeft)
                               : std::min<int>(2, (int) tendancySpeedLeft))
                            : std::min<int>(4, (int) tendancySpeedLeft)));
-    // v30.0 Wave E7-3: Enforce macro budget under softReserveOneSlot (speed==2 peace):
-    // allow spending both slots STRICTLY when a functional CombatPit has < 4 fighters (0->2 atomic-pair or <4 fast-fill);
-    // on pitCount == 0 (TrainingRoom) or when all CombatPits have >= 4 fighters, strictly preserve 1 macro slot!
+    // v30.0 Wave E7-3 + Wave E8-2: Enforce macro budget under softReserveOneSlot (speed==2 peace):
+    // allow spending both slots STRICTLY for launching an empty CombatPit (occ == 0) below HighPressure;
+    // once any Pit is running (occ >= 2) or on pitCount == 0, strictly preserve 1 macro slot for dig/expansion!
     if (softReserveOneSlot) {
         bool allowTwoPitMoves = false;
-        if (pitCount > 0) {
+        if (pitCount > 0 && tactics->adaptedPressureLevel < 2) {
             for (int pi = 0; pi < pitCount; ++pi) {
                 int mCapChk = 0, rCapChk = 0;
                 inspectRoomRoles(cp, combatPits[pi], mCapChk, rCapChk);
-                if ((mCapChk + rCapChk) < 4) {
+                if ((mCapChk + rCapChk) == 0) {
                     allowTwoPitMoves = true;
                     break;
                 }
@@ -1868,10 +1869,15 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     // Friendly sparring inside CombatPit does not trigger evacuation.
     // v25.0: Exact logical complement of dispatchSmartArenaTraining() — evacuates CombatPit on real
     // emergency (Heart danger, siege, CTA, small army, or >33% fighting), NOT on minor distant skirmishes!
-    // v29.0 A4-1 (#50, Tech #4): Fix T09_Clover 118x pitEvac spam — require 120t burst CD, evacuate up to 4
-    // fighters at once, and require real Heart danger / real combat / visible enemies within r<=18 of Heart!
-    bool combatEmergency = isArenaCombatEmergency(cp, tactics);
-    if (combatEmergency && !tactics->situation.heartInDanger && !hasRealCombatImpl(cp)) {
+    // v29.0 A4-1 (#50, Tech #4) + v30.0 Wave E8-2 (Full Multi-Tick Pit Decisive-Battle Drain SSOT):
+    // Drain CombatPit on defensive emergencies, defensive CTA, OR decisive active battles (CTA + fightingCount>=4),
+    // always dropping CTA-drained fighters safely near Heart (0 frontline 0x4C drop-stun feed & 0 minor-CTA spam!).
+    // Catch roomId==0 fighters via isCreatureOnOwnCombatPitTile and engage 120t CD ONLY once drained (or 0 drops).
+    bool defCtaDrainNow = (((cp->flags & MCPF_CallToArmsInUse) != 0) || tactics->fairCtaActive)
+                          && (tactics->fairCtaIsDefense || tactics->situation.heartInDanger
+                              || tactics->situation.fightingCount >= 4);
+    bool combatEmergency = isArenaCombatEmergency(cp, tactics) || defCtaDrainNow;
+    if (combatEmergency && !defCtaDrainNow && !tactics->situation.heartInDanger && !hasRealCombatImpl(cp)) {
         dk2::Pos2us *hEv = cp->cplayer->getDungeonHeartPosition();
         if (hEv) {
             int vwE = 0, vhE = 0;
@@ -1886,7 +1892,6 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                           || (tick - tactics->lastArenaEvacBurstTick) >= 120u);
         if (evacOffCd) {
             tactics->lastArenaCombatEvacTick = tick;
-            tactics->lastArenaEvacBurstTick = tick;
             struct PitEvacCand {
                 dk2::CCreature *creature = nullptr;
                 int score = 0;
@@ -1894,11 +1899,14 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
             };
             std::vector<PitEvacCand> pitFighters;
             int minCombatHp = (arenaLowHpPercent() > 0) ? arenaLowHpPercent() : 25;
+            uint16_t myTagEvac = cp->cplayer->f0_tagId;
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(c)) continue;
-                if (!isCreatureInCombatPit(c)) continue;
+                bool inOwnPitEvac = isCreatureInCombatPit(c)
+                                    || isCreatureOnOwnCombatPitTile(cp->world, myTagEvac, c);
+                if (!inOwnPitEvac) continue;
                 if ((c->stateFlags & 0x00008000u) == 0u && c->isInBattleFlag == 0) continue;
-                if (!c->_belongsTo(cp->cplayer->f0_tagId)) continue;
+                if (!c->_belongsTo(myTagEvac)) continue;
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if ((c->stateFlags & 0x00200001u) != 0) continue;
                 if (c->cstate.currentStateId == 0x4C || isUnconsciousBody(c)
@@ -1907,7 +1915,9 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                 if (hp <= minCombatHp) continue;
                 pitFighters.push_back({c, creatureCombatScore(c), hp});
             }
-            if (!pitFighters.empty()) {
+            if (pitFighters.empty()) {
+                tactics->lastArenaEvacBurstTick = tick;
+            } else {
                 std::sort(pitFighters.begin(), pitFighters.end(),
                           [](const PitEvacCand &a, const PitEvacCand &b) {
                               return a.score > b.score;
@@ -1934,7 +1944,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                     if (heart) {
                         rallyX = heart->x;
                         rallyY = heart->y;
-                        evacReason = "heart-defense";
+                        evacReason = defCtaDrainNow ? "def-cta-drain" : "heart-defense";
                     }
                 }
 
@@ -1945,15 +1955,11 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                     uint16_t dropX = 0;
                     uint16_t dropY = 0;
                     bool foundDrop = (rallyX != 0 || rallyY != 0)
-                                     && findValidDropTileAroundPoint(cp->world, cp->cplayer->f0_tagId,
-                                                                     cand.creature, rallyX, rallyY, 3,
-                                                                     dropX, dropY);
+                                     && findNearestSafeOwnDropTile(cp, cand.creature, rallyX, rallyY, 6, dropX, dropY);
                     if (!foundDrop) {
                         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
                         if (heart) {
-                            foundDrop = findValidDropTileAroundPoint(cp->world, cp->cplayer->f0_tagId,
-                                                                     cand.creature, heart->x, heart->y, 3,
-                                                                     dropX, dropY);
+                            foundDrop = findNearestSafeOwnDropTile(cp, cand.creature, heart->x, heart->y, 5, dropX, dropY);
                         }
                     }
                     if (!foundDrop) continue;
@@ -1967,11 +1973,15 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                         --tendancySpeedLeft;
                         tactics->arenaCombatEvacUntilTick = tick + 90u;
                         aiLog("[smart_ai] arena-care: combat-evac player=%d tick=%u tag=%d lvl=%d hp=%d%% "
-                              "-> (%u,%u) reason=%s",
+                              "-> (%u,%u) reason=%s [e8-pit-drain]",
                               cp->cplayer->f0_tagId, tick, cand.creature->f0_tagId,
                               (int) cand.creature->level, cand.hp,
                               (unsigned) dropX, (unsigned) dropY, evacReason);
                     }
+                }
+                // v30.0 Wave E8-2: Only engage 120t burst CD once ALL Pit fighters are drained (or no drop tile)!
+                if ((int) pitFighters.size() <= movedCount || movedCount == 0) {
+                    tactics->lastArenaEvacBurstTick = tick;
                 }
                 if (movedCount > 0) {
                     return tendancySpeedLeft;
@@ -2201,14 +2211,14 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     // v29.0 A15++: Honor exact configured evacuation threshold (default 10% HP!) so fighters spar to
     // maximum XP before hand evacuation; Skeletons keep a 35% shatter-guard (DK2 Skeletons die at 0% instead of 0xD8!).
     int evacCutoff = lowHpThreshold;
-    // v28.0 Phase E1 + Phase F1 + v30.0 Wave E7-6 (Mana-Neutral Stacking over Wave E6):
-    // Calibrated proactive CombatPit heal cutoffs (58% at >=70% mana, 48% at >=45%, 40% at >=30% or Horny banking):
-    // stays cleanly ABOVE DK2's ~45% Pit flee/0xD8 drop-off so fighters keep sparring nonstop while trimming 59-65% waste!
+    // v28.0 Phase E1 + Phase F1 + v30.0 Wave E7-6 + Wave E8-2:
+    // Balanced combat-ready Pit HP floor (60% at >=70% mana, 50% at >=45%, 40% at >=30% or Horny banking)
+    // keeps all non-filler Pit fighters battle-ready without burning 375x PitHeals, while keeping E7-6 filler skip!
     bool hornyBankNow = isHornyManaBankingActive(cp, tactics, tick);
     int proactiveHealCutoff = (!hornyBankNow && careManaPct >= 70)
-                              ? std::max(evacCutoff, 58)
+                              ? std::max(evacCutoff, 60)
                               : ((!hornyBankNow && careManaPct >= 45)
-                                 ? std::max(evacCutoff, 48)
+                                 ? std::max(evacCutoff, 50)
                                  : ((careManaPct >= 30)
                                     ? std::max(evacCutoff, 40)
                                     : (arenaRotCare
@@ -3503,6 +3513,8 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (c->turncoatTimer != 0 || c->chickenTimer != 0) continue;
                 // v24.1: NEVER peace-heal our own captured creatures inside enemy Prison / TortureRoom!
                 if (isHeldCaptiveByEnemy(cp->cplayer, c)) continue;
+                // v30.0 Wave E8-3 (BIN CCreature.cpp:153): Never burn 5,000m PeaceHeal on freshly dropped 0x4C units!
+                if (c->cstate.currentStateId == 0x4C) continue;
                 // v30.0 Wave E6-1 (Model M1): Let units already inside own Lair/Hatchery heal for free unless near overcap (>=88%)!
                 if (manaPct < 88 && isCreatureInOwnHealingRoom(cp->world, cp->cplayer->f0_tagId, c)) continue;
 

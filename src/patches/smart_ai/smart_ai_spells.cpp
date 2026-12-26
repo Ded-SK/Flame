@@ -689,6 +689,17 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             if (isCreatureInCombatPit(ally) && !isRealCombatFighter(cp->cplayer, ally)) continue;
             int hp = creatureHealthPercent(ally);
             if (hp < 1 || hp > healThreshold) continue;
+            // v30.0 Wave E8-3 (BIN CCreature.cpp:153): 0x4C (76) drop-stun is !isAttackable in DK2 v1.70;
+            // never burn 5,000m or steal the 1/tick Heal slot from active frontline fighters unless critical (<=22% & >=60k)!
+            if (ally->cstate.currentStateId == 0x4C && !(hp <= 22 && cp->cplayer->mana >= 60000)) {
+                if (tactics->lastDropStunHealSkipLogTick == 0u || tick < tactics->lastDropStunHealSkipLogTick
+                    || (tick - tactics->lastDropStunHealSkipLogTick) >= 300u) {
+                    tactics->lastDropStunHealSkipLogTick = tick;
+                    aiLog("[smart_ai] combat-heal: skip-0x4c player=%d tick=%u tag=%d lvl=%d hp=%d%% mana=%d [e8-0x4c-heal-skip]",
+                          (int) cp->cplayer->f0_tagId, tick, (int) ally->f0_tagId, (int) ally->level, hp, cp->cplayer->mana);
+                }
+                continue;
+            }
             bool nearFight = false;
             if (anchorCount > 0) {
                 for (int a = 0; a < anchorCount; ++a) {

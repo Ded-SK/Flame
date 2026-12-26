@@ -951,7 +951,8 @@ namespace patch::smart_ai::detail {
                 PlayerTactics *tElig = findTactics(cp);
                 bool onMoodCd = (tElig != nullptr
                                  && wasTagOnCooldown(tElig->moodCareCooldowns, 16, creature->f0_tagId, tick, 240u));
-                if (!onMoodCd) {
+                bool quietPeaceElig = (!tElig || tElig->adaptedPressureLevel < 1);
+                if (!onMoodCd && quietPeaceElig) {
                     dk2::CRoom *pitElig = nullptr;
                     if (cp->cplayer->findRoomOfType((char) kRoomCombatPit, &pitElig) != 0
                         && pitElig && !pitElig->destroyed && !pitElig->beingDeleted

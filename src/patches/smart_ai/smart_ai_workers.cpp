@@ -1514,12 +1514,14 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         return tendancySpeedLeft;
     }
 
-    // v26.0 Wave 4H-B (#4) + v30.0 Wave E6-2 (Model M1 CreateImp Engine-Cost Discipline):
+    // v26.0 Wave 4H-B (#4) + v30.0 Wave E6-2 + Wave E8-1 (Engine-Cost Peacetime Imp Ladder):
     // DK2 v1.70 CreateImp scales linearly as 1500 * max(1, N-3) (up to 15,000-16,500m per Imp!).
     // 1) During Horny Mana-Banking, pause Imp creation above critical floor (currentImps > 4).
     // 2) Keep early Imps (cost <= 4,500m / imps 0..6) 100% untouched (0 lowImpSkips!).
-    // 3) For >= 6,000m: never spawn mid-battle; >= 7,500m: require peace + 0 losses + >=70% mana + scaled reserve;
-    //    >= 10,500m: strictly anti-overcap (>=88% mana, peace, tasks>=6, imps<12).
+    // 3) >= 6,000m: never spawn mid-battle;
+    //    7,500m (9th Imp): peace + 0 losses + tasks>=4 + (>=25% mana or opening>=38k & netMana>=150), post-reserve min(30k, 15%);
+    //    9,000m (10th Imp): peace + 0 losses + tasks>=6 + (>=40% mana or opening>=55k & netMana>=200), post-reserve min(45k, 25%);
+    //    >= 10,500m (11th+ Imp): strictly anti-overcap (>=88% mana, peace, tasks>=6, imps<12, reserve min(80k, 50%)) -> 0/38 HARD ZERO!
     int dynManaPct = (cp->cplayer->maxMana > 0)
                      ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana)
                      : 100;
@@ -1527,14 +1529,29 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         return tendancySpeedLeft;
     }
     int impSpellCostMana = cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateImp);
-    int impCostReserveMana = std::min(80000, (int) ((int64_t) std::max(1, cp->cplayer->maxMana) * 50 / 100));
+    int64_t maxManaClamped = std::max<int64_t>(1, cp->cplayer->maxMana);
+    int impCostReserveMana = std::min(80000, (int) (maxManaClamped * 50 / 100));
+    bool usedE8ImpRamp = false;
     if (!criticalLowImpBypass && impSpellCostMana > 0) {
         bool blockedByImpCost = false;
         if (impSpellCostMana >= 10500) {
+            impCostReserveMana = std::min(80000, (int) (maxManaClamped * 50 / 100));
             blockedByImpCost = !(!dynFighting && dynLosses300 == 0 && dynManaPct >= 88
                                  && activeTasks >= 6 && currentImps < 12);
+        } else if (impSpellCostMana >= 9000) {
+            impCostReserveMana = std::min(45000, (int) (maxManaClamped * 25 / 100));
+            bool peaceOk9k = !dynFighting && dynLosses300 == 0 && activeTasks >= 6
+                             && (dynManaPct >= 40
+                                 || (openingRampTick && cp->cplayer->mana >= 55000 && netMana >= 200));
+            blockedByImpCost = !peaceOk9k;
+            usedE8ImpRamp = peaceOk9k;
         } else if (impSpellCostMana >= 7500) {
-            blockedByImpCost = (dynFighting || dynLosses300 > 0 || dynManaPct < 70);
+            impCostReserveMana = std::min(30000, (int) (maxManaClamped * 15 / 100));
+            bool peaceOk75 = !dynFighting && dynLosses300 == 0 && activeTasks >= 4
+                             && (dynManaPct >= 25
+                                 || (openingRampTick && cp->cplayer->mana >= 38000 && netMana >= 150));
+            blockedByImpCost = !peaceOk75;
+            usedE8ImpRamp = peaceOk75;
         } else if (impSpellCostMana >= 6000) {
             blockedByImpCost = dynFighting;
         }
@@ -1623,10 +1640,11 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         recordImpSpawnTick(*tactics, tick);
         --tendancySpeedLeft;
         aiLog("[smart_ai] dynamic-imp: created player=%d tick=%u imps=%d->%d/%d (target=%d) "
-              "tasks=%d netMana=%d upkeep=%d tile=%u,%u cost=%d mana=%d->%d",
+              "tasks=%d netMana=%d upkeep=%d tile=%u,%u cost=%d mana=%d->%d%s",
               cp->cplayer->f0_tagId, tick, currentImps, currentImps + 1, maxImps, desiredImps,
               activeTasks, netMana, upkeep, (unsigned) tileX, (unsigned) tileY,
-              spellCost, manaBefore, cp->cplayer->mana);
+              spellCost, manaBefore, cp->cplayer->mana,
+              usedE8ImpRamp ? " [e8-imp-ramp]" : "");
     }
 
     return tendancySpeedLeft;

@@ -2230,6 +2230,9 @@ namespace patch::smart_ai::detail {
         tactics.rollingNoProgressSteps = 0;
         tactics.rollingGoalX = 0;
         tactics.rollingGoalY = 0;
+        tactics.ctaPeakEnemyEhp = 0;
+        tactics.ctaPeakEnemyEhpTick = 0u;
+        tactics.ctaPeakEnemyEhpKills = 0;
     }
 
     void clearBlockedAttackTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
@@ -6467,14 +6470,51 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             }
         }
     }
-    int localRatioPct = (enemyLocalEhp > 0)
-                        ? (int) std::min<int64_t>(999, ownLocalEhp * 100 / enemyLocalEhp)
+    // v30.0 Wave E8-4 (100% Fair visGrid-only Enemy EHP Hysteresis): Keep a 45t 75%-decayed peak of
+    // our own previously visGrid-observed enemyLocalEhp strictly when visibleEnemiesNear > 0 AND 0 kills
+    // happened since peak (distinguishes hand-pickup ambush from enemies we actually killed!).
+    // Use localRatioPctLive for winningForce/heartFinisherHold so winning pushes NEVER abort as force-depleted!
+    if (tactics && enemyLocalEhp > 0) {
+        if (tactics->ctaPeakEnemyEhpTick == 0u || tick < tactics->ctaPeakEnemyEhpTick
+            || (tick - tactics->ctaPeakEnemyEhpTick) > 45u
+            || tactics->situation.killsTotal != tactics->ctaPeakEnemyEhpKills
+            || enemyLocalEhp >= tactics->ctaPeakEnemyEhp) {
+            tactics->ctaPeakEnemyEhp = enemyLocalEhp;
+            tactics->ctaPeakEnemyEhpTick = tick;
+            tactics->ctaPeakEnemyEhpKills = tactics->situation.killsTotal;
+        }
+    }
+    int64_t effectiveEnemyEhp = enemyLocalEhp;
+    bool usedEhpPeakHold = false;
+    if (tactics && visibleEnemiesNear > 0 && tactics->ctaPeakEnemyEhp > 0
+        && tactics->ctaPeakEnemyEhpTick != 0u && tick >= tactics->ctaPeakEnemyEhpTick
+        && (tick - tactics->ctaPeakEnemyEhpTick) <= 45u
+        && tactics->situation.killsTotal == tactics->ctaPeakEnemyEhpKills) {
+        int64_t heldEnemyEhp = (tactics->ctaPeakEnemyEhp * 75) / 100;
+        if (heldEnemyEhp > effectiveEnemyEhp) {
+            effectiveEnemyEhp = heldEnemyEhp;
+            usedEhpPeakHold = true;
+        }
+    }
+    int localRatioPctLive = (enemyLocalEhp > 0)
+                            ? (int) std::min<int64_t>(999, ownLocalEhp * 100 / enemyLocalEhp)
+                            : 999;
+    int localRatioPct = (effectiveEnemyEhp > 0)
+                        ? (int) std::min<int64_t>(999, ownLocalEhp * 100 / effectiveEnemyEhp)
                         : 999;
     int ctaLocalAvgHp = (localHpCnt > 0) ? (localHpSum / localHpCnt) : 100;
     bool heartFinisherHold = (enemyHeartVisibleReachable && ownNear >= 3
-                              && (enemyLocalEhp == 0 || localRatioPct >= 90)
+                              && (enemyLocalEhp == 0 || localRatioPctLive >= 90)
                               && ctaLocalAvgHp >= 40);
     bool dominantHold = (ownNear >= 4 && localRatioPct >= 140 && ctaLocalAvgHp >= 50);
+    if (usedEhpPeakHold && tactics
+        && (tactics->lastEhpHoldLogTick == 0u || tick < tactics->lastEhpHoldLogTick
+            || (tick - tactics->lastEhpHoldLogTick) >= 300u)) {
+        tactics->lastEhpHoldLogTick = tick;
+        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u ehp-hold live=%lld eff=%lld own=%lld ratio=%d%% vis=%d [e8-ehp-hold]",
+              (int) cp->cplayer->f0_tagId, tick, (long long) enemyLocalEhp, (long long) effectiveEnemyEhp,
+              (long long) ownLocalEhp, localRatioPct, visibleEnemiesNear);
+    }
 
     // v25.0 + v26.0 + v27.0 + v28.0 Phase F8 (#24): Check actively-bashed enemy Door within r<=7 when
     // visibleEnemiesNear == 0 (Heart detection above already ran unconditionally!).
@@ -6720,6 +6760,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 tactics->lastCtaRecenterTick = tick;
                 tactics->fairCtaStartTick = (int) tick;
                 tactics->fairCtaNoEnemySinceTick = -1;
+                if (std::max(std::abs(rcX - ctaX), std::abs(rcY - ctaY)) > 6) {
+                    tactics->ctaPeakEnemyEhp = 0;
+                    tactics->ctaPeakEnemyEhpTick = 0u;
+                }
                 aiLog("[smart_ai] cta-recenter: player=%d tick=%u shifted (%d,%d) -> (%d,%d) src=%s own=%d fight=%d",
                       (int) myTagR, tick, ctaX, ctaY, rcX, rcY, rcSrc, ownNear, ownFightingNear);
                 return 1;
@@ -7326,6 +7370,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                 tactics->fairCtaNoEnemySinceTick = -1;
                                 tactics->dominantRushStuckSinceTick = -1;
                                 tactics->fairCtaStartTick = (int) tick;
+                                if (std::max(std::abs(nextX - ctaX), std::abs(nextY - ctaY)) > 6) {
+                                    tactics->ctaPeakEnemyEhp = 0;
+                                    tactics->ctaPeakEnemyEhpTick = 0u;
+                                }
                                 // v29.0 A16-104: Reset per-step loss baseline on each successful rolling advance!
                                 tactics->fairCtaStartLosses = tactics->totalArmyLosses;
                                 ++tactics->rollingCtaAdvances;
@@ -7411,7 +7459,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                std::max(2, livingArmyCta * 45 / 100));
     // v29.0 A16-88: Winning local EHP balance (>=115% or Heart Finisher >=3v<=3) is NEVER force-depleted!
     bool winningForce = (ownNear >= 5 && ownNear >= visibleEnemiesNear)
-                        || (ownNear >= 3 && (localRatioPct >= 115
+                        || (ownNear >= 3 && (localRatioPctLive >= 115
                                              || (enemyHeartVisibleReachable && ownNear >= visibleEnemiesNear
                                                  && ctaLocalAvgHp >= 40)));
     if (!cancelReason && activeDuration >= forceDepletedGrace
@@ -7498,7 +7546,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             bool outnumberedFeed = (ownNear <= 2 && visibleEnemiesNear >= 6);
             // v29.0 A16-88c (Closed Feedback Loop calibration): NEVER bail out of a healthy 17v18 decisive clash
             // at 79% HP! Require activeDuration>=100 (wave arrived), real EHP deficit (<55%), AND real HP attrition (<58%)!
-            bool ehpOutgunned = (activeDuration >= 100 && visibleEnemiesNear >= 3 && enemyLocalEhp > 0
+            bool ehpOutgunned = (activeDuration >= 100 && visibleEnemiesNear >= 3 && effectiveEnemyEhp > 0
                                  && localRatioPct < 55 && ctaLocalAvgHp < 58);
             bool batteredDryMana = (localHpCnt >= 3 && ctaLocalAvgHp < 45
                                     && cp->cplayer->mana < 10000 && localRatioPct < 115);

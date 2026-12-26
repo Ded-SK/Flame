@@ -1136,6 +1136,10 @@ namespace patch::smart_ai::detail {
         uint8_t fairSightDeepRingIdx = 0;
         int fairCtaNoEnemySinceTick = -1;
         bool fairCtaSawCombat = false;
+        int64_t ctaPeakEnemyEhp = 0;
+        uint32_t ctaPeakEnemyEhpTick = 0u;
+        int ctaPeakEnemyEhpKills = 0;
+        uint32_t lastEhpHoldLogTick = 0u;
         bool fairAttackLogSet = false;
         uint32_t lastFairAttackLogTick = 0;
         bool fairCtaLogSet = false;
@@ -1991,6 +1995,7 @@ namespace patch::smart_ai::detail {
         uint32_t enemyDeathballSeenTick = 0;
         uint32_t lastPullOutTick = 0;
         uint32_t lastArenaEvacBurstTick = 0;
+        uint32_t lastDropStunHealSkipLogTick = 0u;
         RecentEvacAttempt sniperDropImmunity[32];
         uint32_t sniperDropImmunityNext = 0;
         uint32_t lastLastStandCtaTick = 0;
@@ -3240,11 +3245,12 @@ namespace patch::smart_ai::detail {
         if (isSkeletonCreature(a) || isSkeletonCreature(b)) {
             maxRatio10 = allow28x ? 35 : 28;
         } else if (lvGap <= 1) {
-            maxRatio10 = 65;
+            // v30.0 Wave E8-2: Cap LvGap<=1 ratio at 4.5x/3.8x (down from 6.5x) to stop extreme Pit HP burn!
+            maxRatio10 = allow28x ? 45 : 38;
         } else if (lvGap == 2) {
-            maxRatio10 = allow28x ? 50 : 42;
+            maxRatio10 = allow28x ? 40 : 34;
         } else {
-            maxRatio10 = allow28x ? 40 : 32;
+            maxRatio10 = allow28x ? 35 : 28;
         }
         return hi * 10 <= lo * maxRatio10;
     }
