@@ -116,7 +116,6 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     int desiredTreasurySlabs = 9;
     int maxTreasurySlabs = (tactics->archetype == PlayerTactics::KeeperArchetype::GoldenTycoon) ? 16 : 12;
     int curTreasurySlabs = 0;
-    int curTreasuryCap = 0;
     int curPrisonUsed = 0;
     int curPrisonCap = 0;
     int geoTotalWage = 0;
@@ -174,7 +173,6 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
             curLairSlabs = geoInv.lair.slabs;
             curLairCap = geoInv.lair.capacity;
             curTreasurySlabs = geoInv.treasury.slabs;
-            curTreasuryCap = geoInv.treasury.capacity;
             int curGold = cp->cplayer->money;
             int goldNeed = std::max(curGold + 4000, geoStats.totalWage * 2);
             // v24.0/v25.0: Cap Treasury at 12 slabs (16 for GoldenTycoon) so bases stay clean & compact.
@@ -1538,8 +1536,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                          ? (tactics->paydayProtectedBuffer / 2) : 0;
                     bool lairBedEmergency = undersizedLair && curLairCap > 0 && lairDemand >= curLairCap
                                             && cp->cplayer->money >= slabCost * 2;
-                    bool treasuryFullEmergency = undersizedTreasury && curTreasuryCap > 0
-                                                 && cp->cplayer->money * 100 >= curTreasuryCap * 85
+                    // v30.0 Wave E4b-1 (S7-01): Compare gold against ACTUAL gold capacity (slabs*3000 + 16000) in int64_t,
+                    // NEVER against slab count (which falsely triggered at money >= 8g!)
+                    int64_t curTrsGoldCap = (int64_t) curTreasurySlabs * 3000 + 16000;
+                    bool treasuryFullEmergency = undersizedTreasury && curTreasurySlabs > 0
+                                                 && (int64_t) cp->cplayer->money * 100 >= curTrsGoldCap * 85
                                                  && cp->cplayer->money >= slabCost * 2;
                     bool brokenNoCore = (rFunc == 0);
                     bool libFullEmergency = (undersizedLibrary && libBookcaseFull && cp->cplayer->money >= 3000);

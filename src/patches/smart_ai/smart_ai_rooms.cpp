@@ -237,9 +237,10 @@ namespace patch::smart_ai::detail {
         }
 
         // If Task 1 failed repeatedly on the current dungeon geometry, shrink
-        // down to 3x3 so fun_4FBE00 has the best chance to fit the room.
+        // down to 3x3 so fun_4FBE00 has the best chance to fit the room —
+        // EXCEPT CombatPit, which requires >= 4x4 (16 slabs) to function in DK2! (v30.0 Wave E4b-3 / S7-03)
         if (tactics && tactics->consecutiveTask1Failures >= 2) {
-            desired = szSmall;
+            desired = (roomType == CRoom_typeId_CombatPit) ? std::max(szMed, 16) : szSmall;
         }
 
         if (patch::smart_ai::smartRoomGeometryFix() && isRoomRequiring3x3Core(roomType)) {
@@ -3994,8 +3995,14 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
         return;
     }
 
-    // v26.0 Wave 4E (#38): 600t cooldown against rebuilding a just-sold stalled 2x2 room while cash-poor (<4500g).
+    // v26.0 Wave 4E (#38) + v30.0 Wave E4b-2 (S7-02): 600t cooldown against rebuilding a just-sold stalled 2x2 room
+    // while cash-poor (<4500g) AND block vanilla Task 3 from duplicating an active parallelRoomType!
     if (PlayerTactics *sellTac = findTactics(cp)) {
+        if (sellTac->parallelRoomType != 0u && baseType == (int) sellTac->parallelRoomType) {
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            cp->nextRoomToBuild = CRoom_typeId_Entrance;
+            return;
+        }
         if (sellTac->lastBrokenRoomSellType != 0u && baseType == (int) sellTac->lastBrokenRoomSellType
             && sellTac->lastBrokenRoomSellTick > 0u && tick >= sellTac->lastBrokenRoomSellTick
             && (tick - sellTac->lastBrokenRoomSellTick) < 600u && money < 4500) {
@@ -4034,7 +4041,8 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
     //  3) ordering redundant Training Room before CombatPit + Workshop (when no Undead & gold < 25k).
     if (baseType == CRoom_typeId_unk_2 || baseType == CRoom_typeId_Hatchery
         || baseType == CRoom_typeId_Treasury || baseType == CRoom_typeId_unk_7
-        || baseType == CRoom_typeId_GuardPost || baseType == CRoom_typeId_CombatPit) {
+        || baseType == CRoom_typeId_GuardPost || baseType == CRoom_typeId_CombatPit
+        || baseType == CRoom_typeId_Temple || baseType == CRoom_typeId_Casino) {
         RoomInventory capInv;
         collectRoomInventory(cp, capInv);
         PlayerTactics *sanTactics = findTactics(cp);
@@ -5503,6 +5511,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
 
     cp->flags |= MCPF_NextRoomToBuildSet;
     cp->nextRoomToBuild = chosen->typeId;
+    // v30.0 Wave E4b-3 (S7-03): Immediately sync defaultRoomSize to chosen->targetSlabs (min 16 for CombatPit!)
+    // so Task 1 never launches with stale 9-slab defaultRoomSize from the previous room.
+    cp->defaultRoomSize = (uint8_t) std::clamp(chosen->targetSlabs,
+                                               (chosen->typeId == CRoom_typeId_CombatPit ? 16 : 9), 64);
     if (tactics) {
         tactics->lastSelectedRoomType = chosen->typeId;
         tactics->lastSelectedRoomCount = (uint8_t) std::min(255, countRoomsOfType(cp, (int) chosen->typeId));
@@ -6445,9 +6457,21 @@ char patch::smart_ai::tickRearBuildDuringDistantCombat(dk2::MyComputerPlayer *cp
             int hx = (int) heart->x, hy = (int) heart->y;
             int minX = std::max(2, hx - 16), maxX = std::min(mapW - 5, hx + 16);
             int minY = std::max(2, hy - 16), maxY = std::min(mapH - 5, hy + 16);
+            // v30.0 Wave E4b-4 (S7-04): Collect HotPoints & 5x5 RoomReservations before scanning open floor!
+            HotPoint rearHot[16];
+            int rearHotCount = collectHotPoints(cp, rearHot, (int) (sizeof(rearHot) / sizeof(rearHot[0])));
+            RoomReservation rearRes[16];
+            int rearResCount = buildRoomReservationTable(cp, *tactics, rearRes);
             int bestX = -1, bestY = -1, bestD = INT32_MAX;
             for (int y = minY; y <= maxY; ++y) {
                 for (int x = minX; x <= maxX; ++x) {
+                    if (!isTileSafeForRearRoomBuild(cp, *tactics, x + 1, y + 1, tick,
+                                                    CRoom_typeId_unk_2, rearHot, rearHotCount)) {
+                        continue;
+                    }
+                    if (doesRectOverlapReservation(rearRes, rearResCount, x, y, 3, 3, 0u, false)) {
+                        continue;
+                    }
                     bool ok = true;
                     for (int dy = 0; dy < 3 && ok; ++dy) {
                         for (int dx = 0; dx < 3; ++dx) {

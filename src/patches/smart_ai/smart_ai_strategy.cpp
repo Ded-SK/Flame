@@ -1081,6 +1081,7 @@ namespace patch::smart_ai::detail {
         if (roomType <= 0 || roomType >= 32) return false;
         if (roomType == CRoom_typeId_DungeonHeart || roomType == CRoom_typeId_Entrance
             || roomType == CRoom_typeId_WoodenBridge || roomType == CRoom_typeId__StoneBridge
+            || roomType == CRoom_typeId_CombatPit
             || roomType == 25) {
             return false;
         }
@@ -1169,6 +1170,10 @@ namespace patch::smart_ai::detail {
                 int dist = std::max(std::abs(cx - anchorX), std::abs(cy - anchorY));
                 if (dist < 4) continue;
                 if (hotCount > 0 && isTileNearAnyHotPoint((uint16_t) cx, (uint16_t) cy, hotPoints, hotCount, 5)) {
+                    continue;
+                }
+                // v30.0 Wave E4b-5 (S8-02): Enforce rear-room safety for non-forward rooms (exempts Treasury/GuardPost/Bridges internally!)
+                if (!isTileSafeForRearRoomBuild(cp, tactics, cx, cy, tick, roomType, hotPoints, hotCount)) {
                     continue;
                 }
 
