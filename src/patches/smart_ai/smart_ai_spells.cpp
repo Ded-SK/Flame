@@ -2718,6 +2718,8 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                 tactics->rollingCtaAdvances = 0;
                 tactics->fairCtaTargetX = (uint16_t) (summonPos.x >> 12);
                 tactics->fairCtaTargetY = (uint16_t) (summonPos.y >> 12);
+                tactics->fairCtaOriginX = tactics->fairCtaTargetX;
+                tactics->fairCtaOriginY = tactics->fairCtaTargetY;
                 tactics->lastMajorAttackTick = tick;
                 --tendancySpeedLeft;
             }

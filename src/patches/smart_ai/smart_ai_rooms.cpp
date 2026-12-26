@@ -791,7 +791,35 @@ namespace patch::smart_ai::detail {
         if (isSpecialistPrayer || !freePitExists) {
             return isTempleManaRecoveryActive(cp, hysteresisHold);
         }
-        // Under-leveled fighter (Lv < 8) while a free CombatPit exists: ONLY pray under genuine mana deficit!
+        // Under-leveled fighter (Lv < 8) while a free CombatPit exists: ONLY pray under genuine mana deficit,
+        // and NEVER steal the last sparring pair (<= 2 available trainees) from an empty CombatPit!
+        if (freePitExists && !isSpecialistPrayer) {
+            int freeTrainees = 0;
+            uint16_t myTagP = cp->cplayer->f0_tagId;
+            for (dk2::CCreature *fc : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(fc) || !fc->_belongsTo((int16_t) myTagP)) continue;
+                if ((int) fc->level >= pitMaxLvl) continue;
+                if (isProtectedResearcher(cp, fc) || isProtectedWorkshopCrafter(cp, fc)) continue;
+                if (fc->typeId == 7u || fc->typeId == 12u) continue;
+                if (isValidRoomTag(fc->roomId)) {
+                    const dk2::CRoom *frm = (const dk2::CRoom *) dk2::sceneObjects[fc->roomId];
+                    if (frm && frm->typeId == CRoom_typeId_Temple && fc != c) continue;
+                }
+                ++freeTrainees;
+            }
+            if (freeTrainees <= 2) {
+                PlayerTactics *mutTacP = findTactics(cp);
+                uint32_t tkP = cp->world ? cp->world->getGameTick() : 0u;
+                if (mutTacP && (mutTacP->lastPrayYieldPitLogTick == 0u || tkP < mutTacP->lastPrayYieldPitLogTick
+                                || (tkP - mutTacP->lastPrayYieldPitLogTick) >= 300u)) {
+                    mutTacP->lastPrayYieldPitLogTick = tkP;
+                    aiLog("[smart_ai] role-micro: player=%d tick=%u tag=%d(lv=%d) yielded temple-pray to CombatPit "
+                          "(freeTrainees=%d<=2) [e9-pray-yield-pit]",
+                          (int) myTagP, tkP, (int) c->f0_tagId, (int) c->level, freeTrainees);
+                }
+                return false;
+            }
+        }
         int maxMana = cp->cplayer->maxMana;
         int manaPct = (maxMana > 0)
                       ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / maxMana), 0, 100)
@@ -2383,6 +2411,17 @@ namespace patch::smart_ai::detail {
                   "attacks and losses (zero maphack)");
         }
 
+        int maxObsPower = 0;
+        bool freshContact = false;
+        for (int i = 0; i < 16; ++i) {
+            const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[i];
+            if (!mem.seen) continue;
+            maxObsPower = std::max(maxObsPower, mem.observedPower);
+            if (tick >= mem.lastContactTick && (tick - mem.lastContactTick) <= 1200u) {
+                freshContact = true;
+            }
+        }
+
         if (hasRealCombatImpl(cp)
             && (tactics.lastObservedAttackRecordedTick == 0u
                 || tick < tactics.lastObservedAttackRecordedTick
@@ -2408,22 +2447,19 @@ namespace patch::smart_ai::detail {
         }
         int recentLosses = std::max(0, tactics.totalArmyLosses - tactics.lossWindowBaseLosses);
 
-        int maxObsPower = 0;
-        bool freshContact = false;
-        for (int i = 0; i < 16; ++i) {
-            const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[i];
-            if (!mem.seen) continue;
-            maxObsPower = std::max(maxObsPower, mem.observedPower);
-            if (tick >= mem.lastContactTick && (tick - mem.lastContactTick) <= 1200u) {
-                freshContact = true;
-            }
-        }
-
         int prevPressure = tactics.adaptedPressureLevel;
+        // v30.0 Wave E9-3 (Calibrated Fair Pressure): Never lock HighPressure on a single Lv1 scout
+        // (obsPower=350..638) or stale empty enemy room (fixed at smart_ai_navigation.cpp:3090!),
+        // while reacting immediately to real armies (freshContact && maxObsPower >= 700, or >=2 attacks, or >=4 losses)!
+        int highObsThresh = (prevPressure == 2) ? 550 : 700;
         int pressure = 0;
-        if (attacks2400 >= 2 || recentLosses >= 4 || maxObsPower >= 350) {
+        if (tactics.situation.heartInDanger
+            || tactics.siegeAlarmActive
+            || attacks2400 >= 2
+            || recentLosses >= 4
+            || (freshContact && maxObsPower >= highObsThresh)) {
             pressure = 2;
-        } else if (attacks3000 >= 1 || freshContact) {
+        } else if (attacks3000 >= 1 || (freshContact && maxObsPower >= 350)) {
             pressure = 1;
         }
         tactics.adaptedPressureLevel = pressure;
@@ -2440,10 +2476,11 @@ namespace patch::smart_ai::detail {
             || shouldLogThrottled(tactics.combatAdaptLogSet, tactics.lastCombatAdaptLogTick, tick, 600u)) {
             const char *pName = (pressure == 2) ? "HighPressure" : ((pressure == 1) ? "Contested" : "Quiet");
             aiLog("[smart_ai] fair-combat-adaptation: player=%d tick=%u pressure=%s attacks2400=%d "
-                  "recentLosses=%d obsPower=%d -> heartGarrison=+%d chokeGarrison=+%d manaReserve=%d",
+                  "recentLosses=%d obsPower=%d -> heartGarrison=+%d chokeGarrison=+%d manaReserve=%d%s",
                   (int) cp->cplayer->f0_tagId, tick, pName, attacks2400, recentLosses, maxObsPower,
                   tactics.adaptedHeartGarrisonBonus, tactics.adaptedChokeGarrisonBonus,
-                  tactics.adaptedManaReserve);
+                  tactics.adaptedManaReserve,
+                  (pressure != prevPressure) ? " [e9-press-cal]" : "");
             if (patch::smart_ai::aiTelemetrySnapshots() && pressure != prevPressure) {
                 char reasonBuf[128];
                 snprintf(reasonBuf, sizeof(reasonBuf), "atk2400=%d loss=%d obsPwr=%d",

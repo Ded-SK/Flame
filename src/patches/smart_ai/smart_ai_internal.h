@@ -1129,6 +1129,8 @@ namespace patch::smart_ai::detail {
         EnemyContactMemory enemyMemory[16];
         uint16_t fairCtaTargetX = 0;
         uint16_t fairCtaTargetY = 0;
+        uint16_t fairCtaOriginX = 0u;
+        uint16_t fairCtaOriginY = 0u;
         int fairCtaTargetEnemyIdx = -1;
         bool fairCtaActive = false;
         int fairCtaStartTick = -1;
@@ -1140,6 +1142,10 @@ namespace patch::smart_ai::detail {
         uint32_t ctaPeakEnemyEhpTick = 0u;
         int ctaPeakEnemyEhpKills = 0;
         uint32_t lastEhpHoldLogTick = 0u;
+        uint32_t lastMinorCtaHoldLogTick = 0u;
+        uint32_t lastMinorProxyCapLogTick = 0u;
+        uint32_t lastLevelHoldLogTick = 0u;
+        uint32_t lastPrayYieldPitLogTick = 0u;
         bool fairAttackLogSet = false;
         uint32_t lastFairAttackLogTick = 0;
         bool fairCtaLogSet = false;
@@ -2818,6 +2824,23 @@ namespace patch::smart_ai::detail {
     int collectStrictFogSectorTargets(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                       int maxOut, StrictFogTarget *outTargets);
     bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
+    // v30.0 Wave E9-2: Unified 100% Fair visGrid-only Proportional Threat Escalation SSOT.
+    struct LocalThreatReport {
+        int enemyCount = 0;
+        int enemyPower = 0;
+        int ownArmyPower = 0;
+        int ownHealthyNear = 0;
+        int maxEnemyLevel = 0;
+        int distFromHeart = 999;
+        int heartHpPct = 100;
+        bool hasPossessed = false;
+        bool hasReaper = false;
+        bool hasBossOrHighLv = false;
+        bool isMajorThreat = false;
+    };
+    LocalThreatReport assessLocalThreatTier(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics,
+                                            const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                            int centerX, int centerY, int radiusTiles = 9);
     int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
                                      int centerX, int centerY, int radius);

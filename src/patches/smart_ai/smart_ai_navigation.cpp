@@ -1501,6 +1501,101 @@ namespace patch::smart_ai::detail {
         return false;
     }
 
+    LocalThreatReport assessLocalThreatTier(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics,
+                                            const std::vector<uint8_t> &visGrid, int visW, int visH,
+                                            int centerX, int centerY, int radiusTiles) {
+        LocalThreatReport rep;
+        if (!cp || !cp->world || !cp->cplayer) return rep;
+        int effRad = std::max(1, radiusTiles);
+        int possRad = std::max(effRad, 10);
+        int vanguardRad = std::max(effRad, 16);
+        int vanguardEnemyCount = 0;
+        dk2::Pos2us *ownHeart = cp->cplayer->getDungeonHeartPosition();
+        if (ownHeart) {
+            rep.distFromHeart = std::max(std::abs(centerX - (int) ownHeart->x),
+                                         std::abs(centerY - (int) ownHeart->y));
+        }
+        dk2::CRoom *heartRm = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &heartRm) != 0
+            && heartRm && !heartRm->destroyed) {
+            int refH = (tactics.initialHeartHealth > 0) ? tactics.initialHeartHealth : 250000;
+            rep.heartHpPct = std::clamp((int) ((int64_t) heartRm->health * 100 / std::max(1, refH)), 0, 100);
+        }
+        for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(ac) || isUnconsciousBody(ac)) continue;
+            rep.ownArmyPower += std::max(50, defenceFor(ac));
+            if (creatureHealthPercent(ac) >= 60
+                && ac->typeId != CCreature_typeId_Goblin && ac->typeId != CCreature_typeId_Firefly
+                && ac->cstate.currentStateId != 0x4C) {
+                int ax = (int) (ac->f16_pos.x >> 12);
+                int ay = (int) (ac->f16_pos.y >> 12);
+                if (std::max(std::abs(ax - centerX), std::abs(ay - centerY)) <= 7) {
+                    ++rep.ownHealthyNear;
+                }
+            }
+        }
+        uint16_t pTag = cp->world->playerList.allocatedList;
+        for (int guard = 0; guard < 32 && pTag > 0u && pTag < 4096u; ++guard) {
+            if (!dk2::sceneObjectsPresent[pTag]) break;
+            auto *other = (dk2::CPlayer *) dk2::sceneObjects[pTag];
+            if (!other) break;
+            uint16_t nextP = other->nextIdx;
+            if (other != cp->cplayer && other->status == 0
+                && cp->cplayer->fun_4BF390(other->f0_tagId)) {
+                uint16_t possTag = (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
+                                    && dk2::sceneObjectsPresent[other->creaturePossessed])
+                                   ? other->creaturePossessed : 0u;
+                // FOW-OK: every hostile creature is gated by isGridCellVisible before reading state/power/type!
+                forEachOwnedCreatureSafe(other, [&](dk2::CCreature *ec) -> bool {
+                    int ex = (int) (ec->f16_pos.x >> 12);
+                    int ey = (int) (ec->f16_pos.y >> 12);
+                    if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) return true;
+                    if (ec->f3C_health <= 0 || !ec->creatureData || isWorker(ec)) return true;
+                    if ((ec->stateFlags & 0x00200001u) != 0u) return true;
+                    if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 51
+                        || ec->cstate.currentStateId == 52 || isEnemyHiddenOrCaptive(ec)) {
+                        return true;
+                    }
+                    int cheb = std::max(std::abs(ex - centerX), std::abs(ey - centerY));
+                    if (cheb <= vanguardRad) {
+                        ++vanguardEnemyCount;
+                    }
+                    if (cheb <= possRad) {
+                        if (possTag != 0u && ec->f0_tagId == possTag) rep.hasPossessed = true;
+                        if (isCreatureHornedReaper(cp->world, ec)) rep.hasReaper = true;
+                    }
+                    if (cheb <= effRad) {
+                        ++rep.enemyCount;
+                        rep.enemyPower += std::max(50, defenceFor(ec));
+                        rep.maxEnemyLevel = std::max(rep.maxEnemyLevel, (int) ec->level);
+                        if (isHeroBossCreature(ec) || ec->level >= 7) {
+                            rep.hasBossOrHighLv = true;
+                        }
+                    }
+                    return true;
+                });
+            }
+            if (nextP == pTag) break;
+            pTag = nextP;
+        }
+        // v30.0 Wave E9-2 (Calibrated Lone-Scout Proportional Threat SSOT):
+        // Minor scout tier applies STRICTLY to a TRUE lone weak scout (enemyCount == 1 AND vanguardEnemyCount <= 1
+        // within r<=16, maxLv <= 3, enemyPower < max(500, 12% ownPower), distFromHeart > 18, heart == 100%,
+        // not Possessed/Reaper/Boss). Any marching vanguard (2+ in r<=16), Lv4+, dHeart<=18, or VIP -> isMajorThreat!
+        rep.isMajorThreat = tactics.situation.heartInDanger
+                            || tactics.siegeAlarmActive
+                            || rep.heartHpPct < 100
+                            || rep.distFromHeart <= 18
+                            || rep.hasPossessed
+                            || rep.hasReaper
+                            || rep.hasBossOrHighLv
+                            || rep.maxEnemyLevel >= 4
+                            || rep.enemyCount >= 2
+                            || vanguardEnemyCount >= 2
+                            || ((int64_t) rep.enemyPower * 100 >= std::max<int64_t>(50000, (int64_t) rep.ownArmyPower * 12));
+        return rep;
+    }
+
     int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
                                      int centerX, int centerY, int radius) {
@@ -2213,6 +2308,8 @@ namespace patch::smart_ai::detail {
     void resetFairCtaState(PlayerTactics &tactics) {
         tactics.fairCtaActive = false;
         tactics.fairCtaIsDefense = false;
+        tactics.fairCtaOriginX = 0u;
+        tactics.fairCtaOriginY = 0u;
         tactics.fairCtaNoEnemySinceTick = -1;
         tactics.fairCtaSawCombat = false;
         tactics.fairCtaStartTick = -1;
@@ -3087,7 +3184,11 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                 else if (r->typeId == CRoom_typeId_Library) sawLib[idx] = true;
                 else if (r->typeId == CRoom_typeId_CombatPit) sawPit[idx] = true;
                 if (!sawContactNow[idx]) {
-                    mem.lastContactTick = tick;
+                    // v30.0 Wave E9-3: Never overwrite lastContactTick with an empty visible room!
+                    // Otherwise sinceContact stays 0 forever and observedPower never decays after 1,800t.
+                    if (mem.lastContactTick == 0u) {
+                        mem.lastContactTick = tick;
+                    }
                     if (!mem.lastContactX && !mem.lastContactY) {
                         mem.lastContactX = (uint16_t) rx;
                         mem.lastContactY = (uint16_t) ry;
@@ -5319,12 +5420,28 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     if (isDefense && heartPosCta && cp->world) {
         int dThreatH = std::max(std::abs((int) targetX - (int) heartPosCta->x),
                                 std::abs((int) targetY - (int) heartPosCta->y));
-        // v26.0 Wave 4E (#35): Reject stale/phantom distant respondToAttack (>10 tiles from Heart)
-        // when no real visible enemy is near and no siegeAlarm is active (prevents yanking researchers!).
+        // v26.0 Wave 4E (#35) + v30.0 Wave E9-2 (Anti-Phantom & Lone-Scout Proportional Threat SSOT):
+        //  1) For dThreatH > 10 with Heart at 100% and no siegeAlarm/heartInDanger, reject stale phantom
+        //     respondToAttack when 0 visible enemies are present (never block d<=10 Heart-ring defense!).
+        //  2) For dThreatH > 14 on source=="threat", do NOT call full-army defensive CTA against 1 lone weak
+        //     scout (!isMajorThreat: enemyCount==1, maxLv<=4, <15% ownPower, not Possessed/Reaper/Boss).
         if (dThreatH > 10 && !tactics->situation.heartInDanger && !tactics->siegeAlarmActive) {
             int visWT = 0, visHT = 0;
             const std::vector<uint8_t> &visT = getFairVisibilityGrid(cp, *tactics, 3, 5, visWT, visHT);
-            if (countFairEnemyCombatNearTile(cp, visT, visWT, visHT, (int) targetX, (int) targetY, 10) == 0) {
+            LocalThreatReport trCta = assessLocalThreatTier(cp, *tactics, visT, visWT, visHT,
+                                                            (int) targetX, (int) targetY, 10);
+            if (trCta.enemyCount == 0 && trCta.heartHpPct >= 100) {
+                return tendancySpeedLeft;
+            }
+            if (dThreatH > 18 && std::strcmp(source, "threat") == 0 && !trCta.isMajorThreat) {
+                if (tactics->lastMinorCtaHoldLogTick == 0u || tickNow < tactics->lastMinorCtaHoldLogTick
+                    || (tickNow - tactics->lastMinorCtaHoldLogTick) >= 240u) {
+                    tactics->lastMinorCtaHoldLogTick = tickNow;
+                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u held minor threat (%u,%u) "
+                          "dH=%d visEn=%d enPwr=%d ownPwr=%d [e9-minor-cta-hold]",
+                          (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY,
+                          dThreatH, trCta.enemyCount, trCta.enemyPower, trCta.ownArmyPower);
+                }
                 return tendancySpeedLeft;
             }
         }
@@ -5418,16 +5535,24 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             }
         }
     }
-    // v26.0 Wave 4B (#19): Gentle pre-fight power-level discipline (prevents feeding Lv1.00 babies 28:1
-    // into a distant Lv7-8 deathball while our CombatPit/Training is ready!). Disabled on dominant advantage
-    // (ownPower >= 1.6 * effObsPower), after t >= 7000, or on maps without CombatPit/Training (Biervampir MP!).
-    if (!isDefense && !explicitBreachTarget && !tactics->situation.heartInDanger && heartPosCta && tickNow < 7000u) {
+    // v26.0 Wave 4B (#19) + v30.0 Wave E9-5 (Early-Game Offensive CTA Level Discipline):
+    // Prevent sending Lv1.5..2.1 novices into distant Keeper territory (d>=18) while CombatPit is ready!
+    // Never treat unscouted effObsPwr==0 as hugeAdvantage; exempt Defense, Good Heroes, Breach/Feint,
+    // DesperateTimingAllIn, StalemateBreaker, close fights (d<18), and maps without CombatPit/Training.
+    bool targetIsGoodHeroPre = (tactics->goodHeroesSeen
+                                && std::max(std::abs((int) targetX - (int) tactics->goodHeroX),
+                                            std::abs((int) targetY - (int) tactics->goodHeroY)) <= 8);
+    if (!isDefense && !explicitBreachTarget && !targetIsGoodHeroPre
+        && !tactics->situation.heartInDanger && !tactics->stalemateBreakActive
+        && tactics->posture != PlayerTactics::StrategicPosture::DesperateTimingAllIn
+        && heartPosCta && tickNow < 7000u) {
         int dTgtH = std::max(std::abs((int) targetX - (int) heartPosCta->x),
                              std::abs((int) targetY - (int) heartPosCta->y));
         if (dTgtH >= 18) {
             dk2::CRoom *pitChk = nullptr, *trnChk = nullptr;
-            bool hasTrainFacility = (cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitChk) != 0
-                                     && pitChk && !pitChk->destroyed && pitChk->functional != 0)
+            bool hasFunctionalPit = (cp->cplayer->findRoomOfType(CRoom_typeId_CombatPit, &pitChk) != 0
+                                     && pitChk && !pitChk->destroyed && pitChk->functional != 0);
+            bool hasTrainFacility = hasFunctionalPit
                                     || (cp->cplayer->findRoomOfType(CRoom_typeId_unk_7, &trnChk) != 0
                                         && trnChk && !trnChk->destroyed && trnChk->functional != 0);
             if (hasTrainFacility) {
@@ -5441,8 +5566,20 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 }
                 int killsAdv = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled - tactics->totalArmyLosses);
                 int effObsPwr = std::max(maxObsPwr * 55 / 100, maxObsPwr - killsAdv * 55);
-                bool hugeAdvantage = (effObsPwr == 0 || ownPwr * 10 >= effObsPwr * 16);
-                if (!hugeAdvantage && ctaStats.combatCount <= 10 && ctaStats.avgLevelTenths < 22) {
+                bool hugeAdvantage = (effObsPwr > 0 && ownPwr * 10 >= effObsPwr * 16);
+                bool earlyPitHold = (tickNow < 4200u && hasFunctionalPit
+                                     && ctaStats.combatCount <= 10 && ctaStats.avgLevelTenths < 22);
+                bool smallArmyHold = (ctaStats.combatCount <= 10 && ctaStats.avgLevelTenths < 22);
+                if (!hugeAdvantage && (earlyPitHold || smallArmyHold)) {
+                    if (tactics->lastLevelHoldLogTick == 0u || tickNow < tactics->lastLevelHoldLogTick
+                        || (tickNow - tactics->lastLevelHoldLogTick) >= 300u) {
+                        tactics->lastLevelHoldLogTick = tickNow;
+                        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u held distant offense (%u,%u) "
+                              "avgLv=%d.%d army=%d ownPwr=%d effObs=%d [e9-level-hold]",
+                              (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY,
+                              ctaStats.avgLevelTenths / 10, ctaStats.avgLevelTenths % 10,
+                              ctaStats.combatCount, ownPwr, effObsPwr);
+                    }
                     return tendancySpeedLeft;
                 }
             }
@@ -5899,6 +6036,8 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     }
     tactics->fairCtaStartTick = (int) tick;
     tactics->fairCtaTotalOriginTick = (int) tick;
+    tactics->fairCtaOriginX = targetX;
+    tactics->fairCtaOriginY = targetY;
     tactics->fairCtaNoEnemySinceTick = -1;
     tactics->fairCtaSawCombat = false;
     tactics->fairCtaStartLosses = tactics->totalArmyLosses;
@@ -6133,6 +6272,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         tactics->rollingCtaAdvances = 0;
         tactics->fairCtaStartTick = (int) tick;
         tactics->fairCtaTotalOriginTick = (int) tick;
+        tactics->fairCtaOriginX = (uint16_t) std::max(0, adoptX);
+        tactics->fairCtaOriginY = (uint16_t) std::max(0, adoptY);
         tactics->fairCtaStartLosses = tactics->totalArmyLosses;
         tactics->fairCtaStartKills = tactics->situation.killsTotal;
         tactics->ctaOriginLosses = tactics->totalArmyLosses;
@@ -7315,6 +7456,15 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                         && !isTileInCombatPitRoom(cp->world, cur.x, cur.y)
                                         && !isCtaTargetBlocked(*tactics, (uint16_t) cur.x, (uint16_t) cur.y, tick)) {
                                         int dGoal = std::abs(cur.x - goalX) + std::abs(cur.y - goalY);
+                                        // v30.0 Wave E9-1: Never march backwards toward own Heart while moving
+                                        // farther from goalX/Y (kills BottleneckPlusUltra (46,17)->(59,16) reverse crawl!).
+                                        int newHeartDistSq = ownHeart
+                                            ? ((cur.x - (int) ownHeart->x) * (cur.x - (int) ownHeart->x)
+                                               + (cur.y - (int) ownHeart->y) * (cur.y - (int) ownHeart->y))
+                                            : ctaHeartDistSq;
+                                        if (dGoal > curDistToGoal + 2 && ownHeart && newHeartDistSq + 9 < ctaHeartDistSq) {
+                                            continue;
+                                        }
                                         if (dGoal < bestScoreB) {
                                             bestScoreB = dGoal;
                                             nextX = cur.x;
@@ -7715,11 +7865,14 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 tactics->creepClaimX = (int16_t) ctaX;
                 tactics->creepClaimY = (int16_t) ctaY;
             }
-            // v16.2 + v25.0b + v26.0 (#1 + Wave 4H-C #11): Capture prevRollingAdvances STRICTLY BEFORE
-            // resetFairCtaState()! Only grant short 180t winningAreaClear when BOTH real combat happened AND
-            // rolling-cta actually advanced >= 1 step (kills G17 29x dead-end frontier-breach loop!).
+            // v16.2 + v25.0b + v26.0 (#1 + Wave 4H-C #11) + v30.0 Wave E9-1:
+            // Capture prevRollingAdvances, prevOriginX/Y & prevTargetEnemyIdx STRICTLY BEFORE resetFairCtaState()!
             bool sawCombatThisCta = tactics->fairCtaSawCombat;
             uint8_t prevRollingAdvances = tactics->rollingCtaAdvances;
+            uint16_t prevOriginX = tactics->fairCtaOriginX;
+            uint16_t prevOriginY = tactics->fairCtaOriginY;
+            int prevTargetEnemyIdx = tactics->fairCtaTargetEnemyIdx;
+            int dKillsCtaPre = tactics->situation.killsTotal - tactics->ctaOriginKills;
             resetFairCtaState(*tactics);
             bool winningAreaClear = (!wasDefense && smartRollingCta() && sawCombatThisCta
                                      && prevRollingAdvances > 0u
@@ -7763,6 +7916,62 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                         : (distantDefForceDepleted && !emptyForceDepleted ? 480u : 0u));
                 uint32_t blkTicks = recordCtaTargetBlocked(*tactics, (uint16_t) ctaX, (uint16_t) ctaY, tick,
                                                            forcedDur);
+                // v30.0 Wave E9-1: Also blacklist the ORIGINAL CTA spawn tile when rolling-cta/cta-recenter
+                // shifted > 5 tiles away before stalling (kills BottleneckPlusUltra / Clover / Islands repeat loops!).
+                bool originAlsoBlocked = false;
+                uint32_t origBlkTicks = 0u;
+                bool isStalledOrEmptyEnd = (std::strcmp(cancelReason, "stalled-no-contact") == 0
+                                            || emptyForceDepleted || distantEmptyDefClear);
+                if (isStalledOrEmptyEnd && (prevOriginX != 0u || prevOriginY != 0u)
+                    && std::max(std::abs((int) prevOriginX - ctaX), std::abs((int) prevOriginY - ctaY)) > 5) {
+                    origBlkTicks = recordCtaTargetBlocked(*tactics, prevOriginX, prevOriginY, tick, forcedDur);
+                    originAlsoBlocked = true;
+                }
+                // v30.0 Wave E9-1: On zero-contact, zero-kill stalled CTA, immediately purge phantom goodHeroesSeen
+                // (instead of waiting 3,600t!) and stale enemyMemory[idx].lastContactX/Y when visibly empty!
+                if (std::strcmp(cancelReason, "stalled-no-contact") == 0
+                    && !sawCombatThisCta && visibleEnemiesNear == 0 && dKillsCtaPre == 0) {
+                    int vwP = 0, vhP = 0;
+                    const std::vector<uint8_t> &visP = getFairVisibilityGrid(cp, *tactics, 3, 5, vwP, vhP);
+                    if (tactics->goodHeroesSeen && (tactics->goodHeroX != 0u || tactics->goodHeroY != 0u)) {
+                        bool origNearHero = (prevOriginX != 0u || prevOriginY != 0u)
+                                            && std::max(std::abs((int) prevOriginX - (int) tactics->goodHeroX),
+                                                        std::abs((int) prevOriginY - (int) tactics->goodHeroY)) <= 8;
+                        bool endNearHero = std::max(std::abs(ctaX - (int) tactics->goodHeroX),
+                                                    std::abs(ctaY - (int) tactics->goodHeroY)) <= 8;
+                        if ((origNearHero || endNearHero)
+                            && countFairEnemyCombatNearTile(cp, visP, vwP, vhP,
+                                                            (int) tactics->goodHeroX, (int) tactics->goodHeroY, 8) == 0) {
+                            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u purged stale goodHeroesSeen (%u,%u) "
+                                  "[e9-stale-hero-purge]",
+                                  (int) cp->cplayer->f0_tagId, tick,
+                                  (unsigned) tactics->goodHeroX, (unsigned) tactics->goodHeroY);
+                            tactics->goodHeroesSeen = false;
+                            tactics->goodHeroCount = 0;
+                            tactics->goodHeroPower = 0;
+                            tactics->goodHeroMaxLevel = 0;
+                            tactics->goodHeroX = 0u;
+                            tactics->goodHeroY = 0u;
+                        }
+                    }
+                    if (prevTargetEnemyIdx >= 0 && prevTargetEnemyIdx < 16) {
+                        auto &emStale = tactics->enemyMemory[prevTargetEnemyIdx];
+                        if (emStale.seen && !emStale.hasDiscoveredHeart && !emStale.hasDiscoveredRoom
+                            && (emStale.lastContactX != 0u || emStale.lastContactY != 0u)) {
+                            bool origNearMem = (prevOriginX != 0u || prevOriginY != 0u)
+                                               && std::max(std::abs((int) prevOriginX - (int) emStale.lastContactX),
+                                                           std::abs((int) prevOriginY - (int) emStale.lastContactY)) <= 8;
+                            bool endNearMem = std::max(std::abs(ctaX - (int) emStale.lastContactX),
+                                                       std::abs(ctaY - (int) emStale.lastContactY)) <= 8;
+                            if ((origNearMem || endNearMem)
+                                && countFairEnemyCombatNearTile(cp, visP, vwP, vhP,
+                                                                (int) emStale.lastContactX, (int) emStale.lastContactY, 8) == 0) {
+                                emStale.lastContactX = 0u;
+                                emStale.lastContactY = 0u;
+                            }
+                        }
+                    }
+                }
                 if (!wasDefense) {
                     if (!winningAreaClear) {
                         if (!sawCombatThisCta || ownNear == 0) {
@@ -7797,10 +8006,18 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     tactics->fairCtaTargetY = 0;
                     tactics->fairCtaTargetEnemyIdx = -1;
                 }
-                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted %s target (%d,%d) for %u ticks",
-                      (int) cp->cplayer->f0_tagId, tick,
-                      winningAreaClear ? "cleared-beachhead" : "unreachable/empty",
-                      ctaX, ctaY, blkTicks);
+                if (originAlsoBlocked) {
+                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted %s target (%d,%d) for %u ticks "
+                          "+ origin (%u,%u) for %u ticks [e9-cta-origin-blk]",
+                          (int) cp->cplayer->f0_tagId, tick,
+                          winningAreaClear ? "cleared-beachhead" : "unreachable/empty",
+                          ctaX, ctaY, blkTicks, (unsigned) prevOriginX, (unsigned) prevOriginY, origBlkTicks);
+                } else {
+                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u blacklisted %s target (%d,%d) for %u ticks",
+                          (int) cp->cplayer->f0_tagId, tick,
+                          winningAreaClear ? "cleared-beachhead" : "unreachable/empty",
+                          ctaX, ctaY, blkTicks);
+                }
             }
         }
         int dKillsCta = tactics ? (tactics->situation.killsTotal - tactics->ctaOriginKills) : 0;

@@ -5659,7 +5659,8 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 3b. v27.0 Equal-Priority Frequent Training & Max-Size Same-Role Packs:
-    //     Check every 20t (1s) when CombatPit has free space & waiting fighters so full packs fill rapidly!
+    //     Check every 20t (1s) when CombatPit has free space & waiting fighters strictly in peace (!combatNow,
+    //     where hasActiveThreat already filters stale respondToAttack via visGrid A16-129b -> 0 Pit<->War churn!).
     if (smartArenaTactics() && !combatNow
         && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)
         && (!tactics->drillAttempted || tick < tactics->lastDrillTick

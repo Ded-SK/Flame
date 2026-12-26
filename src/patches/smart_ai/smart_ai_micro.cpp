@@ -3564,6 +3564,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     tactics->fairCtaIsDefense = true;
                     tactics->fairCtaTargetX = (uint16_t) rallyX;
                     tactics->fairCtaTargetY = (uint16_t) rallyY;
+                    tactics->fairCtaOriginX = (uint16_t) rallyX;
+                    tactics->fairCtaOriginY = (uint16_t) rallyY;
                     tactics->fairCtaStartTick = (int) tick;
                     tactics->fairCtaTotalOriginTick = (int) tick;
                     tactics->lastLastStandCtaTick = tick;
@@ -4271,11 +4273,33 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                     && std::max(std::abs(fightX - heartX), std::abs(fightY - heartY)) > 12;
     if (!heartTankHoldBack && !heartSiegeBlocksFarProxy
         && ((enemyCount > 0 && (inCombat || ctaActive)) || freshCtaSurge)) {
+        // v30.0 Wave E9-2 (Proportional Threat Escalation SSOT): During non-CTA minor border skirmishes
+        // (1-2 weak enemies, <25% ownPower, dHeart>10, heart=100%, not Possessed/Reaper/Boss/Lv7+),
+        // cap local defenders around fightX,fightY at max(3, enemyCount*2+1) instead of dumping whole army!
+        int minorProxyRemainingCap = 99;
+        if (!ctaActive && !tactics->situation.heartInDanger) {
+            LocalThreatReport proxyThreat = assessLocalThreatTier(cp, *tactics, visGrid, visW, visH, fightX, fightY, 9);
+            if (!proxyThreat.isMajorThreat) {
+                int minorCapAllies = std::max(4, proxyThreat.enemyCount * 2 + 2);
+                minorProxyRemainingCap = std::max(0, minorCapAllies - proxyThreat.ownHealthyNear);
+                if (minorProxyRemainingCap <= 0) {
+                    if (tactics->lastMinorProxyCapLogTick == 0u || tick < tactics->lastMinorProxyCapLogTick
+                        || (tick - tactics->lastMinorProxyCapLogTick) >= 240u) {
+                        tactics->lastMinorProxyCapLogTick = tick;
+                        aiLog("[smart_ai] combat-micro: player=%d tick=%u action=minor-proxy-cap "
+                              "at=(%d,%d) visEn=%d enPwr=%d ownNear=%d cap=%d [e9-minor-proxy-cap]",
+                              (int) myTag, tick, fightX, fightY, proxyThreat.enemyCount,
+                              proxyThreat.enemyPower, proxyThreat.ownHealthyNear, minorCapAllies);
+                    }
+                }
+            }
+        }
         struct StragCand {
             const AllyInfo *ally = nullptr;
             int score = INT32_MIN;
         };
         std::vector<StragCand> stragCands;
+        if (minorProxyRemainingCap > 0) {
         stragCands.reserve(16);
         for (const AllyInfo &a : allies) {
             if (!a.pickable || a.isScout || a.busyEco || a.inRecovery || a.hpPct < 75) continue;
@@ -4348,6 +4372,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             stragCands.push_back({&a, sc});
         }
+        }
 
         if (!stragCands.empty()) {
             std::sort(stragCands.begin(), stragCands.end(),
@@ -4357,6 +4382,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             // exact tol=0 & guaranteed Heart connectivity across bridges/doors!).
             int waveCap = (enemyCount >= 8 && tendancySpeedLeft >= 3) ? 3
                           : ((enemyCount >= 5 && tendancySpeedLeft >= 2) ? 2 : 1);
+            waveCap = std::min(waveCap, minorProxyRemainingCap);
             int droppedInWave = 0;
             int droppedX[3] = {-1, -1, -1};
             int droppedY[3] = {-1, -1, -1};
