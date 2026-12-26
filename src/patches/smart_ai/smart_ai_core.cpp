@@ -219,7 +219,14 @@ namespace patch::smart_ai::detail {
                       g_aiState.lastObservedWorldTick, curTick,
                       (int) g_aiState.tuned.size(), (int) g_aiState.tactics.size());
             }
+            bool wasMatchStarted = g_aiState.matchStarted;
             clearAllAiState(currentMap);
+            // v30.0 Wave E5-1 (BUG-S2-01): Preserve matchStarted across in-match Restart Level / MP Resync
+            // (never fabricate matchStarted during pre-match FrontEnd -> map transition -> 0 double_p3_archetype!).
+            if (wasMatchStarted && curWorld != nullptr && dk2::MyResources_instance.gameCfg.useFe_playMode != 0
+                && !currentMap.empty() && currentMap != L"FrontEnd3DLevel") {
+                g_aiState.matchStarted = true;
+            }
             if (currentMap.empty() || currentMap == L"FrontEnd3DLevel") {
                 endMatchLogFile();
             }
@@ -2829,6 +2836,12 @@ void patch::smart_ai::onLoadGame(dk2::CWorld *world, const char *savePath) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
     }
     clearAllAiState(currentMap);
+    // v30.0 Wave E5-1 (BUG-S2-01): Keep matchStarted alive after in-game Load Save so archetypes,
+    // Phase-2 specialization & MATCH_END_SUMMARY work cleanly after reload!
+    if (world != nullptr && dk2::MyResources_instance.gameCfg.useFe_playMode != 0
+        && !currentMap.empty() && currentMap != L"FrontEnd3DLevel") {
+        g_aiState.matchStarted = true;
+    }
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
     beginMatchLogFile(currentMap, true, savePath);
@@ -3682,12 +3695,19 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
             if (!activeHeartThreat && (heartX != 0 || heartY != 0)) {
                 // P0 fix: MyComputerPlayer::respondToAttack has strictly 3 elements ([0..2], MyComputerPlayer.h:44),
                 // and stale coordinates remain non-zero after _threatLevel drops to 0!
+                int sVisW = 0, sVisH = 0;
+                const std::vector<uint8_t> &sVis = getFairVisibilityGrid(cp, tactics, 3, 5, sVisW, sVisH);
                 for (int ri = 0; ri < 3; ++ri) {
                     if (cp->respondToAttack[ri]._threatLevel <= 0) continue;
                     if (cp->respondToAttack[ri].x == 0 && cp->respondToAttack[ri].y == 0) continue;
                     int rdx = (int) cp->respondToAttack[ri].x - (int) heartX;
                     int rdy = (int) cp->respondToAttack[ri].y - (int) heartY;
-                    if (rdx * rdx + rdy * rdy <= 14 * 14) {
+                    // v30.0 Wave E5-4 (BUG-S2-04): Validate respondToAttack against live fair visGrid enemies (A16-129b)!
+                    if (rdx * rdx + rdy * rdy <= 14 * 14
+                        && !sVis.empty()
+                        && countFairEnemyCombatNearTile(cp, sVis, sVisW, sVisH,
+                                                        (int) cp->respondToAttack[ri].x,
+                                                        (int) cp->respondToAttack[ri].y, 8) > 0) {
                         activeHeartThreat = true;
                         break;
                     }
@@ -3993,10 +4013,9 @@ patch::smart_ai::TickScope::~TickScope() {
 int patch::smart_ai::TickScope::drillIdleArmy(int budget) {
     if (!cp || !enabled() || !cp->cplayer || !cp->world) return 0;
     if (!idleArmyDrill() || budget <= 0) return 0;
-    // Any non-zero task, including a negative retreat order, means the army
-    // is still busy and must not be sent to the training room.
+    // Negative threat = active retreat order; positive threats are validated by hasRealCombatImpl() below! (v30.0 Wave E5-4 / BUG-S2-04)
     for (int i = 0; i < 3; ++i) {
-        if (cp->respondToAttack[i]._threatLevel != 0) return 0;
+        if (cp->respondToAttack[i]._threatLevel < 0) return 0;
     }
     if (hasRealCombatImpl(cp)) return 0;
     if (smartArenaTactics() && smartArenaFirstEconomy()) {

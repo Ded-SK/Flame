@@ -1788,13 +1788,20 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                               && room->usedCapacity == 0 && room->usedCreatureCapacity == 0
                                               && room->creatureList == 0
                                               && roomBrokenAge >= 150u && trulyBlocked);
-                    // v29.0 A16-141 (HARD ZERO #32 lib_sold_strip == 0): Never sell a secondary Library right after
-                    // expanding it (M09_Onslaught L11242->L11292!). Only sell truly dead 0-book 0-cap Library husks
-                    // stuck >= 1800t (or 1-slab husks) with another Library already owned, logged as "sold-dead-empty-lib".
-                    bool emptyDeadLib = (rType == CRoom_typeId_Library && rFunc == 0 && rCap == 0 && libBookTiles == 0
+                    // v29.0 A16-141 + v30.0 Wave E5-11 (S7-05): Count bookcases strictly on THIS room's slabs
+                    // (not across all Libraries!) and drop fastFailDeadStrip dependency on emptyDeadLib!
+                    int thisLibBookTiles = 0;
+                    if (rType == CRoom_typeId_Library) {
+                        for (const dk2::Pos2ub &bs : slabs) {
+                            if (!cp->world->v_testCoordsInBounds_509090((uint32_t) bs.x, (uint32_t) bs.y)) continue;
+                            dk2::MyMapElement *bme = cp->world->v_getMapElem((int) bs.x, (int) bs.y);
+                            if (bme && bme->sub_454110() != 0) ++thisLibBookTiles;
+                        }
+                    }
+                    bool emptyDeadLib = (rType == CRoom_typeId_Library && rFunc == 0 && rCap == 0 && thisLibBookTiles == 0
                                          && room->objectList == 0 && !protectSoleLibrary
                                          && (slabCount <= 1 || roomBrokenAge >= 1800u)
-                                         && (roomBrokenAge >= 600u || fastFailDeadStrip) && trulyBlocked);
+                                         && roomBrokenAge >= 600u && trulyBlocked);
                     // v29.0 A15++: Sell boxed-in 3x3 CombatPit (< 12 slabs, unusable for sparring!) even though
                     // DK2 marks 3x3 CombatPit functional==1 — frees the AI to build a real 4x4/5x5 Pit elsewhere!
                     bool deadTinyPit = (rType == CRoom_typeId_CombatPit && slabCount < 12 && trulyBlocked

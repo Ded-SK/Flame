@@ -1239,8 +1239,12 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 scored.push_back({cand, sc});
             }
             if (scored.empty()) {
-                // v29.0 A15-18 (P2 #16): Record real skip reason/spellId when all targets were filtered out!
-                if (!hadReserveBlock && std::strcmp(lastSkipReason, "no-ready-spell") == 0) {
+                // v29.0 A15-18 + v30.0 Wave E5-8 (BUG-S4-05): Record real no-valid-target when a ready spell
+                // had 0 valid targets, overriding stale not-researched/engine-recharge from earlier spells!
+                if (!hadReserveBlock
+                    && (std::strcmp(lastSkipReason, "no-ready-spell") == 0
+                        || std::strcmp(lastSkipReason, "not-researched") == 0
+                        || std::strcmp(lastSkipReason, "engine-recharge") == 0)) {
                     lastSkipReason = "no-valid-target";
                     lastSkipSpellId = spellId;
                 }
@@ -2142,8 +2146,14 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     uint16_t anchorX = 0;
     uint16_t anchorY = 0;
     bool hasThreatAnchor = false;
+    int hVisW = 0, hVisH = 0;
+    const std::vector<uint8_t> &hVis = getFairVisibilityGrid(cp, *tactics, 3, 5, hVisW, hVisH);
     for (int i = 0; i < 3; ++i) {
-        if (cp->respondToAttack[i]._threatLevel > maxThreat) {
+        if (cp->respondToAttack[i]._threatLevel > maxThreat
+            && !hVis.empty()
+            && countFairEnemyCombatNearTile(cp, hVis, hVisW, hVisH,
+                                            (int) cp->respondToAttack[i].x,
+                                            (int) cp->respondToAttack[i].y, 8) > 0) {
             maxThreat = cp->respondToAttack[i]._threatLevel;
             anchorX = cp->respondToAttack[i].x;
             anchorY = cp->respondToAttack[i].y;
@@ -2424,6 +2434,9 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             if (visEnemiesAtHeart > visEnemiesAtAnchor) {
                 anchorX = heart->x;
                 anchorY = heart->y;
+                // v30.0 Wave E5-7 (BUG-S4-04): Keep chkX/chkY synced with relocated anchor!
+                chkX = anchorX;
+                chkY = anchorY;
                 hasThreatAnchor = true;
                 offensiveCtaSync = false;
                 relocatedToOwnHeart = true;
@@ -2436,6 +2449,8 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                 if (newEn > visEnemiesAtAnchor) {
                     anchorX = fightAnchorX;
                     anchorY = fightAnchorY;
+                    chkX = anchorX;
+                    chkY = anchorY;
                     hasThreatAnchor = true;
                     visEnemiesAtAnchor = newEn;
                     visEnemyPowerAtAnchor = newPwr;

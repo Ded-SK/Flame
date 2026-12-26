@@ -696,6 +696,23 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                     if (curRm && (curRm->typeId == CRoom_typeId_GuardPost || curRm->typeId == kRoomCombatPit
                                   || curRm->typeId == kRoomTraining)) return true;
                 }
+                // v30.0 Wave E5-10 (S6-06): Tile-level room check for guard-elf (fixes roomId==0 blind spot on GuardPost!).
+                {
+                    int gtx = c->f16_pos.x >> 12;
+                    int gty = c->f16_pos.y >> 12;
+                    if (cp->world->v_testCoordsInBounds_509090((uint32_t) gtx, (uint32_t) gty)) {
+                        dk2::MyMapElement *gme = cp->world->v_getMapElem(gtx, gty);
+                        uint16_t grTag = gme ? (uint16_t) (gme->_roomIdFFF & 0x0FFFu) : 0u;
+                        if (isValidRoomTag(grTag)) {
+                            const dk2::CRoom *gRm = (const dk2::CRoom *) dk2::sceneObjects[grTag];
+                            if (gRm && !gRm->destroyed && !gRm->beingDeleted
+                                && (gRm->typeId == CRoom_typeId_GuardPost || gRm->typeId == kRoomCombatPit
+                                    || gRm->typeId == kRoomTraining)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 int sc = (c->cstate.sub_478A20() == 5 ? 300 : 0) + (int) c->level * 25;
                 if (sc > bestElfSc) { bestElfSc = sc; bestElf = c; }
                 return true;
@@ -772,6 +789,24 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                                    || curRmI->typeId == CRoom_typeId_Temple || curRmI->typeId == CRoom_typeId_GuardPost
                                    || curRmI->typeId == CRoom_typeId_CombatPit)) {
                         continue;
+                    }
+                }
+                // v30.0 Wave E5-10 (S6-06): Tile-level room check for idle-router (fixes roomId==0 blind spot!).
+                {
+                    int itx = c->f16_pos.x >> 12;
+                    int ity = c->f16_pos.y >> 12;
+                    if (cp->world->v_testCoordsInBounds_509090((uint32_t) itx, (uint32_t) ity)) {
+                        dk2::MyMapElement *ime = cp->world->v_getMapElem(itx, ity);
+                        uint16_t irTag = ime ? (uint16_t) (ime->_roomIdFFF & 0x0FFFu) : 0u;
+                        if (isValidRoomTag(irTag)) {
+                            const dk2::CRoom *iRm = (const dk2::CRoom *) dk2::sceneObjects[irTag];
+                            if (iRm && !iRm->destroyed && !iRm->beingDeleted
+                                && (iRm->typeId == CRoom_typeId_Library || iRm->typeId == CRoom_typeId_Workshop
+                                    || iRm->typeId == CRoom_typeId_Temple || iRm->typeId == CRoom_typeId_GuardPost
+                                    || iRm->typeId == CRoom_typeId_CombatPit)) {
+                                continue;
+                            }
+                        }
                     }
                 }
                 int lvI = (int) c->level;

@@ -213,28 +213,8 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                                       (unsigned) best.creature->typeId, best.level, best.hpPercent,
                                       best.prison->f0_tagId, targetTorture->f0_tagId,
                                       (unsigned) dropTileX, (unsigned) dropTileY);
-                                // P1 #8: Lower immediate-on-rack mana floor to 12,000 for Lv 3+ / valuable captives!
-                                int effRackMana = (best.level >= 3 || best.hpPercent <= 30)
-                                                  ? std::min(12000, tortureHealMinMana())
-                                                  : tortureHealMinMana();
-                                if (tortureHealOnce() && !isLowFiller && best.hpPercent <= 35
-                                    && !tactics->situation.heartInDanger
-                                    && cp->cplayer->mana >= effRackMana
-                                    && cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
-                                    && cp->cplayer->sub_4BBA40(kSpellHeal, best.creature->f0_tagId, 0)) {
-                                    int mBefore = cp->cplayer->mana;
-                                    if (invokeThingTargetSpell(cp, kSpellHeal, best.creature->f0_tagId)) {
-                                        markTortureHealedTag(*tactics, best.creature->f0_tagId);
-                                        tactics->tortureHealAttempted = true;
-                                        tactics->lastTortureHealTick = tick;
-                                        if (tendancySpeedLeft > 0) --tendancySpeedLeft;
-                                        aiLog("[smart_ai] torture-heal: player=%d tick=%u healed prisonerTag=%d "
-                                              "level=%d hp=%d%% tortureTag=%d mana=%d->%d (immediate-on-rack)",
-                                              cp->cplayer->f0_tagId, tick, best.creature->f0_tagId,
-                                              best.level, best.hpPercent, targetTorture->f0_tagId,
-                                              mBefore, cp->cplayer->mana);
-                                    }
-                                }
+                                // v30.0 Wave E5-5 (BUG-S3-04): Removed dead immediate-on-rack heal block
+                                // (Part B heals safely on t+1 with full A15-8 Horny/mana reserve guards!).
                             } else {
                                 // Safely return to the Prison center so the creature cannot stay stuck in hand.
                                 dk2::Vec3i fallbackPos = {
@@ -1383,9 +1363,10 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
     collectRoomInventory(cp, rooms);
     bool hasPrisonSpace = (rooms.prison.rooms > 0 && rooms.prison.used < rooms.prison.capacity);
 
-    // v27.0 Wave 1 Polish: O(1) BeliefBlackboard early-exit when ZERO enemies are visible on visGrid!
+    // v27.0 Wave 1 Polish + v30.0 Wave E5-6 (BUG-S3-05): Keep Part 1 (0xD8 unconscious capture-imp) reachable
+    // when Prison has free space even if 0 standing enemies are visible on visGrid!
     const PlayerTactics::BeliefBlackboard &bbStrag = refreshBeliefBlackboard(cp, *tactics);
-    if (bbStrag.visibleEnemySnapCount == 0) {
+    if (bbStrag.visibleEnemySnapCount == 0 && !hasPrisonSpace) {
         return tendancySpeedLeft;
     }
 

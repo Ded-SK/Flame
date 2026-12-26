@@ -432,15 +432,27 @@ namespace patch::smart_ai::detail {
     void recordTagCooldown(RecentEvacAttempt *arr, int count, uint32_t &nextIdx,
                            uint16_t tag, uint32_t tick, bool success) {
         if (!tag || count <= 0) return;
+        // v30.0 Wave E5 (LRU Eviction Fix): Always evict an unused slot or the genuinely oldest-tick slot,
+        // NEVER evict a freshly refreshed tag sitting at nextIdx % count (closed Holdout M03 L11333->L11344->L11345!).
+        int emptyIdx = -1;
+        int oldestIdx = 0;
+        uint32_t oldestTick = UINT32_MAX;
         for (int i = 0; i < count; ++i) {
-            if (!arr[i].used || arr[i].tag != tag) continue;
-            arr[i].tick = tick;
-            arr[i].success = success;
-            return;
+            if (arr[i].used && arr[i].tag == tag) {
+                arr[i].tick = tick;
+                arr[i].success = success;
+                return;
+            }
+            if (!arr[i].used) {
+                if (emptyIdx < 0) emptyIdx = i;
+            } else if (arr[i].tick < oldestTick) {
+                oldestTick = arr[i].tick;
+                oldestIdx = i;
+            }
         }
-        uint32_t cap = (uint32_t) count;
-        RecentEvacAttempt &slot = arr[nextIdx % cap];
-        nextIdx = (nextIdx + 1u) % cap;
+        int dstIdx = (emptyIdx >= 0) ? emptyIdx : oldestIdx;
+        nextIdx = (uint32_t) ((dstIdx + 1) % count);
+        RecentEvacAttempt &slot = arr[dstIdx];
         slot.tag = tag;
         slot.tick = tick;
         slot.success = success;

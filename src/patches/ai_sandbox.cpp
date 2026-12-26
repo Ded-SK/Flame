@@ -152,7 +152,9 @@ namespace {
             return false;
         }
         if (p->status == 1 || p->status == 3) return false;
-        return p->getDungeonHeartPosition() != nullptr;
+        // v30.0 Wave E5-3 (HYP-S1): Never fall back to always-true getDungeonHeartPosition() != nullptr when
+        // findRoomOfType(DungeonHeart) already proved no living Heart room exists!
+        return false;
     }
 
     bool isKeeperVanillaBySlot(int slotIdx) {

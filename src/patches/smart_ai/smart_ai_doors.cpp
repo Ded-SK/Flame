@@ -2449,11 +2449,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                  && bridgeInv.lair.rooms == 0
                                  && cp->cplayer->money >= minCost * 3 + 1200);
     bool allowExpansionBridges = afterNormalBridgeTick
-                                 && ((libReady && bridgeArmy >= 10) || trappedOnSmallIsland || islandGoldFamine);
+                                 && ((libReady && bridgeArmy >= 10) || trappedOnSmallIsland || islandGoldFamine || islandDeadlockBypass);
     bool allowGoldBridges = afterNormalBridgeTick
                             && ((libReady && bridgeArmy >= 6)
                                 || (bridgeArmy >= 4 && cp->cplayer->money < 2000 && tick >= 1800u)
-                                || trappedOnSmallIsland || islandGoldFamine);
+                                || trappedOnSmallIsland || islandGoldFamine || islandDeadlockBypass);
     if (!allowExpansionBridges && !allowGoldBridges && !allowPortalBridge) return tendancySpeedLeft;
     // v15.1: throttle starting brand-new bridges (600t, or 1200t once >=14 slabs built) while still
     // completing any partially-built bridge (fromExistingBridge) every 90 ticks.

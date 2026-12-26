@@ -5719,11 +5719,17 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         bool richCombatRear = (combatNow && money >= 12000 && rearCombatCdOk);
         bool openLairParallel = (!combatNow && inv.lair.functionalRooms == 0 && money >= 2700);
         bool openHatchParallel = (!combatNow && inv.library.rooms > 0 && inv.hatchery.rooms == 0 && money >= 2700);
+        // v30.0 Wave E5-12 (S8-05): Align UtilityBus gate with tickParallelRoomBuilder opening Library & Pit!
+        bool openLibParallel = (!combatNow && inv.library.rooms == 0 && money >= 5400);
+        bool openPitParallel = (!combatNow && inv.library.rooms > 0 && inv.combatPit.rooms == 0
+                                && tick < 700u && money >= 11000);
         if (tactics->parallelRoomType != 0u
             || urgentTortureNow
             || richCombatRear
             || openLairParallel
             || openHatchParallel
+            || openLibParallel
+            || openPitParallel
             || (!combatNow && ((money >= 4000 && impCntP >= 5 && activeDigP < impCntP)
                                || (money >= 18000 && getTask(cp) >= 1 && getTask(cp) <= 3)))) {
             int parUrg = (tactics->parallelRoomType != 0u) ? 800 : (combatNow ? 730 : 770);
