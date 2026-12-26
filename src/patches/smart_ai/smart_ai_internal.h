@@ -2947,6 +2947,21 @@ namespace patch::smart_ai::detail {
         const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[rTag];
         return (rm && !rm->destroyed && !rm->beingDeleted && rm->typeId == CRoom_typeId_CombatPit);
     }
+    // v30.0 Wave E7-5: Physical tile SSOT checking whether creature stands on our own active CombatPit slab
+    // (closes roomId == 0 blind spot during drop-stun/level-up/sparring without modifying public ABI).
+    inline bool isCreatureOnOwnCombatPitTile(dk2::CWorld *world, uint16_t myTag, const dk2::CCreature *c) {
+        if (!world || !c) return false;
+        int cx = (int) (c->f16_pos.x >> 12);
+        int cy = (int) (c->f16_pos.y >> 12);
+        if (!world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
+        dk2::MyMapElement *me = world->v_getMapElem(cx, cy);
+        if (!me) return false;
+        uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+        if (rTag == 0u || !isValidRoomTag(rTag)) return false;
+        const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+        return (rm && !rm->destroyed && !rm->beingDeleted
+                && rm->typeId == CRoom_typeId_CombatPit && rm->playerId == myTag);
+    }
     bool isProtectedResearcher(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
     // v29.0 A16-43: Single Source of Truth for Warlock Library vs CombatPit parity quota (Tier 1/2/3)!
     int computeDesiredLibraryResearchers(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics);
@@ -3203,10 +3218,10 @@ namespace patch::smart_ai::detail {
         return hi * 10 <= lo * maxRatio10;
     }
 
-    // v29.0 A16-130 (Binary-Exact CombatPit Matchmaking SSOT):
-    // Keeps 100% hard shield protecting Lv1-3 fragile casters from Melee, while replacing the coarse stepped
-    // kPower table (which falsely gave 4.0x on BlackKnight Lv1/2 vs Mistress/Troll/Salamander Lv1!) with
-    // live DK2 binary maxHealthFor(a/b) (<=2.6x, or <=3.2x with Heal ready) + level gap <= 4!
+    // v29.0 A16-130 + v30.0 Wave E7-1 (Binary-Exact CombatPit Matchmaking SSOT):
+    // Keeps 100% hard shield protecting Lv1-3 fragile casters from Melee & Skeleton shatter guard (2.8x/3.5x),
+    // while stepping maxRatio10 by level gap under DK2's 25/128 (19.53%) CombatPit damage multiplier (0x004B2ECE)
+    // and 6x Lv1 HP spread (Creatures.kwd +0xF0C: BileDemon 6000 vs Troll 1000)!
     inline bool areCombatPitBuddiesCompatible(const dk2::CCreature *a, const dk2::CCreature *b, bool allow28x = false) {
         if (!a || !b) return false;
         int lvA = std::clamp((int) a->level, 1, 10);
@@ -3216,11 +3231,21 @@ namespace patch::smart_ai::detail {
             return false;
         }
         if (std::abs(lvA - lvB) > 4) return false;
+        int lvGap = std::abs(lvA - lvB);
         int hpA = std::max(100, maxHealthFor(a));
         int hpB = std::max(100, maxHealthFor(b));
         int lo = std::min(hpA, hpB);
         int hi = std::max(hpA, hpB);
-        int maxRatio10 = allow28x ? 32 : 26;
+        int maxRatio10 = 32;
+        if (isSkeletonCreature(a) || isSkeletonCreature(b)) {
+            maxRatio10 = allow28x ? 35 : 28;
+        } else if (lvGap <= 1) {
+            maxRatio10 = 65;
+        } else if (lvGap == 2) {
+            maxRatio10 = allow28x ? 50 : 42;
+        } else {
+            maxRatio10 = allow28x ? 40 : 32;
+        }
         return hi * 10 <= lo * maxRatio10;
     }
 

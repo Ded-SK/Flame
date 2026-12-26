@@ -995,8 +995,11 @@ int dk2::MyComputerPlayer::tick() {
                                    && !patch::smart_ai::hasRealCombat(this));
         if (rand64 < 0x32 || smartArenaPeaceRun) {
             if (patch::smart_ai::enabled() && patch::smart_ai::smartArenaTactics()) {
+                // v30.0 Wave E7-3: For tendancySpeed == 2 in peace (100% of Skirmish AI!), pass full 2 slots into
+                // dispatchSmartArenaTraining so its internal softReserveOneSlot allows 0->2 atomic-pair & <4 fast-fill
+                // while still keeping 1 macro slot on all other ticks (and on pitCount == 0 / occ >= 4)!
                 bool holdOneSlot = patch::smart_ai::smartTickBudget()
-                                   && this->tendancySpeed >= 2
+                                   && this->tendancySpeed >= 3
                                    && !patch::smart_ai::hasRealCombat(this);
                 if (holdOneSlot) {
                     if (tendancySpeedLeft > 1) {

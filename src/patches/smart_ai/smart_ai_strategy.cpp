@@ -639,13 +639,32 @@ namespace patch::smart_ai::detail {
         int ctaSnapY = ctaOnNow ? (cp->callToArmsPos.y >> 12) : 0;
         int pitFightersNow = 0;
         if (inv.combatPit.rooms > 0) {
-            for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
-                if (!isLivingCombatCreature(pc) || isUnconsciousBody(pc)) continue;
-                if (isValidRoomTag(pc->roomId)) {
-                    const dk2::CRoom *prm = (const dk2::CRoom *) dk2::sceneObjects[pc->roomId];
-                    if (prm && !prm->destroyed && prm->typeId == CRoom_typeId_CombatPit
-                        && prm->playerId == cp->cplayer->f0_tagId) {
-                        ++pitFightersNow;
+            dk2::CRoom *ownPitsSnap[8] = {};
+            int ownPitSnapCnt = 0;
+            uint16_t pRmTag = cp->cplayer->roomList;
+            for (int guard = 0; guard < 256 && isValidRoomTag(pRmTag); ++guard) {
+                dk2::CRoom *prm = (dk2::CRoom *) dk2::sceneObjects[pRmTag];
+                if (!prm) break;
+                uint16_t nextPRm = prm->playerRoomListNodeY;
+                if (!prm->destroyed && !prm->beingDeleted && prm->functional != 0
+                    && prm->typeId == CRoom_typeId_CombatPit
+                    && prm->playerId == cp->cplayer->f0_tagId
+                    && ownPitSnapCnt < 8) {
+                    ownPitsSnap[ownPitSnapCnt++] = prm;
+                }
+                if (nextPRm == pRmTag) break;
+                pRmTag = nextPRm;
+            }
+            // v30.0 Wave E7-5: Count CombatPit fighters via unified isActiveOrFreshPitOccupant SSOT
+            // (closes 36-44% AI_SNAPSHOT undercount from roomId==0 / 0x4C drop-stun while ignoring rim spectators!).
+            if (ownPitSnapCnt > 0) {
+                for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                    if (!isLivingCombatCreature(pc) || isUnconsciousBody(pc)) continue;
+                    for (int pi = 0; pi < ownPitSnapCnt; ++pi) {
+                        if (isActiveOrFreshPitOccupant(cp, pc, ownPitsSnap[pi])) {
+                            ++pitFightersNow;
+                            break;
+                        }
                     }
                 }
             }

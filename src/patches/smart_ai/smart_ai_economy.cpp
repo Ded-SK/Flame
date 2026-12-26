@@ -92,6 +92,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         return tendancySpeedLeft;
     }
     bool distantSkirmish = hasRealCombatImpl(cp);
+    // v30.0 Wave E7-3: When MyComputerPlayer passes full 2 slots for tendancySpeed == 2 in peace,
+    // keep 1 macro slot on ALL routine pre-steps, pitCount == 0, and occ >= 4; spend both slots
+    // strictly for 0->2 atomic-pair, <4 fast-fill, or batch-for-warlocks evacuation!
+    const bool softReserveOneSlot = (smartTickBudget() && cp->tendancySpeed == 2
+                                     && tendancySpeedLeft == 2 && !distantSkirmish);
+    const int minSlotsToKeep = softReserveOneSlot ? 1 : 0;
     if (!g_aiState.arenaTacticsInitLogged) {
         g_aiState.arenaTacticsInitLogged = true;
         aiLog("[smart_ai] smart-arena-tactics enabled: nativeTrainCap=%d (Obj6F2550::f3AC) "
@@ -183,11 +189,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     }
 
     // Evacuate any creature stuck inside a 3x3 (size < 12) CombatPit straight back to Library/Lair/Hatchery!
-    if (smallPitCount > 0 && tendancySpeedLeft > 0) {
-        for (int sp = 0; sp < smallPitCount && tendancySpeedLeft > 0; ++sp) {
+    if (smallPitCount > 0 && tendancySpeedLeft > minSlotsToKeep) {
+        for (int sp = 0; sp < smallPitCount && tendancySpeedLeft > minSlotsToKeep; ++sp) {
             dk2::CRoom *tinyPit = smallPits[sp];
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-                if (tendancySpeedLeft <= 0) break;
+                if (tendancySpeedLeft <= minSlotsToKeep) break;
                 if (!isLivingCombatCreature(c) || !c->_belongsTo(cp->cplayer->f0_tagId)) continue;
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if ((c->stateFlags & 0x00200001u) != 0) continue;
@@ -271,6 +277,18 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
     }
 
+    // v30.0 Wave E7-6: Count non-filler combat creatures once (excluding Goblin/Firefly/Troll & their uniques)
+    // so core-tier priority & filler penalty (-120) activate cleanly when >= 4 stronger fighters exist!
+    int nonFillerCombatTotal = 0;
+    for (dk2::CCreature *cc : safeOwnedCreatures(cp->cplayer)) {
+        if (!isLivingCombatCreature(cc)) continue;
+        uint8_t ctid = cc->typeId;
+        if (ctid != CCreature_typeId_Goblin && ctid != CCreature_typeId_EliteGoblin
+            && ctid != CCreature_typeId_Firefly && ctid != CCreature_typeId_EliteFirefly
+            && ctid != CCreature_typeId_Troll && ctid != CCreature_typeId_EliteKnud) {
+            ++nonFillerCombatTotal;
+        }
+    }
     bool skipFillersInPit = false;
     if (smartEarlyRosterSculpt() && pitCount > 0) {
         dk2::CRoom *libCheck = nullptr;
@@ -280,7 +298,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             for (dk2::CCreature *cc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(cc)) continue;
                 uint8_t ctid = cc->typeId;
-                if (ctid != 7 && ctid != 33 && ctid != 12 && ctid != 32) {
+                if (ctid != CCreature_typeId_Goblin && ctid != CCreature_typeId_EliteGoblin
+                    && ctid != CCreature_typeId_Firefly && ctid != CCreature_typeId_EliteFirefly) {
                     ++nonFillerCombat;
                 }
             }
@@ -340,7 +359,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             tactics->arenaReadyReturnTick[slot] = tick;
         };
         for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
-            if (specActs >= 2 || tendancySpeedLeft <= 0) break;
+            if (specActs >= 2 || tendancySpeedLeft <= minSlotsToKeep) break;
             if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTagPre)) continue;
             if (cp->cplayer->hasThingInHand(c->f0_tagId) || c->isInBattleFlag != 0) continue;
             if ((c->stateFlags & 0x00308001u) != 0u) continue;
@@ -443,6 +462,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         DropRole role = DropRole::Melee;
         bool preferPit = false;
         bool inTrainingNow = false;
+        bool isCoreTier = false;
+        bool corePrioApplied = false;
         int score = 0;
     };
     std::vector<TraineeCandidate> candidates;
@@ -549,9 +570,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 }
             }
         }
+        bool idlePitReentry = (pitCount > 0 && c->cstate.sub_478A20() == 5 && !isWoundedRecoveryActive(cp, c));
         uint32_t arenaCdTicks = ((inTrainingNow || isPitRimSpectator) && pitCount > 0)
                                 ? 45u
-                                : ((isGuardPostLoafer && pitCount > 0) ? 60u : 90u);
+                                : (((isGuardPostLoafer || idlePitReentry) && pitCount > 0) ? 60u : 90u);
         if (!fastArenaReturn && wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                              c->f0_tagId, tick, arenaCdTicks)) {
@@ -611,7 +633,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                        && !isCreatureSatisfyingBasicNeed(cp, c)
                                        && activeResNow < unifiedLibQuotaArena
                                        && (lvl >= 4 || activeResNow == 0 || corePendPre));
-            if (libNeedsThisCaster && tendancySpeedLeft > 0 && hp >= 50
+            if (libNeedsThisCaster && tendancySpeedLeft > minSlotsToKeep && hp >= 50
                 && !wasTagOnCooldown(tactics->roleMicroCooldowns, c->f0_tagId, tick, parityRoleCd)) {
                 uint16_t lx = 0, ly = 0;
                 if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, c, fastLibRoom, lx, ly)
@@ -783,6 +805,36 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             score += (lvl < 4) ? 165 : 105;
         }
 
+        // v30.0 Wave E7-6: Calibrated core-tier CombatPit priority (named CCreature_typeId_* only, no double-count
+        // over existing Warlock/DarkAngel/HeroBoss bonuses; lifts BlackKnight from 0 bonus & penalizes fodder at >=4!)
+        bool isCoreBlackKnight = (c->typeId == CCreature_typeId_BlackKnight
+                                  || c->typeId == CCreature_typeId_EliteKaleb);
+        bool isCoreMidTier = isMistress || isBile || (isVamp && lvl >= 4)
+                             || c->typeId == CCreature_typeId_Salamander
+                             || c->typeId == CCreature_typeId_EliteFurnace
+                             || c->typeId == CCreature_typeId_DarkElf
+                             || c->typeId == CCreature_typeId_EliteZenobia;
+        bool isCoreApexTier = isDarkAngel || isHeroBossCreature(c) || isHeroEliteTank(c);
+        bool isCoreTier = isCoreBlackKnight || isCoreMidTier || isCoreApexTier;
+        bool isFillerTier = (c->typeId == CCreature_typeId_Troll
+                             || c->typeId == CCreature_typeId_Goblin
+                             || c->typeId == CCreature_typeId_Firefly);
+        bool corePrioApplied = false;
+        if (forPit) {
+            if (isCoreBlackKnight) {
+                score += 160;
+                corePrioApplied = true;
+            } else if (isCoreMidTier) {
+                score += 100;
+                corePrioApplied = true;
+            } else if (isCoreApexTier) {
+                score += 80;
+                corePrioApplied = true;
+            } else if (isFillerTier && nonFillerCombatTotal >= 4) {
+                score -= 120;
+            }
+        }
+
         TraineeCandidate cand;
         cand.creature = c;
         cand.level = lvl;
@@ -790,6 +842,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         cand.role = role;
         cand.preferPit = forPit;
         cand.inTrainingNow = inTrainingNow;
+        cand.isCoreTier = isCoreTier;
+        cand.corePrioApplied = corePrioApplied;
         cand.score = score;
         candidates.push_back(cand);
     }
@@ -800,7 +854,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             // v29.0 A14-0c: In pure vanilla DK2, Imp Training Room leveling takes 12+ min & ~3,600g;
             // skip whenever CombatPit is available on the map!
             if (isCombatPitAvailableOnMap(cp)) return;
-            if (tendancySpeedLeft <= 0 || trainingCount <= 0 || tactics->situation.heartInDanger
+            if (tendancySpeedLeft <= minSlotsToKeep || trainingCount <= 0 || tactics->situation.heartInDanger
                 || tactics->paydayTight || patch::smart_ai::isPrePaydayTrainingFreeze(cp)) {
                 return;
             }
@@ -874,7 +928,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             // pulling a solo creature out so we don't yank fighters whose partner stepped out briefly to eat!
             bool soloEvacOffCd = (tactics->lastArenaRotateTick == 0u || tick < tactics->lastArenaRotateTick
                                   || (tick - tactics->lastArenaRotateTick) >= 90u);
-            for (int pi = 0; pi < pitCount && tendancySpeedLeft > 0; ++pi) {
+            for (int pi = 0; pi < pitCount && tendancySpeedLeft > minSlotsToKeep; ++pi) {
                 dk2::CRoom *pit = combatPits[pi];
                 int mCnt = 0, rCnt = 0, pMin = 99, pMax = 0;
                 inspectRoomRoles(cp, pit, mCnt, rCnt, &pMin, &pMax);
@@ -893,7 +947,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                         if ((c->stateFlags & 0x00200001u) != 0) continue;
                         if (c->cstate.currentStateId == 0x4C || isUnconsciousBody(c)) continue;
-                        if (!creatureIsInRoom(cp, c, pit)) continue;
+                        // v30.0 Wave E7-2: Target ONLY active/fresh Pit fighters (never evict rim spectators!)
+                        if (!isActiveOrFreshPitOccupant(cp, c, pit)) continue;
                         uint16_t dx = 0, dy = 0;
                         const char *dn = nullptr;
                         dk2::CRoom *rm = nullptr;
@@ -914,7 +969,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                             recordTagCooldown(tactics->arenaRotateCooldowns, 12,
                                               tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);
                             --tendancySpeedLeft;
-                            aiLog("[smart_ai] arena-rotation: player=%d tick=%u rotated solo tag=%d(lvl=%d) out of CombatPit(slabs=%u) reason=solo-no-cands -> %s(%u,%u)",
+                            aiLog("[smart_ai] arena-rotation: player=%d tick=%u rotated solo tag=%d(lvl=%d) out of CombatPit(slabs=%u) reason=solo-no-cands -> %s(%u,%u) [e7-occ]",
                                   (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId, (int) c->level,
                                   (unsigned) pit->size, dn, (unsigned) dx, (unsigned) dy);
                         }
@@ -1019,6 +1074,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     int nWaitR = 0;
                     for (const TraineeCandidate &rc : candidates) {
                         if (!rc.preferPit || rc.role != DropRole::RangedOrMagic || rc.level >= 4) continue;
+                        // v30.0 Wave E7-2: Never count a caster locked in Library at/below unifiedLibQuotaArena!
+                        if (pendingRes && activeResNow <= unifiedLibQuotaArena
+                            && isCreatureInOwnLibrary(cp->world, cp->cplayer->f0_tagId, rc.creature)) {
+                            continue;
+                        }
                         if (nWaitR < 16) waitR[nWaitR++] = rc.creature;
                     }
                     for (int a = 0; a < nWaitR; ++a) {
@@ -1110,10 +1170,16 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 bool hasGraduatedVeteran = (pitCapLvl > 0 && pitMaxLvl >= pitCapLvl);
                 if (soloAloneInPit || soloRoleBlocker || swapMeleeForWarlocks || graduateWarlocksToLib
                     || swapRangedForMelee || hasBlockedNoviceTriplet || hasGraduatedVeteran) {
+                    // v30.0 Wave E7-3: Under softReserveOneSlot (speed==2 peace), allow 2-slot batch eviction
+                    // strictly for swapMeleeForWarlocks / hasBlockedNoviceTriplet (2x faster Pit clear);
+                    // all other rotations preserve 1 macro slot!
+                    int availRotSlots = (softReserveOneSlot && !swapMeleeForWarlocks && !hasBlockedNoviceTriplet)
+                                        ? std::max(0, (int) tendancySpeedLeft - 1)
+                                        : (int) tendancySpeedLeft;
                     int maxEvacBatch = (swapMeleeForWarlocks || graduateWarlocksToLib || swapRangedForMelee
                                         || hasBlockedNoviceTriplet || hasGraduatedVeteran)
-                                       ? std::min<int>(totalInPit, (int) tendancySpeedLeft)
-                                       : 1;
+                                       ? std::min<int>(totalInPit, availRotSlots)
+                                       : (availRotSlots > 0 ? 1 : 0);
                     bool onlyGraduatedVet = (hasGraduatedVeteran && !soloAloneInPit && !soloRoleBlocker
                                              && !swapMeleeForWarlocks && !graduateWarlocksToLib
                                              && !swapRangedForMelee && !hasBlockedNoviceTriplet);
@@ -1132,7 +1198,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                         if ((c->stateFlags & 0x00200001u) != 0) continue;
                         if (c->cstate.currentStateId == 0x4C || isUnconsciousBody(c)) continue;
-                        if (!creatureIsInRoom(cp, c, pit)) continue;
+                        // v30.0 Wave E7-2: Evict ONLY active/fresh Pit fighters (never rim spectators!)
+                        if (!isActiveOrFreshPitOccupant(cp, c, pit)) continue;
                         if (onlyGraduatedVet && (int) c->level < pitCapLvl) continue;
                         if (onlyGradWarlocks
                             && !((isWarlockCreature(c) || isHeroWizard(c)) && (int) c->level >= 4
@@ -1254,17 +1321,68 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                                        : ((graduateWarlocksToLib && std::strcmp(destName, "Library") == 0)
                                                           ? "warlocks-lv4-to-lib"
                                                           : (swapRangedForMelee ? "batch-for-melee"
-                                                             : (hasGraduatedVeteran && (int) c->level >= pitCapLvl ? "graduated-lv8" : "solo-evac"))));
+                                                             : (hasBlockedNoviceTriplet ? "novice-batch-swap"
+                                                                : (hasGraduatedVeteran && (int) c->level >= pitCapLvl ? "graduated-lv8" : "solo-evac")))));
                             aiLog("[smart_ai] arena-rotation: player=%d tick=%u rotated tag=%d(lvl=%d) "
-                                  "out of CombatPit(roomTag=%u,slabs=%u) reason=%s -> %s(%u,%u)",
+                                  "out of CombatPit(roomTag=%u,slabs=%u) reason=%s -> %s(%u,%u)%s",
                                   cp->cplayer->f0_tagId, tick, c->f0_tagId, (int) c->level,
                                   (unsigned) pit->f0_tagId, (unsigned) pit->size,
                                   rotReason,
-                                  destName, (unsigned) destX, (unsigned) destY);
+                                  destName, (unsigned) destX, (unsigned) destY,
+                                  (std::strcmp(rotReason, "solo-evac") == 0) ? " [e7-occ]" : "");
                         }
                     }
                     if (rotatedNow > 0) {
                         if (pi < 4) tactics->pitSoloSinceTick[pi] = 0u;
+                        // v30.0 Wave E7-2: STRICTLY AFTER resetting pitSoloSinceTick[pi], if warlocks-lv4-to-lib
+                        // left exactly 1 fragile novice caster alone in the Pit (excluding dt=0t evictedTags!) with
+                        // no compatible waiting partner, fast-arm pitSoloSinceTick[pi] = tick - 150u so it exits in 30-60t!
+                        if (graduateWarlocksToLib && !swapMeleeForWarlocks && pi < 4) {
+                            int remMeleeCnt = 0;
+                            int remRangedCnt = 0;
+                            dk2::CCreature *remSoloCaster = nullptr;
+                            for (dk2::CCreature *rc : safeOwnedCreatures(cp->cplayer)) {
+                                if (!isActiveOrFreshPitOccupant(cp, rc, pit)) continue;
+                                bool justEv = false;
+                                for (int ei = 0; ei < evictedTagCnt; ++ei) {
+                                    if (evictedTags[ei] == rc->f0_tagId) { justEv = true; break; }
+                                }
+                                if (justEv) continue;
+                                if (creatureDropRole(rc) == DropRole::RangedOrMagic) {
+                                    ++remRangedCnt;
+                                    remSoloCaster = rc;
+                                } else {
+                                    ++remMeleeCnt;
+                                }
+                            }
+                            if (remMeleeCnt == 0 && remRangedCnt == 1 && remSoloCaster
+                                && isFragileNoviceCaster(remSoloCaster->typeId, (int) remSoloCaster->level)) {
+                                bool hasCasterPeer = false;
+                                for (const TraineeCandidate &candPeer : candidates) {
+                                    if (!candPeer.preferPit || !candPeer.creature
+                                        || candPeer.creature == remSoloCaster) {
+                                        continue;
+                                    }
+                                    bool peerEv = false;
+                                    for (int ei = 0; ei < evictedTagCnt; ++ei) {
+                                        if (evictedTags[ei] == candPeer.creature->f0_tagId) { peerEv = true; break; }
+                                    }
+                                    if (peerEv) continue;
+                                    if (areCombatPitBuddiesCompatible(candPeer.creature, remSoloCaster, true)) {
+                                        hasCasterPeer = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasCasterPeer) {
+                                    tactics->pitSoloRoomTag[pi] = pit->f0_tagId;
+                                    tactics->pitSoloSinceTick[pi] = (tick > 150u) ? (tick - 150u) : 1u;
+                                    aiLog("[smart_ai] arena-rotation: player=%d tick=%u warlock-solo-fast-arm "
+                                          "pitTag=%u soloTag=%d(lvl=%d)",
+                                          (int) cp->cplayer->f0_tagId, tick, (unsigned) pit->f0_tagId,
+                                          (int) remSoloCaster->f0_tagId, (int) remSoloCaster->level);
+                                }
+                            }
+                        }
                         // v29.0 A16-136: For batch-for-warlocks, verify remainingMeleeInPit == 0 (incl. 0x4C
                         // via isActiveOrFreshPitOccupant, excluding dt=0t evictedTags!) before setting 900t CD,
                         // and hold a 72t warlockBatchLockUntilTick so Melee cannot jump back in before Warlocks!
@@ -1321,10 +1439,17 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 cand.score += 180;
             }
             if (isPyroAr && cand.creature
-                && (cand.creature->typeId == 11u || cand.creature->typeId == 39u || cand.creature->typeId == 22u)) {
+                && (cand.creature->typeId == CCreature_typeId_Salamander
+                    || cand.creature->typeId == CCreature_typeId_EliteFurnace
+                    || cand.creature->typeId == CCreature_typeId_BlackKnight)) {
                 cand.score += 110;
             }
             if (!cand.preferPit) continue;
+            // v30.0 Wave E7-6: Lv3->5/6 breakpoint boost (+120) for core-tier CombatPit fighters!
+            if (cand.isCoreTier && cand.level >= 3 && cand.level <= 5) {
+                cand.score += 120;
+                cand.corePrioApplied = true;
+            }
             bool matchesExistingPit = false;
             bool hasEmptyPit = false;
             for (int pi = 0; pi < pitCount; ++pi) {
@@ -1350,8 +1475,23 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     // Prioritize novices so two novices pair up immediately and raise avgLv.
                     cand.score += 300 + (4 - cand.level) * 40;
                 } else if (cand.level >= 5 && waitingHighLvl < 2) {
-                    // Solo veteran with no sparring peer yields the empty pit to novices.
-                    cand.score -= 350;
+                    // v30.0 Wave E7-6: Lift the -350 penalty for Lv5 veterans when a compatible Lv3..6 peer waits!
+                    bool hasLv5CompatPeer = false;
+                    if (cand.level == 5 && cand.creature) {
+                        for (const TraineeCandidate &peer5 : candidates) {
+                            if (!peer5.preferPit || !peer5.creature || peer5.creature == cand.creature) continue;
+                            if (peer5.level < 3 || peer5.level > 6) continue;
+                            if (separateRoles && peer5.role != cand.role) continue;
+                            if (areCombatPitBuddiesCompatible(cand.creature, peer5.creature, true)) {
+                                hasLv5CompatPeer = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasLv5CompatPeer) {
+                        // Solo veteran with no sparring peer yields the empty pit to novices.
+                        cand.score -= 350;
+                    }
                 }
             }
         }
@@ -1371,6 +1511,25 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                               ? std::min<int>(4, (int) tendancySpeedLeft)
                               : std::min<int>(2, (int) tendancySpeedLeft))
                            : std::min<int>(4, (int) tendancySpeedLeft)));
+    // v30.0 Wave E7-3: Enforce macro budget under softReserveOneSlot (speed==2 peace):
+    // allow spending both slots STRICTLY when a functional CombatPit has < 4 fighters (0->2 atomic-pair or <4 fast-fill);
+    // on pitCount == 0 (TrainingRoom) or when all CombatPits have >= 4 fighters, strictly preserve 1 macro slot!
+    if (softReserveOneSlot) {
+        bool allowTwoPitMoves = false;
+        if (pitCount > 0) {
+            for (int pi = 0; pi < pitCount; ++pi) {
+                int mCapChk = 0, rCapChk = 0;
+                inspectRoomRoles(cp, combatPits[pi], mCapChk, rCapChk);
+                if ((mCapChk + rCapChk) < 4) {
+                    allowTwoPitMoves = true;
+                    break;
+                }
+            }
+        }
+        int reservedForMacro = allowTwoPitMoves ? 0 : 1;
+        movesLimit = std::min<int>(allowTwoPitMoves ? 2 : 1,
+                                   std::max(0, (int) tendancySpeedLeft - reservedForMacro));
+    }
     tactics->drillAttempted = true;
     tactics->lastDrillTick = tick;
     int movesDone = 0;
@@ -1583,12 +1742,28 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
 
         int preOccM = 0, preOccR = 0;
+        bool e7CompatPrimary = false;
         if (chosenRoom->typeId == kRoomCombatPit) {
             inspectRoomRoles(cp, chosenRoom, preOccM, preOccR);
+            int candHpMax = std::max(100, maxHealthFor(cand.creature));
+            for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                if (!isActiveOrFreshPitOccupant(cp, pc, chosenRoom)) continue;
+                int pcHpMax = std::max(100, maxHealthFor(pc));
+                if (std::max(candHpMax, pcHpMax) * 10 > std::min(candHpMax, pcHpMax) * 32) {
+                    e7CompatPrimary = true;
+                    break;
+                }
+            }
             for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
                 if (sameTickDrops[stdi].pitTag != chosenRoom->f0_tagId) continue;
                 if (sameTickDrops[stdi].role == DropRole::RangedOrMagic) ++preOccR;
                 else ++preOccM;
+                if (!e7CompatPrimary && sameTickDrops[stdi].creature) {
+                    int sHpMax = std::max(100, maxHealthFor(sameTickDrops[stdi].creature));
+                    if (std::max(candHpMax, sHpMax) * 10 > std::min(candHpMax, sHpMax) * 32) {
+                        e7CompatPrimary = true;
+                    }
+                }
             }
         }
         bool moved = safeMoveCreatureToTile(cp, cand.creature, dropX, dropY, "arena-dispatch");
@@ -1611,19 +1786,26 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             ++movesDone;
             --tendancySpeedLeft;
             recordFocusAction(*tactics, PlayerTactics::FocusKind::Train, tick);
+            bool e7FastFillTag = (softReserveOneSlot && chosenRoom->typeId == kRoomCombatPit
+                                  && movesDone >= 2 && (preOccM + preOccR) < 4);
             aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s",
+                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s%s%s%s",
                   cp->cplayer->f0_tagId, tick, cand.creature->f0_tagId, (unsigned) cand.creature->typeId,
                   cand.level, cand.hpPercent, dropRoleName(cand.role),
                   (chosenRoom->typeId == kRoomCombatPit) ? "CombatPit" : "TrainingRoom",
                   (unsigned) chosenRoom->f0_tagId, (unsigned) dropX, (unsigned) dropY,
                   preOccM, preOccR,
-                  cand.inTrainingNow ? " [from-Training]" : "");
-            // v29.0 A6-8: Immediately drop the paired buddy into the empty CombatPit in the same tick
-            // so solo-evac never fires on a lone fighter!
+                  cand.inTrainingNow ? " [from-Training]" : "",
+                  e7CompatPrimary ? " [e7-compat]" : "",
+                  cand.corePrioApplied ? " [e7-core-prio]" : "",
+                  e7FastFillTag ? " [fast-fill-e7]" : "");
+            // v29.0 A6-8 + v30.0 Wave E7-3: Immediately drop the paired buddy into the empty CombatPit in the same tick
+            // using real active fighter capacity chosenPitCap (never blocked by rim spectators in roomHasFreeSpot!)
+            const int chosenPitCap = (chosenRoom->typeId == kRoomCombatPit)
+                                     ? std::max(2, effectiveRoomCapacity(chosenRoom)) : 0;
             if (cand.preferPit && chosenRoom->typeId == kRoomCombatPit && atomicPairPeer != nullptr
                 && atomicPairPeer->creature && tendancySpeedLeft > 0 && movesDone < movesLimit
-                && roomHasFreeSpot(chosenRoom)) {
+                && (preOccM + preOccR + 1) < chosenPitCap) {
                 uint16_t pDropX = 0, pDropY = 0;
                 if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, atomicPairPeer->creature, chosenRoom,
                                           pDropX, pDropY)) {
@@ -1649,13 +1831,19 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         if (pairedSkipCount < 4) pairedSkipTags[pairedSkipCount++] = atomicPairPeer->creature->f0_tagId;
                         ++movesDone;
                         --tendancySpeedLeft;
+                        int hp1 = std::max(100, maxHealthFor(cand.creature));
+                        int hp2 = std::max(100, maxHealthFor(atomicPairPeer->creature));
+                        bool e7CompatPair = (std::max(hp1, hp2) * 10 > std::min(hp1, hp2) * 32);
                         aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                              "-> CombatPit(roomTag=%u) at %u,%u [atomic-pair%s]",
+                              "-> CombatPit(roomTag=%u) at %u,%u [%s%s]%s%s",
                               cp->cplayer->f0_tagId, tick, atomicPairPeer->creature->f0_tagId,
                               (unsigned) atomicPairPeer->creature->typeId, atomicPairPeer->level,
                               atomicPairPeer->hpPercent, dropRoleName(atomicPairPeer->role),
                               (unsigned) chosenRoom->f0_tagId, (unsigned) pDropX, (unsigned) pDropY,
-                              atomicPairPeer->inTrainingNow ? ",from-Training" : "");
+                              softReserveOneSlot ? "atomic-pair-e7" : "atomic-pair",
+                              atomicPairPeer->inTrainingNow ? ",from-Training" : "",
+                              e7CompatPair ? " [e7-compat]" : "",
+                              atomicPairPeer->corePrioApplied ? " [e7-core-prio]" : "");
                     }
                 }
             }
@@ -2013,18 +2201,26 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
     // v29.0 A15++: Honor exact configured evacuation threshold (default 10% HP!) so fighters spar to
     // maximum XP before hand evacuation; Skeletons keep a 35% shatter-guard (DK2 Skeletons die at 0% instead of 0xD8!).
     int evacCutoff = lowHpThreshold;
-    // v28.0 Phase E1 + Phase F1 (#10): Balanced proactive CombatPit heal thresholds (65% at >=70% mana,
-    // 50% at >=45%, 40% at >=30% or during Horny banking) for continuous 5x5 sparring without mana drain!
+    // v28.0 Phase E1 + Phase F1 + v30.0 Wave E7-6 (Mana-Neutral Stacking over Wave E6):
+    // Calibrated proactive CombatPit heal cutoffs (58% at >=70% mana, 48% at >=45%, 40% at >=30% or Horny banking):
+    // stays cleanly ABOVE DK2's ~45% Pit flee/0xD8 drop-off so fighters keep sparring nonstop while trimming 59-65% waste!
     bool hornyBankNow = isHornyManaBankingActive(cp, tactics, tick);
     int proactiveHealCutoff = (!hornyBankNow && careManaPct >= 70)
-                              ? std::max(evacCutoff, 65)
+                              ? std::max(evacCutoff, 58)
                               : ((!hornyBankNow && careManaPct >= 45)
-                                 ? std::max(evacCutoff, 50)
+                                 ? std::max(evacCutoff, 48)
                                  : ((careManaPct >= 30)
                                     ? std::max(evacCutoff, 40)
                                     : (arenaRotCare
                                        ? std::max(evacCutoff, 35)
                                        : (smartArenaFirstEconomy() ? std::max(lowHpThreshold, 40) : lowHpThreshold))));
+    auto isLowTierPitFiller = [](const dk2::CCreature *fc) -> bool {
+        if (!fc || (int) fc->level > 2) return false;
+        uint8_t ft = fc->typeId;
+        return (ft == CCreature_typeId_Troll || ft == CCreature_typeId_Goblin
+                || ft == CCreature_typeId_Firefly)
+               && effectiveUnitValue(ft, (int) fc->level) < 600;
+    };
     dk2::CCreature *bestVictim = nullptr;
     int bestVictimHp = 101;
     int bestVictimPriority = -1;
@@ -2060,12 +2256,23 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         int cutoff = isPitUnit ? proactiveHealCutoff : lowHpThreshold;
         bool vipPitSave = isPitUnit && (isVampireCreature(c) || isDarkAngelCreature(c)
                                         || isHeroBossCreature(c) || isHeroMonk(c)
-                                        || isHeroWizard(c) || c->typeId == 20 /*Fairy*/);
+                                        || isHeroWizard(c) || c->typeId == CCreature_typeId_Fairy);
         if (vipPitSave) {
             cutoff = std::max(cutoff, 55);
         } else if (isPitUnit && isSkeletonCreature(c)) {
             // v29.0 A6-14: Skeletons shatter instead of entering 0xD8 -> raise CombatPit Heal/evac threshold to 48%!
             cutoff = std::max(cutoff, 48);
+        } else if (isPitUnit && careManaPct < 88 && isLowTierPitFiller(c)) {
+            // v30.0 Wave E7-6: Lv1-2 fillers (Troll/Goblin/Firefly <600 value) skip 5,000m Heal below 88% mana
+            // and never steal bestVictim from core fighters at 23..58% HP — straight free Lair evac at <=22% HP!
+            if (hp > std::max(evacCutoff, 22) && hp <= proactiveHealCutoff
+                && shouldLogThrottled(tactics->arenaLogSet, tactics->lastArenaLogTick, tick, 120u)) {
+                aiLog("[smart_ai] arena-care: skip-filler-heal player=%d tick=%u tag=%d type=%u lvl=%d "
+                      "hp=%d%% mana=%d%% [e7-heal-skip-filler]",
+                      (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId, (unsigned) c->typeId,
+                      (int) c->level, hp, careManaPct);
+            }
+            cutoff = std::max(evacCutoff, 22);
         }
         if (hp > cutoff) continue;
 
@@ -2133,7 +2340,9 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                  : ((careManaPct >= 30) ? std::min(50, arenaHealCooldownTicks()) : arenaHealCooldownTicks());
     bool healOffCooldown = !tactics->arenaHealAttempted || tick < tactics->lastArenaHealTick
                            || (int32_t) (tick - tactics->lastArenaHealTick) >= healCd;
-    if (healOffCooldown && !isWorker(bestVictim)) {
+    bool skipFillerHeal = (careManaPct < 88 && bestVictim && strcmp(bestRoomName, "TrainingRoom") != 0
+                           && isLowTierPitFiller(bestVictim));
+    if (healOffCooldown && !isWorker(bestVictim) && !skipFillerHeal) {
         int pitManaReserve = (cp->cplayer->maxMana > 0)
                              ? std::min(effectiveManaReserve(cp), (int) ((int64_t) cp->cplayer->maxMana * 25 / 100))
                              : effectiveManaReserve(cp);
@@ -2159,7 +2368,7 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
 
     int effectiveEvacCutoff = (bestVictim && isSkeletonCreature(bestVictim))
                               ? std::max(evacCutoff, 35)
-                              : evacCutoff;
+                              : (skipFillerHeal ? std::max(evacCutoff, 22) : evacCutoff);
     if (bestVictimHp > effectiveEvacCutoff) {
         return tendancySpeedLeft;
     }
@@ -2208,9 +2417,10 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
         }
         --tendancySpeedLeft;
         aiLog("[smart_ai] arena-care: evacuate player=%d tick=%u tag=%d lvl=%d hp=%d%% "
-              "from=%s to=%s(%u,%u)",
+              "from=%s to=%s(%u,%u)%s",
               cp->cplayer->f0_tagId, tick, bestVictim->f0_tagId, (int) bestVictim->level,
-              bestVictimHp, bestRoomName, destLabel, (unsigned) destX, (unsigned) destY);
+              bestVictimHp, bestRoomName, destLabel, (unsigned) destX, (unsigned) destY,
+              skipFillerHeal ? " [e7-heal-skip-filler]" : "");
     }
     return tendancySpeedLeft;
 }

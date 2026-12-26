@@ -1211,8 +1211,34 @@ namespace patch::smart_ai::detail {
                 }
             }
         }
-        if (patch::smart_ai::isCreatureInCombatPit(creature)) {
-            return hasEnemyTarget;
+        dk2::MyComputerPlayer *cpOwn = (owner->computerPlayerOn != 0) ? owner->pComputerPlayer : nullptr;
+        bool onOwnPit = patch::smart_ai::isCreatureInCombatPit(creature)
+                        || (cpOwn && cpOwn->world
+                            && isCreatureOnOwnCombatPitTile(cpOwn->world, owner->f0_tagId, creature));
+        if (onOwnPit) {
+            if (hasEnemyTarget) return true;
+            // v30.0 Wave E7-5 (P0 ASLEEP-IN-SIEGE Guard + O(1) TPS fast-path): NEVER hide a real enemy invasion
+            // inside our CombatPit when fight.attacking == 0 — gate the visGrid enemy scan on O(1) anyBaseThreat
+            // (siegeAlarm / heartInDanger / respondToAttack[0..2]) so peaceful 4P sparring pays 0 CPU overhead!
+            if (cpOwn) {
+                PlayerTactics *tPit = findTactics(cpOwn);
+                if (tPit) {
+                    bool anyBaseThreat = tPit->siegeAlarmActive || tPit->situation.heartInDanger
+                                         || cpOwn->respondToAttack[0]._threatLevel > 0
+                                         || cpOwn->respondToAttack[1]._threatLevel > 0
+                                         || cpOwn->respondToAttack[2]._threatLevel > 0;
+                    if (anyBaseThreat) {
+                        int vwP = 0, vhP = 0;
+                        const std::vector<uint8_t> &visP = getFairVisibilityGrid(cpOwn, *tPit, 3, 5, vwP, vhP);
+                        int cxP = (int) (creature->f16_pos.x >> 12);
+                        int cyP = (int) (creature->f16_pos.y >> 12);
+                        if (vwP > 0 && vhP > 0 && countFairEnemyCombatNearTile(cpOwn, visP, vwP, vhP, cxP, cyP, 6) > 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
         // v20.1: An angry own creature vandalizing our rooms with no enemy target is NOT enemy combat
         // (prevents locking CreateGold/Arena out in a gold=0 anger-rebellion death spiral!).

@@ -927,11 +927,6 @@ namespace patch::smart_ai::detail {
                 }
             }
         }
-        // v27.0 + v29.0 A16-7 + A16-42: Drop lockout 90t (40t for Training/GuardPost; 0t for never-dropped Portal Express!).
-        uint32_t minDropAge = (isFreshPortalExpress && creature->lastDroppedCounter == 0u)
-                              ? 0u
-                              : (canPromoteFromTraining ? 40u : 90u);
-        if (minDropAge > 0u && tick > minDropAge && creature->lastDroppedCounter <= minDropAge) return false;
         // v29.0 A16-134: Respect droppedToDoJobId != 0 ONLY when the creature is actually inside an active
         // productive job room (Library w/ pending research, Workshop w/ queue, or Temple), NEVER let stale
         // droppedToDoJobId lock out an idle fighter standing in Lair/Heart/Corridor/empty Workshop!
@@ -946,6 +941,32 @@ namespace patch::smart_ai::detail {
                 }
             }
         }
+        // v30.0 Wave E7-6: Fast 50t re-entry (>40t drop-stun!) strictly for truly Idle fighters outside
+        // Library/Workshop/active-job/moodCareCooldowns when a functional >=4x4 CombatPit exists!
+        bool fastIdlePitReentry = false;
+        if (!canPromoteFromTraining && !inActiveJobRoom && creature->cstate.sub_478A20() == 5) {
+            uint16_t myTagElig = cp->cplayer->f0_tagId;
+            if (!isCreatureInOwnLibrary(cp->world, myTagElig, creature)
+                && !isCreatureInOwnWorkshop(cp->world, myTagElig, creature)) {
+                PlayerTactics *tElig = findTactics(cp);
+                bool onMoodCd = (tElig != nullptr
+                                 && wasTagOnCooldown(tElig->moodCareCooldowns, 16, creature->f0_tagId, tick, 240u));
+                if (!onMoodCd) {
+                    dk2::CRoom *pitElig = nullptr;
+                    if (cp->cplayer->findRoomOfType((char) kRoomCombatPit, &pitElig) != 0
+                        && pitElig && !pitElig->destroyed && !pitElig->beingDeleted
+                        && pitElig->functional != 0 && pitElig->size >= 16u) {
+                        fastIdlePitReentry = true;
+                    }
+                }
+            }
+        }
+        // v27.0 + v29.0 A16-7 + A16-42 + v30.0 Wave E7-6: Drop lockout 90t (50t idle Pit re-entry;
+        // 40t for Training/GuardPost; 0t for never-dropped Portal Express!).
+        uint32_t minDropAgeTicks = (isFreshPortalExpress && creature->lastDroppedCounter == 0u)
+                                   ? 0u
+                                   : (canPromoteFromTraining ? 40u : (fastIdlePitReentry ? 50u : 90u));
+        if (minDropAgeTicks > 0u && tick > minDropAgeTicks && creature->lastDroppedCounter <= minDropAgeTicks) return false;
         if (!canPromoteFromTraining && !canPromoteWarlockFromLib && !canPromoteBileFromWksp
             && !isFreshPortalExpress && inActiveJobRoom) {
             return false;
@@ -1956,11 +1977,48 @@ namespace patch::smart_ai::detail {
             && room->functional == 0 && room->totalCapacity == 0) {
             return false;
         }
-        if (room->gameTickStartFight > 0 && tick >= (uint32_t) room->gameTickStartFight
-            && (tick - (uint32_t) room->gameTickStartFight) <= 240u) {
+        bool recentFight240 = (room->gameTickStartFight > 0 && tick >= (uint32_t) room->gameTickStartFight
+                               && (tick - (uint32_t) room->gameTickStartFight) <= 240u);
+        bool nearHot5 = (hotCount > 0 && isTileNearAnyHotPoint(room->centrePos.x, room->centrePos.y, hotPoints, hotCount, 5));
+        // v30.0 Wave E7-5: For CombatPit, BOTH recentFight240 (sparring sets gameTickStartFight!) AND nearHot5
+        // are validated strictly via 100% Fair visGrid-only countFairEnemyCombatNearTile(..., 6) > 0 so friendly
+        // sparring never triggers 1800t false unsafe bans while a real enemy within r<=6 blocks immediately!
+        if (room->typeId == kRoomCombatPit && (recentFight240 || nearHot5)) {
+            PlayerTactics *tactics = cp ? findTactics(cp) : nullptr;
+            int enemiesNearPit = 1;  // fail-safe if cp/tactics unavailable
+            if (cp && tactics) {
+                int vwP = 0, vhP = 0;
+                const std::vector<uint8_t> &visP = getFairVisibilityGrid(cp, *tactics, 3, 5, vwP, vhP);
+                if (vwP > 0 && vhP > 0) {
+                    enemiesNearPit = countFairEnemyCombatNearTile(
+                            cp, visP, vwP, vhP, (int) room->centrePos.x, (int) room->centrePos.y, 6);
+                }
+            }
+            if (enemiesNearPit > 0) {
+                if (nearHot5 && cp && cp->cplayer) {
+                    if (!tactics || shouldLogThrottled(tactics->safeRoomLogSet,
+                                                         tactics->lastSafeRoomLogTick, tick, 480u)) {
+                        aiLog("[smart_ai] anti-stagnation: player=%d tick=%u skipped unsafe roomTag=%u type=%u(%s) "
+                              "at (%u,%u) near active combat",
+                              (int) cp->cplayer->f0_tagId, tick, (unsigned) room->f0_tagId,
+                              (unsigned) room->typeId, friendlyRoomName((int) room->typeId),
+                              (unsigned) room->centrePos.x, (unsigned) room->centrePos.y);
+                    }
+                }
+                return false;
+            }
+            if (nearHot5 && cp && cp->cplayer && tactics
+                && shouldLogThrottled(tactics->safeRoomLogSet, tactics->lastSafeRoomLogTick, tick, 600u)) {
+                aiLog("[smart_ai] anti-stagnation: player=%d tick=%u roomTag=%u CombatPit safe "
+                      "(0 visible enemies r<=6) [e7-pit-safe]",
+                      (int) cp->cplayer->f0_tagId, tick, (unsigned) room->f0_tagId);
+            }
+            return true;
+        }
+        if (recentFight240) {
             return false;
         }
-        if (hotCount > 0 && isTileNearAnyHotPoint(room->centrePos.x, room->centrePos.y, hotPoints, hotCount, 5)) {
+        if (nearHot5) {
             if (cp && cp->cplayer) {
                 PlayerTactics *tactics = findTactics(cp);
                 if (!tactics || shouldLogThrottled(tactics->safeRoomLogSet,
@@ -1982,7 +2040,14 @@ namespace patch::smart_ai::detail {
                                      const char *&outAltReason) {
         outAltReason = nullptr;
         if (!patch::smart_ai::smartAntiStagnation() || !cp || !cp->cplayer || !cp->world) return false;
-        if (tactics.lastFocusKind != kind || tactics.sameFocusStreak < 3u) return false;
+        // v30.0 Wave E7-4: Allow CombatPit fill up to 6 consecutive dispatches (4-6 fighters!) before rotating,
+        // while keeping streak=3 whenever Library has 0 active researchers with pending research (0 EarlyDeadLib% risk!).
+        bool pendResNow = playerHasPendingResearch(cp);
+        int activeResCount = countActiveResearchers(cp->cplayer);
+        const uint32_t minStreakRequired =
+            (kind == PlayerTactics::FocusKind::Train && !(pendResNow && activeResCount == 0))
+            ? 6u : 3u;
+        if (tactics.lastFocusKind != kind || tactics.sameFocusStreak < minStreakRequired) return false;
         if (tactics.lastFocusActionTick != 0u && tick >= tactics.lastFocusActionTick
             && (tick - tactics.lastFocusActionTick) > 900u) {
             return false;
@@ -1992,6 +2057,7 @@ namespace patch::smart_ai::detail {
         int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
         bool hasSafeFreeLib = false;
         bool hasSafeFreeTemple = false;
+        bool hasSafeFreePit = false;
         uint16_t roomTag = cp->cplayer->roomList;
         for (int guard = 0; guard < 256 && isValidRoomTag(roomTag); ++guard) {
             dk2::CRoom *r = (dk2::CRoom *) dk2::sceneObjects[roomTag];
@@ -2000,24 +2066,30 @@ namespace patch::smart_ai::detail {
                 && roomHasFreeSpot(r) && isRoomSafeForNonCombat(cp, r, hotPoints, hotCount, tick)) {
                 if (r->typeId == kRoomLibrary) hasSafeFreeLib = true;
                 else if (r->typeId == kRoomTemple) hasSafeFreeTemple = true;
+                else if (r->typeId == kRoomCombatPit && r->functional != 0 && r->size >= 16u) hasSafeFreePit = true;
             }
             if (nextTag == roomTag) break;
             roomTag = nextTag;
         }
 
-        // v29.0 A15++b-3: Only yield Train -> pending-research if at least 1 real researcher (Warlock/Wizard)
-        // is actually free outside Library (prevents 8x false Train interrupts when pend=1 is stalled or no Warlock is free!)
-        if (kind != PlayerTactics::FocusKind::Research && hasSafeFreeLib && playerHasPendingResearch(cp)
-            && countActiveResearchers(cp->cplayer) < 2) {
+        // v29.0 A15++b-3 + v30.0 Wave E7-4: Use SSOT computeDesiredLibraryResearchers + isCreatureInOwnLibrary +
+        // isCreatureOnOwnCombatPitTile + roleMicroCooldowns/basicNeed so busy/sleeping Warlocks never abort Pit fill!
+        int desiredResQuota = pendResNow ? computeDesiredLibraryResearchers(cp, &tactics) : 0;
+        if (kind != PlayerTactics::FocusKind::Research && hasSafeFreeLib && pendResNow
+            && activeResCount < desiredResQuota) {
+            uint16_t myTagRot = cp->cplayer->f0_tagId;
             bool hasFreeResearcher = false;
             for (dk2::CCreature *rc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(rc) || isUnconsciousBody(rc)) continue;
                 if (!(isWarlockCreature(rc) || isHeroWizard(rc))) continue;
-                if (isValidRoomTag(rc->roomId)) {
-                    const dk2::CRoom *rrm = (const dk2::CRoom *) dk2::sceneObjects[rc->roomId];
-                    if (rrm && rrm->typeId == kRoomLibrary) continue;
-                    if (rrm && rrm->typeId == kRoomCombatPit && (int) rc->level < 4) continue;
+                if (isCreatureInOwnLibrary(cp->world, myTagRot, rc)) continue;
+                if ((int) rc->level < 4
+                    && (patch::smart_ai::isCreatureInCombatPit(rc)
+                        || isCreatureOnOwnCombatPitTile(cp->world, myTagRot, rc))) {
+                    continue;
                 }
+                if (wasTagOnCooldown(tactics.roleMicroCooldowns, rc->f0_tagId, tick, 240u)) continue;
+                if (isCreatureSatisfyingBasicNeed(cp, rc)) continue;
                 hasFreeResearcher = true;
                 break;
             }
@@ -2031,7 +2103,9 @@ namespace patch::smart_ai::detail {
             return true;
         }
         uint16_t goldTasks = (cp->cplayer->taskStack) ? cp->cplayer->taskStack->numberInTaskList[2] : 0;
-        if (kind != PlayerTactics::FocusKind::Economy && cp->cplayer->money < 4000 && goldTasks == 0) {
+        if (kind != PlayerTactics::FocusKind::Economy
+            && !(kind == PlayerTactics::FocusKind::Train && hasSafeFreePit)
+            && cp->cplayer->money < 4000 && goldTasks == 0) {
             outAltReason = "low-gold-recovery";
             return true;
         }
