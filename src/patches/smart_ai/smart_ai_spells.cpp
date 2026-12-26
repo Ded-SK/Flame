@@ -865,7 +865,6 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 || isEnemyHiddenOrCaptive(enemy)
                 || enemyPlayer->hasThingInHand(enemy->f0_tagId)
                 || isUnconsciousBody(enemy)
-                || enemy->cstate.currentStateId == 0x4C
                 || enemy->cstate.currentStateId == 193) {
                 continue;
             }
@@ -1293,6 +1292,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         bool hasCriticalAllyHeal = false;
         if (healFirstEco && healCastableUrgent) {
             for (const SpellCandidate &hc : healCandidates) {
+                if (isSkipLowManaLv1Heal(hc)) continue;
                 if (hornyManaBank && hc.hpPercent > 45) continue;
                 if ((hc.level >= 3 && hc.hpPercent <= 72) || hc.hpPercent <= 55) {
                     hasUrgentAllyHeal = true;
@@ -1596,7 +1596,10 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                                && (tactics->opponentProfile == PlayerTactics::OpponentProfile::HeavySiege
                                    || tactics->opponentProfile == PlayerTactics::OpponentProfile::ArcaneController))
                               ? 45 : 0;
-                bool allowTurncoatNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger || lastStandDump)
+                // v30.0 E2-2 (BUG-S4-03): Never block Turncoat on hasUrgentAllyHeal when mana >= 45k
+                // (inner lambda still enforces hornyManaBank & 15k post-cast critical Heal reserve!).
+                bool allowTurncoatNow = (!hasUrgentAllyHeal || cp->cplayer->mana >= 45000
+                                         || tactics->situation.heartInDanger || lastStandDump)
                                         && (!minorSkirmishManaSave || tactics->situation.heartInDanger || lastStandDump)
                                         && (combatManaPct >= 20 || tactics->situation.heartInDanger || lastStandDump);
                 if (allowTurncoatNow) {
@@ -1677,8 +1680,11 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                              ? 45 : 0;
                 int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                    || tactics->synergy.assassinWeight >= 55) ? 90 : 30;
-                bool allowChickenNow = (!hasUrgentAllyHeal || tactics->situation.heartInDanger)
-                                       && (!minorSkirmishManaSave || tactics->situation.heartInDanger);
+                // v30.0 E2-2 (BUG-S4-03): Never block Chicken on hasUrgentAllyHeal when mana >= 35k
+                // (inner lambda still enforces hornyManaBank & 10k post-cast critical Heal reserve!).
+                bool allowChickenNow = (!hasUrgentAllyHeal || cp->cplayer->mana >= 35000
+                                        || tactics->situation.heartInDanger || lastStandDump)
+                                       && (!minorSkirmishManaSave || tactics->situation.heartInDanger || lastStandDump);
                 if (allowChickenNow) {
                     int chPostFloor = tactics->situation.heartInDanger ? 5000 : 10000;
                     int chMinMana = std::max(chickenReserve, chPostFloor);

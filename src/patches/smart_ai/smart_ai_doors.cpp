@@ -3789,7 +3789,7 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
                     && (tick - tactics->lastKillSpecialTargetTick) < 240u) {
                     continue;
                 }
-                if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 0x4C) continue;
+                if (isUnconsciousBody(ec)) continue;
                 if ((ec->stateFlags & 0x00200001u) != 0) continue;
                 if (isEnemyHiddenOrCaptive(ec)) continue;
                 int ex = (int) (ec->f16_pos.x >> 12);
@@ -4075,7 +4075,7 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
-            if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 0x4C) continue;
+            if (isUnconsciousBody(ec)) continue;
             if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0 || isEnemyHiddenOrCaptive(ec)) continue;
             int ex = (int) (ec->f16_pos.x >> 12);
             int ey = (int) (ec->f16_pos.y >> 12);

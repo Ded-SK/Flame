@@ -1241,7 +1241,7 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
     }
     uint32_t tick = cp->world->getGameTick();
     if (isPeaceTruceActive(tick)) return tendancySpeedLeft;
-    if (tactics->situation.heartInDanger) {
+    if (tactics->situation.heartInDanger || tactics->backstabDefenseUntilTick > tick) {
         tactics->feintActive = false;
         tactics->hornySpearheadActive = false;
         return tendancySpeedLeft;
@@ -1273,10 +1273,12 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
                     tactics->breachCtaDispatching = false;
                     if (afterCta < tendancySpeedLeft) {
                         tactics->hornySpearheadActive = false;
-                        tactics->lastMajorAttackTick = tick;
-                        aiLog("[smart_ai] breach-horny-spearhead: player=%d tick=%u GO at (%u,%u) age=%ut doorCleared=%d",
-                              (int) myTag, tick, (unsigned) tactics->hornySpearheadX,
-                              (unsigned) tactics->hornySpearheadY, age, (int) !enemyDoorStillBlocking);
+                        if (!tactics->fairCtaIsDefense) {
+                            tactics->lastMajorAttackTick = tick;
+                            aiLog("[smart_ai] breach-horny-spearhead: player=%d tick=%u GO at (%u,%u) age=%ut doorCleared=%d",
+                                  (int) myTag, tick, (unsigned) tactics->hornySpearheadX,
+                                  (unsigned) tactics->hornySpearheadY, age, (int) !enemyDoorStillBlocking);
+                        }
                         return afterCta;
                     }
                 }
@@ -1304,10 +1306,12 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
             tactics->breachCtaDispatching = false;
             if (afterCta < tendancySpeedLeft) {
                 tactics->feintActive = false;
-                tactics->lastMajorAttackTick = tick;
-                aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u PHASE-2 FLANK CTA (%u,%u) after %ut front feint (%u,%u)",
-                      (int) myTag, tick, (unsigned) tactics->feintFlankX, (unsigned) tactics->feintFlankY,
-                      fAge, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY);
+                if (!tactics->fairCtaIsDefense) {
+                    tactics->lastMajorAttackTick = tick;
+                    aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u PHASE-2 FLANK CTA (%u,%u) after %ut front feint (%u,%u)",
+                          (int) myTag, tick, (unsigned) tactics->feintFlankX, (unsigned) tactics->feintFlankY,
+                          fAge, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY);
+                }
                 return afterCta;
             }
             // v28.0 Phase F11 (#56) + A14-16: Fallback CTA attempt on front vector at fAge >= 90t
@@ -1320,9 +1324,11 @@ char patch::smart_ai::tickActiveBreachFollowThrough(dk2::MyComputerPlayer *cp, c
                 tactics->breachCtaDispatching = false;
                 if (afterFront < tendancySpeedLeft) {
                     tactics->feintActive = false;
-                    tactics->lastMajorAttackTick = tick;
-                    aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u PHASE-2 FRONT-FALLBACK CTA (%u,%u) after %ut",
-                          (int) myTag, tick, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY, fAge);
+                    if (!tactics->fairCtaIsDefense) {
+                        tactics->lastMajorAttackTick = tick;
+                        aiLog("[smart_ai] breach-feint-pincer: player=%d tick=%u PHASE-2 FRONT-FALLBACK CTA (%u,%u) after %ut",
+                              (int) myTag, tick, (unsigned) tactics->feintFrontX, (unsigned) tactics->feintFrontY, fAge);
+                    }
                     return afterFront;
                 }
             }

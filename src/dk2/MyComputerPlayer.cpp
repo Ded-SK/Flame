@@ -929,6 +929,21 @@ int dk2::MyComputerPlayer::tick() {
             }
         }
     }
+    // v30.0 E2-5 (BUG-S1-02): Top-level O(1)-gated Special activation right after siege block so
+    // heart-siege-heal (urg=1000) & heart-siege-mana-refill (urg=920) fire even when ranDefenseEvent
+    // exhausted tendancySpeedLeft == 0 or (flagsFFFF & 0x10) == 0, without stealing Horny's slot!
+    if (patch::smart_ai::enabled()) {
+        char spSlot = (tendancySpeedLeft > 0) ? (char) tendancySpeedLeft : 1;
+        char spAfter = (char) patch::smart_ai::tickSmartSpecialActivation(this, spSlot);
+        if (tendancySpeedLeft > 0 && spAfter < spSlot) {
+            bool preserveHornySlot = (this->cplayer && this->cplayer->mana >= 100000
+                                      && this->cplayer->fun_4BAFA0(5u) == 3
+                                      && patch::smart_ai::summonHorny());
+            int minLeft = preserveHornySlot ? 1 : 0;
+            tendancySpeedLeft = (uint8_t) std::max<int>(
+                minLeft, (int) tendancySpeedLeft - ((int) spSlot - (int) spAfter));
+        }
+    }
     if (tendancySpeedLeft) {
         bool fairCta = patch::smart_ai::enabled() && patch::smart_ai::fairCallToArms();
         if (fairCta) {
@@ -1075,15 +1090,6 @@ int dk2::MyComputerPlayer::tick() {
             if (!hornyFirstOff && tendancySpeedLeft && patch::smart_ai::enabled() && patch::smart_ai::summonHorny()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::trySummonHorny(
                         this, (char) tendancySpeedLeft);
-            }
-            // v29.0 A16-103: Guaranteed 1-slot budget for smart Special box activation (HealAll / ManaBoost /
-            // IncreaseLevel / KillCreatures) even during intense combat when tendancySpeedLeft == 0! O(1) when empty.
-            if (patch::smart_ai::enabled()) {
-                char spSlot = (tendancySpeedLeft > 0) ? (char) tendancySpeedLeft : 1;
-                char spAfter = (char) patch::smart_ai::tickSmartSpecialActivation(this, spSlot);
-                if (tendancySpeedLeft > 0 && spAfter < spSlot) {
-                    tendancySpeedLeft = (uint8_t) std::max<int>(0, (int) tendancySpeedLeft - ((int) spSlot - (int) spAfter));
-                }
             }
             if (tendancySpeedLeft && patch::smart_ai::enabled()) {
                 tendancySpeedLeft = (uint8_t) patch::smart_ai::tickSmartBridgeTrap(

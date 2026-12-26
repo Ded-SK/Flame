@@ -1518,7 +1518,6 @@ namespace patch::smart_ai::detail {
                 if (isWorker(ec)) return true;
                 if ((ec->stateFlags & 0x00200001u) != 0) return true;  // CreatureDying | InHand
                 if (isUnconsciousBody(ec)
-                    || ec->cstate.currentStateId == 0x4C
                     || ec->cstate.currentStateId == 51
                     || ec->cstate.currentStateId == 52
                     || isEnemyHiddenOrCaptive(ec)) {
@@ -2864,7 +2863,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
                 if (isGoodPl) {
-                    if (!isUnconsciousBody(ec) && ec->cstate.currentStateId != 0x4C
+                    if (!isUnconsciousBody(ec)
                         && (ec->stateFlags & 0x00200001u) == 0 && !isEnemyHiddenOrCaptive(ec)) {
                         if (!isWorker(ec)) {
                             ++curGoodCount;
@@ -3228,7 +3227,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                      ++cg) {
                     uint16_t nextC = ec->fC_playerNodeY;
                     if (ec->f3C_health > 0 && ec->creatureData && !isWorker(ec)
-                        && !isUnconsciousBody(ec) && ec->cstate.currentStateId != 0x4C
+                        && !isUnconsciousBody(ec)
                         && (ec->stateFlags & 0x00200001u) == 0 && !isEnemyHiddenOrCaptive(ec)) {
                         int ex = (int) (ec->f16_pos.x >> 12);
                         int ey = (int) (ec->f16_pos.y >> 12);
@@ -6114,6 +6113,17 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         bool adoptNearHeart = adoptH
                               && std::max(std::abs(adoptX - (int) adoptH->x),
                                           std::abs(adoptY - (int) adoptH->y)) <= 14;
+        // v30.0 E2-6b (HYP-S8-01, BIN DKII-DX.EXE 0x00503179):
+        // Vanilla def_503060 silently casts CallToArms every 40 ticks (0x28), hijacking 34/35
+        // breach-feint-pincer Phase-2 launches! Cancel non-Heart vanilla CTA during breach staging.
+        if ((tactics->feintActive || tactics->hornySpearheadActive)
+            && !tactics->situation.heartInDanger && !adoptNearHeart) {
+            cancelCallToArmsClean(cp);
+            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u cancelled vanilla-hijack-during-breach at (%d,%d) (feint=%d spear=%d)",
+                  (int) cp->cplayer->f0_tagId, tick, adoptX, adoptY,
+                  (int) tactics->feintActive, (int) tactics->hornySpearheadActive);
+            return 0;
+        }
         tactics->fairCtaActive = true;
         tactics->fairCtaIsDefense = adoptNearHeart;
         tactics->fairCtaSawCombat = false;
@@ -6190,7 +6200,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 if (opW == cp->cplayer || opW->status != 0 || !cp->cplayer->fun_4BF390(opW->f0_tagId)) continue;
                 for (dk2::CCreature *ecW : safeOwnedCreatures(opW)) {
                     if (!isLivingCombatCreature(ecW) || isUnconsciousBody(ecW)
-                        || ecW->cstate.currentStateId == 0x4C || (ecW->stateFlags & 0x00200001u) != 0
+                        || (ecW->stateFlags & 0x00200001u) != 0
                         || isEnemyHiddenOrCaptive(ecW)) continue;
                     int ex = (int) (ecW->f16_pos.x >> 12), ey = (int) (ecW->f16_pos.y >> 12);
                     if (std::max(std::abs(ex - ctaX), std::abs(ey - ctaY)) > wideRange) continue;
@@ -7328,9 +7338,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     }
                 }
                 if (!rolledForward) {
-                    // v28.0 Phase F9 (#43): If live fighting or visible enemies exist in the wide ring (5..9 tiles),
-                    // hold CTA instead of cancelling as area-cleared (still bounded by totalActiveCtaTicks!).
-                    if ((visibleEnemiesWide > 0 || ownFightingNear > 0) && totalActiveCtaTicks < 1500
+                    // v28.0 Phase F9 (#43) + v30.0 E2-3 (S5-03): Require wideEnemyReachable (NOT raw visibleEnemiesWide!)
+                    // so unreachable enemies behind solid rock/water never freeze 30+ units on empty CTA for 1,800t!
+                    if ((wideEnemyReachable || ownFightingNear > 0) && totalActiveCtaTicks < 1500
                         && cp->cplayer->mana >= minExtendMana) {
                         cp->callToArmsCounter = std::max<int>((int) cp->callToArmsCounter, 120);
                         tactics->fairCtaNoEnemySinceTick = (int) tick;
@@ -7622,7 +7632,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             }
         }
         if (!cancelReason && activeDuration >= stalledNoContactGrace && visibleEnemiesNear == 0
-            && visibleEnemiesWide == 0 && ownFightingNear == 0 && !hasHostileDoorNearCta) {
+            && !wideEnemyReachable && ownFightingNear == 0 && !hasHostileDoorNearCta) {
             cancelReason = "stalled-no-contact";
         }
     }
