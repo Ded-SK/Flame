@@ -556,20 +556,24 @@ namespace patch::smart_ai::detail {
         int stoneBridges = 0;
     };
 
-    // v15.0 Phase 2: universal Library check for maps where Library is disabled/unavailable
+    // INVARIANT: Never treat 0x4C drop-stun or free raiders standing inside an enemy Prison/TortureRoom
+    // as captives (blocks combat Heal on freshly dropped defenders!). Check true DK2 captivity states only.
     inline bool isHeldCaptiveByEnemy(const dk2::CPlayer *owner, dk2::CCreature *c) {
         if (!owner || !c) return false;
         uint16_t myTag = owner->f0_tagId;
         if (c->prisonOwner != 0 && c->prisonOwner != myTag) return true;
-        if (c->cstate.currentStateId == 0x4C) return true;
-        if (c->fun_485210()) return true;  // currently being tortured
-        if (c->roomId != 0 && c->roomId < 4096u
-            && dk2::sceneObjectsPresent[c->roomId] && dk2::sceneObjects[c->roomId]) {
-            const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (r && r->playerId != myTag
-                && (r->typeId == CRoom_typeId_Prison || r->typeId == CRoom_typeId_TortureRoom)) {
-                return true;
+        if (c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) return true;
+        // BIN(DKII-DX.EXE 0x00485210): fun_485210() == being tortured; stateFlags2 & 0x4000u == voluntary torture.
+        if (c->fun_485210() && (c->stateFlags2 & 0x4000u) == 0u) {
+            bool inOwnTorture = false;
+            if (c->roomId != 0 && c->roomId < 4096u
+                && dk2::sceneObjectsPresent[c->roomId] && dk2::sceneObjects[c->roomId]) {
+                const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                if (r && r->playerId == myTag && r->typeId == CRoom_typeId_TortureRoom) {
+                    inOwnTorture = true;
+                }
             }
+            if (!inOwnTorture) return true;
         }
         return false;
     }

@@ -2883,6 +2883,9 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                     }
                     continue;
                 }
+                // INVARIANT: Invisible enemies and captive prisoners in our own Prison must NEVER
+                // populate enemyMemory or curNearHeartCombat (causes false SurvivalFort at heart=100%!).
+                if ((ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) continue;
                 sawContactNow[idx] = true;
                 currentContactX[idx] = (uint16_t) ex;
                 currentContactY[idx] = (uint16_t) ey;
@@ -3226,7 +3229,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                     uint16_t nextC = ec->fC_playerNodeY;
                     if (ec->f3C_health > 0 && ec->creatureData && !isWorker(ec)
                         && !isUnconsciousBody(ec) && ec->cstate.currentStateId != 0x4C
-                        && (ec->stateFlags & 0x00200001u) == 0) {
+                        && (ec->stateFlags & 0x00200001u) == 0 && !isEnemyHiddenOrCaptive(ec)) {
                         int ex = (int) (ec->f16_pos.x >> 12);
                         int ey = (int) (ec->f16_pos.y >> 12);
                         if (std::max(std::abs(ex - bx), std::abs(ey - by)) <= 6
@@ -4098,9 +4101,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 // Confirm this enemy owns guards near the box
                 bool enemyGuardsBox = false;
                 for (dk2::CCreature *gc : safeOwnedCreatures(enemy)) {
-                    if (gc->f3C_health <= 0 || isWorker(gc) || isUnconsciousBody(gc)) continue;
+                    if (gc->f3C_health <= 0 || isWorker(gc) || isUnconsciousBody(gc)
+                        || (gc->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(gc)) continue;
                     int gx = (int) (gc->f16_pos.x >> 12);
                     int gy = (int) (gc->f16_pos.y >> 12);
+                    // FOW-OK: guarded by isGridCellVisible(*attackVisGrid, ...)
+                    if (!isGridCellVisible(*attackVisGrid, attackVisW, attackVisH, gx, gy)) continue;
                     if (std::max(std::abs(gx - (int) ss.x), std::abs(gy - (int) ss.y)) <= 6) {
                         enemyGuardsBox = true;
                         break;
@@ -6440,7 +6446,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             if (!hostilePlayer) continue;
             if (visibleEnemiesNear > 0) {
                 for (dk2::CCreature *ec : safeOwnedCreatures(op)) {
-                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0) continue;
+                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0
+                        || (ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) continue;
                     int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
                     if (std::max(std::abs(ex - ctaX), std::abs(ey - ctaY)) > ehpRad) continue;
                     if (!isGridCellVisible(visD, visWD, visHD, ex, ey)) continue;
@@ -6622,7 +6629,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 if (opR->f0_tagId == myTagR || opR->status != 0 || opR->f0_tagId == dk2::g_neutralPlayerId) continue;
                 if (!isHostileKeeperId(cp, opR->f0_tagId) && opR->f0_tagId != dk2::g_goodPlayerId) continue;
                 for (dk2::CCreature *ec : safeOwnedCreatures(opR)) {
-                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0) continue;
+                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0
+                        || (ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) continue;
                     int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
                     int ch = std::max(std::abs(ex - ctaX), std::abs(ey - ctaY));
                     if (ch > 12) continue;

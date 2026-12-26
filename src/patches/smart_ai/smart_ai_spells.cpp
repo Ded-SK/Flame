@@ -488,7 +488,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             dk2::CCreature *pc = (dk2::CCreature *) dk2::sceneObjects[pCreTag];
             if (pc && pc->f3C_health > 0 && pc->creatureData && !isWorker(pc)
                 && pc->turncoatTimer == 0 && pc->chickenTimer == 0
-                && pc->beingDragged == 0 && (pc->stateFlags & 0x00200001u) == 0) {
+                && pc->beingDragged == 0 && (pc->stateFlags & 0x00200001u) == 0
+                && !isEnemyHiddenOrCaptive(pc) && !isCreatureHornedReaper(cp->world, pc)) {
                 // v28.0 Phase F8 (#39): Fog-safe proximity gate — ignore enemy Possession deep in fog so
                 // human Possession at their own base never forces all AI Keepers to rebuild visGrid every tick!
                 int px = (int) (pc->f16_pos.x >> 12);

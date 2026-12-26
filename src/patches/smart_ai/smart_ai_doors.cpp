@@ -353,7 +353,8 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
         if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
             && dk2::sceneObjectsPresent[other->creaturePossessed]) {
             dk2::CCreature *pc = (dk2::CCreature *) dk2::sceneObjects[other->creaturePossessed];
-            if (pc && pc->f3C_health > 0) {
+            if (pc && pc->f3C_health > 0 && (pc->stateFlags & 0x00200001u) == 0u
+                && !isUnconsciousBody(pc) && !isEnemyHiddenOrCaptive(pc)) {
                 int px = (int) (pc->f16_pos.x >> 12);
                 int py = (int) (pc->f16_pos.y >> 12);
                 if (isGridCellVisible(visGrid, visW, visH, px, py)
@@ -1112,7 +1113,8 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                         if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
                             && dk2::sceneObjectsPresent[other->creaturePossessed]) {
                             dk2::CCreature *pc = (dk2::CCreature *) dk2::sceneObjects[other->creaturePossessed];
-                            if (pc && pc->f3C_health > 0) {
+                            if (pc && pc->f3C_health > 0 && (pc->stateFlags & 0x00200001u) == 0u
+                                && !isUnconsciousBody(pc) && !isEnemyHiddenOrCaptive(pc)) {
                                 int px = (int) (pc->f16_pos.x >> 12);
                                 int py = (int) (pc->f16_pos.y >> 12);
                                 if (isGridCellVisible(visGrid, visW, visH, px, py)
@@ -1177,7 +1179,8 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                         pTagK = op->nextIdx;
                         if (op == cp->cplayer || op->status != 0 || !cp->cplayer->fun_4BF390(op->f0_tagId)) continue;
                         for (dk2::CCreature *ec : safeOwnedCreatures(op)) {
-                            if (!isLivingCombatCreature(ec)) continue;
+                            if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec)
+                                || (ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) continue;
                             int ex = (int) (ec->f16_pos.x >> 12);
                             int ey = (int) (ec->f16_pos.y >> 12);
                             if (std::max(std::abs(ex - dx), std::abs(ey - dy)) > 6) continue;
@@ -4073,7 +4076,7 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
             if (isUnconsciousBody(ec) || ec->cstate.currentStateId == 0x4C) continue;
-            if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0) continue;
+            if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0 || isEnemyHiddenOrCaptive(ec)) continue;
             int ex = (int) (ec->f16_pos.x >> 12);
             int ey = (int) (ec->f16_pos.y >> 12);
             if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;

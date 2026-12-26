@@ -1776,7 +1776,8 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
              ++cGuard) {
             uint16_t nextCTag = ec->fC_playerNodeY;
             if (ec->creatureData && !isWorker(ec) && ec->f3C_health > 0
-                && (ec->stateFlags & 0x00200001u) == 0 && !isUnconsciousBody(ec)) {
+                && (ec->stateFlags & 0x00200001u) == 0 && !isUnconsciousBody(ec)
+                && !isEnemyHiddenOrCaptive(ec)) {
                 int ex = (int) (ec->f16_pos.x >> 12);
                 int ey = (int) (ec->f16_pos.y >> 12);
                 if (isGridCellVisible(visGrid, visW, visH, ex, ey)) {
