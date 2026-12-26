@@ -2486,14 +2486,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         if (!c) return false;
         // v24.5: Never sniper-drop / proxy-drop a creature freshly moved by role-micro or dismissed into Entrance!
         if (wasTagOnCooldown(tactics->roleMicroCooldowns, c->f0_tagId, tick, 120u)) return true;
-        int cx = (int) (c->f16_pos.x >> 12);
-        int cy = (int) (c->f16_pos.y >> 12);
-        if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) return false;
-        dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
-        if (!me) return false;
-        dk2::CRoom *rm = me->getRoom();
-        if (!rm || rm->destroyed) return false;
-        // v26.0 Wave 4D (#33): Unified researcher & Workshop crafter guards (no duplicate rules!).
+        // v26.0 Wave 4D (#33) + v30.0 E3-3 (BUG-S3-02): Call unified researcher & Workshop crafter guards directly
+        // (both handle off-room corridor protection AND return false during heartInDanger / CTA!).
         if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) return true;
         return false;
     };
@@ -3868,10 +3862,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     for (const AllyInfo &a : allies) {
                         if (snapDropped >= maxSnap || tendancySpeedLeft <= 0) break;
                         if (!a.pickable || a.isBackliner || a.isScout || a.busyEco || a.inRecovery || a.hpPct < 75) continue;
-                        if (a.c->isInBattleFlag != 0) continue;
+                        if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0) continue;
                         if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
                         if (std::max(std::abs(a.x - hero.x), std::abs(a.y - hero.y)) <= 4) continue;
-                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 90u)
+                        if (wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 151u)
+                            || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 90u)
                             || wasTagOnCooldown(tactics->roleMicroCooldowns, a.c->f0_tagId, tick, 90u)
                             || wasTagOnCooldown(tactics->arenaCreatureCooldowns, a.c->f0_tagId, tick, 90u)) continue;
                         int bestSX = -1, bestSY = -1, bestSSc = INT32_MIN;
@@ -4320,8 +4315,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
 
             int dFight = std::max(std::abs(a.x - fightX), std::abs(a.y - fightY));
             // Only proxy-drop real combat strength (lv >= 2 or elite) when far from frontline!
-            // v25.0b + v26.0 (#19): Unified isProtectedResearcher() across all 4 call sites!
-            if (isProtectedResearcher(cp, a.c)) {
+            // v25.0b + v26.0 (#19) + v30.0 E3-3 (BUG-S3-02): Unified researcher & Workshop crafter guards!
+            if (isProtectedResearcher(cp, a.c) || isProtectedWorkshopCrafter(cp, a.c)) {
                 continue;
             }
             // v22.3/v22.6: Slow Bile Demons & Giants qualify for hand-drop even from dFight >= 9!
@@ -4763,10 +4758,18 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int chaserSc = INT32_MIN;
             for (const AllyInfo &a : allies) {
                 if (!a.pickable || a.isScout || a.inRecovery || a.busyEco || a.hpPct < 75) continue;
+                // v30.0 E3-2 (BUG-S3-01): Never rip active frontline defenders/fresh drops off combat to chase Imps!
+                if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0) continue;
+                if (countEnemiesWithin(a.x, a.y, 4, false, false) > 0) continue;
+                if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick) || isWoundedRecoveryActive(cp, a.c)) continue;
                 if (a.c->typeId == 7u || a.c->typeId == 12u || a.c->typeId == 10u) continue;
                 if (a.level < 2 && a.isBackliner) continue;
                 if (isProtectedResearcher(cp, a.c) || isProtectedWorkshopCrafter(cp, a.c)) continue;
-                if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 300u)) continue;
+                if (wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 151u)
+                    || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 300u)
+                    || wasTagOnCooldown(tactics->selfPreserveCooldowns, a.c->f0_tagId, tick, 120u)
+                    || wasTagOnCooldown(tactics->roleMicroCooldowns, a.c->f0_tagId, tick, 120u)
+                    || wasTagOnCooldown(tactics->arenaCreatureCooldowns, a.c->f0_tagId, tick, 120u)) continue;
                 int sc = (a.role == DropRole::Melee ? 200 : 120) + a.level * 20
                          - std::max(std::abs(a.x - harassX), std::abs(a.y - harassY)) * 4;
                 if (sc > chaserSc) { chaserSc = sc; chaser = a.c; }

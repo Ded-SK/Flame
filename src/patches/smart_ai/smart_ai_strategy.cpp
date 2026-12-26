@@ -4160,8 +4160,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     int mfgQueue = (int) cp->cplayer->manufactures.numberOfUsedItems;
     if (mfgQueue >= 8) return tendancySpeedLeft;
 
-    if (tactics->chokepoints.empty()) return tendancySpeedLeft;
-
+    // v30.0 E3-6 (S8-03): Do NOT early-return when chokepoints.empty() — open/pre-dug maps still need
+    // Heart Killbox, Frontline Turrets, Heart-Perimeter & Fire-Zone Batteries (chokepoint loops safely no-op)!
     PlayerEconomyStats stats = computePlayerEconomyStats(cp->world, cp->cplayer);
     bool topoMode = smartTopologyFortify();
     if (topoMode && mfgQueue >= 4 && stats.manufacturingCount == 0) {
@@ -5638,7 +5638,8 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
     }
 
     // 4. ChokepointDefense: wide breaches / unfortified chokes (820) > routine traps (720)
-    if (smartChokepointDefense() && !tactics->chokepoints.empty()
+    // v30.0 E3-6 (S8-03): Allow Heart Killbox & open-base turrets whenever Workshop exists even if chokepoints.empty()!
+    if (smartChokepointDefense() && (!tactics->chokepoints.empty() || inv.workshop.rooms > 0)
         && (!tactics->chokeAttempted || tick < tactics->lastChokeTick
             || (int32_t) (tick - tactics->lastChokeTick) >= chokepointIntervalTicks())) {
         bool urgentFort = (tactics->wideBreachCount > 0)

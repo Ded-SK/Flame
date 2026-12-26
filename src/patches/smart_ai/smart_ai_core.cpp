@@ -4944,6 +4944,7 @@ bool patch::smart_ai::creatureIsRecovering(const dk2::CCreature *creature) {
 bool patch::smart_ai::shouldEvacuateWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature) {
     if (!enabled() || !woundedEvacToLair()) return false;
     if (!cp || !cp->cplayer || !creature || !creature->creatureData) return false;
+    if (isWorker(creature)) return false;
     if (creature->f3C_health <= 0) return false;
     if (!creature->_belongsTo(cp->cplayer->f0_tagId)) return false;
     int threshold = woundedHpPercent();
@@ -4959,6 +4960,7 @@ bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCre
     result = WoundedMoveResult();
     if (!enabled() || !woundedEvacToLair()) return false;
     if (!cp || !cp->cplayer || !creature || !creature->creatureData) return false;
+    if (isWorker(creature)) return false;
     if (creature->f3C_health <= 0) return false;
     if (!creature->_belongsTo(cp->cplayer->f0_tagId)) return false;
     if (cp->cplayer->hasThingInHand(creature->f0_tagId)) return false;

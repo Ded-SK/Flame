@@ -600,6 +600,8 @@ namespace dk2 {
                 if(!inRadius) continue;
                 ++inRadiusCount;
                 if((dataFlags & 0x4000) != 0) continue;
+                // v30.0 E3-1 (BUG-S1-01): Never evacuate Imps/workers (IsWorker bit 0) to Lair!
+                if(patch::smart_ai::enabled() && (dataFlags & 1u) != 0u) continue;
                 if(i_creature->fun_4888C0_checkState()) continue;
                 if(!(i_creature->lastDroppedCounter > 300u || cp->world->getGameTick() <= 300)) continue;
                 if(cp->cplayer->hasThingInHand(i_creature->f0_tagId)) continue;

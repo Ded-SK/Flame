@@ -1098,8 +1098,10 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
             bool reaperNearDoor = !heartDanger && !nearHeart
                                   && isVisibleEnemyReaperNear(cp, visGrid, visW, visH, dx, dy, 8);
             // v26.0 Wave 4F (#40): Detect visible enemy Possessed creature (INCLUDING Possessed Imp!) approaching
-            // an inner base door (r<=16 from Heart) STRICTLY FROM OUTSIDE (dist(poss,heart) > dist(door,heart))!
-            bool possessedApproachingDoor = false;
+            // v30.0 E3-4 (S5-05): Split outside approach (lock when ownNear<2 to keep kiter OUT)
+            // vs inside trap (lock ONLY when ownNear>=2 && !ctaActive to trap kiter IN with defenders!).
+            bool possessedOutsideApproach = false;
+            bool possessedInsideTrap = false;
             if (!heartDanger && !nearHeart && heart) {
                 int doorHDx = dx - (int) heart->x;
                 int doorHDy = dy - (int) heart->y;
@@ -1122,16 +1124,13 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                                     int pHDx = px - (int) heart->x;
                                     int pHDy = py - (int) heart->y;
                                     int pHDistSq = pHDx * pHDx + pHDy * pHDy;
-                                    // v26.0 + v29.0 A16-80 (Door-Trap Lock): Lock door BOTH when Possessed approaches
-                                    // from outside (pHDistSq > doorHDistSq) AND when a non-worker Possessed slipped
-                                    // INSIDE onto our territory (pHDistSq < doorHDistSq -> slam door behind kiter!).
                                     if (pHDistSq > doorHDistSq) {
-                                        possessedApproachingDoor = true;
+                                        possessedOutsideApproach = true;
                                         break;
                                     } else if (!isWorker(pc) && pHDistSq < doorHDistSq) {
                                         dk2::MyMapElement *pmeD = cp->world->v_getMapElem(px, py);
                                         if (pmeD && (uint16_t) (pmeD->_playerIdFFF & 0x0FFFu) == cp->cplayer->f0_tagId) {
-                                            possessedApproachingDoor = true;
+                                            possessedInsideTrap = true;
                                             break;
                                         }
                                     }
@@ -1146,7 +1145,8 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
             // strictly INSIDE behind this door (distSq < doorHDistSq) and seal ONLY when we have traps >= 2
             // and local defenders can crush the trapped vanguard (enemiesInside <= ownInside + 2)!
             bool killboxSealActive = false;
-            if (!ctaActive && !heartDanger && !nearHeart && !reaperNearDoor && !possessedApproachingDoor && heart) {
+            if (!ctaActive && !heartDanger && !nearHeart && !reaperNearDoor
+                && !possessedOutsideApproach && !possessedInsideTrap && heart) {
                 int doorHDx = dx - (int) heart->x;
                 int doorHDy = dy - (int) heart->y;
                 int doorHDistSq = doorHDx * doorHDx + doorHDy * doorHDy;
@@ -1228,9 +1228,12 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                 if (!doorOnCooldown && reaperNearDoor && ownNear < 2) {
                     wantLock = true;
                     reason = "anti-horny-stall";
-                } else if (!doorOnCooldown && possessedApproachingDoor && ownNear < 2) {
+                } else if (!doorOnCooldown && possessedOutsideApproach && ownNear < 2) {
                     wantLock = true;
                     reason = "anti-possessed-lock";
+                } else if (!doorOnCooldown && possessedInsideTrap && ownNear >= 2 && !ctaActive) {
+                    wantLock = true;
+                    reason = "anti-possessed-trap-lock";
                 } else if (!doorOnCooldown && killboxSealActive) {
                     wantLock = true;
                     reason = "trap-killbox-seal";
@@ -1245,8 +1248,10 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                     reason = "heart-danger-reinforce";
                 } else if (reaperNearDoor && ownNear < 2) {
                     wantLock = true;  // keep stalling enemy Horned Reaper without trapping retreating allies!
-                } else if (possessedApproachingDoor && ownNear < 2) {
+                } else if (possessedOutsideApproach && ownNear < 2) {
                     wantLock = true;  // symmetric hold BEFORE ctaActive — zero 80t flap!
+                } else if (possessedInsideTrap && ownNear >= 2 && !ctaActive) {
+                    wantLock = true;  // symmetric trap hold BEFORE local-advantage — zero 80t flap!
                 } else if (doorOnCooldown) {
                     wantLock = true;  // 80t hysteresis prevents boundary flapping at ownNear 1 <-> 2
                 } else if (!areaSafeOnCooldown && enemiesNearUnlock == 0) {
@@ -1278,10 +1283,11 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                     reason = "cta-counterattack";
                 } else if (killboxSealActive) {
                     wantLock = true;  // symmetric hold BEFORE local-advantage — zero 80t killbox flap!
-                } else if (ownNear >= enemiesNear + 2
-                           || ((reaperNearDoor || possessedApproachingDoor) && ownNear >= 2)) {
+                } else if ((possessedInsideTrap && ownNear < 2)
+                           || ownNear >= enemiesNear + 2
+                           || ((reaperNearDoor || possessedOutsideApproach) && ownNear >= 2)) {
                     wantLock = false;
-                    reason = "local-advantage";
+                    reason = (possessedInsideTrap && ownNear < 2) ? "possessed-inside-release" : "local-advantage";
                 }
             }
 
@@ -4077,6 +4083,10 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
             if (isUnconsciousBody(ec)) continue;
             if ((ec->stateFlags & 0x00200001u) != 0 || ec->turncoatTimer != 0 || isEnemyHiddenOrCaptive(ec)) continue;
+            // v30.0 E3-5 (S5-06): Never blow up own StoneBridge under lava-immune Salamanders(11)/Furnace(39)
+            // or flying Fireflies(12)/EliteFireflies(32)/Fairies(20) — 0 lava damage, 360t self-ban!
+            if (isCreatureImmuneToInferno(ec) || ec->typeId == 11u || ec->typeId == 39u
+                || ec->typeId == 12u || ec->typeId == 32u || ec->typeId == 20u) continue;
             int ex = (int) (ec->f16_pos.x >> 12);
             int ey = (int) (ec->f16_pos.y >> 12);
             if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) continue;
