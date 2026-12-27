@@ -625,8 +625,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         if ((isWarlock || isHeroWizard(c)) && pendingRes) {
             bool urgentLibCrisis = (activeResNow == 0
                                     && ((isSpellPendingResearch(cp, kSpellCreateGold) && cp->cplayer->money < 5000)
-                                        || (tactics->passport.computed && tactics->passport.isIslandMap
+                                        || (tactics->passport.computed
                                             && tactics->passport.hasLava
+                                            && (tactics->passport.isIslandMap || tactics->passport.lavaWaterRatioPct >= 15)
                                             && cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 2)));
             uint32_t parityRoleCd = urgentLibCrisis ? 60u : 120u;
             bool libNeedsThisCaster = (fastLibRoom != nullptr && !cInLibNow

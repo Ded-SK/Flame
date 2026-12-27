@@ -2383,12 +2383,16 @@ namespace patch::smart_ai::detail {
                         if (!canWood && !canStone) continue;
                         stepW = 8u;
                     } else if (terr == kTerrainLava) {
-                        // v29.0 A5-2 (#5) + A12-2 + A16-124: Allow Lava wood-hop when !stoneBridgeAvailableOnMap OR on deadlocked
-                        // trueIslandMap (>=6000t, 2400t no kill progress — INCLUDING 0-kill isolated Keepers where lastKillProgressTick==0!).
+                        // v29.0 A5-2 (#5) + A12-2 + A16-124 + v31.0 Wave N3-3: Allow Lava wood-hop when !stoneBridgeAvailableOnMap
+                        // OR on deadlocked trueIslandMap (>=6000t, 2400t no kill progress — INCLUDING 0-kill isolated Keepers!)
+                        // OR early gold-starved lava island (>=2700t, minedWin==0, money<15000, !canStone).
                         uint32_t noKillSince = tactics.lastKillProgressTick;
+                        bool earlyLavaIslandHopNav = (trueIslandMap && canWood && !canStone && tick >= 2700u
+                                                      && tactics.goldMinedWindow == 0 && cp->cplayer->money < 15000);
                         bool islandLavaWoodDeadlock = (trueIslandMap && canWood && tick >= 6000u
                                                        && tick >= noKillSince
-                                                       && (tick - noKillSince) >= 2400u);
+                                                       && (tick - noKillSince) >= 2400u)
+                                                      || earlyLavaIslandHopNav;
                         if (!canStone && (!canWood || (stoneBridgeAvailableOnMap && !islandLavaWoodDeadlock))) continue;
                         stepW = (canStone || trueIslandMap) ? 10u : 14u;
                     } else if (rTag == 0u && me->sub_454110() && own != myTag && own != 0u) {
@@ -2428,9 +2432,7 @@ namespace patch::smart_ai::detail {
         }
 
         if (!reachedGoal) {
-            tactics.routeOrder.active = false;
-            tactics.routeOrder.reconDone = false;
-            tactics.routeOrder.obstacleKind = 0u;
+            tactics.clearRouteOrder();
             return false;
         }
         // Backtrack from goal -> heart to locate the FIRST obstacle closest to our own territory!
@@ -2482,6 +2484,7 @@ namespace patch::smart_ai::detail {
         bool keepPrevRecon = (tactics.routeOrder.active && tactics.routeOrder.reconDone
                               && std::max(std::abs((int) tactics.routeOrder.breachX - firstObsX),
                                           std::abs((int) tactics.routeOrder.breachY - firstObsY)) <= 3);
+        tactics.clearRouteOrder();
         tactics.routeOrder.active = true;
         tactics.routeOrder.reconDone = keepPrevRecon;
         tactics.routeOrder.hasLiquidAhead = hasLiquidAhead;
@@ -2491,6 +2494,32 @@ namespace patch::smart_ai::detail {
         tactics.routeOrder.breachX = (uint16_t) firstObsX;
         tactics.routeOrder.breachY = (uint16_t) firstObsY;
         tactics.routeOrder.createdTick = tick;
+        // v31.0 Wave N3-1: Capture first 1..4 unbridged liquid tiles along the 2D Dijkstra path
+        // (walking heart -> goal via pathCells[pathLen-1 .. 0]) so tickSmartBridgeBuilder can lay
+        // L-shaped/corner bridges around ImpenetrableRock (fixes M55_Pressure_3P!).
+        if (hasLiquidAhead) {
+            for (int pi = pathLen - 1; pi >= 0 && tactics.routeOrder.bridgeWaypointCount < 4u; --pi) {
+                int pc = pathCells[pi];
+                int px = pc % w, py = pc / w;
+                if (!isTileExplored(tactics, px, py) && !isGridCellVisible(visGrid, visW, visH, px, py)) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(px, py);
+                if (!me) continue;
+                uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                bool isBr = false;
+                if (isValidRoomTag(rTag)) {
+                    const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
+                    if (br && !br->destroyed
+                        && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                        isBr = true;
+                    }
+                }
+                if (!isBr && (me->arr6DA4A8_idx == kTerrainWater || me->arr6DA4A8_idx == kTerrainLava)) {
+                    uint8_t wi = tactics.routeOrder.bridgeWaypointCount++;
+                    tactics.routeOrder.bridgeWaypointsX[wi] = (uint16_t) px;
+                    tactics.routeOrder.bridgeWaypointsY[wi] = (uint16_t) py;
+                }
+            }
+        }
         return true;
     }
 
@@ -5195,8 +5224,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         bool exploredFogRo = (tactics->routeOrder.obstacleKind == 1u
                               && isTileExplored(*tactics, (int) tactics->routeOrder.breachX, (int) tactics->routeOrder.breachY));
         if (expiredRo || exploredFogRo) {
-            tactics->routeOrder.active = false;
-            tactics->routeOrder.reconDone = false;
+            tactics->clearRouteOrder();
         }
     }
 
@@ -5277,7 +5305,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             tactics->lastCombatSightTick = tick;
             if (tactics->routeOrder.active && fastSightKind) {
                 if (std::strcmp(fastSightKind, "RouteRecon") == 0) {
-                    tactics->routeOrder.active = false;
+                    tactics->clearRouteOrder();
                 } else if (std::strcmp(fastSightKind, "PreBridgeRecon") == 0) {
                     tactics->routeOrder.reconDone = true;
                 }
@@ -6504,8 +6532,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         tactics->backstabTargetY = 0u;
     }
     if (!isDefense) {
-        tactics->routeOrder.active = false;
-        tactics->routeOrder.reconDone = false;
+        tactics->clearRouteOrder();
     }
     tactics->fairCtaStartTick = (int) tick;
     tactics->fairCtaTotalOriginTick = (int) tick;

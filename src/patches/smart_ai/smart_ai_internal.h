@@ -1857,6 +1857,10 @@ namespace patch::smart_ai::detail {
         uint32_t lastNewBridgeStartTick = 0;
         uint32_t lastShorePierceTick = 0;
         uint8_t shorePiercesBuilt = 0;
+        // v31.0 Wave N3-2: Sectoral shore-dock cap (max 1 dock per 10x10 coastal sector — kills 24x Clover spam!)
+        uint16_t shoreDockCoordsX[8] = {};
+        uint16_t shoreDockCoordsY[8] = {};
+        uint8_t shoreDockCount = 0u;
         int bridgesBuiltSlabs = 0;
         int islandBridgeBuiltSlabs = 0;
 
@@ -2039,7 +2043,14 @@ namespace patch::smart_ai::detail {
             uint16_t breachX = 0;
             uint16_t breachY = 0;
             uint32_t createdTick = 0;
+            // v31.0 Wave N3-1: First 1..4 liquid tiles along Dijkstra 2D path (from own shore toward goal)
+            uint16_t bridgeWaypointsX[4] = {};
+            uint16_t bridgeWaypointsY[4] = {};
+            uint8_t bridgeWaypointCount = 0u;
         } routeOrder;
+        void clearRouteOrder() {
+            routeOrder = AttackRouteOrder{};
+        }
         std::vector<uint16_t> navCostScratch;
         std::vector<int32_t> navParentScratch;
         std::vector<int> navBuckets[32];

@@ -1547,11 +1547,13 @@ namespace patch::smart_ai::detail {
                                  && (!tactics || tactics->paydayTight
                                      || tactics->goldMinedWindow < 3000
                                      || cp->cplayer->mana >= 80000));
-        bool stoneBridgeIsl = (tactics && tactics->passport.computed && tactics->passport.isIslandMap
+        // v31.0 Wave N3-3: Promote StoneBridge to Tier-1 Research on Lava Island / Lava-heavy maps (>=15% liquid)
+        // to break the bankruptcy Catch-22 before t=6000! (0 impact on non-lava maps!)
+        bool stoneBridgeIsl = (tactics && tactics->passport.computed
                                && tactics->passport.hasLava
+                               && (tactics->passport.isIslandMap || tactics->passport.lavaWaterRatioPct >= 15)
                                && cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 2);
-        bool tier2Crit = stoneBridgeIsl
-                         || isSpPend(kSpellTurncoat)
+        bool tier2Crit = isSpPend(kSpellTurncoat)
                          || isSpPend(kSpellInferno)
                          || isSpPend(kSpellSummonHorny)
                          || isSpPend(kSpellCreateGold)
@@ -1571,7 +1573,7 @@ namespace patch::smart_ai::detail {
                                     && !createGoldCrisis && !stoneBridgeIsl
                                     && !(cp->world->getGameTick() >= 900u
                                          && cp->cplayer->statictics.numberOfThingsResearched == 0u));
-        if (tier1Core || createGoldCrisis) {
+        if (tier1Core || createGoldCrisis || stoneBridgeIsl) {
             if (pairWarlockLv4Boost) {
                 // Keep >=1 researching Heal/Bolt while releasing a full pair (2) of Lv1-3 Warlocks to CombatPit!
                 quota = std::max(1, totalResUnits - 2);
@@ -1667,8 +1669,9 @@ namespace patch::smart_ai::detail {
         // v29.0 Stage 1 (#43.3): Critical-Tech Researcher Shield using isSpellPendingResearch(Heal || Bolt)
         // so maps without Heal/Bolt never softlock! Protect 1 Warlock when totalWarlocks <= 2 (so 2nd Warlock
         // levels to Lv4 Fireball!), and 2 when totalWarlocks >= 3 or emergency (tick >= 900 && res == 0).
-        bool stoneBridgePendingIsland = (tactics && tactics->passport.computed && tactics->passport.isIslandMap
+        bool stoneBridgePendingIsland = (tactics && tactics->passport.computed
                                          && tactics->passport.hasLava
+                                         && (tactics->passport.isIslandMap || tactics->passport.lavaWaterRatioPct >= 15)
                                          && cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 2);
         bool coreSpellPending = isSpellPendingResearch(cp, kSpellHeal)
                                 || isSpellPendingResearch(cp, kSpellThunderbolt)

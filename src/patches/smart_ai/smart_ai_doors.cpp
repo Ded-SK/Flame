@@ -2305,12 +2305,47 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                      && !isRoomBuildDisabled(cp, CRoom_typeId__StoneBridge);
     if (!canWood && !canStone) return tendancySpeedLeft;
 
-    // v29.0 A9-1 + A11-10 + A12-2 (Shore-Wall Piercing Phase 1): Allow Lava shore piercing when canStone OR
-    // (canWood && (!stoneBridgeAvailableOnMap || islandLavaDeadlock)) with span <= 6 check! Cap at shorePiercesBuilt < 8!
+    // v29.0 A9-1 + A11-10 + A12-2 + v31.0 Wave N3-2/N3-3:
+    //  - Early gold-starved lava island hop (t>=2700, minedWin==0, money<15000, !canStone, Lv4+ Imp, span<=5);
+    //  - Sectoral 10x10 shore dock cap (shoreDockCoords[8]) + multi-tile dispatchDigCorridorToward approach!
     bool isIslandMapNow = (tactics->passport.computed && tactics->passport.isIslandMap);
+    bool hasFreeLv4ImpForLavaHop = false;
+    if (isIslandMapNow && canWood && !canStone) {
+        uint16_t myTagImpCheck = cp->cplayer->f0_tagId;
+        forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
+            if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTagImpCheck)) return true;
+            if ((int) ic->level < 4) return true;
+            if (cp->cplayer->hasThingInHand(ic->f0_tagId) || isImpCarryingCargo(ic)) return true;
+            if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
+            if (creatureHealthPercent(ic) < 80) return true;
+            hasFreeLv4ImpForLavaHop = true;
+            return false;
+        });
+    }
+    bool earlyLavaIslandHop = (isIslandMapNow && canWood && !canStone && tick >= 2700u
+                               && tactics->goldMinedWindow == 0 && cp->cplayer->money < 15000
+                               && hasFreeLv4ImpForLavaHop);
     bool islandLavaDeadlock = (isIslandMapNow && canWood && tick >= 6000u
-                               && tick >= lastProgTickBr && (tick - lastProgTickBr) >= 2400u);
+                               && tick >= lastProgTickBr && (tick - lastProgTickBr) >= 2400u)
+                              || earlyLavaIslandHop;
     bool canPierceLava = canStone || (canWood && (!stoneBridgeAvailableOnMap || islandLavaDeadlock));
+    auto isShoreSectorOccupied = [&](int sxD, int syD) -> bool {
+        for (uint8_t di = 0; di < tactics->shoreDockCount && di < 8u; ++di) {
+            if (std::abs((int) tactics->shoreDockCoordsX[di] - sxD) < 10
+                && std::abs((int) tactics->shoreDockCoordsY[di] - syD) < 10) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto recordShoreDock = [&](int sxD, int syD) {
+        if (isShoreSectorOccupied(sxD, syD)) return;
+        uint8_t slot = (tactics->shoreDockCount < 8u)
+                       ? tactics->shoreDockCount++
+                       : (uint8_t) (tactics->shorePiercesBuilt % 8u);
+        tactics->shoreDockCoordsX[slot] = (uint16_t) sxD;
+        tactics->shoreDockCoordsY[slot] = (uint16_t) syD;
+    };
     bool canShorePierce = (tick >= 900u) && (tactics->shorePiercesBuilt < 8u)
                           && (tactics->lastShorePierceTick == 0u || tick < tactics->lastShorePierceTick
                               || (tick - tactics->lastShorePierceTick) >= 180u);
@@ -2322,7 +2357,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         int mapHS = cp->world->v_getCMapHeight_508FB0();
         uint16_t myTagS = cp->cplayer->f0_tagId;
         if (bx >= 2 && by >= 2 && bx < mapWS - 2 && by < mapHS - 2) {
-            static const int kO4S[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            constexpr int kO4S[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             bool hasOwnFloorAdj = false;
             for (int d = 0; d < 4; ++d) {
                 dk2::MyMapElement *nme = cp->world->v_getMapElem(bx + kO4S[d][0], by + kO4S[d][1]);
@@ -2332,12 +2367,13 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 }
             }
             bool wantPiercePhase1 = (tactics->routeOrder.obstacleKind == 2u && tactics->routeOrder.hasLiquidAhead)
-                                    ? hasOwnFloorAdj
+                                    ? true
                                     : !hasOwnFloorAdj;
             if (wantPiercePhase1) {
                 int pierceX = -1, pierceY = -1;
                 auto tryShoreWall = [&](int wx, int wy) -> bool {
                     if (wx < 2 || wy < 2 || wx >= mapWS - 2 || wy >= mapHS - 2) return false;
+                    if (isShoreSectorOccupied(wx, wy)) return false;
                     if (!isTileDiggableForPlayer(cp->world, myTagS, wx, wy, mapWS, mapHS, true)) return false;
                     if (hasTileDigTask(cp->cplayer, wx, wy)) return false;
                     if (isProtectedChokeWall(tactics, wx, wy)
@@ -2356,12 +2392,13 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                             if (canStone) {
                                 adjLiquidOk = true;
                             } else {
-                                // Lava wood-hop: verify span <= 6 opposite shore OR island fog horizon >= 2!
-                                for (int st = 1; st <= 6; ++st) {
+                                // Lava wood-hop: verify span <= 5 (early) / 6 opposite shore OR island fog horizon >= 2!
+                                int maxLavaSt = earlyLavaIslandHop ? 5 : 6;
+                                for (int st = 1; st <= maxLavaSt; ++st) {
                                     int rx = ox + kO4S[od][0] * st, ry = oy + kO4S[od][1] * st;
                                     if (rx < 2 || ry < 2 || rx >= mapWS - 2 || ry >= mapHS - 2) break;
                                     if (!isTileExplored(*tactics, rx, ry)) {
-                                        if (isIslandMapNow && st >= 2) { adjLiquidOk = true; break; }
+                                        if (isIslandMapNow && !earlyLavaIslandHop && st >= 2) { adjLiquidOk = true; break; }
                                         break;
                                     }
                                     dk2::MyMapElement *rme = cp->world->v_getMapElem(rx, ry);
@@ -2383,10 +2420,19 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         if (tryShoreWall(bx + kO4S[d][0], by + kO4S[d][1])) break;
                     }
                 }
+                // v31.0 Wave N3-2: Multi-tile approach (3..8 tiles behind coastal wall) when routeOrder.hasLiquidAhead!
+                if (pierceX < 0 && tactics->routeOrder.hasLiquidAhead && !isShoreSectorOccupied(bx, by)
+                    && !isTileInDigDangerZone(*tactics, bx, by, tick, 6)
+                    && !isTileOrWorkPosInFiringZone(*tactics, bx, by, tick)) {
+                    pierceX = bx;
+                    pierceY = by;
+                }
                 if (pierceX >= 0) {
                     int dsx = -1, dsy = -1, dSq = INT32_MAX;
-                    int dug = dispatchDigCorridorToward(cp, pierceX, pierceY, 4, dsx, dsy, dSq);
-                    if (dug == 0) {
+                    int dug = dispatchDigCorridorToward(cp, pierceX, pierceY, 6, dsx, dsy, dSq,
+                                                        nullptr, false, 10, false);
+                    if (dug == 0 && isTileDiggableForPlayer(cp->world, myTagS, pierceX, pierceY, mapWS, mapHS, true)
+                        && !hasTileDigTask(cp->cplayer, pierceX, pierceY)) {
                         uint32_t pk = ((uint32_t) (uint16_t) pierceY << 16) | (uint16_t) pierceX;
                         dk2::GameAction act{};
                         act.data1 = pk; act.data2 = pk; act.actionKind = 40; act.playerTagId = myTagS;
@@ -2396,7 +2442,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         tactics->lastBridgeBuildTick = tick;
                         tactics->lastShorePierceTick = tick;
                         if (tactics->shorePiercesBuilt < 250u) ++tactics->shorePiercesBuilt;
-                        aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u pierced %d shore tile(s) at (%d,%d) for bridge dock",
+                        recordShoreDock(pierceX, pierceY);
+                        aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u pierced %d shore tile(s) at (%d,%d) for bridge dock [N3-dock-pierce]",
                               (int) myTagS, tick, dug, pierceX, pierceY);
                     }
                 }
@@ -2410,13 +2457,14 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int bridgeArmy = countLivingCombatCreatures(cp);
     // v29.0 A9-1 + A12-2: Lower islandDeadlockBypass money floor to minCost*2 + 200 on isIslandMap!
     int bypassMinGold = isIslandMapNow ? (minCost * 2 + 200) : (minCost * 4 + 800);
-    bool islandDeadlockBypass = (isIslandMapNow
-                                 || tactics->stalemateBreakActive
-                                 || (tick >= lastProgTickBr && (tick - lastProgTickBr) >= 3000u))
-                                && (tactics->ticksToPayday <= 0 || tactics->ticksToPayday > 300
-                                    || cp->cplayer->money >= tactics->totalArmyWage + minCost * 2)
-                                && cp->cplayer->money >= bypassMinGold
-                                && bridgeArmy >= 8;
+    bool islandDeadlockBypass = ((isIslandMapNow
+                                  || tactics->stalemateBreakActive
+                                  || (tick >= lastProgTickBr && (tick - lastProgTickBr) >= 3000u))
+                                 && (tactics->ticksToPayday <= 0 || tactics->ticksToPayday > 300
+                                     || cp->cplayer->money >= tactics->totalArmyWage + minCost * 2)
+                                 && cp->cplayer->money >= bypassMinGold
+                                 && bridgeArmy >= 8)
+                                || (earlyLavaIslandHop && cp->cplayer->money >= woodCost * 2 + 600 && bridgeArmy >= 4);
     bool islandGoldFamine = (tick >= 2400u && bridgeArmy >= 6
                              && cp->cplayer->money >= minCost * 2
                              && (tactics->outcome.consecutiveDigStalls >= 1
@@ -2492,6 +2540,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     int bestScore = INT32_MIN;
     bool bestFromExisting = false;
     bool bestLavaWoodHop = false;
+    bool bestIsMixedStrait = false;
     bool bestIsIslandObjective = false;
     bool bestIsRouteAssault = false;
     const char *bestReason = "land";
@@ -2533,6 +2582,22 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
             if (poi.kind == PlayerTactics::StaticPoi::kPortal
                 || poi.kind == PlayerTactics::StaticPoi::kManaVault) {
                 expandBb((int) poi.x, (int) poi.y, 10);
+            }
+        }
+    }
+    // v31.0 Wave N3-1: Always expand bridge scan bbox around active liquid routeOrder (breach +-12, goal +-8,
+    // and 2D bridgeWaypoints +-8) so remote straits & L-shaped bends are NEVER blind-clipped!
+    if (hasActiveLiquidRoute) {
+        if (tactics->routeOrder.breachX > 2u && tactics->routeOrder.breachY > 2u) {
+            expandBb((int) tactics->routeOrder.breachX, (int) tactics->routeOrder.breachY, 12);
+        }
+        if (tactics->routeOrder.goalX > 2u && tactics->routeOrder.goalY > 2u) {
+            expandBb((int) tactics->routeOrder.goalX, (int) tactics->routeOrder.goalY, 8);
+        }
+        for (uint8_t wi = 0; wi < tactics->routeOrder.bridgeWaypointCount && wi < 4u; ++wi) {
+            if (tactics->routeOrder.bridgeWaypointsX[wi] > 2u && tactics->routeOrder.bridgeWaypointsY[wi] > 2u) {
+                expandBb((int) tactics->routeOrder.bridgeWaypointsX[wi],
+                         (int) tactics->routeOrder.bridgeWaypointsY[wi], 8);
             }
         }
     }
@@ -2587,9 +2652,12 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     continue;
                 }
                 if (smartImpDangerUntag() && isTileInDigDangerZone(*tactics, sx, sy, tick, 7)) continue;
+                // v31.0 Wave N3-4: Never start a bridge inside an active visible firingZone!
+                if (isTileOrWorkPosInFiringZone(*tactics, sx, sy, tick)) continue;
 
-                // v29.0 Stage 2 (#39) + A12-2: Allow WoodenBridge lava-hop when !stoneBridgeAvailableOnMap
-                // OR on deadlocked isIslandMap (islandLavaDeadlock) over span <= 6!
+                // v29.0 Stage 2 (#39) + A12-2 + v31.0 Wave N3-3/N3-4:
+                // Track BOTH Water and Lava across mixed straits; enforce span <= 5 & Lv4+ Imp for earlyLavaIslandHop!
+                bool hasWater = (firstTerr == kTerrainWater);
                 bool hasLava = (firstTerr == kTerrainLava);
                 bool allowLavaWoodHop = ((!stoneBridgeAvailableOnMap || islandLavaDeadlock)
                                          && canWood && (allowExpansionBridges || islandDeadlockBypass) && !fromExistingBridge);
@@ -2598,7 +2666,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 int span = 0;
                 int landX = -1, landY = -1;
                 bool validSpan = true;
-                int rayLimit = (hasLava && !canStone) ? std::min(maxBridgeRay, 7) : maxBridgeRay;
+                int lavaHopSpanCap = earlyLavaIslandHop ? 5 : 6;
+                int rayLimit = (hasLava && !canStone) ? std::min(maxBridgeRay, lavaHopSpanCap + 1) : maxBridgeRay;
                 for (int step = 0; step < rayLimit; ++step) {
                     int px = sx + dx * step;
                     int py = sy + dy * step;
@@ -2644,8 +2713,9 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     if (!pme) { validSpan = false; break; }
                     uint8_t tIdx = pme->arr6DA4A8_idx;
                     if ((pme->_roomIdFFF & 0x0FFFu) == 0 && (tIdx == kTerrainWater || tIdx == kTerrainLava)) {
+                        if (tIdx == kTerrainWater) hasWater = true;
                         if (tIdx == kTerrainLava) hasLava = true;
-                        if (hasLava && !canStone && (!allowLavaWoodHop || span >= 6)) { validSpan = false; break; }
+                        if (hasLava && !canStone && (!allowLavaWoodHop || span >= lavaHopSpanCap)) { validSpan = false; break; }
                         ++span;
                         // P0 #5: If Sight of Evil revealed an entire 22-tile open sea strait toward map center
                         // on an island/liquid map, step the bridge forward 3 slabs at a time instead of aborting!
@@ -2671,8 +2741,12 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     break;
                 }
                 if (!validSpan || span <= 0 || landX < 0) continue;
+                // v31.0 Wave N3-4: Reject bridges landing directly inside an active visible firingZone!
+                if (isGridCellVisible(visGrid, visW, visH, landX, landY)
+                    && isTileOrWorkPosInFiringZone(*tactics, landX, landY, tick)) continue;
                 bool isLavaWoodHop = (hasLava && !canStone && canWood);
-                if (isLavaWoodHop && (!allowLavaWoodHop || span > 6)) continue;
+                if (isLavaWoodHop && (!allowLavaWoodHop || span > lavaHopSpanCap)) continue;
+                bool isMixedStrait = (hasWater && hasLava && canWood && canStone);
                 if (isPeaceTruceActive(tick)) {
                     dk2::Pos2us *ownHb = cp->cplayer->getDungeonHeartPosition();
                     bool bridgeToEnemyHalf = false;
@@ -2704,7 +2778,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                                   : (canWood ? CRoom_typeId_WoodenBridge : CRoom_typeId__StoneBridge);
                 int bCost = (bType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
                 int minMoneyNeeded = isLavaWoodHop
-                                     ? (bCost * span + 1200)
+                                     ? (bCost * span + (earlyLavaIslandHop ? 600 : 1200))
                                      : ((islandGoldFamine || islandDeadlockBypass)
                                         ? (bCost * 2 + 400)
                                         : ((span > 9) ? (bCost * 4 + 2000) : (bCost * std::min(span, 3) + 800)));
@@ -2920,6 +2994,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     } else {
                         continue;
                     }
+                    if (!openSeaProbe && !isRouteAssaultCand && !isEnemy && !nearNeutralPortal
+                        && isTileHeartConnectedBr(landX, landY)) {
+                        // v31.0 Wave N3-4: Never waste bridge gold spanning to ground already reachable on foot!
+                        continue;
+                    }
                     if (!mainBudgetLeft && !(isIslandObjective && span <= 7 && islandBudgetLeft)
                         && !(isRouteAssaultCand && assaultBudgetLeft)) {
                         continue;
@@ -2990,11 +3069,83 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     bestBridgeType = bType;
                     bestFromExisting = fromExistingBridge;
                     bestLavaWoodHop = isLavaWoodHop;
+                    bestIsMixedStrait = isMixedStrait;
                     bestIsIslandObjective = isIslandObjective;
                     bestIsRouteAssault = isRouteAssaultCand;
                     bestReason = reason;
                 }
             }
+        }
+    }
+
+    // v31.0 Wave N3-1: 2D Route-Guided Waypoint Bridge (L-shaped / corner tiles around ImpenetrableRock!).
+    // Runs when straight rays found nothing OR failed to find a route-assault-bridge while active Dijkstra
+    // routeOrder provides 1..4 concrete liquid waypoints! Strictly honors DK2 orthogonal adjacency & firingZone!
+    if (hasActiveLiquidRoute && tactics->routeOrder.bridgeWaypointCount > 0u
+        && (bestStartX < 0 || (!bestIsRouteAssault && !bestIsIslandObjective))
+        && (mainBudgetLeft || assaultBudgetLeft)
+        && !isPeaceTruceActive(tick)
+        && (allowExpansionBridges || islandDeadlockBypass)) {
+        int wpBuilt = 0;
+        int wpWood = 0, wpStone = 0;
+        int wpFirstX = -1, wpFirstY = -1;
+        int wpLastType = 0;
+        for (uint8_t wi = 0; wi < tactics->routeOrder.bridgeWaypointCount && wi < 4u && wpBuilt < 2; ++wi) {
+            int wx = (int) tactics->routeOrder.bridgeWaypointsX[wi];
+            int wy = (int) tactics->routeOrder.bridgeWaypointsY[wi];
+            if (wx < 2 || wy < 2 || wx >= mapW - 2 || wy >= mapH - 2) continue;
+            if (!isGridCellVisible(visGrid, visW, visH, wx, wy) && !isTileExplored(*tactics, wx, wy)) continue;
+            if (smartImpDangerUntag() && isTileInDigDangerZone(*tactics, wx, wy, tick, 7)) continue;
+            if (isTileOrWorkPosInFiringZone(*tactics, wx, wy, tick)) continue;
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, wx, wy, 7) > 0) continue;
+            dk2::MyMapElement *wme = cp->world->v_getMapElem(wx, wy);
+            if (!wme || (wme->_roomIdFFF & 0x0FFFu) != 0) continue;
+            uint8_t wt = wme->arr6DA4A8_idx;
+            int wpType = 0;
+            if (wt == kTerrainWater) {
+                wpType = canWood ? CRoom_typeId_WoodenBridge : (canStone ? CRoom_typeId__StoneBridge : 0);
+            } else if (wt == kTerrainLava) {
+                wpType = canStone ? CRoom_typeId__StoneBridge : 0;  // Never lay single burning Wood tiles on Lava!
+            }
+            if (wpType == 0) continue;
+            int wpCost = (wpType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
+            if (cp->cplayer->money < wpCost + 400) continue;
+            // DK2 physics: bridge tile MUST be orthogonally adjacent to own walkable floor or own bridge!
+            bool orthoAdjOwn = false;
+            for (int d = 0; d < 4; ++d) {
+                dk2::MyMapElement *nme = cp->world->v_getMapElem(wx + kDirs[d][0], wy + kDirs[d][1]);
+                if (!nme || (nme->_playerIdFFF & 0x0FFFu) != myTag) continue;
+                dk2::MyTerrainDataObj *ntd = cp->world->v_f70_508DD0_getTerrainDataObj(nme->arr6DA4A8_idx);
+                if (isTerrainWalkableFloor(ntd)) { orthoAdjOwn = true; break; }
+                uint16_t nrTag = (uint16_t) (nme->_roomIdFFF & 0x0FFFu);
+                if (isValidRoomTag(nrTag)) {
+                    const dk2::CRoom *nr = (const dk2::CRoom *) dk2::sceneObjects[nrTag];
+                    if (nr && !nr->destroyed
+                        && (nr->typeId == CRoom_typeId_WoodenBridge || nr->typeId == CRoom_typeId__StoneBridge)) {
+                        orthoAdjOwn = true;
+                        break;
+                    }
+                }
+            }
+            if (!orthoAdjOwn) continue;
+            if (cp->cplayer->fun_4C5B40((uint32_t) wx, (uint32_t) wy, wpType, 0, 0)) {
+                if (wpFirstX < 0) { wpFirstX = wx; wpFirstY = wy; }
+                wpLastType = wpType;
+                if (wpType == CRoom_typeId__StoneBridge) ++wpStone; else ++wpWood;
+                ++wpBuilt;
+            }
+        }
+        if (wpBuilt > 0) {
+            invalidateTickCaches(cp);
+            tactics->lastNewBridgeStartTick = tick;
+            tactics->assaultBridgeBuiltSlabs += wpBuilt;
+            bool wpMixed = (wpWood > 0 && wpStone > 0);
+            aiLog("[smart_ai] smart-bridge-builder: player=%d tick=%u built %d/%u %s waypoint slab(s) at (%d,%d) target=route-waypoint-bridge (total=%d) [N3-waypoint-bridge]%s",
+                  (int) myTag, tick, wpBuilt, (unsigned) tactics->routeOrder.bridgeWaypointCount,
+                  (wpLastType == CRoom_typeId__StoneBridge) ? "StoneBridge" : "WoodenBridge",
+                  wpFirstX, wpFirstY, tactics->assaultBridgeBuiltSlabs,
+                  wpMixed ? " [N3-mixed-bridge]" : "");
+            return (char) std::max(0, (int) tendancySpeedLeft - 1);
         }
     }
 
@@ -3063,6 +3214,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
             if (!skipRedundantPierce) {
             for (int y = bbMinY; y <= bbMaxY; ++y) {
                 for (int x = bbMinX; x <= bbMaxX; ++x) {
+                    if (isShoreSectorOccupied(x, y)) continue;
                     if (!isGridCellVisible(visGrid, visW, visH, x, y) && !isTileExplored(*tactics, x, y)) continue;
                     if (!isTileDiggableForPlayer(cp->world, myTag, x, y, mapW, mapH, true)) continue;
                     if (hasTileDigTask(cp->cplayer, x, y)) continue;
@@ -3126,7 +3278,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     }
                     tactics->lastShorePierceTick = tick;
                     if (tactics->shorePiercesBuilt < 250u) ++tactics->shorePiercesBuilt;
-                    aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u opened island dock at (%d,%d)%s toward (%d,%d)",
+                    recordShoreDock(bestPX, bestPY);
+                    aiLog("[smart_ai] shore-wall-pierce: player=%d tick=%u opened island dock at (%d,%d)%s toward (%d,%d) [N3-dock-pierce]",
                           (int) myTag, tick, bestPX, bestPY, (bestP2X >= 0 ? " (2-tile)" : ""), aimX, aimY);
                 }
             }
@@ -3178,13 +3331,27 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
         return isTerrainWalkableFloor(ltd);
     };
     int chosenSide = -1;
+    int builtWood = 0, builtStone = 0;
     for (int step = 0; step < maxBuildNow; ++step) {
-        if (cp->cplayer->money < costPerSlab) break;
         int bx = bestStartX + bestDx * step;
         int by = bestStartY + bestDy * step;
-        if (cp->cplayer->fun_4C5B40((uint32_t) bx, (uint32_t) by, bestBridgeType, 0, 0)) {
+        // v31.0 Wave N3-4: Per-tile economy on mixed (Water+Lava) straits — lay WoodenBridge on kTerrainWater
+        // and StoneBridge strictly on kTerrainLava!
+        int tileBridgeType = bestBridgeType;
+        if (canWood && canStone && !bestLavaWoodHop) {
+            dk2::MyMapElement *tme = cp->world->v_getMapElem(bx, by);
+            if (tme && tme->arr6DA4A8_idx == kTerrainWater) {
+                tileBridgeType = CRoom_typeId_WoodenBridge;
+            } else if (tme && tme->arr6DA4A8_idx == kTerrainLava) {
+                tileBridgeType = CRoom_typeId__StoneBridge;
+            }
+        }
+        int tileCost = (tileBridgeType == CRoom_typeId__StoneBridge) ? stoneCost : woodCost;
+        if (cp->cplayer->money < tileCost) break;
+        if (cp->cplayer->fun_4C5B40((uint32_t) bx, (uint32_t) by, tileBridgeType, 0, 0)) {
             ++built;
-            if (wantWideBridge && cp->cplayer->money >= costPerSlab + 1500) {
+            if (tileBridgeType == CRoom_typeId__StoneBridge) ++builtStone; else ++builtWood;
+            if (wantWideBridge && cp->cplayer->money >= tileCost + 1500) {
                 for (int sIdx = 0; sIdx < 2; ++sIdx) {
                     int s = (chosenSide >= 0) ? chosenSide : sIdx;
                     if (chosenSide < 0 && !isWideLaneLandingWalkable(s)) continue;
@@ -3194,10 +3361,14 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         dk2::MyMapElement *wme = cp->world->v_getMapElem(wx, wy);
                         if (wme && (wme->_roomIdFFF & 0x0FFFu) == 0
                             && (wme->arr6DA4A8_idx == kTerrainWater
-                                || (wme->arr6DA4A8_idx == kTerrainLava && bestBridgeType == CRoom_typeId__StoneBridge))) {
-                            if (cp->cplayer->fun_4C5B40((uint32_t) wx, (uint32_t) wy, bestBridgeType, 0, 0)) {
+                                || (wme->arr6DA4A8_idx == kTerrainLava && canStone))) {
+                            int wideType = (wme->arr6DA4A8_idx == kTerrainLava)
+                                           ? CRoom_typeId__StoneBridge
+                                           : (canWood ? CRoom_typeId_WoodenBridge : CRoom_typeId__StoneBridge);
+                            if (cp->cplayer->fun_4C5B40((uint32_t) wx, (uint32_t) wy, wideType, 0, 0)) {
                                 chosenSide = s;
                                 ++built;
+                                if (wideType == CRoom_typeId__StoneBridge) ++builtStone; else ++builtWood;
                                 break;
                             }
                         }
@@ -3224,11 +3395,15 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
             tactics->bridgesBuiltSlabs += slabsCharge;
         }
         int shownTotalSlabs = spendingAssaultCap ? tactics->assaultBridgeBuiltSlabs : tactics->bridgesBuiltSlabs;
-        aiLog("[smart_ai] smart-bridge-builder: player=%d tick=%u built %d/%d %s slab(s) from (%d,%d) dir=(%d,%d) target=%s%s (total=%d)",
+        bool usedMixedEconomy = ((builtWood > 0 && builtStone > 0) || (bestIsMixedStrait && builtWood > 0));
+        bool usedEarlyLavaHop = (bestLavaWoodHop && earlyLavaIslandHop);
+        aiLog("[smart_ai] smart-bridge-builder: player=%d tick=%u built %d/%d %s slab(s) from (%d,%d) dir=(%d,%d) target=%s%s (total=%d)%s%s",
               (int) myTag, tick, built, bestSpan,
               (bestBridgeType == CRoom_typeId__StoneBridge) ? "StoneBridge" : "WoodenBridge",
               bestStartX, bestStartY, bestDx, bestDy, bestReason,
-              bestLavaWoodHop ? "[lava-hop]" : "", shownTotalSlabs);
+              bestLavaWoodHop ? "[lava-hop]" : "", shownTotalSlabs,
+              usedEarlyLavaHop ? " [N3-lava-early-hop]" : "",
+              usedMixedEconomy ? " [N3-mixed-bridge]" : "");
         // Pass #14(d) + v28.0 Phase F9 (#46): Allow Imp hop-drop even when tendancySpeedLeft == 1 (so
         // dispatchPeacefulUtilityBus budgetLeft==1 never builds a burning WoodenBridge without dropping the Imp!).
         if (bestLavaWoodHop && built == bestSpan && tendancySpeedLeft >= 1) {
@@ -3238,7 +3413,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
             int bestImpLv = -1;
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
                 if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) return true;
-                if (cp->cplayer->hasThingInHand(ic->f0_tagId) || ic->carryingId != 0 || ic->draggingId != 0) return true;
+                if (cp->cplayer->hasThingInHand(ic->f0_tagId) || isImpCarryingCargo(ic)) return true;
                 if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
                 if (creatureHealthPercent(ic) < 80) return true;
                 if ((int) ic->level > bestImpLv) { bestImpLv = (int) ic->level; hopImp = ic; }
