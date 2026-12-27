@@ -2647,13 +2647,47 @@ namespace patch::smart_ai::detail {
         int bestScore = INT32_MIN;
 
         dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-        // v26.0 Wave 4H-B (#80) + v29.0 A6-0: Strictly exclude g_goodPlayerId via countLivingHostileKeepers!
+        // v26.0 Wave 4H-B (#80) + v29.0 A6-0 + v31.0 Wave E13-2: Strictly separate Multi-Keeper FFA
+        // (isMultiKeeperFfa: >=2 hostile Keepers & 0 allies) from 2P and 4P 2v2!
         int aliveHostileKeepers = countLivingHostileKeepers(cp);
+        bool ffaVultureMode = isMultiKeeperFfa(cp);
+        uint32_t tickF = cp->world->getGameTick();
         int visWO = 0, visHO = 0;
         const std::vector<uint8_t> *visOppPtr = nullptr;
         if (aliveHostileKeepers >= 2) {
             visOppPtr = &getFairVisibilityGrid(cp, tactics, 3, 5, visWO, visHO);
         }
+
+        // E13-2: Pre-check whether at least one living discovered hostile Keeper is off targetCooldownUntilTick
+        // so anti-headbutt (-4500) switches cleanly to a softer rival instead of penalizing everyone.
+        bool hasOtherOffCdCandidate = false;
+        int ownPowerFfa = 400;
+        if (ffaVultureMode) {
+            ownPowerFfa = std::max(400, refreshBeliefBlackboard(cp, tactics).ownCombatPower);
+            for (uint16_t pTagC = cp->world->playerList.allocatedList; pTagC != 0; ) {
+                dk2::CPlayer *othC = (dk2::CPlayer *) getSceneObjectSafe(pTagC);
+                if (!othC) break;
+                pTagC = othC->nextIdx;
+                if (othC == cp->cplayer || othC->status != 0
+                    || othC->f0_tagId == dk2::g_goodPlayerId || othC->f0_tagId == dk2::g_neutralPlayerId
+                    || !cp->cplayer->fun_4BF390(othC->f0_tagId)) continue;
+                int cIdx = (int) (othC->playerNumber & 15u);
+                if ((cp->playersAttackedFlags & (1u << cIdx)) == 0) continue;
+                const auto &cm = tactics.enemyMemory[cIdx];
+                bool hasValidSpot = (cm.hasDiscoveredHeart && !isCtaTargetBlocked(tactics, cm.discoveredHeartX, cm.discoveredHeartY, tickF))
+                                    || (cm.hasDiscoveredRoom && !isCtaTargetBlocked(tactics, cm.discoveredRoomX, cm.discoveredRoomY, tickF))
+                                    || (cm.seen && (cm.lastContactX || cm.lastContactY)
+                                        && !isCtaTargetBlocked(tactics, cm.lastContactX, cm.lastContactY, tickF));
+                if (hasValidSpot && tickF >= cm.targetCooldownUntilTick) {
+                    hasOtherOffCdCandidate = true;
+                    break;
+                }
+            }
+        }
+
+        int bestVultureBonus = 0;
+        int cdSkipCount = 0;
+        bool bestHadWoundedHeart = false;
 
         for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
@@ -2663,7 +2697,6 @@ namespace patch::smart_ai::detail {
             int idx = (int) (other->playerNumber & 15u);
             if ((cp->playersAttackedFlags & (1u << idx)) == 0) continue;
             const PlayerTactics::EnemyContactMemory &mem = tactics.enemyMemory[idx];
-            uint32_t tickF = cp->world->getGameTick();
             uint16_t tx = 0;
             uint16_t ty = 0;
             if (mem.hasDiscoveredHeart && !isCtaTargetBlocked(tactics, mem.discoveredHeartX, mem.discoveredHeartY, tickF)) {
@@ -2679,25 +2712,74 @@ namespace patch::smart_ai::detail {
             } else {
                 continue;
             }
-            int score = mem.hasDiscoveredHeart ? 140000 : (mem.hasDiscoveredRoom ? 100000 : 0);
-            if (heart) {
-                int dx = (int) tx - (int) heart->x;
-                int dy = (int) ty - (int) heart->y;
-                score -= (dx * dx + dy * dy);
-            }
-            // v26.0 Wave 4G (#47): In 3P/4P FFA, slightly prefer finishing a weaker vulnerable neighbor
-            // over headbutting a much stronger leader 3 tiles closer!
-            if (mem.observedPower > 0) {
-                score -= mem.observedPower / 12;
-            }
-            // v26.0 Wave 4H-B (#80): 3P/4P Third-Party Opportunism — if a rival's ALREADY-DISCOVERED room
-            // is currently visible in visGrid (or recently scouted) with 0 visible defenders in r <= 10,
-            // punish the undefended base while their army is away fighting another Keeper!
-            if (aliveHostileKeepers >= 2 && mem.hasDiscoveredRoom && visOppPtr
-                && isGridCellVisible(*visOppPtr, visWO, visHO, (int) tx, (int) ty)) {
-                int visDef = countFairEnemyCombatNearTile(cp, *visOppPtr, visWO, visHO, (int) tx, (int) ty, 10);
-                if (visDef == 0) {
-                    score += 280;
+            int score = 0;
+            int vultureBonus = 0;
+            bool woundedHeartCand = false;
+            if (ffaVultureMode && other->f0_tagId != dk2::g_goodPlayerId) {
+                // v31.0 Wave E13-2 (Module 2 — Normalized Vulture & Anti-Headbutt Target Selector, 100% Fair):
+                int baseIntel = mem.hasDiscoveredHeart ? 3000 : (mem.hasDiscoveredRoom ? 2200 : 1200);
+                int distCheb = heart ? std::max(std::abs((int) tx - (int) heart->x),
+                                                std::abs((int) ty - (int) heart->y)) : 0;
+                int distPenalty = std::clamp(distCheb * 35, 0, 2400);
+                // 1) Wounded Enemy Heart (<85% -> +2200, <50% -> +3600)
+                if (mem.hasDiscoveredHeart && mem.lastSeenHeartHealth > 0
+                    && mem.lastSeenHeartHealth < 212500
+                    && mem.lastSeenHeartTick > 0u && tickF >= mem.lastSeenHeartTick
+                    && (tickF - mem.lastSeenHeartTick) <= 2400u) {
+                    vultureBonus += (mem.lastSeenHeartHealth < 125000) ? 3600 : 2200;
+                    woundedHeartCand = true;
+                }
+                // 2) Bled-out Army (<=55% of peakObservedPower within 1800t)
+                if (mem.peakObservedPower >= 1200
+                    && mem.observedPower * 100 <= mem.peakObservedPower * 55
+                    && mem.lastContactTick > 0u && tickF >= mem.lastContactTick
+                    && (tickF - mem.lastContactTick) <= 1800u) {
+                    vultureBonus += 1600;
+                }
+                // 3) Army Away / Undefended Rear (0 visible defenders at room OR lastContact >=22t from Heart <=600t)
+                bool emptyRear = false;
+                if (mem.hasDiscoveredRoom && visOppPtr
+                    && isGridCellVisible(*visOppPtr, visWO, visHO, (int) tx, (int) ty)
+                    && countFairEnemyCombatNearTile(cp, *visOppPtr, visWO, visHO, (int) tx, (int) ty, 10) == 0) {
+                    emptyRear = true;
+                } else if (mem.hasDiscoveredHeart && (mem.lastContactX || mem.lastContactY)
+                           && mem.lastContactTick > 0u && tickF >= mem.lastContactTick
+                           && (tickF - mem.lastContactTick) <= 600u
+                           && std::max(std::abs((int) mem.lastContactX - (int) mem.discoveredHeartX),
+                                       std::abs((int) mem.lastContactY - (int) mem.discoveredHeartY)) >= 22) {
+                    emptyRear = true;
+                }
+                if (emptyRear) {
+                    vultureBonus += 1400;
+                }
+                // 4) Scaled Enemy Power penalty relative to ownPower
+                int powerPen = (mem.observedPower > 0)
+                               ? (int) std::min<int64_t>(4000, ((int64_t) mem.observedPower * 100 / ownPowerFfa) * 12)
+                               : 0;
+                // 5) Per-Enemy Anti-Headbutt Cooldown (-4500 only when another off-CD rival exists!)
+                int cdPen = 0;
+                if (aliveHostileKeepers >= 2 && tickF < mem.targetCooldownUntilTick && hasOtherOffCdCandidate) {
+                    cdPen = 4500;
+                    ++cdSkipCount;
+                }
+                score = baseIntel - distPenalty + vultureBonus - powerPen - cdPen;
+            } else {
+                // Unchanged 2P and 4P 2v2 scoring!
+                score = mem.hasDiscoveredHeart ? 140000 : (mem.hasDiscoveredRoom ? 100000 : 0);
+                if (heart) {
+                    int dx = (int) tx - (int) heart->x;
+                    int dy = (int) ty - (int) heart->y;
+                    score -= (dx * dx + dy * dy);
+                }
+                if (mem.observedPower > 0) {
+                    score -= mem.observedPower / 12;
+                }
+                if (aliveHostileKeepers >= 2 && mem.hasDiscoveredRoom && visOppPtr
+                    && isGridCellVisible(*visOppPtr, visWO, visHO, (int) tx, (int) ty)) {
+                    int visDef = countFairEnemyCombatNearTile(cp, *visOppPtr, visWO, visHO, (int) tx, (int) ty, 10);
+                    if (visDef == 0) {
+                        score += 280;
+                    }
                 }
             }
             if (score > bestScore) {
@@ -2706,9 +2788,23 @@ namespace patch::smart_ai::detail {
                 bestEnemyIdx = idx;
                 bestX = tx;
                 bestY = ty;
+                bestVultureBonus = vultureBonus;
+                bestHadWoundedHeart = woundedHeartCand;
             }
         }
         if (bestEnemyIdx >= 0) {
+            if (ffaVultureMode) {
+                if (bestHadWoundedHeart) {
+                    tactics.elimLockEnemyIdx = (int8_t) bestEnemyIdx;
+                    tactics.elimLockUntilTick = std::max(tactics.elimLockUntilTick, tickF + 1200u);
+                }
+                if (tactics.lastMkVultureLogTick == 0u || tickF < tactics.lastMkVultureLogTick
+                    || (tickF - tactics.lastMkVultureLogTick) >= 180u) {
+                    tactics.lastMkVultureLogTick = tickF;
+                    aiLog("[smart_ai] ffa-target-pick: player=%d tick=%u chosen=slot%d score=%d vulture=%d cdSkip=%d [mk-vulture]",
+                          (int) cp->cplayer->f0_tagId, tickF, bestEnemyIdx, bestScore, bestVultureBonus, cdSkipCount);
+                }
+            }
             outEnemyTag = bestEnemyTag;
             outX = bestX;
             outY = bestY;
@@ -3503,6 +3599,19 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
     tactics->fairVisibilityUpdated = true;
     tactics->lastFairVisibilityTick = tick;
 
+    // v31.0 Wave E13-1 (Module 1 — SSOT Mode Split): Capture initialHostileKeepers & emit one-shot [mk-mode]!
+    if (tick >= 60u && !tactics->mkModeLogged) {
+        int hCntMk = countLivingHostileKeepers(cp);
+        int aCntMk = countLivingAlliedKeepers(cp);
+        if (tactics->initialHostileKeepers == 0u && hCntMk > 0) {
+            tactics->initialHostileKeepers = (uint8_t) std::min(hCntMk, 15);
+        }
+        const char *modeStrMk = (hCntMk >= 2 && aCntMk == 0) ? "ffa" : ((aCntMk >= 1) ? "team" : "duel");
+        tactics->mkModeLogged = true;
+        aiLog("[smart_ai] ffa-brain-mode: player=%d hostiles=%d allies=%d mode=%s [mk-mode]",
+              (int) cp->cplayer->f0_tagId, hCntMk, aCntMk, modeStrMk);
+    }
+
     int visW = 0;
     int visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
@@ -3635,10 +3744,49 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             int idx = (int) (other->playerNumber & 15u);
             bool isGoodPl = (other->f0_tagId == dk2::g_goodPlayerId);
-            // Audit Fix (3.1): Clear enemyMemory[idx] immediately when an enemy Keeper is eliminated (status != 0)
-            // so 3P/4P rolling-cta / proactive-tempo-push / Feint NEVER attack dead Heart ruins!
+            // Audit Fix (3.1) + v31.0 Wave E13-4 (Dead-Keeper Spoils & Portal Claim, 100% Fair):
+            // When a previously seen enemy Keeper transitions to public status != 0 ("Keeper defeated!"),
+            // record lastElimObservedTick & anchor coords BEFORE clearing enemyMemory[idx] (so CTA never attacks
+            // dead ruins, while Portal Discovery & BridgeBuilder claim their unlocked Portals within r <= 28!).
             if (!isGoodPl && other->status != 0) {
-                tactics->enemyMemory[idx] = PlayerTactics::EnemyContactMemory{};
+                auto &emDead = tactics->enemyMemory[idx];
+                if (emDead.seen && emDead.lastElimObservedTick == 0u) {
+                    int dxD = emDead.hasDiscoveredHeart ? (int) emDead.discoveredHeartX
+                              : (emDead.hasDiscoveredRoom ? (int) emDead.discoveredRoomX : (int) emDead.lastContactX);
+                    int dyD = emDead.hasDiscoveredHeart ? (int) emDead.discoveredHeartY
+                              : (emDead.hasDiscoveredRoom ? (int) emDead.discoveredRoomY : (int) emDead.lastContactY);
+                    if (dxD > 0 || dyD > 0) {
+                        for (auto &poi : tactics->briefingPois) {
+                            if (poi.kind != PlayerTactics::StaticPoi::kPortal) continue;
+                            if (std::max(std::abs((int) poi.x - dxD), std::abs((int) poi.y - dyD)) <= 28) {
+                                poi.scouted = false;
+                                poi.cooldownUntilTick = 0u;
+                                for (int bi = 0; bi < 8; ++bi) {
+                                    if (std::abs((int) tactics->failedNeutralDigX[bi] - (int) poi.x) <= 3
+                                        && std::abs((int) tactics->failedNeutralDigY[bi] - (int) poi.y) <= 3) {
+                                        tactics->failedNeutralDigUntil[bi] = 0u;
+                                        tactics->failedNeutralDigFails[bi] = 0u;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    emDead = PlayerTactics::EnemyContactMemory{};
+                    emDead.lastElimObservedTick = tick;
+                    emDead.discoveredHeartX = (uint16_t) dxD;
+                    emDead.discoveredHeartY = (uint16_t) dyD;
+                } else if (emDead.lastElimObservedTick == 0u) {
+                    emDead = PlayerTactics::EnemyContactMemory{};
+                } else {
+                    // Already recorded elimination: preserve only spoils anchor while keeping seen/hasDiscovered* false!
+                    uint32_t savedElimTick = emDead.lastElimObservedTick;
+                    uint16_t savedDx = emDead.discoveredHeartX;
+                    uint16_t savedDy = emDead.discoveredHeartY;
+                    emDead = PlayerTactics::EnemyContactMemory{};
+                    emDead.lastElimObservedTick = savedElimTick;
+                    emDead.discoveredHeartX = savedDx;
+                    emDead.discoveredHeartY = savedDy;
+                }
                 continue;
             }
             if (isGoodPl) {
@@ -3807,7 +3955,7 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                              || tactics->posture == PlayerTactics::StrategicPosture::SurvivalFortress
                              || !elMem.seen || !elMem.hasDiscoveredHeart
                              || isCtaTargetBlocked(*tactics, elMem.discoveredHeartX, elMem.discoveredHeartY, tick));
-            if (!dropLock && countLivingHostileKeepers(cp) >= 2) {
+            if (!dropLock && isMultiKeeperFfa(cp)) {
                 int raL = 0;
                 for (int ai = 0; ai < 16; ++ai) {
                     if (tactics->recentAttackerTick[ai] > 0u && tick >= tactics->recentAttackerTick[ai]
@@ -4914,9 +5062,11 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 }
             }
         }
-        // v29.0 A9-3 + A11-16 + A16-97 (4P Finish-The-Wounded Elimination Lock):
+        // v29.0 A9-3 + A11-16 + A16-97 + v31.0 Wave E13-5 (Post-Elimination Closer & Multi-Keeper FFA):
         // Trigger on 1.3x overmatch (ownCount>=12) OR fairly observed damaged enemy Heart (<85% HP, ownCount>=10)!
-        if (!isGoodHeroPlayer && mem.hasDiscoveredHeart && countLivingHostileKeepers(cp) >= 2
+        bool isFfaPlan = isMultiKeeperFfa(cp);
+        int aliveHostilesPlan = countLivingHostileKeepers(cp);
+        if (!isGoodHeroPlayer && mem.hasDiscoveredHeart && isFfaPlan
             && ownCount >= 10 && contactAge <= 1200u) {
             int ownAvgLv10 = tactics->attackReadyCacheValid ? tactics->attackReadyTop6LvTenths : 30;
             bool woundedHeartKill = (mem.lastSeenHeartHealth > 0 && mem.lastSeenHeartTick > 0u
@@ -4930,11 +5080,80 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 tactics->elimLockUntilTick = tick + 1800u;
             }
         }
+        // v31.0 Wave E13-5 (Module 5 — Post-Elimination Hunt 4->3 / 3->2):
+        // Once at least one rival Keeper has fallen (aliveHostiles < initialHostileKeepers) and our army is
+        // mature (combatCount >= 18 && avgLv >= 4.0), accelerate elimLock on the weakest remaining seen Keeper!
+        if (!isGoodHeroPlayer && !tactics->situation.heartInDanger
+            && tactics->initialHostileKeepers >= 2u
+            && aliveHostilesPlan > 0 && aliveHostilesPlan < (int) tactics->initialHostileKeepers
+            && ownCount >= 18) {
+            PlayerEconomyStats clSt = computePlayerEconomyStats(cp->world, cp->cplayer);
+            if (clSt.avgLevelTenths >= 40) {
+                int weakSlot = -1;
+                int weakKey = INT32_MAX;
+                int weakObsPwr = 0;
+                dk2::Pos2us *clHeart = cp->cplayer->getDungeonHeartPosition();
+                for (uint16_t pT = cp->world->playerList.allocatedList; pT != 0; ) {
+                    auto *opC = (dk2::CPlayer *) getSceneObjectSafe(pT);
+                    if (!opC) break;
+                    pT = opC->nextIdx;
+                    if (opC == cp->cplayer || opC->status != 0
+                        || opC->f0_tagId == dk2::g_goodPlayerId || opC->f0_tagId == dk2::g_neutralPlayerId
+                        || !cp->cplayer->fun_4BF390(opC->f0_tagId)) continue;
+                    int ci = (int) (opC->playerNumber & 15u);
+                    const auto &cm = tactics->enemyMemory[ci];
+                    if (!cm.seen || !cm.hasDiscoveredHeart) continue;
+                    int dCl = clHeart ? std::max(std::abs((int) cm.discoveredHeartX - (int) clHeart->x),
+                                                 std::abs((int) cm.discoveredHeartY - (int) clHeart->y)) : 0;
+                    int k = (cm.observedPower > 0 ? cm.observedPower * 10 : 50000) + dCl;
+                    if (k < weakKey) {
+                        weakKey = k;
+                        weakSlot = ci;
+                        weakObsPwr = cm.observedPower;
+                    }
+                }
+                if (weakSlot == idx && (tactics->elimLockEnemyIdx != (int8_t) weakSlot || tick >= tactics->elimLockUntilTick)) {
+                    tactics->elimLockEnemyIdx = (int8_t) weakSlot;
+                    tactics->elimLockUntilTick = tick + 1800u;
+                    if (tactics->lastMkCloserLogTick == 0u || tick < tactics->lastMkCloserLogTick
+                        || (tick - tactics->lastMkCloserLogTick) >= 360u) {
+                        tactics->lastMkCloserLogTick = tick;
+                        aiLog("[smart_ai] ffa-closer-lock: player=%d tick=%u aliveHostiles=%d/%d targetSlot=%d obsPwr=%d [mk-closer]",
+                              (int) cp->cplayer->f0_tagId, tick, aliveHostilesPlan,
+                              (int) tactics->initialHostileKeepers, weakSlot, weakObsPwr);
+                    }
+                }
+            }
+        }
         if (!isGoodHeroPlayer && tactics->elimLockEnemyIdx == idx && mem.hasDiscoveredHeart) {
             heroHarvestBonus += 24000;
         }
+        // v31.0 Wave E13-2 sync: Respect per-enemy anti-headbutt targetCooldownUntilTick in planFairAttack too!
+        int ffaHeadbuttPen = 0;
+        if (!isGoodHeroPlayer && isFfaPlan && tick < mem.targetCooldownUntilTick) {
+            bool hasOtherReady = false;
+            for (uint16_t pT2 = cp->world->playerList.allocatedList; pT2 != 0; ) {
+                auto *op2 = (dk2::CPlayer *) getSceneObjectSafe(pT2);
+                if (!op2) break;
+                pT2 = op2->nextIdx;
+                if (op2 == cp->cplayer || op2->status != 0
+                    || op2->f0_tagId == dk2::g_goodPlayerId || op2->f0_tagId == dk2::g_neutralPlayerId
+                    || !cp->cplayer->fun_4BF390(op2->f0_tagId)) continue;
+                int oi = (int) (op2->playerNumber & 15u);
+                if (oi == idx) continue;
+                const auto &om = tactics->enemyMemory[oi];
+                if (om.seen && (om.hasDiscoveredHeart || om.hasDiscoveredRoom || om.lastContactX || om.lastContactY)
+                    && tick >= om.targetCooldownUntilTick) {
+                    hasOtherReady = true;
+                    break;
+                }
+            }
+            if (hasOtherReady) {
+                ffaHeadbuttPen = 45000;
+            }
+        }
         int score = (breachSlot >= 0 ? 50000 : 0) + (mem.hasDiscoveredRoom ? 10000 : 0)
-                    + heroHarvestBonus + guardedBoxBonus - estEnemyPower;
+                    + heroHarvestBonus + guardedBoxBonus - estEnemyPower - ffaHeadbuttPen;
         if (score > bestScore) {
             bestScore = score;
             bestEnemyIdx = idx;
@@ -5518,6 +5737,9 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             };
             int bestPX = -1, bestPY = -1, bestPScore = INT32_MAX;
             uint8_t bestPType = 0;
+            int bestFallenSlot = -1;
+            bool spoilsWindowAllowed = (!tactics->situation.heartInDanger
+                                        && !(tactics->fairCtaActive && tactics->fairCtaIsDefense));
             const auto &activeObjNdig = evaluateBestMapObjective(cp, *tactics, tick);
             uint16_t nrt = neutralPl->roomList;
             for (int g = 0; g < 128 && isValidRoomTag(nrt); ++g) {
@@ -5525,14 +5747,16 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 if (!rm) break;
                 if (!rm->destroyed && !rm->beingDeleted) {
                     uint8_t rty = rm->typeId;
-                    bool isWantPortal = (rty == CRoom_typeId_Entrance && ownedPortals < 2);
+                    int px = (int) rm->centrePos.x, py = (int) rm->centrePos.y;
+                    int fallenSlotR = (spoilsWindowAllowed && rty == CRoom_typeId_Entrance)
+                                      ? findFallenSpoilsSlotNear(*tactics, px, py, tick) : -1;
+                    bool isWantPortal = (rty == CRoom_typeId_Entrance && (ownedPortals < 2 || fallenSlotR >= 0));
                     bool isValuableNeutralTech = (rty == CRoom_typeId_CombatPit || rty == CRoom_typeId_Library
                                                   || rty == CRoom_typeId_Workshop || rty == CRoom_typeId_Prison
                                                   || rty == CRoom_typeId_TortureRoom || rty == CRoom_typeId_Temple
                                                   || rty == CRoom_typeId_Graveyard || rty == CRoom_typeId_unk_7
                                                   || rty == CRoom_typeId_Treasury);
                     if (isWantPortal || isValuableNeutralTech) {
-                        int px = (int) rm->centrePos.x, py = (int) rm->centrePos.y;
                         int fsx = (int) rm->firstSlab.x, fsy = (int) rm->firstSlab.y;
                         // Strictly 100% fair: ONLY dig to neutral rooms already fairly revealed/explored (center or edge slab)!
                         bool roomRevealed = isTileExplored(*tactics, px, py) || isGridCellVisible(visGrid, visW, visH, px, py)
@@ -5563,7 +5787,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                 dk2::CRoom *alreadyOwn = nullptr;
                                 bool missingThisRoom = (cp->cplayer->findRoomOfType((char) rty, &alreadyOwn) == 0);
                                 int sc = dSq;
-                                if (isWantPortal) sc -= 300;
+                                if (fallenSlotR >= 0) sc -= 50000;
+                                else if (isWantPortal) sc -= 300;
                                 else if (rty == CRoom_typeId_CombatPit && missingThisRoom) sc -= 260;
                                 else if (missingThisRoom) sc -= 160;
                                 else sc += 120;
@@ -5577,6 +5802,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                     bestPX = px;
                                     bestPY = py;
                                     bestPType = rty;
+                                    bestFallenSlot = fallenSlotR;
                                 }
                             }
                         }
@@ -5585,15 +5811,17 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 if (rm->playerRoomListNodeY == nrt) break;
                 nrt = rm->playerRoomListNodeY;
             }
-            // v27.0 Live-Spectator Fix: When Veteran Map Knowledge (briefing) is ON and no revealed neutral room
-            // was selected yet, dig DIRECTLY toward the nearest unowned Portal/NeutralRoom in briefingPois
-            // instead of firing blind radial rays into empty dirt!
-            if (bestPX <= 0 && patch::smart_ai::fairStaticMapBriefing()) {
+            // v27.0 Live-Spectator Fix + v31.0 Wave E13-4 (Dead-Keeper Spoils):
+            // Also scan briefingPois when bestPX <= 0 OR to prioritize a fallen Keeper's unlocked kPortal!
+            if ((bestPX <= 0 || (spoilsWindowAllowed && bestFallenSlot < 0)) && patch::smart_ai::fairStaticMapBriefing()) {
                 for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
                     if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
                     // Audit Fix (#4) + v31.0 Wave N1-3: Respect 8-slot exponential backoff for briefingPois too!
                     if (isNeutralDigOnBackoff((int) poi.x, (int) poi.y)) continue;
-                    bool isBPortal = (poi.kind == PlayerTactics::StaticPoi::kPortal && ownedPortals < 2);
+                    int fallenSlotB = (spoilsWindowAllowed && poi.kind == PlayerTactics::StaticPoi::kPortal)
+                                      ? findFallenSpoilsSlotNear(*tactics, (int) poi.x, (int) poi.y, tick) : -1;
+                    if (bestPX > 0 && fallenSlotB < 0) continue;
+                    bool isBPortal = (poi.kind == PlayerTactics::StaticPoi::kPortal && (ownedPortals < 2 || fallenSlotB >= 0));
                     bool isBNeutralRoom = (poi.kind == PlayerTactics::StaticPoi::kNeutralRoom);
                     if (!isBPortal && !isBNeutralRoom) continue;
                     // v31.0 Wave N1-3 (100% Fair visGrid-only): Skip Portals/NeutralRooms already visibly owned
@@ -5667,12 +5895,13 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                         }
                         if (enemyHalfBp) continue;
                     }
-                    int sc = dSq - (isBPortal ? 400 : 120);
+                    int sc = dSq - (fallenSlotB >= 0 ? 50000 : (isBPortal ? 400 : 120));
                     if (sc < bestPScore) {
                         bestPScore = sc;
                         bestPX = (int) poi.x;
                         bestPY = (int) poi.y;
                         bestPType = isBPortal ? CRoom_typeId_Entrance : 0u;
+                        bestFallenSlot = fallenSlotB;
                     }
                 }
             }
@@ -5683,6 +5912,11 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 if (dug > 0) {
                     neutralDigSucceeded = true;
                     tactics->lastPortalDigTick = tick;
+                    if (bestFallenSlot >= 0) {
+                        tactics->lastMkSpoilsLogTick = tick;
+                        aiLog("[smart_ai] dead-keeper-spoils: player=%d tick=%u fallenSlot=%d portal=(%d,%d) dug=%d [mk-spoils]",
+                              (int) cp->cplayer->f0_tagId, tick, bestFallenSlot, bestPX, bestPY, dug);
+                    }
                     aiLog("[smart_ai] fair-neutral-room-dig: player=%d tick=%u digging %d tile(s) at (%d,%d) -> neutral room=%u(%d,%d)",
                           (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, (unsigned) bestPType, bestPX, bestPY);
                 } else {
@@ -5778,6 +6012,11 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                                       tactics->selfPreserveCooldownNext, claimImp->f0_tagId, tick, true);
                                     if (tendancySpeedLeft > 0) --tendancySpeedLeft;
                                     if (bestPType == CRoom_typeId_Entrance) {
+                                        if (bestFallenSlot >= 0) {
+                                            tactics->lastMkSpoilsLogTick = tick;
+                                            aiLog("[smart_ai] dead-keeper-spoils: player=%d tick=%u fallenSlot=%d portal=(%d,%d) dug=0 [mk-spoils]",
+                                                  (int) myTagP, tick, bestFallenSlot, bestPX, bestPY);
+                                        }
                                         aiLog("[smart_ai] neutral-portal-claim: player=%d tick=%u dropped imp=%d(lv%d) -> (%u,%u) toward neutral Portal(%d,%d)",
                                               (int) myTagP, tick, (int) claimImp->f0_tagId, (int) claimImp->level,
                                               (unsigned) dropX, (unsigned) dropY, bestPX, bestPY);
@@ -6684,12 +6923,13 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             }
         }
     }
-    // v29.0 A6-13: Backstab Watch defense lock & Anti-Sandwich Turtle veto on non-defense CTAs!
+    // v29.0 A6-13 + v31.0 Wave E13-1/E13-5: Backstab Watch defense lock & FFA-only Anti-Sandwich / Mana-Floor!
+    // Strictly gated on isMultiKeeperFfa(cp) so 4P 2v2 teams NEVER misfire FFA brakes!
     if (!isDefense) {
         if (tactics->backstabDefenseUntilTick > tickNow) {
             return tendancySpeedLeft;
         }
-        if (countLivingHostileKeepers(cp) >= 2) {
+        if (isMultiKeeperFfa(cp)) {
             int recentAtk = 0;
             for (int ai = 0; ai < 16; ++ai) {
                 uint32_t rt = tactics->recentAttackerTick[ai];
@@ -6707,20 +6947,20 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                     return tendancySpeedLeft;
                 }
             }
-            // v29.0 A6-13: 3P/4P Mana-Floor Gate on offensive CTA start (clamped to 35% of maxMana)!
-            // Exempts dominantForce (SurgicalKillPush), explicitBreachTarget, Good Heroes, DesperateTimingAllIn, and dTgtH <= 22!
+            // v29.0 A6-13 + v31.0 Wave E13-5: Adaptive 3P/4P FFA Mana-Floor Gate (35% -> 20% under late stalemate
+            // tick >= 16000 && lastKillProgressTick + 2400 < tick OR active elimLock!).
             bool targetIsGoodHero = (tactics->goodHeroesSeen
                                      && std::max(std::abs((int) targetX - (int) tactics->goodHeroX),
                                                  std::abs((int) targetY - (int) tactics->goodHeroY)) <= 8);
             int dTgtH3p = heartPosCta ? std::max(std::abs((int) targetX - (int) heartPosCta->x),
                                                  std::abs((int) targetY - (int) heartPosCta->y)) : 30;
             int maxM = std::max(10000, cp->cplayer->maxMana);
-            // v29.0 A16-50 (Exhausted-Gold All-In on 3P/4P): When map gold is exhausted & treasury < 2k
-            // with paydayTight & army >= 14, lower ffaStartFloor to 25k so 4P Keepers finish rivals instead of rioting!
             bool exhaustedAllIn3p = (cp->cplayer->money < 2000 && tactics->paydayTight
                                      && countLivingCombatCreatures(cp) >= 14
                                      && isMapGoldExhausted(cp, *tactics, tickNow));
-            int ffaStartFloor = exhaustedAllIn3p
+            bool staleFfaOrElimLock = (tickNow >= 16000u && tactics->lastKillProgressTick + 2400u < tickNow)
+                                      || (tactics->elimLockEnemyIdx >= 0 && tickNow < tactics->elimLockUntilTick);
+            int ffaStartFloor = (exhaustedAllIn3p || staleFfaOrElimLock)
                                 ? std::min(25000, (int) ((int64_t) maxM * 20 / 100))
                                 : std::min(45000, (int) ((int64_t) maxM * 35 / 100));
             if (!explicitBreachTarget && !targetIsGoodHero && dTgtH3p > 22
@@ -7226,12 +7466,21 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     uint32_t tick = cp->world->getGameTick();
     cp->callToArmsPos = pos;
     cp->flags |= MCPF_CallToArmsInUse;
-    int ctaInitDur = (int) cp->removeCallToArmsAfter;
+    int ctaInitDur = std::clamp((int) cp->removeCallToArmsAfter, 300, 620);
     if (!isDefense && heartPosCta) {
+        int mapMaxDimCta = std::max(cp->world->v_getCMapWidth_508FA0(), cp->world->v_getCMapHeight_508FB0());
         int ctaDist = std::max(std::abs((int) targetX - (int) heartPosCta->x),
                                std::abs((int) targetY - (int) heartPosCta->y));
-        ctaInitDur = std::max(ctaInitDur, std::clamp(ctaDist * 10, 360, 620));
+        bool longMarchMap = (mapMaxDimCta >= 72 || ctaDist >= 45);
+        int marchDur = longMarchMap ? std::clamp(ctaDist * 12, 420, 960)
+                                    : std::clamp(ctaDist * 10, 360, 620);
+        ctaInitDur = std::max(ctaInitDur, marchDur);
+        if (longMarchMap) {
+            aiLog("[smart_ai] ffa-cta-long-march: player=%d tick=%u dist=%d dur=%d [mk-march]",
+                  (int) cp->cplayer->f0_tagId, tick, ctaDist, ctaInitDur);
+        }
     }
+    cp->removeCallToArmsAfter = (uint32_t) ctaInitDur;
     cp->callToArmsCounter = ctaInitDur;
     tactics->fairCtaActive = true;
     tactics->fairCtaIsDefense = isDefense;
@@ -8351,16 +8600,23 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 // >=12 fighters vs <1500 obsPower), keep rolling the flag continuously along REAL walkable corridors
                 // (never removing/flickering the flag on area-cleared!) straight down the fleeing-enemy trail to Heart!
                 const PlayerTactics::BeliefBlackboard &rbb = refreshBeliefBlackboard(cp, *tactics);
-                int maxObsRushPwr = 0;
-                for (int rei = 0; rei < 16; ++rei) {
-                    if (tactics->enemyMemory[rei].seen) {
-                        maxObsRushPwr = std::max(maxObsRushPwr, tactics->enemyMemory[rei].observedPower);
+                // v31.0 Wave E13-3 (Target-Scoped dominantRush): Measure against our ACTUAL attack target
+                // (fairCtaTargetEnemyIdx) rather than the strongest rival across the map (fallback to max if < 0)!
+                int targetObsPwr = 0;
+                if (tactics->fairCtaTargetEnemyIdx >= 0 && tactics->fairCtaTargetEnemyIdx < 16
+                    && tactics->enemyMemory[tactics->fairCtaTargetEnemyIdx].seen) {
+                    targetObsPwr = tactics->enemyMemory[tactics->fairCtaTargetEnemyIdx].observedPower;
+                } else {
+                    for (int rei = 0; rei < 16; ++rei) {
+                        if (tactics->enemyMemory[rei].seen) {
+                            targetObsPwr = std::max(targetObsPwr, tactics->enemyMemory[rei].observedPower);
+                        }
                     }
                 }
                 bool dominantRush = (!tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
                                      && ownNear >= 5 && tactics->situation.avgHpPct >= 58
-                                     && (rbb.ownCombatPower * 10 >= std::max(300, maxObsRushPwr) * 14
-                                         || (ownNear >= 12 && maxObsRushPwr < 1500)));
+                                     && (rbb.ownCombatPower * 10 >= std::max(300, targetObsPwr) * 14
+                                         || (ownNear >= 12 && targetObsPwr < 1500)));
                 int maxRollingSteps = dominantRush ? 40 : ((ownNear >= 10 && tactics->situation.avgHpPct >= 65) ? 24 : 16);
                 int maxRollLosses = dominantRush ? 8 : 5;
                 int minRollManaPct = dominantRush ? 5 : 10;
@@ -8899,13 +9155,19 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 }
             }
         }
-        // v23.4 + v29.0 A4-3 (#67 Killzone Memory): Record repeated failed assaults on fortified chokes!
+        // v23.4 + v29.0 A4-3 + v31.0 Wave E13-3 (Proportional heavy-losses):
+        // Scale lossLimit with local fist size (max(3, ownNear/4)) & NEVER abort a winning 2:1+ slaughter!
         if (!cancelReason && !ctaNearHeart && tactics && activeDuration >= 40
-            && ownNear <= std::max(4, visibleEnemiesNear)
-            && (tactics->totalArmyLosses - tactics->fairCtaStartLosses) >= 3) {
-            cancelReason = "heavy-losses";
-            if (!tactics->fairCtaIsDefense && tactics->observedEnemyFortCount >= 3) {
-                recordKillzoneFailure(*tactics, ctaX, ctaY, tick);
+            && ownNear <= std::max(4, visibleEnemiesNear)) {
+            int deltaLossesHL = tactics->totalArmyLosses - tactics->fairCtaStartLosses;
+            int dKillsThisCtaHL = tactics->situation.killsTotal - tactics->fairCtaStartKills;
+            int lossLimit = std::max(3, ownNear / 4);
+            bool winningTradeHL = (dKillsThisCtaHL >= deltaLossesHL * 2 && ownNear >= 6 && ctaLocalAvgHp >= 50);
+            if (deltaLossesHL >= lossLimit && !winningTradeHL) {
+                cancelReason = "heavy-losses";
+                if (!tactics->fairCtaIsDefense && tactics->observedEnemyFortCount >= 3) {
+                    recordKillzoneFailure(*tactics, ctaX, ctaY, tick);
+                }
             }
         }
         // v29.0 A6-14 (W2) + A16-88 (Unified Local EHP Ratio Hold vs Tactical Retreat):
@@ -8986,9 +9248,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         }
         if (!cancelReason && tactics && !tactics->fairCtaIsDefense && !ctaNearHeart
             && !enemyHeartNearCta && !hasHostileDoorNearCta) {
-            // v29.0 A6-13: 3P/4P Mana-Floor withdraw — ONLY abort a distant non-winning push when truly dry (<10k mana
-            // AND not outnumbering the defenders), so spending mana on Heal/Tremor mid-fight NEVER aborts a winning KO!
-            if (countLivingHostileKeepers(cp) >= 2 && activeDuration >= 90
+            // v29.0 A6-13 + v31.0 Wave E13-1: Strictly isMultiKeeperFfa(cp) so 4P 2v2 teams never abort on ffa-mana-floor!
+            if (isMultiKeeperFfa(cp) && activeDuration >= 90
                 && ownNear <= visibleEnemiesNear
                 && tactics->posture != PlayerTactics::StrategicPosture::SurgicalKillPush
                 && tactics->posture != PlayerTactics::StrategicPosture::DesperateTimingAllIn) {
@@ -8998,10 +9259,13 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     cancelReason = "ffa-mana-floor";
                 }
             }
-            // v29.0 A6-13: Backstab Watch — detect >=3 openly reachable hostile Keeper raiders near our Heart
-            // (>10 tiles from CTA) while our army is far away, cancel CTA & lock backstabDefenseUntilTick=tick+180u!
-            // Gated to every 15t (0.75s) for 0% TPS overhead!
-            if (!cancelReason && heart && cp->world && (tick % 15u) == 0u) {
+            // v29.0 A6-13 + v31.0 Wave E13-3 (Proportional Backstab-Watch):
+            //  1) Hard activeDuration >= 75 guard (0 false dur=2..9t backstab-watch cancels before army departs!).
+            //  2) Compare bsCount against ownHomeDef at Heart: when Heart >= 92% && bsCount <= ownHomeDef + 1 && !heartInDanger,
+            //     hold offensive CTA ([mk-bsw])!
+            //  3) When large committed fist (ownNear >= 14, Heart >= 90%, enemyHeartNearCta || rollingCtaAdvances >= 1),
+            //     raise bsThreshold to 6 (immediate recall on real breach Heart < 90% or bsCount >= 6!).
+            if (!cancelReason && activeDuration >= 75 && heart && cp->world && (tick % 15u) == 0u) {
                 int mapWB = cp->world->v_getCMapWidth_508FA0();
                 int mapHB = cp->world->v_getCMapHeight_508FB0();
                 int backstabR = std::clamp(std::min(mapWB, mapHB) / 4, 14, 20);
@@ -9038,21 +9302,35 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                             }
                         }
                     }
-                    // v29.0 A9-3 + A11-12 + A16-97: During a deep finisher push (own Heart >=85% HP, !heartInDanger,
-                    // rollingCtaAdvances>=1 or heartFinisherHold with ownNear>=6), raise backstab threshold from 3 -> 5
-                    // (hard ceiling 5 — real 5+ enemy raids ALWAYS recall, preserving Anti-Kite Class IV Sim IV-B!).
                     int ownHeartHpPctBs = 100;
                     dk2::CRoom *hrBs = nullptr;
                     if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &hrBs) != 0 && hrBs && !hrBs->destroyed) {
                         int refHB = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
                         ownHeartHpPctBs = std::clamp((int) ((int64_t) hrBs->health * 100 / std::max(1, refHB)), 0, 100);
                     }
+                    int ownHomeDef = (bsCount >= 3)
+                                     ? countOwnCombatNearTile(cp, (int) heart->x, (int) heart->y, backstabR)
+                                     : 0;
+                    bool homeDefsHoldBs = (bsCount >= 3 && ownHeartHpPctBs >= 92
+                                           && bsCount <= ownHomeDef + 1
+                                           && !tactics->situation.heartInDanger);
                     bool deepFinisherPush = (!tactics->situation.heartInDanger && ownHeartHpPctBs >= 85
                                              && (heartFinisherHold || tactics->rollingCtaAdvances >= 1u)
                                              && ownNear >= 6);
                     int bsThreshold = ((tactics->elimLockEnemyIdx >= 0 && tick < tactics->elimLockUntilTick) || deepFinisherPush)
                                       ? 5 : 3;
-                    if (bsCount >= bsThreshold && bsNearX > 2u && bsNearY > 2u) {
+                    if (ownNear >= 14 && ownHeartHpPctBs >= 90
+                        && (enemyHeartNearCta || tactics->rollingCtaAdvances >= 1u)) {
+                        bsThreshold = 6;
+                    }
+                    if (homeDefsHoldBs) {
+                        if (tactics->lastMkBswLogTick == 0u || tick < tactics->lastMkBswLogTick
+                            || (tick - tactics->lastMkBswLogTick) >= 180u) {
+                            tactics->lastMkBswLogTick = tick;
+                            aiLog("[smart_ai] backstab-held-home-def: player=%d tick=%u bs=%d homeDef=%d ownNear=%d heart=%d%% [mk-bsw]",
+                                  (int) cp->cplayer->f0_tagId, tick, bsCount, ownHomeDef, ownNear, ownHeartHpPctBs);
+                        }
+                    } else if (bsCount >= bsThreshold && bsNearX > 2u && bsNearY > 2u) {
                         cancelReason = "backstab-watch";
                         tactics->backstabDefenseUntilTick = tick + 180u;
                         tactics->backstabTargetX = bsNearX;
@@ -9110,6 +9388,19 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             uint16_t prevOriginY = tactics->fairCtaOriginY;
             int prevTargetEnemyIdx = tactics->fairCtaTargetEnemyIdx;
             int dKillsCtaPre = tactics->situation.killsTotal - tactics->ctaOriginKills;
+            int dLossCtaPre = tactics->totalArmyLosses - tactics->ctaOriginLosses;
+            // v31.0 Wave E13-2 (Per-Enemy Anti-Headbutt Cooldown): Record failed offensive push against
+            // prevTargetEnemyIdx so Multi-Keeper FFA rotates to a softer rival instead of headbutting a bunker!
+            if (!wasDefense && prevTargetEnemyIdx >= 0 && prevTargetEnemyIdx < 16) {
+                bool headbuttFail = (std::strcmp(cancelReason, "heavy-losses") == 0 && dKillsCtaPre < dLossCtaPre * 2)
+                                    || std::strcmp(cancelReason, "elastic-disengage") == 0
+                                    || (std::strcmp(cancelReason, "timer-expired") == 0 && dKillsCtaPre <= 1);
+                if (headbuttFail) {
+                    auto &emFail = tactics->enemyMemory[prevTargetEnemyIdx];
+                    if (emFail.pushFailCount < 6u) ++emFail.pushFailCount;
+                    emFail.targetCooldownUntilTick = tick + std::min<uint32_t>(1800u, 600u * (uint32_t) emFail.pushFailCount);
+                }
+            }
             resetFairCtaState(*tactics);
             bool winningAreaClear = (!wasDefense && smartRollingCta() && sawCombatThisCta
                                      && prevRollingAdvances > 0u

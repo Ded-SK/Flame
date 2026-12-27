@@ -1382,6 +1382,56 @@ namespace patch::smart_ai::detail {
         return cnt;
     }
 
+    // v31.0 Wave E13-1 (Module 1 — SSOT Mode Split: FFA vs 2v2 vs 2P):
+    // Strictly count living ALLIED Keepers via the same fun_4BF390 == 0 check (excluding myTag/neutral/good)
+    // so 4P 2v2 teams NEVER misfire FFA-only brakes (ffaStartFloor, ffa-mana-floor, Anti-Sandwich, FFA Horny)!
+    int countLivingAlliedKeepers(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->cplayer || !cp->world) return 0;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int cnt = 0;
+        int guard = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && guard < 32; ++guard) {
+            auto *op = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!op) break;
+            pTag = op->nextIdx;
+            if (op->f0_tagId == myTag || op->f0_tagId == dk2::g_neutralPlayerId
+                || op->f0_tagId == dk2::g_goodPlayerId) {
+                continue;
+            }
+            if (op->status == 0 && cp->cplayer->fun_4BF390(op->f0_tagId) == 0) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    bool isMultiKeeperFfa(dk2::MyComputerPlayer *cp) {
+        return countLivingHostileKeepers(cp) >= 2 && countLivingAlliedKeepers(cp) == 0;
+    }
+
+    bool isTeamKeeperMode(dk2::MyComputerPlayer *cp) {
+        return countLivingAlliedKeepers(cp) >= 1;
+    }
+
+    // v31.0 Wave E13-4 (Module 4 — Dead-Keeper Spoils): Returns fallen enemyMemory slot index (0..15)
+    // if a previously seen Keeper died within the last 2400t (lastElimObservedTick is set strictly when
+    // oldMem.seen == true on public op->status != 0, while seen/hasDiscoveredHeart are cleared for CTA safety!)
+    // and (x,y) lies within r <= 28 of their known base!
+    int findFallenSpoilsSlotNear(const PlayerTactics &tactics, int x, int y, uint32_t tick) {
+        for (int fi = 0; fi < 16; ++fi) {
+            const auto &fm = tactics.enemyMemory[fi];
+            if (fm.lastElimObservedTick == 0u || tick < fm.lastElimObservedTick) continue;
+            if ((tick - fm.lastElimObservedTick) > 2400u) continue;
+            int fx = (int) fm.discoveredHeartX;
+            int fy = (int) fm.discoveredHeartY;
+            if (fx <= 0 && fy <= 0) continue;
+            if (std::max(std::abs(x - fx), std::abs(y - fy)) <= 28) {
+                return fi;
+            }
+        }
+        return -1;
+    }
+
     // v31.0 Wave E12-1: Pure non-Hero TortureRoom defer SSOT (no kHeroPocket, !goodHeroesSeen, prison.used == 0)
     // when money < 22000 || paydayTight so early gold goes to CombatPit/Workshop/Payday instead of idle racks.
     bool shouldDeferNonHeroTorture(const PlayerTactics *tactics, const RoomInventory &inv, int money) {
@@ -1456,11 +1506,12 @@ namespace patch::smart_ai::detail {
             && (int32_t) (tick - tactics->lastHornyTick) < patch::smart_ai::summonHornyCooldownTicks()) {
             return false;
         }
-        int livingHostileKeepers = countLivingHostileKeepers(cp);
+        // v31.0 Wave E13-1 & E13-5: Strictly use isMultiKeeperFfa(cp) so 4P 2v2 keeps base bankLow=55k
+        // (never throttling combat spells!), while 3P/4P FFA stalemates (tick >= 12000, 0 elims in 3600t,
+        // netMana >= 150) lower banking threshold to 40k to break 4P bunkers with SummonHorny!
+        bool isFfaModeH = isMultiKeeperFfa(cp);
         const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
-        bool multiFrontDom = (livingHostileKeepers >= 2 && (bb.livingCombatCount >= 16 || bb.avgCombatLevelX10 >= 40));
-        // v29.0 A4-1 Hotfix: Allow multi-front 4P Horny banking even during minor skirmishes (fightingCount <= 4)
-        // from 45k mana so ShatteredCrown / CalderaCrown reliably break stalemates with SummonHorny!
+        bool multiFrontDom = (isFfaModeH && (bb.livingCombatCount >= 16 || bb.avgCombatLevelX10 >= 40));
         bool calmWindow = (tactics->situation.fightingCount <= (multiFrontDom ? 4 : 2));
         uint32_t minHornyTick = (multiFrontDom || calmWindow) ? 7500u : 10000u;
         if (tick < minHornyTick) return false;
@@ -1476,14 +1527,28 @@ namespace patch::smart_ai::detail {
         int hornyReq = std::min(std::max(effHornyMin, patch::smart_ai::summonHornyMinMana()),
                                 std::max(105000, cp->cplayer->maxMana - 5000));
         if (cp->cplayer->maxMana < 105000) return false;
-        int bankLow = (calmWindow && multiFrontDom) ? 45000 : (calmWindow ? 55000 : (int) ((int64_t) hornyReq * 60 / 100));
+        int netMana = cp->cplayer->fun_4C1770();
+        bool anyRecentElim3600 = false;
+        if (isFfaModeH && tick >= 12000u) {
+            for (int eiH = 0; eiH < 16; ++eiH) {
+                uint32_t et = tactics->enemyMemory[eiH].lastElimObservedTick;
+                if (et > 0u && tick >= et && (tick - et) <= 3600u) {
+                    anyRecentElim3600 = true;
+                    break;
+                }
+            }
+        }
+        bool ffaStalemateHorny = (isFfaModeH && tick >= 12000u && !anyRecentElim3600 && netMana >= 150);
+        int bankLow = ffaStalemateHorny
+                      ? 40000
+                      : ((calmWindow && multiFrontDom) ? 45000
+                         : (calmWindow ? 55000 : (int) ((int64_t) hornyReq * 60 / 100)));
         int bankHigh = hornyReq + 4000;
         int mana = cp->cplayer->mana;
         if (mana < bankLow || mana >= bankHigh) {
             tactics->hornyBankStartTick = 0u;
             return false;
         }
-        int netMana = cp->cplayer->fun_4C1770();
         if (netMana < 120 && mana < (int) ((int64_t) hornyReq * 75 / 100)) {
             tactics->hornyBankStartTick = 0u;
             return false;

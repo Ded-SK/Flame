@@ -2837,6 +2837,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 // StaticPoi::kPortal (1u) & StaticPoi::kManaVault (3u). Burning Wood lava-hops stay banned!
                 bool briefingPortalAhead = false;
                 bool briefingVaultAhead = false;
+                bool fallenSpoilsPortalAhead = false;
                 if (fairStaticMapBriefing() && (!hasLava || canStone) && span <= 7) {
                     for (const auto &poi : tactics->briefingPois) {
                         if (poi.kind != PlayerTactics::StaticPoi::kPortal
@@ -2855,17 +2856,24 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         int fwd = ((int) poi.x - sx) * dx + ((int) poi.y - sy) * dy;
                         int lat = std::abs(((int) poi.x - sx) * (-dy) + ((int) poi.y - sy) * dx);
                         if (fwd >= 1 && fwd <= 10 && lat <= 4) {
-                            if (poi.kind == PlayerTactics::StaticPoi::kPortal) briefingPortalAhead = true;
-                            else briefingVaultAhead = true;
+                            if (poi.kind == PlayerTactics::StaticPoi::kPortal) {
+                                briefingPortalAhead = true;
+                                if (findFallenSpoilsSlotNear(*tactics, (int) poi.x, (int) poi.y, tick) >= 0) {
+                                    fallenSpoilsPortalAhead = true;
+                                }
+                            } else {
+                                briefingVaultAhead = true;
+                            }
                         }
                     }
                 }
-                bool earlyPortalSafe = (allowPortalBridge && portalBridgeMediumOk && span <= 7
+                bool earlyPortalSafe = ((allowPortalBridge || fallenSpoilsPortalAhead) && portalBridgeMediumOk && span <= 7
                                         && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, landX, landY, 6) == 0);
                 if (!shoreKnown) {
                     if ((briefingPortalAhead || briefingVaultAhead) && (allowExpansionBridges || earlyPortalSafe)) {
-                        shoreValue = briefingPortalAhead ? 880 : 680;
-                        reason = briefingPortalAhead ? "neutral-portal[briefing-fog]" : "mana-vault[briefing-fog]";
+                        shoreValue = fallenSpoilsPortalAhead ? 1150 : (briefingPortalAhead ? 880 : 680);
+                        reason = fallenSpoilsPortalAhead ? "dead-keeper-spoils-portal"
+                                 : (briefingPortalAhead ? "neutral-portal[briefing-fog]" : "mana-vault[briefing-fog]");
                         isIslandObjective = true;
                     } else {
                         if (!normalOrAssaultStartOk) continue;

@@ -1014,6 +1014,10 @@ namespace patch::smart_ai::detail {
             // v31.0 Wave N4-2: Empty-contact Sight backoff (1200 -> 2400 -> 4800t; preserves E9-3 lastContactTick!)
             uint32_t lastSightCheckedTick = 0u;
             uint8_t emptySightStreak = 0u;
+            // v31.0 Wave E13-2/4: Multi-Keeper FFA Vulture, Anti-Headbutt & Dead-Keeper Spoils
+            uint8_t pushFailCount = 0u;
+            uint32_t targetCooldownUntilTick = 0u;
+            uint32_t lastElimObservedTick = 0u;
         };
 
         bool fairRoomShortfallLogged = false;
@@ -1586,6 +1590,13 @@ namespace patch::smart_ai::detail {
         uint32_t lastE12TrollLeanLogTick = 0;
         uint32_t lastE12HornyHoldLogTick = 0;
         uint32_t lastE12MoodSkipLogTick = 0;
+        // v31.0 Wave E13: 3P/4P Multi-Keeper FFA Brain state (0 static, auto-reset in syncMapState)
+        bool mkModeLogged = false;
+        uint8_t initialHostileKeepers = 0u;
+        uint32_t lastMkVultureLogTick = 0u;
+        uint32_t lastMkBswLogTick = 0u;
+        uint32_t lastMkSpoilsLogTick = 0u;
+        uint32_t lastMkCloserLogTick = 0u;
 
         uint32_t lastTrapAlertTick = 0;
 
@@ -3216,6 +3227,10 @@ namespace patch::smart_ai::detail {
     }
 
     int countLivingHostileKeepers(dk2::MyComputerPlayer *cp);
+    int countLivingAlliedKeepers(dk2::MyComputerPlayer *cp);
+    bool isMultiKeeperFfa(dk2::MyComputerPlayer *cp);
+    bool isTeamKeeperMode(dk2::MyComputerPlayer *cp);
+    int findFallenSpoilsSlotNear(const PlayerTactics &tactics, int x, int y, uint32_t tick);
     bool isHornyWarchestHeld(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
                              uint32_t tick, int *outFloor = nullptr);
     bool canSkeletonEnterCombatPit(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
