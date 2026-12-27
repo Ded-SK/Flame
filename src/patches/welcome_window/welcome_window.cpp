@@ -588,6 +588,8 @@ struct WelcomeWindow {
 
         quickBoolCheckbox("Veteran Map Knowledge (AI Briefing)", "flame:ai:fair-static-map-briefing",
                           "ON by default: AI knows static neutral map layout (Portals, Gems, Mana Vaults, Neutral Rooms) just like a human sees on the Skirmish preview, while staying 100% blind to enemy fog-of-war. Uncheck for strict blind exploration.");
+        quickBoolCheckbox("Smart Imp Haul Pathing (Safe Rescue & Specials)", "flame:smart-imp-haul-pathing",
+                          "ON by default (Human & AI): Imps carrying/rescuing unconscious units or Dungeon Specials prefer own claimed tiles, avoid enemy territory, and route around water when a dry detour is faster. Uncheck for vanilla straight-line Imp pathing.");
         quickBoolCheckbox("No Fog of War (Player Only, SP)", "flame:player-no-fog-of-war",
                           "Reveals the dungeon & minimap strictly for the human player in Single Player. Auto-disabled in Multiplayer; Smart AI stays 100% blind behind its own fair fog-of-war.");
         quickBoolCheckbox("Spectator Mode (Watch AI vs AI, Free Camera)", "flame:spectator-mode",

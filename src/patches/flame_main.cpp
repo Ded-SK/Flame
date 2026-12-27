@@ -17,6 +17,7 @@
 #include "patches/inspect_tools.h"
 #include "patches/ai_sandbox.h"
 #include "patches/micro_patches.h"
+#include "patches/imp_haul_pathing.h"
 #include "patches/original_compatible.h"
 #include "tools/bug_hunter.h"
 #include "tools/command_line.h"
@@ -663,6 +664,45 @@ namespace {
         }
     }
 
+    // v31.0 IMP-3 Hook A @ 0x004718BB (CState_gotoLoc -> call 0x004D0F60):
+    // Captures nextState ([esp+0x28] on entry via 5-byte CALL) into g_pendingGotoNextState,
+    // invokes 0x004D0F60 (__thiscall, ret 0x0C), and unconditionally resets g_pendingGotoNextState = -1.
+    __declspec(naked) void cState_4718BB_impGotoNextStateHook() {
+        __asm {
+            mov  eax, dword ptr [esp + 0x28]
+            mov  dword ptr [patch::smart_imp_haul_pathing::g_pendingGotoNextState], eax
+            push dword ptr [esp + 0x0C]
+            push dword ptr [esp + 0x0C]
+            push dword ptr [esp + 0x0C]
+            mov  eax, 0x004D0F60
+            call eax
+            mov  dword ptr [patch::smart_imp_haul_pathing::g_pendingGotoNextState], -1
+            ret  0x0C
+        }
+    }
+
+    // v31.0 IMP-3 Hook B @ 0x004D5150 (MyPilotNavigation_4D5100 -> call 0x004D0E10, __cdecl):
+    // Calls impHaulTryCalcPath(esi=nav, outBuf, startX16, startY16, endX16, endY16).
+    // Returns directly to 0x004D5155 if handled (eax!=0), else tail-jumps cleanly to vanilla 0x004D0E10.
+    __declspec(naked) void myPilotNav_4D5150_impHaulPathHook() {
+        __asm {
+            push dword ptr [esp + 0x14]
+            push dword ptr [esp + 0x14]
+            push dword ptr [esp + 0x14]
+            push dword ptr [esp + 0x14]
+            push dword ptr [esp + 0x14]
+            push esi
+            call patch::smart_imp_haul_pathing::impHaulTryCalcPath
+            add  esp, 0x18
+            test eax, eax
+            jz   imp_haul_fallback_vanilla
+            ret
+        imp_haul_fallback_vanilla:
+            mov  eax, 0x004D0E10
+            jmp  eax
+        }
+    }
+
     bool patchNByteJmp(uintptr_t addr, const uint8_t *expected, size_t len, void *target) {
         if (len < 5u) return false;
         auto *dst = reinterpret_cast<uint8_t *>(addr);
@@ -670,6 +710,22 @@ namespace {
         DWORD oldProt = 0;
         if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
         dst[0] = 0xE9;
+        int32_t rel = (int32_t) ((uintptr_t) target - (addr + 5u));
+        std::memcpy(dst + 1, &rel, 4);
+        for (size_t i = 5u; i < len; ++i) dst[i] = 0x90;
+        DWORD dummy = 0;
+        VirtualProtect(dst, len, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), dst, len);
+        return true;
+    }
+
+    bool patchNByteCall(uintptr_t addr, const uint8_t *expected, size_t len, void *target) {
+        if (len < 5u) return false;
+        auto *dst = reinterpret_cast<uint8_t *>(addr);
+        if (std::memcmp(dst, expected, len) != 0) return false;
+        DWORD oldProt = 0;
+        if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+        dst[0] = 0xE8;
         int32_t rel = (int32_t) ((uintptr_t) target - (addr + 5u));
         std::memcpy(dst + 1, &rel, 4);
         for (size_t i = 5u; i < len; ++i) dst[i] = 0x90;
@@ -747,16 +803,21 @@ namespace {
         bool okTask507B = patchNByteJmp(0x00507BBBu, kExpTask507B, sizeof(kExpTask507B), (void *) &playerTaskStack_507BB0_nullGuard);
         bool okCam4412 = patchNByteJmp(0x00441250u, kExpCam4412, sizeof(kExpCam4412), (void *) &cBridge_441250_fpsSafeCameraShake);
         bool okTrap76 = false, okAnger24 = false, okPay11 = false;
+        bool okImpGoto4718 = false, okImpNav4D51 = false;
         if (!patch::original_compatible::enable) {
             okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
             okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
             okPay11   = patchNByteJmp(0x004BE206u, kExpPay11,   sizeof(kExpPay11),   (void *) &cPlayer_4BE206_paydayCtaFix);
+            static const uint8_t kExpGoto4718BB[5] = {0xE8, 0xA0, 0xF6, 0x05, 0x00};
+            static const uint8_t kExpNav4D5150[5]  = {0xE8, 0xBB, 0xBC, 0xFF, 0xFF};
+            okImpGoto4718 = patchNByteCall(0x004718BBu, kExpGoto4718BB, sizeof(kExpGoto4718BB), (void *) &cState_4718BB_impGotoNextStateHook);
+            okImpNav4D51  = patchNByteCall(0x004D5150u, kExpNav4D5150,  sizeof(kExpNav4D5150),  (void *) &myPilotNav_4D5150_impHaulPathHook);
         }
-        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d cr469C=%d br5023=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d",
+        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d cr469C=%d br5023=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d impGoto4718=%d impNav4D51=%d",
                         (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0,
                         (int) okEff446, (int) okEff446E, (int) okEff446D, (int) okRoom4FC, (int) okMap4545, (int) okMap4549, (int) okSt47B5,
                         (int) okBr43DA, (int) okBr4484, (int) okCr469C, (int) okBr5023, (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
-                        (int) okTrap76, (int) okAnger24, (int) okPay11);
+                        (int) okTrap76, (int) okAnger24, (int) okPay11, (int) okImpGoto4718, (int) okImpNav4D51);
     }
 
 }  // namespace
@@ -979,6 +1040,7 @@ void patch::resetEngineGameplayFixes() {
     g_shakeOffX = 0;
     g_shakeOffY = 0;
     g_shakeTickAdvanced = false;
+    patch::smart_imp_haul_pathing::reset();
 }
 
 void patch::tickEngineGameplayFixes(dk2::CWorld *world) {

@@ -155,6 +155,7 @@ add_library(${TARGET} SHARED
         patches/replace_mouse_dinput_to_user32.cpp
         patches/use_wheel_to_zoom.cpp
         patches/micro_patches.cpp
+        patches/imp_haul_pathing.cpp
         patches/smart_ai/smart_ai_config.cpp
         patches/smart_ai/smart_ai_core.cpp
         patches/smart_ai/smart_ai_spells.cpp

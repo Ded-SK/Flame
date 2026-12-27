@@ -2760,16 +2760,51 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
                                            (int) tgt.tileX, (int) tgt.tileY)) {
             dropX = tgt.tileX;
             dropY = tgt.tileY;
-        } else if (tgt.strictExactDrop
-                   || !findValidDropTileAroundPoint(cp->world, cp->cplayer->f0_tagId, bestImp,
-                                                    tgt.tileX, tgt.tileY, 8, dropX, dropY)) {
+        } else if (tgt.strictExactDrop) {
             continue;
         } else {
-            // v29.0 A10-12: Verify real walkable path <= 8 steps (blocks walls AND locked doors!)
+            // v29.0 A10-12 + v31.0 IMP-4: Verify real walkable path <= 8 steps AND among equal-walkDist own
+            // fallback tiles, prefer cells with 0 visible enemy 4-neighbors (strictly visGrid-only!).
             const uint8_t *rWalk = computeLocalWalkDist(cp, *tactics, (int) tgt.tileX, (int) tgt.tileY, 8);
-            if (sampleLocalWalkDist(rWalk, (int) tgt.tileX, (int) tgt.tileY, (int) dropX, (int) dropY) > 8u) {
-                continue;
+            int visWImp = 0, visHImp = 0;
+            const std::vector<uint8_t> &visImp = getFairVisibilityGrid(cp, *tactics, 3, 5, visWImp, visHImp);
+            uint16_t myTagR = cp->cplayer->f0_tagId;
+            uint8_t bestWd = 255u;
+            int bestEnAdj = 99;
+            int bestDistSq = INT32_MAX;
+            bool foundFallbackR = false;
+            constexpr int kR4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (int dy = -8; dy <= 8; ++dy) {
+                int cy = (int) tgt.tileY + dy;
+                for (int dx = -8; dx <= 8; ++dx) {
+                    int cx = (int) tgt.tileX + dx;
+                    if (!cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) continue;
+                    uint8_t wd = sampleLocalWalkDist(rWalk, (int) tgt.tileX, (int) tgt.tileY, cx, cy);
+                    if (wd > 8u || wd > bestWd) continue;
+                    if (!dk2::checkPlayerAllowToDrop(cp->world, myTagR, (dk2::CThing *) bestImp, cx, cy)) continue;
+                    int enAdj = 0;
+                    for (int d = 0; d < 4; ++d) {
+                        int nx = cx + kR4[d][0], ny = cy + kR4[d][1];
+                        if (!isGridCellVisible(visImp, visWImp, visHImp, nx, ny)) continue;
+                        dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                        if (!nme) continue;
+                        uint16_t ow = (uint16_t) (nme->_playerIdFFF & 0x0FFFu);
+                        if (ow != 0u && ow != myTagR && ow != dk2::g_neutralPlayerId && isHostileKeeperId(cp, ow)) {
+                            ++enAdj;
+                        }
+                    }
+                    int dSq = dx * dx + dy * dy;
+                    if (wd < bestWd || (wd == bestWd && (enAdj < bestEnAdj || (enAdj == bestEnAdj && dSq < bestDistSq)))) {
+                        bestWd = wd;
+                        bestEnAdj = enAdj;
+                        bestDistSq = dSq;
+                        dropX = (uint16_t) cx;
+                        dropY = (uint16_t) cy;
+                        foundFallbackR = true;
+                    }
+                }
             }
+            if (!foundFallbackR) continue;
         }
 
         bool moved = safeMoveCreatureToTile(cp, bestImp, dropX, dropY, "unconscious-rescue");

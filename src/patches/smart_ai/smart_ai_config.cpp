@@ -1682,3 +1682,27 @@ void patch::smart_ai::appendExternalAiLogLine(const char *line) {
     detail::aiLog("%s", line);
 }
 
+void patch::smart_ai::logExternal(const char *msg) {
+    if (!msg || !msg[0]) return;
+    if (enabled()) {
+        detail::aiLog("%s", msg);
+    } else {
+        patch::log::dbg("%s", msg);
+    }
+}
+
+bool patch::smart_ai::isTileFairlyKnownForPlayer(dk2::CPlayer *player, int x, int y) {
+    if (!player || !player->pComputerPlayer || player->computerPlayerOn == 0u) return false;
+    detail::PlayerTactics *tactics = detail::findTactics(player->pComputerPlayer);
+    if (!tactics) return false;
+    if (tactics->revealMapSpecialActive) return true;
+    if (detail::isTileExplored(*tactics, x, y)) return true;
+    for (int i = 0; i < 3; ++i) {
+        const auto &slot = tactics->visCache[i];
+        if (slot.valid && detail::isGridCellVisible(slot.grid, slot.w, slot.h, x, y)) {
+            return true;
+        }
+    }
+    return false;
+}
+

@@ -48,6 +48,8 @@ namespace patch::smart_ai {
     void onSaveGame(dk2::CWorld *world, const char *savePath);
     void onLoadGame(dk2::CWorld *world, const char *savePath);
     std::wstring getMatchLogsDirW();
+    void logExternal(const char *msg);
+    bool isTileFairlyKnownForPlayer(dk2::CPlayer *player, int x, int y);
 
     /**
      * Applies one-time tuning to a freshly initialized computer player.

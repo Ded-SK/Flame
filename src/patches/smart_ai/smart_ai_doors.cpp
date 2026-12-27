@@ -2175,33 +2175,42 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
             dropX = bestX;
             dropY = bestY;
             haveDrop = true;
-        } else if (!bestStrictExact && findValidDropTileAroundPoint(cp->world, myTag, bestImp, bestX, bestY, 3, dropX, dropY)) {
-            // v29.0 A10-12: Verify real walkable path <= 8 steps (blocks walls AND locked doors!)
-            const uint8_t *pWalk = computeLocalWalkDist(cp, *tactics, (int) bestX, (int) bestY, 8);
-            if (sampleLocalWalkDist(pWalk, (int) bestX, (int) bestY, (int) dropX, (int) dropY) <= 8u) {
-                haveDrop = true;
-            }
         } else if (!bestStrictExact) {
-            // v15.3 + v28.0 Phase F8 (#34): Prisoner lies on neutral/enemy floor — compute local walk dist ONCE,
-            // step 1 tile at a time (s=1..8) toward Heart, and cap fallback distance to <= 6 (<= 8 for Lv4+ Imp)
-            // with real walkDist <= 8 so Imps never trek 18 tiles through enemy territory!
-            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-            if (heart) {
-                const uint8_t *wDist =
-                    computeLocalWalkDist(cp, *tactics, (int) bestX, (int) bestY, 8);
-                int maxFallbackDist = (bestImp->level >= 4) ? 8 : 6;
-                int dxH = (int) heart->x - (int) bestX;
-                int dyH = (int) heart->y - (int) bestY;
-                double lenH = std::max(1.0, std::sqrt((double) (dxH * dxH + dyH * dyH)));
-                for (int s = 1; s <= maxFallbackDist && !haveDrop; ++s) {
-                    int px = (int) bestX + (int) std::lround((double) dxH * s / lenH);
-                    int py = (int) bestY + (int) std::lround((double) dyH * s / lenH);
-                    if (px < 1 || py < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) px, (uint32_t) py)) continue;
-                    if (findValidDropTileAroundPoint(cp->world, myTag, bestImp, (uint16_t) px, (uint16_t) py, 2, dropX, dropY)) {
-                        int dToP = std::max(std::abs((int) dropX - (int) bestX), std::abs((int) dropY - (int) bestY));
-                        if (dToP <= maxFallbackDist && sampleLocalWalkDist(wDist, (int) bestX, (int) bestY, (int) dropX, (int) dropY) <= 8u) {
-                            haveDrop = true;
+            // v29.0 A10-12 + v31.0 IMP-4: Find closest walkable own fallback tile (<= 6 / <= 8 for Lv4+ Imp)
+            // and among equal-walkDist cells, prefer 0 visible enemy 4-neighbors (strictly visGrid-only!).
+            const uint8_t *wDist = computeLocalWalkDist(cp, *tactics, (int) bestX, (int) bestY, 8);
+            int maxFallbackDist = (bestImp->level >= 4) ? 8 : 6;
+            uint8_t bestWdP = 255u;
+            int bestEnAdjP = 99;
+            int bestDistSqP = INT32_MAX;
+            constexpr int kP4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (int dy = -maxFallbackDist; dy <= maxFallbackDist; ++dy) {
+                int cy = (int) bestY + dy;
+                for (int dx = -maxFallbackDist; dx <= maxFallbackDist; ++dx) {
+                    int cx = (int) bestX + dx;
+                    if (cx < 1 || cy < 1 || !cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) continue;
+                    uint8_t wd = sampleLocalWalkDist(wDist, (int) bestX, (int) bestY, cx, cy);
+                    if (wd > 8u || wd > bestWdP) continue;
+                    if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) bestImp, cx, cy)) continue;
+                    int enAdj = 0;
+                    for (int d = 0; d < 4; ++d) {
+                        int nx = cx + kP4[d][0], ny = cy + kP4[d][1];
+                        if (!isGridCellVisible(visGrid, visW, visH, nx, ny)) continue;
+                        dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                        if (!nme) continue;
+                        uint16_t ow = (uint16_t) (nme->_playerIdFFF & 0x0FFFu);
+                        if (ow != 0u && ow != myTag && ow != dk2::g_neutralPlayerId && isHostileKeeperId(cp, ow)) {
+                            ++enAdj;
                         }
+                    }
+                    int dSq = dx * dx + dy * dy;
+                    if (wd < bestWdP || (wd == bestWdP && (enAdj < bestEnAdjP || (enAdj == bestEnAdjP && dSq < bestDistSqP)))) {
+                        bestWdP = wd;
+                        bestEnAdjP = enAdj;
+                        bestDistSqP = dSq;
+                        dropX = (uint16_t) cx;
+                        dropY = (uint16_t) cy;
+                        haveDrop = true;
                     }
                 }
             }
