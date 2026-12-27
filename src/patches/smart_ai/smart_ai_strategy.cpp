@@ -3332,18 +3332,17 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
     bool truceActiveScout = isPeaceTruceActive(tick);
     uint16_t activeGoldTasksScout = cp->cplayer->taskStack ? cp->cplayer->taskStack->numberInTaskList[2] : 0u;
     bool richEnoughNoGoldScout = (cp->cplayer->money >= 12000 || activeGoldTasksScout >= 3u);
-    // v29.0 A16-76: Controlled SK_* Hero-Pocket Breach — once Prison+Torture are ready and army is strong,
-    // allow digging into 1 nearby HeroPocket (poi.kind == 5) to capture & convert Monks/Wizards/Knights/Giants!
+    // v29.0 A16-76 + v31.0 Wave N2-1/N2-2/N2-4: Unified SSOT isHeroCapturePipelineReady & ActiveObjective!
+    const auto &activeObjScout = evaluateBestMapObjective(cp, *tactics, tick);
     bool allowHeroPocketBreach = false;
     {
         RoomInventory hpInv;
         collectRoomInventory(cp, hpInv);
         const PlayerTactics::BeliefBlackboard &hpBb = refreshBeliefBlackboard(cp, *tactics);
         bool isCrusaderHp = (tactics->archetype == PlayerTactics::KeeperArchetype::HeroCrusader);
-        if (!truceActiveScout && !tactics->situation.heartInDanger && !hasRealCombatImpl(cp)
-            && tick >= 2400u && hpInv.prison.functionalRooms > 0 && hpInv.prison.used < hpInv.prison.capacity
-            && hpInv.torture.functionalRooms > 0 && hpBb.livingCombatCount >= 12
-            && (hpBb.avgCombatLevelX10 >= (isCrusaderHp ? 24 : 32))) {
+        if (!truceActiveScout && !hasRealCombatImpl(cp)
+            && tick >= 2400u && isHeroCapturePipelineReady(cp, tactics, &hpInv)
+            && (hpBb.avgCombatLevelX10 >= (isCrusaderHp ? 24 : 30))) {
             allowHeroPocketBreach = true;
         }
     }
@@ -3399,7 +3398,8 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
         int dx = (int) poi.x - (int) heart->x;
         int dy = (int) poi.y - (int) heart->y;
         int chebPoiS = std::max(std::abs(dx), std::abs(dy));
-        if (poi.kind == PlayerTactics::StaticPoi::kHeroPocket && chebPoiS > 32) continue;
+        // v31.0 Wave N2-4: Expand HeroPocket radius 32 -> 36 strictly when isHeroCapturePipelineReady!
+        if (poi.kind == PlayerTactics::StaticPoi::kHeroPocket && chebPoiS > 36) continue;
         // v29.0 A16-57: In opening (<4500t), skip distant (>35 tiles) enemy-half ManaVaults & GoldHints
         // that cause 650x barrier cooldown=1200/3600/7200 loops, and reward ownHalf POIs (+400)!
         if (tick < 4500u && !poi.ownHalf
@@ -3407,7 +3407,11 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             && chebPoiS > 35) {
             continue;
         }
-        int prio = weight + (poi.ownHalf ? 400 : 0) - (dx * dx + dy * dy) - (int) poi.failCount * 400;
+        int objBoostS = (activeObjScout.horizon != 0u && poi.failCount == 0u
+                         && std::abs((int) poi.x - (int) activeObjScout.x) <= 3
+                         && std::abs((int) poi.y - (int) activeObjScout.y) <= 3)
+                        ? 350 : 0;
+        int prio = weight + (poi.ownHalf ? 400 : 0) + objBoostS - (dx * dx + dy * dy) - (int) poi.failCount * 400;
 
         int ins = std::min(candCount, 5);
         while (ins > 0 && prio > candidates[ins - 1].priority) {
@@ -3732,7 +3736,10 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             int corridorTiles = strictFogDeepExploration()
                                 ? ((cp->cplayer->money < 3000 || tactics->goldStallRecoveries > 0) ? 8 : 6)
                                 : 5;
-            int tagged = dispatchDigCorridorToward(cp, targetX, targetY, corridorTiles, digX, digY, frontierDistSq);
+            bool isHeroPocketDig = (selectedPoi && selectedPoi->kind == PlayerTactics::StaticPoi::kHeroPocket);
+            int maxDevScout = isHeroPocketDig ? 10 : -1;
+            int tagged = dispatchDigCorridorToward(cp, targetX, targetY, corridorTiles, digX, digY, frontierDistSq,
+                                                   nullptr, false, maxDevScout, isHeroPocketDig);
             uint16_t clampedDist = (uint16_t) std::min(frontierDistSq, 0xFFFE);
             if (tagged > 0) {
                 // v15.0 Phase 2 (Hotheart anti-stall): if a sector dig repeats twice with <=1 area growth,
@@ -3767,8 +3774,9 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
                 }
                 tactics->sameScoutDropStreak = 0;
                 tactics->strictScoutRingStalls = 0;
-                aiLog("[smart_ai] smart-scouting: player=%d tick=%u dig-corridor %d tile(s) at (%d,%d) toward (%d,%d %s)",
-                      (int) myTag, tick, tagged, digX, digY, targetX, targetY, targetKind);
+                aiLog("[smart_ai] smart-scouting: player=%d tick=%u dig-corridor %d tile(s) at (%d,%d) toward (%d,%d %s)%s",
+                      (int) myTag, tick, tagged, digX, digY, targetX, targetY, targetKind,
+                      isHeroPocketDig ? " [N2-hero-breach-ready]" : "");
                 return (char) (tendancySpeedLeft - 1);
             }
 

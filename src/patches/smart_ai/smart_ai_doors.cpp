@@ -3395,18 +3395,23 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
         }
         RoomInventory inv;
         collectRoomInventory(cp, inv);
-        // v29.0 A4-2 (#59 Mine #5): For SEALED Hero chambers (breach-chamber), require BOTH functional Prison
-        // (size >= 9, free >= 3) AND functional TortureRoom (if available on map!) before breaking open the wall!
-        bool tortureReadyForHeroes = (inv.torture.functionalRooms > 0
-                                      || cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) != 3
-                                      || isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
+        // v31.0 Wave N2-1 (Unified SSOT isHeroCapturePipelineReady): Fixes fun_4BAB20 != 3 bug (status==2
+        // researching in Library is now strictly blocked; status==0 Torture-less maps cleanly allowed!).
+        bool pipelineReady = isHeroCapturePipelineReady(cp, tactics, &inv);
+        if (!pipelineReady) {
+            if (tactics->lastHeroPipelineGateLogTick == 0u || tick < tactics->lastHeroPipelineGateLogTick
+                || (tick - tactics->lastHeroPipelineGateLogTick) >= 300u) {
+                tactics->lastHeroPipelineGateLogTick = tick;
+                aiLog("[smart_ai] hero-harvest: player=%d tick=%u held chamber (%u,%u) prison=%d(%d/%d) tort=%d(st=%d) army=%d [N2-hero-pipeline-gate]",
+                      (int) myTag, tick, (unsigned) tactics->goodHeroX, (unsigned) tactics->goodHeroY,
+                      inv.prison.functionalRooms, inv.prison.used, inv.prison.capacity,
+                      inv.torture.functionalRooms, (int) cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom),
+                      tactics->situation.combatCount);
+            }
+        }
         if (tactics->goodHeroBreachAttempts < 3u
-            && hasLibraryOrUnavailable(cp, inv)
-            && inv.prison.functionalRooms > 0 && inv.prison.slabs >= 9
-            && (inv.prison.capacity - inv.prison.used) >= 3
-            && tortureReadyForHeroes
+            && pipelineReady
             && tactics->situation.valid
-            && tactics->situation.combatCount >= 7
             && tactics->situation.avgHpPct >= 75) {
             int ownPower = 0;
             for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
@@ -3421,14 +3426,15 @@ char patch::smart_ai::tickNeutralAndHeroHarvest(dk2::MyComputerPlayer *cp, char 
                 if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, tactics->goodHeroX, tactics->goodHeroY)) {
                     ++tactics->goodHeroBreachAttempts;
                     int digX = -1, digY = -1, fDistSq = INT32_MAX;
+                    // v31.0 Wave N2-4: Enforce maxDeviationFromGoal=10 & allowHeroBreach=true (0 far_dig >= 15t!)
                     int tagged = dispatchDigCorridorToward(cp, (int) tactics->goodHeroX, (int) tactics->goodHeroY,
-                                                           6, digX, digY, fDistSq);
+                                                           6, digX, digY, fDistSq, nullptr, false, 10, true);
                     if (tagged > 0) {
                         ++tactics->heroHarvestDispatches;
-                        aiLog("[smart_ai] hero-harvest: player=%d tick=%u mode=breach-chamber heroes=%d(pwr=%d,maxLv=%d) at (%u,%u) ownPwr=%d prison=%d/%d tagged=%d at (%d,%d) (attempt=%u total=%d)",
+                        aiLog("[smart_ai] hero-harvest: player=%d tick=%u mode=breach-chamber heroes=%d(pwr=%d,maxLv=%d) at (%u,%u) ownPwr=%d prison=%d/%d tort=%d tagged=%d at (%d,%d) (attempt=%u total=%d) [N2-hero-breach-ready]",
                               (int) myTag, tick, tactics->goodHeroCount, heroPwr, tactics->goodHeroMaxLevel,
                               (unsigned) tactics->goodHeroX, (unsigned) tactics->goodHeroY,
-                              ownPower, inv.prison.used, inv.prison.capacity,
+                              ownPower, inv.prison.used, inv.prison.capacity, inv.torture.functionalRooms,
                               tagged, digX, digY, (unsigned) tactics->goodHeroBreachAttempts,
                               tactics->heroHarvestDispatches);
                         return (char) (tendancySpeedLeft - 1);

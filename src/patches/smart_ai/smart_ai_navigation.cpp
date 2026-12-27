@@ -350,6 +350,260 @@ namespace patch::smart_ai::detail {
         return true;
     }
 
+    // v31.0 Wave N2-1: Unified Hero Capture Pipeline SSOT (delegates directly to isHeroPocketBreachAllowed,
+    // zero duplication! Adds Library + >=3x3 Prison with >=3 free cells for controlled chamber breaches).
+    bool isHeroCapturePipelineReady(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                                    const RoomInventory *optInv) {
+        if (!isHeroPocketBreachAllowed(cp, tactics)) return false;
+        RoomInventory localInv;
+        const RoomInventory *invPtr = optInv;
+        if (!invPtr) {
+            collectRoomInventory(cp, localInv);
+            invPtr = &localInv;
+        }
+        if (!hasLibraryOrUnavailable(cp, *invPtr)) return false;
+        int prisonState = (int) cp->cplayer->fun_4BAB20(CRoom_typeId_Prison);
+        if (prisonState != 0 && !isRoomBuildDisabled(cp, CRoom_typeId_Prison)) {
+            if (invPtr->prison.slabs < 9 || (invPtr->prison.capacity - invPtr->prison.used) < 3) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // v31.0 Wave N2-2: Unified Fair Map-Objective Planner (Short / Mid / Long Horizon arbiter).
+    // 100% Fair visGrid-only & briefingPois-only (0 maphack), strict-fog safe, pauses Short/Mid on UnderSiege!
+    const PlayerTactics::ActiveObjective &evaluateBestMapObjective(dk2::MyComputerPlayer *cp,
+                                                                   PlayerTactics &tactics,
+                                                                   uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return tactics.activeObjective;
+        if (tactics.situation.heartInDanger || tactics.macroPhase == PlayerTactics::MacroPhase::UnderSiege) {
+            if (tactics.activeObjective.horizon == 1u || tactics.activeObjective.horizon == 2u) {
+                tactics.activeObjective.horizon = 0u;
+                tactics.activeObjective.lockUntilTick = 0u;
+            }
+            return tactics.activeObjective;
+        }
+        if (tactics.lastObjectiveEvalTick != 0u && tick >= tactics.lastObjectiveEvalTick
+            && (tick - tactics.lastObjectiveEvalTick) < 60u && tactics.activeObjective.horizon != 0u) {
+            return tactics.activeObjective;
+        }
+        tactics.lastObjectiveEvalTick = tick;
+
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return tactics.activeObjective;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+
+        // Count owned portals & evaluate pipeline readiness
+        int ownedPortals = 0;
+        {
+            uint16_t rt = cp->cplayer->roomList;
+            for (int g = 0; g < 128 && isValidRoomTag(rt); ++g) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rt];
+                if (!rm) break;
+                if (!rm->destroyed && !rm->beingDeleted && rm->typeId == CRoom_typeId_Entrance) ++ownedPortals;
+                if (rm->playerRoomListNodeY == rt) break;
+                rt = rm->playerRoomListNodeY;
+            }
+        }
+        bool truceNow = isPeaceTruceActive(tick);
+        bool heroReady = !truceNow && isHeroCapturePipelineReady(cp, &tactics);
+        int maxMana = std::max(1, cp->cplayer->maxMana);
+        int manaPct = std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / maxMana), 0, 100);
+
+        auto isObjBackedOff = [&](int ox, int oy) -> bool {
+            for (int fi = 0; fi < 8; ++fi) {
+                if (tactics.failedNeutralDigUntil[fi] > tick
+                    && std::abs((int) tactics.failedNeutralDigX[fi] - ox) <= 3
+                    && std::abs((int) tactics.failedNeutralDigY[fi] - oy) <= 3) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto isVisiblyCaptured = [&](int ox, int oy, bool isHeroTarget) -> bool {
+            if (!isGridCellVisible(visGrid, visW, visH, ox, oy)) return false;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(ox, oy);
+            if (!me) return false;
+            uint16_t ow = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+            if (ow == myTag) return true;
+            if (ow != 0u && ow != dk2::g_neutralPlayerId && isHostileKeeperId(cp, ow)) {
+                if (isHeroTarget && ow == dk2::g_goodPlayerId) return false;
+                return true;
+            }
+            return false;
+        };
+
+        // Pick best candidate across Short (1) > Mid (2) > Long (3) horizons
+        PlayerTactics::ActiveObjective best;
+        int bestScore = INT32_MIN;
+        auto consider = [&](uint16_t ox, uint16_t oy, uint8_t kind, uint8_t horizon, int score,
+                            int vHeroPwr = 0, uint8_t vHeroCnt = 0u) {
+            if (ox == 0u && oy == 0u) return;
+            if (best.horizon == 0u || horizon < best.horizon || (horizon == best.horizon && score > bestScore)) {
+                best.x = ox;
+                best.y = oy;
+                best.kind = kind;
+                best.horizon = horizon;
+                best.verifiedHeroPwr = vHeroPwr;
+                best.verifiedHeroCnt = vHeroCnt;
+                bestScore = score;
+            }
+        };
+
+        // 1) Fairly revealed neutral rooms (works in BOTH briefing=true AND strict-fog!)
+        dk2::CPlayer *neutralPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId);
+        if (neutralPl) {
+            uint16_t nrt = neutralPl->roomList;
+            for (int g = 0; g < 128 && isValidRoomTag(nrt); ++g) {
+                dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[nrt];
+                if (!rm) break;
+                if (!rm->destroyed && !rm->beingDeleted) {
+                    int px = (int) rm->centrePos.x, py = (int) rm->centrePos.y;
+                    if ((isGridCellVisible(visGrid, visW, visH, px, py) || isTileExplored(tactics, px, py))
+                        && !isObjBackedOff(px, py)) {
+                        int dSq = (px - (int) heart->x) * (px - (int) heart->x)
+                                  + (py - (int) heart->y) * (py - (int) heart->y);
+                        if (rm->typeId == CRoom_typeId_Entrance && ownedPortals < 2) {
+                            consider((uint16_t) px, (uint16_t) py, PlayerTactics::StaticPoi::kPortal, 1u, 6000 - dSq);
+                        } else if (dSq <= 26 * 26
+                                   && (rm->typeId == CRoom_typeId_CombatPit || rm->typeId == CRoom_typeId_Library
+                                       || rm->typeId == CRoom_typeId_Workshop || rm->typeId == CRoom_typeId_Temple)) {
+                            dk2::CRoom *ownR = nullptr;
+                            bool missing = (cp->cplayer->findRoomOfType((char) rm->typeId, &ownR) == 0);
+                            consider((uint16_t) px, (uint16_t) py, PlayerTactics::StaticPoi::kNeutralRoom, 1u,
+                                     (missing ? 5200 : 4200) - dSq);
+                        }
+                    }
+                }
+                if (rm->playerRoomListNodeY == nrt) break;
+                nrt = rm->playerRoomListNodeY;
+            }
+        }
+
+        // 2) Discovered unguarded/guarded Magic Special Boxes & Free Neutral Creatures (100% fair!)
+        for (size_t si = 0; si < sizeof(tactics.discoveredSpecials) / sizeof(tactics.discoveredSpecials[0]); ++si) {
+            const auto &ss = tactics.discoveredSpecials[si];
+            if (!ss.used) continue;
+            int dSq = ((int) ss.x - (int) heart->x) * ((int) ss.x - (int) heart->x)
+                      + ((int) ss.y - (int) heart->y) * ((int) ss.y - (int) heart->y);
+            if (ss.guardPower == 0) {
+                consider(ss.x, ss.y, 6u, 1u, 5400 - dSq);
+            } else if (heroReady) {
+                consider(ss.x, ss.y, 6u, 2u, 3800 - dSq);
+            }
+        }
+        for (size_t ni = 0; ni < sizeof(tactics.discoveredNeutrals) / sizeof(tactics.discoveredNeutrals[0]); ++ni) {
+            const auto &ns = tactics.discoveredNeutrals[ni];
+            if (!ns.used || ns.attempts >= 3u) continue;
+            int dSq = ((int) ns.x - (int) heart->x) * ((int) ns.x - (int) heart->x)
+                      + ((int) ns.y - (int) heart->y) * ((int) ns.y - (int) heart->y);
+            consider(ns.x, ns.y, 7u, 1u, 5000 - dSq);
+        }
+
+        // 3) Static map briefing POIs (strictly when fairStaticMapBriefing() is enabled)
+        if (patch::smart_ai::fairStaticMapBriefing()) {
+            for (const PlayerTactics::StaticPoi &poi : tactics.briefingPois) {
+                if (poi.scouted || poi.failCount > 0u || isPoiOnCooldown(poi, tick)
+                    || isObjBackedOff((int) poi.x, (int) poi.y)) continue;
+                bool isHeroPoi = (poi.kind == PlayerTactics::StaticPoi::kHeroPocket);
+                if (isVisiblyCaptured((int) poi.x, (int) poi.y, isHeroPoi)) continue;
+                int dx = (int) poi.x - (int) heart->x;
+                int dy = (int) poi.y - (int) heart->y;
+                int dSq = dx * dx + dy * dy;
+                int cheb = std::max(std::abs(dx), std::abs(dy));
+                if (poi.kind == PlayerTactics::StaticPoi::kPortal && ownedPortals < 2) {
+                    if (poi.ownHalf || ownedPortals == 0) {
+                        consider(poi.x, poi.y, poi.kind, 1u, 5800 - dSq);
+                    } else if (!truceNow && tick >= 3000u) {
+                        consider(poi.x, poi.y, poi.kind, 3u, 3000 - dSq);
+                    }
+                } else if (poi.kind == PlayerTactics::StaticPoi::kNeutralRoom && dSq <= 26 * 26) {
+                    consider(poi.x, poi.y, poi.kind, 1u, 4600 - dSq);
+                } else if (poi.kind == PlayerTactics::StaticPoi::kManaVault && manaPct < 75) {
+                    if (poi.ownHalf) consider(poi.x, poi.y, poi.kind, 1u, 4500 - dSq);
+                    else if (!truceNow && tick >= 4500u) consider(poi.x, poi.y, poi.kind, 3u, 2800 - dSq);
+                } else if (poi.kind == PlayerTactics::StaticPoi::kGoldHint && poi.ownHalf && cp->cplayer->money < 4000) {
+                    consider(poi.x, poi.y, poi.kind, 1u, 4300 - dSq);
+                } else if (isHeroPoi && heroReady && cheb <= 36) {
+                    // Strictly 100% visGrid-only verified hero garrison count/power (0 maphack!)
+                    int vCnt = 0, vPwr = 0;
+                    dk2::CPlayer *goodPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_goodPlayerId);
+                    if (goodPl) {
+                        // FOW-OK: guarded by isGridCellVisible before reading any hero fields!
+                        forEachOwnedCreatureSafe(goodPl, [&](dk2::CCreature *hc) -> bool {
+                            int hx = (int) (hc->f16_pos.x >> 12), hy = (int) (hc->f16_pos.y >> 12);
+                            if (!isGridCellVisible(visGrid, visW, visH, hx, hy)) return true;
+                            if (hc->f3C_health <= 0 || !hc->creatureData || isWorker(hc)
+                                || isUnconsciousBody(hc) || isEnemyHiddenOrCaptive(hc)) return true;
+                            if (std::max(std::abs(hx - (int) poi.x), std::abs(hy - (int) poi.y)) <= 8) {
+                                ++vCnt;
+                                vPwr += std::max(50, defenceFor(hc));
+                            }
+                            return true;
+                        });
+                    }
+                    int hpBonus = (tactics.archetype == PlayerTactics::KeeperArchetype::HeroCrusader) ? 600 : 0;
+                    consider(poi.x, poi.y, poi.kind, 2u, 4200 + hpBonus - dSq, vPwr, (uint8_t) std::min(vCnt, 255));
+                }
+            }
+        }
+        // 4) Live discovered Good Heroes (Mid Horizon — works in BOTH briefing & strict-fog!)
+        if (heroReady && tactics.goodHeroesSeen && (tactics.goodHeroX || tactics.goodHeroY)
+            && tick >= tactics.goodHeroLastSeenTick && (tick - tactics.goodHeroLastSeenTick) <= 1800u
+            && !isObjBackedOff((int) tactics.goodHeroX, (int) tactics.goodHeroY)) {
+            int dSq = ((int) tactics.goodHeroX - (int) heart->x) * ((int) tactics.goodHeroX - (int) heart->x)
+                      + ((int) tactics.goodHeroY - (int) heart->y) * ((int) tactics.goodHeroY - (int) heart->y);
+            consider(tactics.goodHeroX, tactics.goodHeroY, PlayerTactics::StaticPoi::kHeroPocket, 2u,
+                     4500 - dSq, tactics.goodHeroPower, (uint8_t) std::min(tactics.goodHeroCount, 255));
+        }
+
+        // Hysteresis lock: keep current locked objective unless expired, completed, backed off, or strictly higher horizon!
+        auto &cur = tactics.activeObjective;
+        bool curIsHero = (cur.kind == PlayerTactics::StaticPoi::kHeroPocket);
+        bool curStillValid = (cur.horizon != 0u && tick < cur.lockUntilTick
+                              && !isObjBackedOff((int) cur.x, (int) cur.y)
+                              && !isVisiblyCaptured((int) cur.x, (int) cur.y, curIsHero));
+        if (curStillValid && cur.kind == PlayerTactics::StaticPoi::kPortal && ownedPortals >= 2) {
+            curStillValid = false;
+        }
+        if (curStillValid && curIsHero && !heroReady) {
+            curStillValid = false;
+        }
+        if (curStillValid && patch::smart_ai::fairStaticMapBriefing() && cur.kind >= 1u && cur.kind <= 5u) {
+            for (const PlayerTactics::StaticPoi &poi : tactics.briefingPois) {
+                if (poi.kind == cur.kind
+                    && std::abs((int) poi.x - (int) cur.x) <= 2
+                    && std::abs((int) poi.y - (int) cur.y) <= 2) {
+                    if (poi.scouted || poi.failCount > 0u || isPoiOnCooldown(poi, tick)) {
+                        curStillValid = false;
+                    }
+                    break;
+                }
+            }
+        }
+        bool shouldSwitch = (!curStillValid)
+                            || (best.horizon != 0u && best.horizon < cur.horizon);
+        if (shouldSwitch) {
+            bool sameCluster = (best.kind == cur.kind && best.horizon == cur.horizon
+                                && std::max(std::abs((int) best.x - (int) cur.x),
+                                            std::abs((int) best.y - (int) cur.y)) <= 8);
+            bool changed = (!sameCluster)
+                           && (best.x != cur.x || best.y != cur.y || best.kind != cur.kind || best.horizon != cur.horizon);
+            cur = best;
+            cur.lockUntilTick = (best.horizon != 0u) ? (tick + 480u) : 0u;
+            if (changed && cur.horizon != 0u) {
+                const char *hName = (cur.horizon == 1u) ? "Short" : ((cur.horizon == 2u) ? "Mid" : "Long");
+                aiLog("[smart_ai] map-objective: player=%d tick=%u locked=(%u,%u) kind=%u horizon=%s verHero=(%u,%d) [N2-objective-lock]",
+                      (int) myTag, tick, (unsigned) cur.x, (unsigned) cur.y, (unsigned) cur.kind,
+                      hName, (unsigned) cur.verifiedHeroCnt, cur.verifiedHeroPwr);
+            }
+        }
+        return tactics.activeObjective;
+    }
+
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
                                   int &outStartX, int &outStartY, int &outBestFrontierDistSq,
                                   const std::vector<uint8_t> *seedMask, bool allowEnemyWall,
@@ -1186,8 +1440,20 @@ namespace patch::smart_ai::detail {
         if (!heart) return false;
 
         uint16_t myTag = cp->cplayer->f0_tagId;
-        dk2::CRoom *existingEntrance = nullptr;
-        bool hasEntrance = (cp->cplayer->findRoomOfType(CRoom_typeId_Entrance, &existingEntrance) != 0);
+        int ownedPortalsProspect = 0;
+        {
+            uint16_t prt = cp->cplayer->roomList;
+            for (int pg = 0; pg < 128 && isValidRoomTag(prt); ++pg) {
+                dk2::CRoom *prm = (dk2::CRoom *) dk2::sceneObjects[prt];
+                if (!prm) break;
+                if (!prm->destroyed && !prm->beingDeleted && prm->typeId == CRoom_typeId_Entrance) {
+                    ++ownedPortalsProspect;
+                }
+                if (prm->playerRoomListNodeY == prt) break;
+                prt = prm->playerRoomListNodeY;
+            }
+        }
+        const auto &activeObjProsp = evaluateBestMapObjective(cp, tactics, tick);
 
         bool digLogi = patch::smart_ai::smartDigLogistics();
         if (digLogi && !g_aiState.digLogisticsInitLogged) {
@@ -1223,11 +1489,12 @@ namespace patch::smart_ai::detail {
                         continue;
                     }
                 }
-            } else if (poi.kind == 1u && !hasEntrance) {
-                // Entrance portal always eligible until one exists.
-            } else if (digLogi && poi.kind == 3u && needManaPoi) {
+            } else if (poi.kind == PlayerTactics::StaticPoi::kPortal
+                       && (ownedPortalsProspect == 0 || (ownedPortalsProspect == 1 && poi.ownHalf && tick >= 1200u))) {
+                // v31.0 Wave N2-3: Allow safe own-half 2nd Portal in tryDispatchProspectDig after opening core rooms!
+            } else if (digLogi && poi.kind == PlayerTactics::StaticPoi::kManaVault && needManaPoi) {
                 // Neutral Mana Vault eligible when mana reserves or regen are below comfort floor.
-            } else if (digLogi && poi.kind == 2u && allowNeutralPoi) {
+            } else if (digLogi && poi.kind == PlayerTactics::StaticPoi::kNeutralRoom && allowNeutralPoi) {
                 // Neutral room capture eligible outside Opening when Payday is comfortable.
             } else {
                 continue;
@@ -1244,7 +1511,7 @@ namespace patch::smart_ai::detail {
             int weight = 4000;
             if (digLogi) {
                 if (poi.kind == 1u) {
-                    weight = 5200;
+                    weight = (ownedPortalsProspect == 0) ? 5200 : 4400;
                 } else if (poi.kind == 4u) {
                     weight = 3500 + std::min(12, goldTiles) * 350 + (cp->cplayer->money < 1200 ? 1500 : 0);
                 } else if (poi.kind == 3u) {
@@ -1257,6 +1524,11 @@ namespace patch::smart_ai::detail {
                 if (poi.kind == 4u && cp->cplayer->money < 600) {
                     weight = 6000;
                 }
+            }
+            if (activeObjProsp.horizon != 0u && poi.failCount == 0u
+                && std::abs((int) poi.x - (int) activeObjProsp.x) <= 3
+                && std::abs((int) poi.y - (int) activeObjProsp.y) <= 3) {
+                weight += 350;
             }
             int stallPenalty = (hasStalledTarget
                                 && std::abs((int) poi.x - tactics.lastDigTargetX) <= 2
@@ -4524,6 +4796,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             };
             int bestPX = -1, bestPY = -1, bestPScore = INT32_MAX;
             uint8_t bestPType = 0;
+            const auto &activeObjNdig = evaluateBestMapObjective(cp, *tactics, tick);
             uint16_t nrt = neutralPl->roomList;
             for (int g = 0; g < 128 && isValidRoomTag(nrt); ++g) {
                 dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[nrt];
@@ -4572,6 +4845,11 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                 else if (rty == CRoom_typeId_CombatPit && missingThisRoom) sc -= 260;
                                 else if (missingThisRoom) sc -= 160;
                                 else sc += 120;
+                                if (activeObjNdig.horizon != 0u
+                                    && std::abs(px - (int) activeObjNdig.x) <= 3
+                                    && std::abs(py - (int) activeObjNdig.y) <= 3) {
+                                    sc -= 200;
+                                }
                                 if (sc < bestPScore) {
                                     bestPScore = sc;
                                     bestPX = px;
@@ -4686,15 +4964,23 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                     aiLog("[smart_ai] fair-neutral-room-dig: player=%d tick=%u digging %d tile(s) at (%d,%d) -> neutral room=%u(%d,%d)",
                           (int) cp->cplayer->f0_tagId, tick, dug, sx, sy, (unsigned) bestPType, bestPX, bestPY);
                 } else {
-                    // v28.0 Phase F11 (#64): If an open-reachable visible neutral Portal has nothing left to dig,
-                    // drop 1 free Imp (Lv 4+ preferred!) right onto the closest own border tile to claim straight
-                    // into the Portal instead of slapping a 900t failedNeutralDigUntil ban on it!
+                    // v28.0 Phase F11 (#64) + v31.0 Wave N2-3: Expand Imp ferry from neutral Portal to open
+                    // reachable valuable NeutralRooms (CombatPit/Library/Temple/Workshop/Treasury/ManaVault)!
+                    // Strict safety guards: !isImpCarryingCargo, lastDroppedCounter>=50u, 0 visGrid enemies r<=6,
+                    // protect wall-alcove reinforcing Imps near Library/Workshop, and call rememberImpMove()!
                     bool portalImpClaimed = false;
                     uint16_t myTagP = cp->cplayer->f0_tagId;
-                    if (bestPType == CRoom_typeId_Entrance && tendancySpeedLeft > 0
+                    bool isFerryableNeutralRoom = (bestPType == CRoom_typeId_Entrance
+                                                   || bestPType == CRoom_typeId_CombatPit
+                                                   || bestPType == CRoom_typeId_Library
+                                                   || bestPType == CRoom_typeId_Temple
+                                                   || bestPType == CRoom_typeId_Workshop
+                                                   || bestPType == CRoom_typeId_Treasury
+                                                   || bestPType == 0u);
+                    if (isFerryableNeutralRoom && tendancySpeedLeft > 0
                         && !tactics->situation.heartInDanger
                         && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) bestPX, (uint16_t) bestPY)
-                        && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, bestPX, bestPY, 4) == 0) {
+                        && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, bestPX, bestPY, 6) == 0) {
                         bool impNearPortal = false;
                         for (dk2::CCreature *ic : safeOwnedCreatures(cp->cplayer)) {
                             if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || isUnconsciousBody(ic)) continue;
@@ -4710,7 +4996,14 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                             for (dk2::CCreature *ic : safeOwnedCreatures(cp->cplayer)) {
                                 if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTagP)) continue;
                                 if (cp->cplayer->hasThingInHand(ic->f0_tagId)) continue;
+                                if (isImpCarryingCargo(ic)) continue;
+                                if (ic->lastDroppedCounter < 50u || ic->cstate.currentStateId == 0x4C) continue;
                                 if (isImpOnProtectedTask(*tactics, ic, tick)) continue;
+                                if (ic->cstate.currentStateId == 21
+                                    && (isCreatureInOwnLibrary(cp->world, myTagP, ic)
+                                        || isCreatureInOwnWorkshop(cp->world, myTagP, ic))) {
+                                    continue;  // Protect wall-alcove reinforcing Imps in Library/Workshop!
+                                }
                                 if (creatureHealthPercent(ic) < 60) continue;
                                 int sc = (ic->level >= 4 ? 10000 : 0) + (ic->cstate.sub_478A20() == 5 ? 500 : 0)
                                          - std::min(distanceToThreatSq(ic, (uint16_t) bestPX, (uint16_t) bestPY), 4000);
@@ -4720,7 +5013,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                 uint16_t dropX = 0, dropY = 0;
                                 bool foundBorder = false, bestIsBorder = false;
                                 int bestDistSq = INT32_MAX;
-                                static const int kPD4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+                                constexpr int kPD4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
                                 for (int dy = -14; dy <= 14; ++dy) {
                                     int ty = bestPY + dy;
                                     if (ty < 1 || ty >= h - 1) continue;
@@ -4733,7 +5026,7 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                         if (!dme || (dme->_playerIdFFF & 0x0FFFu) != myTagP) continue;
                                         if (!isImpWalkableFloorOrBridge(cp->world, dme)) continue;
                                         if (!dk2::checkPlayerAllowToDrop(cp->world, myTagP, (dk2::CThing *) claimImp, tx, ty)) continue;
-                                        if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, tx, ty, 4) > 0) continue;
+                                        if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, tx, ty, 6) > 0) continue;
                                         bool adjUncl = false;
                                         for (int od = 0; od < 4; ++od) {
                                             int ax = tx + kPD4[od][0], ay = ty + kPD4[od][1];
@@ -4758,17 +5051,24 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                     portalImpClaimed = true;
                                     neutralDigSucceeded = true;
                                     tactics->lastPortalDigTick = tick;
+                                    rememberImpMove(*tactics, claimImp->f0_tagId, tick, true, 120);
                                     recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                                                       tactics->selfPreserveCooldownNext, claimImp->f0_tagId, tick, true);
                                     if (tendancySpeedLeft > 0) --tendancySpeedLeft;
-                                    aiLog("[smart_ai] neutral-portal-claim: player=%d tick=%u dropped imp=%d(lv%d) -> (%u,%u) toward neutral Portal(%d,%d)",
-                                          (int) myTagP, tick, (int) claimImp->f0_tagId, (int) claimImp->level,
-                                          (unsigned) dropX, (unsigned) dropY, bestPX, bestPY);
+                                    if (bestPType == CRoom_typeId_Entrance) {
+                                        aiLog("[smart_ai] neutral-portal-claim: player=%d tick=%u dropped imp=%d(lv%d) -> (%u,%u) toward neutral Portal(%d,%d)",
+                                              (int) myTagP, tick, (int) claimImp->f0_tagId, (int) claimImp->level,
+                                              (unsigned) dropX, (unsigned) dropY, bestPX, bestPY);
+                                    } else {
+                                        aiLog("[smart_ai] neutral-room-claim: player=%d tick=%u dropped imp=%d(lv%d) -> (%u,%u) toward neutral room=%u(%d,%d) [N2-neutral-room-claim]",
+                                              (int) myTagP, tick, (int) claimImp->f0_tagId, (int) claimImp->level,
+                                              (unsigned) dropX, (unsigned) dropY, (unsigned) bestPType, bestPX, bestPY);
+                                    }
                                     if (tendancySpeedLeft <= 0) return 0;
                                 }
                             }
                         } else {
-                            // Imp already claiming right beside this open neutral Portal — don't ban it!
+                            // Imp already claiming right beside this open neutral room/Portal — don't ban it!
                             portalImpClaimed = true;
                             neutralDigSucceeded = true;
                             tactics->lastPortalDigTick = tick;

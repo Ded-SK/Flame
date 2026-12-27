@@ -1752,6 +1752,20 @@ namespace patch::smart_ai::detail {
         uint32_t lastProgressRejectLogTick = 0u;
         uint32_t lastHeroPocketGuardLogTick = 0u;
         uint32_t lastNeutralDedupLogTick = 0u;
+        // v31.0 Wave N2-2: Unified Fair Map-Objective Planner (Short/Mid/Long Horizon arbiter, 0 maphack).
+        struct ActiveObjective {
+            uint16_t x = 0u;
+            uint16_t y = 0u;
+            uint8_t kind = 0u;      // StaticPoi::Kind (1..5), 6=SpecialBox, 7=NeutralCreature
+            uint8_t horizon = 0u;   // 0=None, 1=Short, 2=Mid, 3=Long
+            uint32_t lockUntilTick = 0u;
+            uint8_t failCount = 0u;
+            int verifiedHeroPwr = 0;
+            uint8_t verifiedHeroCnt = 0u;
+        };
+        ActiveObjective activeObjective;
+        uint32_t lastObjectiveEvalTick = 0u;
+        uint32_t lastHeroPipelineGateLogTick = 0u;
         // v24.2 + v26.0 Elite Creature Pattern State (bits 0..8: Almeric, Knud, Bane, Furnace, Gervaise, Dominique, Kaleb, Zachariah, Bloz)
         uint16_t eliteAttractedMask = 0;
         uint8_t activeElitePattern = 0;      // 0=none, 1..5=5x5+4corners, 6=Dominique, 7=Kaleb, 8=Zachariah, 9=Bloz
@@ -2828,6 +2842,11 @@ namespace patch::smart_ai::detail {
     bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius,
                                   const PlayerTactics *exploredFilter = nullptr);
     bool isHeroPocketBreachAllowed(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics);
+    bool isHeroCapturePipelineReady(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
+                                    const RoomInventory *optInv = nullptr);
+    const PlayerTactics::ActiveObjective &evaluateBestMapObjective(dk2::MyComputerPlayer *cp,
+                                                                   PlayerTactics &tactics,
+                                                                   uint32_t tick);
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
                                   int &outStartX, int &outStartY, int &outBestFrontierDistSq,
                                   const std::vector<uint8_t> *seedMask = nullptr,
