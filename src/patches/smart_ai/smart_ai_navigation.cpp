@@ -2741,6 +2741,284 @@ namespace patch::smart_ai::detail {
         tactics.ctaPeakEnemyEhp = 0;
         tactics.ctaPeakEnemyEhpTick = 0u;
         tactics.ctaPeakEnemyEhpKills = 0;
+        tactics.cachedFrontierTick = 0u;
+        tactics.cachedFrontierGoalX = 0u;
+        tactics.cachedFrontierGoalY = 0u;
+        tactics.cachedFrontierX = -1;
+        tactics.cachedFrontierY = -1;
+        tactics.cachedFrontierWalkDist = 0xFFFFu;
+    }
+
+    // v31.0 Wave E10a-1 ([V30-06a]): Unified Frontier-Ferry SSOT!
+    // Reverse 4-connected BFS from (goalX, goalY) strictly over visGrid-visible walkable tiles (maxSteps <= 72),
+    // zero heap allocations (reuses navCostScratch + bfsQueueScratch AFTER warming getHeartConnectedGrid),
+    // 15-tick cache with live safety re-validation on hit. Fixes silent clamp(18, 1, 12) cutoff in computeLocalWalkDist!
+    bool findFurthestSafeOwnFrontierTileToward(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        int goalX, int goalY, int maxWalkSteps,
+        int &outX, int &outY, int &outWalkDist
+    ) {
+        outX = -1;
+        outY = -1;
+        outWalkDist = 0xFFFF;
+        if (!cp || !cp->world || !cp->cplayer || visGrid.empty()) return false;
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (mapW <= 4 || mapH <= 4 || goalX < 2 || goalY < 2 || goalX >= mapW - 2 || goalY >= mapH - 2) {
+            return false;
+        }
+        int clampedMax = std::clamp(maxWalkSteps, 1, 72);
+        uint32_t tick = cp->world->getGameTick();
+        uint16_t myTag = cp->cplayer->f0_tagId;
+
+        // 15-tick cache lookup with live safety re-validation (0 stale tile if enemy/Reaper moved in!)
+        if (tactics.cachedFrontierTick != 0u
+            && tick >= tactics.cachedFrontierTick
+            && (tick - tactics.cachedFrontierTick) < 15u
+            && (int) tactics.cachedFrontierGoalX == goalX
+            && (int) tactics.cachedFrontierGoalY == goalY) {
+            if (tactics.cachedFrontierX < 0 || tactics.cachedFrontierY < 0) {
+                return false;  // Cached miss within 15t
+            }
+            if ((int) tactics.cachedFrontierWalkDist <= clampedMax) {
+                int cx = (int) tactics.cachedFrontierX;
+                int cy = (int) tactics.cachedFrontierY;
+                if (cx >= 2 && cy >= 2 && cx < mapW - 2 && cy < mapH - 2) {
+                    dk2::MyMapElement *cme = cp->world->v_getMapElem(cx, cy);
+                    if (cme && (cme->_playerIdFFF & 0x0FFFu) == myTag && !cme->sub_454110()
+                        && !isTileInCombatPitRoom(cp->world, cx, cy)
+                        && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, cx, cy, 3) == 0
+                        && !isVisibleEnemyReaperNear(cp, visGrid, visW, visH, cx, cy, 8)) {
+                        outX = cx;
+                        outY = cy;
+                        outWalkDist = (int) tactics.cachedFrontierWalkDist;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // CRITICAL: Warm getHeartConnectedGrid BEFORE touching tactics.bfsQueueScratch / tactics.navCostScratch!
+        const std::vector<uint8_t> *hcGrid = getHeartConnectedGrid(cp, false);
+        const int nCells = mapW * mapH;
+        if (!hcGrid || (int) hcGrid->size() < nCells) return false;
+
+        // Pre-collect visible hazards (enemy traps & enemy lava bridges) + visible locked/hostile doors on stack (100% visGrid-only!)
+        struct FrontierHazard {
+            int16_t x = 0;
+            int16_t y = 0;
+            uint8_t kind = 0;  // 1 = visible enemy trap, 2 = visible enemy lava bridge
+        };
+        FrontierHazard fHazards[32];
+        int fHazardCnt = 0;
+        uint16_t fDoorX[64] = {};
+        uint16_t fDoorY[64] = {};
+        int fDoorCnt = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            auto *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!other) break;
+            pTag = other->nextIdx;
+            if (other->status != 0) continue;
+            bool isHostile = (other != cp->cplayer && isHostileKeeperId(cp, other->f0_tagId));
+            // Locked own doors & visible hostile doors block corridor BFS
+            if (fDoorCnt < 64 && (other == cp->cplayer || (other->f0_tagId != dk2::g_neutralPlayerId))) {
+                uint16_t dTag = (uint16_t) other->ownedDoor_first;
+                for (int dg = 0; dg < 128 && dTag > 0u && dTag < 4096u && fDoorCnt < 64; ++dg) {
+                    auto *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+                    if (!dr) break;
+                    uint16_t nextD = dr->fC_playerNodeY;
+                    if (dr->blueprint == 0 && dr->f3C_health > 0) {
+                        int drX = (int) (dr->f16_pos.x >> 12);
+                        int drY = (int) (dr->f16_pos.y >> 12);
+                        bool hostileD = (dr->f24_playerId != myTag && dr->f24_playerId != dk2::g_neutralPlayerId);
+                        if (std::max(std::abs(drX - goalX), std::abs(drY - goalY)) <= clampedMax
+                            && (hostileD ? isGridCellVisible(visGrid, visW, visH, drX, drY)
+                                         : (dr->doorLock != 0))) {
+                            fDoorX[fDoorCnt] = (uint16_t) drX;
+                            fDoorY[fDoorCnt] = (uint16_t) drY;
+                            ++fDoorCnt;
+                        }
+                    }
+                    if (nextD == dTag) break;
+                    dTag = nextD;
+                }
+            }
+            if (!isHostile || fHazardCnt >= 32) continue;
+            uint16_t tTag = (uint16_t) other->ownedTrap_first;
+            for (int tg = 0; tg < 128 && tTag > 0u && tTag < 4096u && fHazardCnt < 32; ++tg) {
+                auto *trap = (dk2::CTrap *) getSceneObjectSafe(tTag);
+                if (!trap) break;
+                uint16_t nextT = trap->fC_playerNodeY;
+                if (trap->f3C_health > 0) {
+                    int tx = (int) (trap->f16_pos.x >> 12);
+                    int ty = (int) (trap->f16_pos.y >> 12);
+                    if (isGridCellVisible(visGrid, visW, visH, tx, ty)) {
+                        uint8_t tt = trap->typeId;
+                        bool physVis = (tt == 2 || tt == 3 || tt == 5 || tt == 6 || tt == 7 || tt == 8 || tt == 16);
+                        bool triggered = (trap->triggeringCreature != 0 || trap->triggeringTime != 0 || trap->rechargeAtTime > 0);
+                        if (physVis || triggered) {
+                            fHazards[fHazardCnt++] = {(int16_t) tx, (int16_t) ty, 1u};
+                        }
+                    }
+                }
+                if (nextT == tTag) break;
+                tTag = nextT;
+            }
+            uint16_t rTag = other->roomList;
+            for (int rg = 0; rg < 128 && isValidRoomTag(rTag) && fHazardCnt < 32; ++rg) {
+                auto *rm = (dk2::CRoom *) dk2::sceneObjects[rTag];
+                uint16_t nextR = rm->playerRoomListNodeY;
+                if (!rm->destroyed && !rm->beingDeleted && rm->playerId != myTag
+                    && (rm->typeId == CRoom_typeId_WoodenBridge || rm->typeId == CRoom_typeId__StoneBridge)) {
+                    int bx = (int) rm->centrePos.x;
+                    int by = (int) rm->centrePos.y;
+                    if (bx >= 2 && by >= 2 && bx < mapW - 2 && by < mapH - 2
+                        && isGridCellVisible(visGrid, visW, visH, bx, by)) {
+                        int adjLava = 0;
+                        constexpr int kLD[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                        for (int d = 0; d < 4; ++d) {
+                            dk2::MyMapElement *nme = cp->world->v_getMapElem(bx + kLD[d][0], by + kLD[d][1]);
+                            if (nme && nme->arr6DA4A8_idx == kTerrainLava) ++adjLava;
+                        }
+                        if (adjLava >= 2) {
+                            fHazards[fHazardCnt++] = {(int16_t) bx, (int16_t) by, 2u};
+                        }
+                    }
+                }
+                if (nextR == rTag) break;
+                rTag = nextR;
+            }
+        }
+
+        auto fDoorBlocked = [&](int x, int y) -> bool {
+            for (int i = 0; i < fDoorCnt; ++i) {
+                if ((int) fDoorX[i] == x && (int) fDoorY[i] == y) return true;
+            }
+            return false;
+        };
+        auto fTileHazard = [&](int x, int y) -> int {
+            int pen = 0;
+            for (int i = 0; i < fHazardCnt; ++i) {
+                int d = std::max(std::abs(x - (int) fHazards[i].x), std::abs(y - (int) fHazards[i].y));
+                if (fHazards[i].kind == 2u && d <= 1) pen += 200;
+                else if (fHazards[i].kind == 1u && d <= 2) pen += 40;
+            }
+            return pen;
+        };
+        auto isWalkablePass = [&](int x, int y) -> bool {
+            if (x < 2 || y < 2 || x >= mapW - 2 || y >= mapH - 2) return false;
+            if (!isGridCellVisible(visGrid, visW, visH, x, y)) return false;
+            if (fDoorBlocked(x, y)) return false;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+            if (!me || me->sub_454110()) return false;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
+            if (isTerrainWalkableFloor(td)) return true;
+            uint16_t rt = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+            if (rt != 0u && isValidRoomTag(rt)) {
+                const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rt];
+                if (br && !br->destroyed && !br->beingDeleted
+                    && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<uint16_t> &dist = tactics.navCostScratch;
+        dist.assign((size_t) nCells, 0xFFFFu);
+        std::vector<int> &q = tactics.bfsQueueScratch;
+        q.clear();
+        if ((int) q.capacity() < std::min(nCells, 4096)) {
+            q.reserve((size_t) std::min(nCells, 4096));
+        }
+
+        constexpr int kD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        if (isWalkablePass(goalX, goalY)) {
+            int gIdx = goalY * mapW + goalX;
+            dist[gIdx] = 0u;
+            q.push_back(gIdx);
+        } else {
+            // Goal is a wall/door/CombatPit: seed reverse BFS from walkable visible 4-neighbors at dist=1
+            for (int d = 0; d < 4; ++d) {
+                int nx = goalX + kD4[d][0];
+                int ny = goalY + kD4[d][1];
+                if (isWalkablePass(nx, ny)) {
+                    int nIdx = ny * mapW + nx;
+                    if (dist[nIdx] == 0xFFFFu) {
+                        dist[nIdx] = 1u;
+                        q.push_back(nIdx);
+                    }
+                }
+            }
+        }
+
+        size_t head = 0;
+        while (head < q.size()) {
+            int curIdx = q[head++];
+            int cx = curIdx % mapW;
+            int cy = curIdx / mapW;
+            uint16_t cd = dist[curIdx];
+
+            if (cd >= 2u) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+                if (me && (me->_playerIdFFF & 0x0FFFu) == myTag && !me->sub_454110()
+                    && (*hcGrid)[curIdx] != 0
+                    && !isTileInCombatPitRoom(cp->world, cx, cy)
+                    && fTileHazard(cx, cy) == 0
+                    && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, cx, cy, 3) == 0
+                    && !isVisibleEnemyReaperNear(cp, visGrid, visW, visH, cx, cy, 8)) {
+                    // Reject own 1-tile lava bridge (lava on >= 2 orthogonal sides)
+                    bool onLavaBridge = false;
+                    uint16_t rt = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                    if (rt != 0u && isValidRoomTag(rt)) {
+                        const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rt];
+                        if (br && !br->destroyed
+                            && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                            int adjL = 0;
+                            for (int d = 0; d < 4; ++d) {
+                                dk2::MyMapElement *lme = cp->world->v_getMapElem(cx + kD4[d][0], cy + kD4[d][1]);
+                                if (lme && lme->arr6DA4A8_idx == kTerrainLava) ++adjL;
+                            }
+                            if (adjL >= 2) onLavaBridge = true;
+                        }
+                    }
+                    if (!onLavaBridge) {
+                        tactics.cachedFrontierTick = tick;
+                        tactics.cachedFrontierGoalX = (uint16_t) goalX;
+                        tactics.cachedFrontierGoalY = (uint16_t) goalY;
+                        tactics.cachedFrontierX = (int16_t) cx;
+                        tactics.cachedFrontierY = (int16_t) cy;
+                        tactics.cachedFrontierWalkDist = cd;
+                        outX = cx;
+                        outY = cy;
+                        outWalkDist = (int) cd;
+                        return true;
+                    }
+                }
+            }
+
+            if ((int) cd >= clampedMax) continue;
+            uint16_t nd = (uint16_t) (cd + 1u);
+            for (int d = 0; d < 4; ++d) {
+                int nx = cx + kD4[d][0];
+                int ny = cy + kD4[d][1];
+                if (nx < 2 || ny < 2 || nx >= mapW - 2 || ny >= mapH - 2) continue;
+                int nIdx = ny * mapW + nx;
+                if (dist[nIdx] != 0xFFFFu) continue;
+                if (!isWalkablePass(nx, ny)) continue;
+                dist[nIdx] = nd;
+                q.push_back(nIdx);
+            }
+        }
+
+        tactics.cachedFrontierTick = tick;
+        tactics.cachedFrontierGoalX = (uint16_t) goalX;
+        tactics.cachedFrontierGoalY = (uint16_t) goalY;
+        tactics.cachedFrontierX = -1;
+        tactics.cachedFrontierY = -1;
+        tactics.cachedFrontierWalkDist = 0xFFFFu;
+        return false;
     }
 
     void clearBlockedAttackTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
@@ -6995,8 +7273,11 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         int visW = 0, visH = 0;
         const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
-        // v22.8: Tight <= 16-tile staging radius so the rallied shock-fist ALWAYS lands right at the front!
+        // v22.8 + v31.0 Wave E10a-3 ([V30-06c]): Tight <= 16-tile local staging first, with deep-frontier
+        // SSOT fallback (up to 72 corridor steps!) when offensive CTA is placed > 16 tiles past our border!
         int stageX = -1, stageY = -1, bestStageDist = 17;
+        bool usedDeepFrontierFist = false;
+        int deepFistStageDist = 0;
         int sMinX = std::max(2, (int) targetX - 16), sMaxX = std::min(mapW - 3, (int) targetX + 16);
         int sMinY = std::max(2, (int) targetY - 16), sMaxY = std::min(mapH - 3, (int) targetY + 16);
         for (int y = sMinY; y <= sMaxY; ++y) {
@@ -7016,6 +7297,18 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 bestStageDist = d;
                 stageX = x;
                 stageY = y;
+            }
+        }
+        if (stageX < 0) {
+            int dfX = -1, dfY = -1, dfWd = 0;
+            if (findFurthestSafeOwnFrontierTileToward(cp, *tactics, visGrid, visW, visH,
+                                                      (int) targetX, (int) targetY, 72,
+                                                      dfX, dfY, dfWd)
+                && tileHazardScore(dfX, dfY) == 0 && !isEnemyLavaBridgeTile(dfX, dfY)) {
+                stageX = dfX;
+                stageY = dfY;
+                deepFistStageDist = std::max(std::abs(stageX - (int) targetX), std::abs(stageY - (int) targetY));
+                usedDeepFrontierFist = true;
             }
         }
 
@@ -7075,6 +7368,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (!cme || (cme->_playerIdFFF & 0x0FFFu) != myTag) continue;  // strictly fair own-tile pickup!
                 int dToStage = std::max(std::abs(cx - stageX), std::abs(cy - stageY));
                 if (dToStage < 10) continue;  // already close to staging frontier!
+                if (usedDeepFrontierFist) {
+                    int curDTarget = std::max(std::abs(cx - (int) targetX), std::abs(cy - (int) targetY));
+                    if (curDTarget - deepFistStageDist < 14) continue;  // must genuinely save >= 14 tiles!
+                }
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 240u)) continue;
                 if (wasRecentlyEvacuated(*tactics, c->f0_tagId, tick)) continue;
                 int sc = (int) c->level * 60 + hp + std::min(dToStage, 25) * 3;
@@ -7151,9 +7448,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             }
             if (staged > 0) {
                 invalidateTickCaches(cp);
-                aiLog("[smart_ai] fist-rally-assault: player=%d tick=%u staged %d fighters at (%d,%d) for CTA (%u,%u) source=%s",
+                aiLog("[smart_ai] fist-rally-assault: player=%d tick=%u staged %d fighters at (%d,%d) for CTA (%u,%u) source=%s%s",
                       (int) myTag, tick, staged, stageX, stageY,
-                      (unsigned) targetX, (unsigned) targetY, source);
+                      (unsigned) targetX, (unsigned) targetY, source,
+                      usedDeepFrontierFist ? " [fist-deep-frontier]" : "");
             }
         }
     }
@@ -7914,121 +8212,125 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
 
     const char *cancelReason = nullptr;
 
-    // v29.0 A16-89b (Closed Feedback Loop calibration): Every 30t during activeDuration 30..120 (max 3 echelon
-    // waves per CTA), ferry up to 3 genuinely FAR rear stragglers (curDCta >= 20) onto a SAME-CORRIDOR walkable
-    // own frontier tile (computeLocalWalkDist <= 18, enR3==0, !CombatPit, r=0..4 spread) — zero wall-side drops
-    // and zero drop-stun interruption of units already arriving!
+    // v29.0 A16-89b + v31.0 Wave E10a-2 ([V30-06b]): Two-echelon long-range cta-ferry-drop powered by unified
+    // findFurthestSafeOwnFrontierTileToward() SSOT (fixes silent clamp(18,1,12) cutoff & 1750t silence on deep pushes!).
+    //  - Echelon 1 (opening surge, activeDuration 30..120, every 30t, <=3 units, ownNear < min(16, 70% army)):
+    //    curDCta >= 20, dStage >= 14, saved >= 12 (10 for BileDemon/Giant).
+    //  - Echelon 2 (sustained reinforcements, activeDuration > 120, every 60t, <=2 units, regardless of ownNear!):
+    //    curDCta >= 24, dStage >= 14, saved >= 16 (12 for BileDemon/Giant).
     if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
-        && cp->world && cp->cplayer && activeDuration >= 30 && activeDuration <= 120
-        && (tick % 30u) == 0u) {
-        int liveArmyFerry = countLivingCombatCreatures(cp);
-        if (liveArmyFerry >= 6 && ownNear < std::min(16, (liveArmyFerry * 60) / 100)) {
-            int mapWF = cp->world->v_getCMapWidth_508FA0();
-            int mapHF = cp->world->v_getCMapHeight_508FB0();
-            uint16_t myTagF = cp->cplayer->f0_tagId;
-            int visWF = 0, visHF = 0;
-            const std::vector<uint8_t> &visF = getFairVisibilityGrid(cp, *tactics, 3, 5, visWF, visHF);
-            const uint8_t *ctaWalkGrid = computeLocalWalkDist(cp, *tactics, ctaX, ctaY, 18);
-            int stageFX = -1, stageFY = -1, bestStageFD = 19;
-            int fMinX = std::max(2, ctaX - 18), fMaxX = std::min(mapWF - 3, ctaX + 18);
-            int fMinY = std::max(2, ctaY - 18), fMaxY = std::min(mapHF - 3, ctaY + 18);
-            for (int fy = fMinY; fy <= fMaxY; ++fy) {
-                for (int fx = fMinX; fx <= fMaxX; ++fx) {
-                    uint8_t wdF = sampleLocalWalkDist(ctaWalkGrid, ctaX, ctaY, fx, fy);
-                    if (wdF < 2u || (int) wdF >= bestStageFD) continue;
-                    dk2::MyMapElement *fme = cp->world->v_getMapElem(fx, fy);
-                    if (!fme || (fme->_playerIdFFF & 0x0FFFu) != myTagF || fme->sub_454110()) continue;
-                    dk2::MyTerrainDataObj *ftd = cp->world->v_f70_508DD0_getTerrainDataObj(fme->arr6DA4A8_idx);
-                    if (!isTerrainWalkableFloor(ftd)) continue;
-                    if (isTileInCombatPitRoom(cp->world, fx, fy)) continue;
-                    if (!isTileConnectedToHeart(cp, (uint16_t) fx, (uint16_t) fy)) continue;
-                    if (countFairEnemyCombatNearTile(cp, visF, visWF, visHF, fx, fy, 3) > 0) continue;
-                    bestStageFD = (int) wdF;
-                    stageFX = fx;
-                    stageFY = fy;
-                }
-            }
-            if (stageFX >= 0 && !isVisibleEnemyReaperNear(cp, visF, visWF, visHF, stageFX, stageFY, 8)) {
-                struct FerryPick { dk2::CCreature *c = nullptr; int sc = 0; int curD = 0; };
-                std::vector<FerryPick> fpicks;
-                bool warlockHoldF = isSpellPendingResearch(cp, kSpellHeal);
-                bool wkspQueuedF = (cp->cplayer->manufactures.numberOfUsedItems > 0);
-                int stageDistCta = std::max(std::abs(stageFX - ctaX), std::abs(stageFY - ctaY));
-                for (dk2::CCreature *fc : safeOwnedCreatures(cp->cplayer)) {
-                    if (!isLivingCombatCreature(fc) || !fc->_belongsTo((int16_t) myTagF)) continue;
-                    if (cp->cplayer->hasThingInHand(fc->f0_tagId)) continue;
-                    if ((fc->stateFlags & 0x00200001u) != 0 || fc->isInBattleFlag != 0) continue;
-                    if (isUnconsciousBody(fc) || fc->cstate.currentStateId == 0x4C
-                        || fc->cstate.currentStateId == 51 || fc->cstate.currentStateId == 52) continue;
-                    if (fc->lastDroppedCounter < 40u) continue;
-                    int fhp = creatureHealthPercent(fc);
-                    if (isCreatureInCombatPit(fc) && fhp < 80) continue;
-                    if (fhp < 75) continue;
-                    if (isProtectedResearcher(cp, fc)) continue;
-                    if (warlockHoldF && (fc->typeId == 5 || fc->typeId == 34 || isHeroWizard(fc))) continue;
-                    if (isValidRoomTag(fc->roomId)) {
-                        const dk2::CRoom *frm = (const dk2::CRoom *) dk2::sceneObjects[fc->roomId];
-                        if (frm && frm->typeId == CRoom_typeId_Workshop && wkspQueuedF
-                            && (fc->typeId == 10 || fc->typeId == 35 || isBileDemonCreature(fc))) continue;
+        && cp->world && cp->cplayer) {
+        bool isEchelon1 = (activeDuration >= 30 && activeDuration <= 120 && (tick % 30u) == 0u);
+        bool isEchelon2 = (activeDuration > 120 && (tick % 60u) == 0u);
+        if (isEchelon1 || isEchelon2) {
+            int liveArmyFerry = countLivingCombatCreatures(cp);
+            bool echelonGateOk = (liveArmyFerry >= 6)
+                                 && (isEchelon2 || ownNear < std::min(16, (liveArmyFerry * 70) / 100));
+            if (echelonGateOk) {
+                int mapWF = cp->world->v_getCMapWidth_508FA0();
+                int mapHF = cp->world->v_getCMapHeight_508FB0();
+                uint16_t myTagF = cp->cplayer->f0_tagId;
+                int visWF = 0, visHF = 0;
+                const std::vector<uint8_t> &visF = getFairVisibilityGrid(cp, *tactics, 3, 5, visWF, visHF);
+                int stageFX = -1, stageFY = -1, stageWalkDist = 0;
+                bool foundFrontier = findFurthestSafeOwnFrontierTileToward(
+                    cp, *tactics, visF, visWF, visHF, ctaX, ctaY, 72,
+                    stageFX, stageFY, stageWalkDist);
+                if (foundFrontier && stageFX >= 0) {
+                    struct FerryPick { dk2::CCreature *c = nullptr; int sc = 0; int curD = 0; bool slow = false; };
+                    std::vector<FerryPick> fpicks;
+                    bool warlockHoldF = isSpellPendingResearch(cp, kSpellHeal);
+                    bool wkspQueuedF = (cp->cplayer->manufactures.numberOfUsedItems > 0);
+                    int stageDistCta = std::max(std::abs(stageFX - ctaX), std::abs(stageFY - ctaY));
+                    int minCurDCta = isEchelon1 ? 20 : 24;
+                    int maxBatchFerry = isEchelon1 ? 3 : 2;
+                    for (dk2::CCreature *fc : safeOwnedCreatures(cp->cplayer)) {
+                        if (!isLivingCombatCreature(fc) || !fc->_belongsTo((int16_t) myTagF)) continue;
+                        if (cp->cplayer->hasThingInHand(fc->f0_tagId)) continue;
+                        if ((fc->stateFlags & 0x00200001u) != 0 || fc->isInBattleFlag != 0) continue;
+                        if (isUnconsciousBody(fc) || fc->cstate.currentStateId == 0x4C
+                            || fc->cstate.currentStateId == 51 || fc->cstate.currentStateId == 52) continue;
+                        if (fc->lastDroppedCounter < 40u) continue;
+                        int fhp = creatureHealthPercent(fc);
+                        if (isCreatureInCombatPit(fc) && fhp < 80) continue;
+                        if (fhp < 75) continue;
+                        if (isProtectedResearcher(cp, fc) || isProtectedWorkshopCrafter(cp, fc)) continue;
+                        if (warlockHoldF && (fc->typeId == 5 || fc->typeId == 34 || isHeroWizard(fc))) continue;
+                        if (isValidRoomTag(fc->roomId)) {
+                            const dk2::CRoom *frm = (const dk2::CRoom *) dk2::sceneObjects[fc->roomId];
+                            if (frm && frm->typeId == CRoom_typeId_Workshop && wkspQueuedF
+                                && (fc->typeId == 10 || fc->typeId == 35 || isBileDemonCreature(fc))) continue;
+                        }
+                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 240u)) continue;
+                        if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick)) continue;
+                        if (fc->speedChangeTimer != 0
+                            || (fc->lastSlapTick > 0 && tick >= (uint32_t) fc->lastSlapTick
+                                && (tick - (uint32_t) fc->lastSlapTick) < 80u)) continue;
+                        int fcx = (int) (fc->f16_pos.x >> 12), fcy = (int) (fc->f16_pos.y >> 12);
+                        dk2::MyMapElement *fcme = cp->world->v_getMapElem(fcx, fcy);
+                        if (!fcme || (fcme->_playerIdFFF & 0x0FFFu) != myTagF) continue;
+                        bool slowTankF = isBileDemonCreature(fc) || (fc->typeId == 15u /*Giant*/);
+                        int minSaveDist = isEchelon1 ? (slowTankF ? 10 : 12) : (slowTankF ? 12 : 16);
+                        int dStage = std::max(std::abs(fcx - stageFX), std::abs(fcy - stageFY));
+                        int curDCta = std::max(std::abs(fcx - ctaX), std::abs(fcy - ctaY));
+                        if (curDCta < minCurDCta || dStage < 14 || (curDCta - stageDistCta) < minSaveDist) continue;
+                        int fsc = (int) fc->level * 60 + fhp + std::min(curDCta, 45) * 3 + (slowTankF ? 120 : 0);
+                        fpicks.push_back({fc, fsc, curDCta, slowTankF});
                     }
-                    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 240u)) continue;
-                    if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick)) continue;
-                    int fcx = (int) (fc->f16_pos.x >> 12), fcy = (int) (fc->f16_pos.y >> 12);
-                    dk2::MyMapElement *fcme = cp->world->v_getMapElem(fcx, fcy);
-                    if (!fcme || (fcme->_playerIdFFF & 0x0FFFu) != myTagF) continue;
-                    int dStage = std::max(std::abs(fcx - stageFX), std::abs(fcy - stageFY));
-                    int curDCta = std::max(std::abs(fcx - ctaX), std::abs(fcy - ctaY));
-                    if (curDCta < 20 || dStage < 14 || (curDCta - stageDistCta) < 12) continue;
-                    int fsc = (int) fc->level * 60 + fhp + std::min(curDCta, 35) * 3;
-                    fpicks.push_back({fc, fsc, curDCta});
-                }
-                std::sort(fpicks.begin(), fpicks.end(),
-                          [](const FerryPick &a, const FerryPick &b) { return a.sc > b.sc; });
-                int ferried = 0;
-                int fxUsed[3] = {-1, -1, -1}, fyUsed[3] = {-1, -1, -1};
-                for (const FerryPick &fp : fpicks) {
-                    if (ferried >= 3) break;
-                    uint16_t dX = 0, dY = 0;
-                    bool foundF = false;
-                    for (int r = 0; r <= 4 && !foundF; ++r) {
-                        for (int oy = -r; oy <= r && !foundF; ++oy) {
-                            for (int ox = -r; ox <= r && !foundF; ++ox) {
-                                if (std::max(std::abs(ox), std::abs(oy)) != r) continue;
-                                int cx = stageFX + ox, cy = stageFY + oy;
-                                if (cx < 2 || cy < 2 || cx >= mapWF - 2 || cy >= mapHF - 2) continue;
-                                bool dupU = false;
-                                for (int fi = 0; fi < ferried; ++fi) {
-                                    if (fxUsed[fi] == cx && fyUsed[fi] == cy) { dupU = true; break; }
+                    std::sort(fpicks.begin(), fpicks.end(),
+                              [](const FerryPick &a, const FerryPick &b) { return a.sc > b.sc; });
+                    int ferried = 0;
+                    int fxUsed[3] = {-1, -1, -1}, fyUsed[3] = {-1, -1, -1};
+                    for (const FerryPick &fp : fpicks) {
+                        if (ferried >= maxBatchFerry) break;
+                        uint16_t dX = 0, dY = 0;
+                        bool foundF = false;
+                        int minDropSave = isEchelon1 ? 10 : (fp.slow ? 10 : 14);
+                        for (int r = 0; r <= 4 && !foundF; ++r) {
+                            for (int oy = -r; oy <= r && !foundF; ++oy) {
+                                for (int ox = -r; ox <= r && !foundF; ++ox) {
+                                    if (std::max(std::abs(ox), std::abs(oy)) != r) continue;
+                                    int cx = stageFX + ox, cy = stageFY + oy;
+                                    if (cx < 2 || cy < 2 || cx >= mapWF - 2 || cy >= mapHF - 2) continue;
+                                    bool dupU = false;
+                                    for (int fi = 0; fi < ferried; ++fi) {
+                                        if (fxUsed[fi] == cx && fyUsed[fi] == cy) { dupU = true; break; }
+                                    }
+                                    if (dupU) continue;
+                                    if (isTileInCombatPitRoom(cp->world, cx, cy)) continue;
+                                    if (countFairEnemyCombatNearTile(cp, visF, visWF, visHF, cx, cy, 3) > 0) continue;
+                                    if (isVisibleEnemyReaperNear(cp, visF, visWF, visHF, cx, cy, 8)) continue;
+                                    int dropDCta = std::max(std::abs(cx - ctaX), std::abs(cy - ctaY));
+                                    if (fp.curD - dropDCta < minDropSave) continue;
+                                    dk2::MyMapElement *dme = cp->world->v_getMapElem(cx, cy);
+                                    if (!dme || (dme->_playerIdFFF & 0x0FFFu) != myTagF || dme->sub_454110()) continue;
+                                    if (!dk2::checkPlayerAllowToDrop(cp->world, myTagF, (dk2::CThing *) fp.c, cx, cy)) continue;
+                                    if (!isTileConnectedToHeart(cp, (uint16_t) cx, (uint16_t) cy)) continue;
+                                    dX = (uint16_t) cx;
+                                    dY = (uint16_t) cy;
+                                    foundF = true;
                                 }
-                                if (dupU) continue;
-                                if (isTileInCombatPitRoom(cp->world, cx, cy)) continue;
-                                if (countFairEnemyCombatNearTile(cp, visF, visWF, visHF, cx, cy, 3) > 0) continue;
-                                int dropDCta = std::max(std::abs(cx - ctaX), std::abs(cy - ctaY));
-                                if (fp.curD - dropDCta < 10) continue;
-                                dk2::MyMapElement *dme = cp->world->v_getMapElem(cx, cy);
-                                if (!dme || (dme->_playerIdFFF & 0x0FFFu) != myTagF || dme->sub_454110()) continue;
-                                if (!dk2::checkPlayerAllowToDrop(cp->world, myTagF, (dk2::CThing *) fp.c, cx, cy)) continue;
-                                if (!isTileConnectedToHeart(cp, (uint16_t) cx, (uint16_t) cy)) continue;
-                                dX = (uint16_t) cx;
-                                dY = (uint16_t) cy;
-                                foundF = true;
                             }
                         }
+                        if (foundF && safeMoveCreatureToTile(cp, fp.c, dX, dY, "cta-ferry-drop")) {
+                            recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                              tactics->combatMicroCooldownNext, fp.c->f0_tagId, tick, true);
+                            recordTagCooldown(tactics->sniperDropImmunity,
+                                              tactics->sniperDropImmunityNext, fp.c->f0_tagId, tick, true);
+                            fxUsed[ferried] = (int) dX;
+                            fyUsed[ferried] = (int) dY;
+                            ++ferried;
+                        }
                     }
-                    if (foundF && safeMoveCreatureToTile(cp, fp.c, dX, dY, "cta-ferry-drop")) {
-                        recordTagCooldown(tactics->combatMicroCooldowns, 64,
-                                          tactics->combatMicroCooldownNext, fp.c->f0_tagId, tick, true);
-                        recordTagCooldown(tactics->sniperDropImmunity,
-                                          tactics->sniperDropImmunityNext, fp.c->f0_tagId, tick, true);
-                        fxUsed[ferried] = (int) dX;
-                        fyUsed[ferried] = (int) dY;
-                        ++ferried;
+                    if (ferried > 0) {
+                        invalidateTickCaches(cp);
+                        bool isDeepFrontier = (stageWalkDist > 12 || activeDuration > 120);
+                        aiLog("[smart_ai] cta-ferry-drop: player=%d tick=%u ferried %d straggler(s) -> (%d,%d) for CTA (%d,%d) "
+                              "ownNear=%d/%d walkDist=%d ech=%d%s",
+                              (int) myTagF, tick, ferried, stageFX, stageFY, ctaX, ctaY,
+                              ownNear, liveArmyFerry, stageWalkDist, isEchelon1 ? 1 : 2,
+                              isDeepFrontier ? " [deep-frontier-ferry]" : "");
                     }
-                }
-                if (ferried > 0) {
-                    invalidateTickCaches(cp);
-                    aiLog("[smart_ai] cta-ferry-drop: player=%d tick=%u ferried %d straggler(s) -> (%d,%d) for CTA (%d,%d) ownNear=%d/%d",
-                          (int) myTagF, tick, ferried, stageFX, stageFY, ctaX, ctaY, ownNear, liveArmyFerry);
                 }
             }
         }

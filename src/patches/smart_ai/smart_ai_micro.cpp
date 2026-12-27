@@ -3316,34 +3316,42 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
-    // v26.0 Wave 4H-B (#74 — binary-verified against DKII-DX.exe 0x004918D7!):
-    // Standalone Combat Mistress Slap pass over allies (NOT right after dropThingFromHand, because
-    // sub_4918B0 explicitly returns 0 in state 0x4C / 76 drop-stun!). Strictly Mistress (4) / Dominique (38),
-    // strictly on own tile, hp >= 85%, isInBattleFlag == 0, speedChangeTimer == 0, currentStateId != 0x4C,
-    // with wrap-safe >= 45t lastWorkSlapTick cooldown so async GameAction(62) never spams every tick!
+    // v26.0 Wave 4H-B (#74 — binary-verified against DKII-DX.exe 0x004918D7!) + v31.0 Wave E10a-4 ([V30-06d]):
+    // Standalone Combat & Long-March CTA Mistress Slap pass (STRICTLY Mistress=4 / Dominique=38, NEVER regular
+    // fighters!). Strictly on own tile, hp >= 85%, anger == 0, isInBattleFlag == 0, speedChangeTimer == 0,
+    // currentStateId != 0x4C, lastDroppedCounter >= 45u & 45u drop-cooldowns (slap_in_dropstun == 0!).
     bool mistressSlapCdReady = (tactics->lastWorkSlapTick == 0u || tick < tactics->lastWorkSlapTick
                                 || (tick - tactics->lastWorkSlapTick) >= 45u);
+    uint16_t slappedMistressTagThisTick = 0u;
     if ((enemyCount > 0 || ctaActive) && mistressSlapCdReady && tendancySpeedLeft > 0) {
+        int ctaSlapX = ctaActive ? (int) (cp->callToArmsPos.x >> 12) : 0;
+        int ctaSlapY = ctaActive ? (int) (cp->callToArmsPos.y >> 12) : 0;
+        bool validCtaSlapPos = (ctaActive && ctaSlapX > 1 && ctaSlapY > 1
+                                && ctaSlapX < mapW - 1 && ctaSlapY < mapH - 1);
         for (const AllyInfo &a : allies) {
             dk2::CCreature *c = a.c;
             if (!c || a.inRecovery || a.isScout) continue;
             uint8_t tid = c->typeId;
             if (tid != 4u /*Mistress*/ && tid != 38u /*Dominique*/) continue;
-            if (c->f3C_health <= 0 || c->isInBattleFlag != 0 || c->speedChangeTimer != 0) continue;
+            if (c->f3C_health <= 0 || c->cstate.anger.state != 0
+                || c->isInBattleFlag != 0 || c->speedChangeTimer != 0) continue;
             if (c->cstate.currentStateId == 0x4C || (c->stateFlags & 0x00200001u) != 0) continue;
-            // v29.0 A15+-5: Never slap a Mistress in drop-stun (including dt=0..1t before async GameAction enters 0x4C!)
-            if (c->lastDroppedCounter < 40u
-                || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 40u)
-                || wasTagOnCooldown(tactics->sniperDropImmunity, c->f0_tagId, tick, 40u)) {
+            // v29.0 A15+-5 + v31.0 E10a-4: Strictly >= 45t after ANY hand drop (slap_in_dropstun == 0!).
+            if (c->lastDroppedCounter < 45u
+                || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 45u)
+                || wasTagOnCooldown(tactics->sniperDropImmunity, c->f0_tagId, tick, 45u)) {
                 continue;
             }
             if (a.hpPct < 85 || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
             // v28.0 Phase F11 (#66): Never slap a Mistress recently pulled out to home Lair/recovery;
-            // require proximity to real combat (enemies r<=8 OR CTA fight zone r<=10)!
+            // allow proximity to real combat (r<=8 / CTA fight r<=10) OR long march toward active CTA (dToCta >= 10)!
             if (wasRecentlyEvacuated(*tactics, c->f0_tagId, tick) || isWoundedRecoveryActive(cp, c)) continue;
             bool nearCombatForSlap = (countEnemiesWithin(a.x, a.y, 8, false, true) > 0)
                                      || (ctaActive && std::max(std::abs(a.x - fightX), std::abs(a.y - fightY)) <= 10);
-            if (!nearCombatForSlap) continue;
+            int dToCtaSlap = validCtaSlapPos
+                             ? std::max(std::abs(a.x - ctaSlapX), std::abs(a.y - ctaSlapY)) : 0;
+            bool longMarchCtaSlap = (validCtaSlapPos && !nearCombatForSlap && dToCtaSlap >= 10 && !a.busyEco);
+            if (!nearCombatForSlap && !longMarchCtaSlap) continue;
             if (c->lastSlapTick > 0 && (int) tick >= c->lastSlapTick && ((int) tick - c->lastSlapTick) < 240) continue;
             if (!cp->world->v_testCoordsInBounds_509090((uint32_t) a.x, (uint32_t) a.y)) continue;
             dk2::MyMapElement *me = cp->world->v_getMapElem(a.x, a.y);
@@ -3357,9 +3365,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             act.playerTagId = myTag;
             if (cp->world->callActionHandler(&act) != 0) {
                 tactics->lastWorkSlapTick = tick;
+                slappedMistressTagThisTick = c->f0_tagId;
                 --tendancySpeedLeft;
-                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=combat-mistress-slap tag=%d type=%u lvl=%d hp=%d%%",
-                      (int) myTag, tick, (int) c->f0_tagId, (unsigned) tid, (int) c->level, a.hpPct);
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%u lvl=%d hp=%d%%",
+                      (int) myTag, tick,
+                      longMarchCtaSlap ? "cta-mistress-slap" : "combat-mistress-slap",
+                      (int) c->f0_tagId, (unsigned) tid, (int) c->level, a.hpPct);
                 if (tendancySpeedLeft <= 0) return 0;
                 break;  // max 1 mistress slap per tick
             }
@@ -3976,6 +3987,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             || wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 151u)
                             || wasTagOnCooldown(tactics->roleMicroCooldowns, a.c->f0_tagId, tick, 90u)
                             || wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
+                        // v31.0 Wave E10a: Never pick up a freshly slapped speed-buffed Mistress (0 slap->drop ping-pong!).
+                        if (a.c->f0_tagId == slappedMistressTagThisTick
+                            || a.c->speedChangeTimer != 0
+                            || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
+                                && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
                         int slot = (bileDemonNear && (volleyDropped & 1) == 1 && vTileX[1] >= 0) ? 1 : 0;
                         int tx = vTileX[slot], ty = vTileY[slot];
                         if (!isValidOwnDropTile(a.c, tx, ty)) continue;
@@ -4333,6 +4349,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                                  (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                                  a.c->f0_tagId, tick, 180u)) continue;
+            // v31.0 Wave E10a: Never proxy-drop a freshly slapped speed-buffed Mistress (0 cta-mistress-slap->proxy-drop!).
+            if (a.c->f0_tagId == slappedMistressTagThisTick
+                || a.c->speedChangeTimer != 0
+                || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
+                    && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
             if ((a.c->typeId == 5 /*Warlock*/ || a.c->typeId == 34 /*Almeric*/)
                 && isSpellPendingResearch(cp, kSpellHeal)) continue;
             if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;
@@ -4408,6 +4429,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int bestPX = -1, bestPY = -1;
             // v28.0 Phase A (A1): Same-corridor walkable-distance BFS for ALL proxy-drop tiles (closes d=7..9 wall-skip!)
             const uint8_t *fightWalkGrid = computeLocalWalkDist(cp, *tactics, fightX, fightY, 12);
+            // v31.0 Wave E10a-3 ([V30-06c]): Lazy deep-frontier relay fallback when battle is > 9 tiles inside enemy turf!
+            bool frontierRelayChecked = false;
+            bool frontierRelayAvail = false;
+            int frRelayX = -1, frRelayY = -1, frRelayWd = 0;
 
             for (size_t ci = 0; ci < stragCands.size() && droppedInWave < waveCap && tendancySpeedLeft > 0; ++ci) {
                 const AllyInfo *straggler = stragCands[ci].ally;
@@ -4415,6 +4440,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 int wantMinD = (straggler->role == DropRole::RangedOrMagic) ? 3 : 2;
                 int wantMaxD = (straggler->role == DropRole::RangedOrMagic) ? 9 : 8;
                 int candPX = -1, candPY = -1, bestPScore = INT32_MIN;
+                bool usedFrontierRelay = false;
 
                 for (int dy = -wantMaxD; dy <= wantMaxD; ++dy) {
                     for (int dx = -wantMaxD; dx <= wantMaxD; ++dx) {
@@ -4478,6 +4504,55 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     }
                 }
 
+                // v31.0 Wave E10a-3 ([V30-06c]): Deep-frontier relay fallback when battle is deep in enemy territory!
+                if (candPX < 0 && curDist >= 22) {
+                    if (!frontierRelayChecked) {
+                        frontierRelayChecked = true;
+                        frontierRelayAvail = findFurthestSafeOwnFrontierTileToward(
+                            cp, *tactics, visGrid, visW, visH, fightX, fightY, 72,
+                            frRelayX, frRelayY, frRelayWd);
+                    }
+                    if (frontierRelayAvail && frRelayX >= 0) {
+                        bool slowRelay = isBileDemonCreature(straggler->c) || (straggler->c->typeId == 15u /*Giant*/);
+                        int minRelaySave = slowRelay ? 12 : 16;
+                        int stageDistF = std::max(std::abs(frRelayX - fightX), std::abs(frRelayY - fightY));
+                        int dToStageF = std::max(std::abs(straggler->x - frRelayX), std::abs(straggler->y - frRelayY));
+                        if ((curDist - stageDistF) >= minRelaySave && dToStageF >= 14) {
+                            for (int r = 0; r <= 3 && candPX < 0; ++r) {
+                                for (int oy = -r; oy <= r && candPX < 0; ++oy) {
+                                    for (int ox = -r; ox <= r && candPX < 0; ++ox) {
+                                        if (std::max(std::abs(ox), std::abs(oy)) != r) continue;
+                                        int tx = frRelayX + ox;
+                                        int ty = frRelayY + oy;
+                                        if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                                        if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
+                                        if (isTileInCombatPitRoom(cp->world, tx, ty)) continue;
+                                        if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
+                                        if (countEnemiesWithin(tx, ty, 3, false, false) > 0) continue;
+                                        if (isVisibleEnemyReaperNear(cp, visGrid, visW, visH, tx, ty, 8)) continue;
+                                        int dropDistF = std::max(std::abs(tx - fightX), std::abs(ty - fightY));
+                                        if (curDist - dropDistF < (minRelaySave - 2)) continue;
+                                        bool exactWaveDup = false;
+                                        int crowdAllies = 0;
+                                        for (int wi = 0; wi < droppedInWave; ++wi) {
+                                            if (droppedX[wi] == tx && droppedY[wi] == ty) { exactWaveDup = true; break; }
+                                            if (std::max(std::abs(droppedX[wi] - tx), std::abs(droppedY[wi] - ty)) <= 1) ++crowdAllies;
+                                        }
+                                        if (exactWaveDup) continue;
+                                        for (const AllyInfo &o : allies) {
+                                            if (std::max(std::abs(o.x - tx), std::abs(o.y - ty)) <= 1) ++crowdAllies;
+                                        }
+                                        if (crowdAllies >= 4) continue;
+                                        candPX = tx;
+                                        candPY = ty;
+                                        usedFrontierRelay = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (candPX >= 0 && safeMoveCreatureToTile(cp, straggler->c,
                                                           (uint16_t) candPX, (uint16_t) candPY,
                                                           "pro-micro-proxy")) {
@@ -4496,11 +4571,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     ++droppedInWave;
                     bestPX = candPX;
                     bestPY = candPY;
-                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=proxy-drop tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) savedDist=%d",
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=proxy-drop tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) savedDist=%d%s",
                           (int) myTag, tick,
                           (int) straggler->c->f0_tagId, (int) straggler->c->typeId,
                           straggler->level, straggler->hpPct, straggler->x, straggler->y,
-                          candPX, candPY, curDist - std::max(std::abs(candPX - fightX), std::abs(candPY - fightY)));
+                          candPX, candPY, curDist - std::max(std::abs(candPX - fightX), std::abs(candPY - fightY)),
+                          usedFrontierRelay ? " [frontier-relay]" : "");
                 }
             }
 

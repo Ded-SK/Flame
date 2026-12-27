@@ -2059,6 +2059,13 @@ namespace patch::smart_ai::detail {
         uint32_t lastPullOutTick = 0;
         uint32_t lastArenaEvacBurstTick = 0;
         uint32_t lastDropStunHealSkipLogTick = 0u;
+        // v31.0 Wave E10a-1 ([V30-06a]): 15-tick cache for findFurthestSafeOwnFrontierTileToward() SSOT
+        uint32_t cachedFrontierTick = 0u;
+        uint16_t cachedFrontierGoalX = 0u;
+        uint16_t cachedFrontierGoalY = 0u;
+        int16_t cachedFrontierX = -1;
+        int16_t cachedFrontierY = -1;
+        uint16_t cachedFrontierWalkDist = 0xFFFFu;
         RecentEvacAttempt sniperDropImmunity[32];
         uint32_t sniperDropImmunityNext = 0;
         uint32_t lastLastStandCtaTick = 0;
@@ -3498,6 +3505,11 @@ namespace patch::smart_ai::detail {
     }
     int countRoomsOfType(dk2::MyComputerPlayer *cp, int roomType);
     bool isTileConnectedToHeart(dk2::MyComputerPlayer *cp, uint16_t targetX, uint16_t targetY);
+    bool findFurthestSafeOwnFrontierTileToward(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        int goalX, int goalY, int maxWalkSteps,
+        int &outX, int &outY, int &outWalkDist);
     int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player);
     bool roomHasFreeBookcaseSlot(dk2::CWorld *world, const dk2::CRoom *r);
     bool hasFreeLibraryBookcaseSlot(dk2::CWorld *world, dk2::CPlayer *player);
