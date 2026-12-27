@@ -156,6 +156,17 @@ char patch::smart_ai::tickPrisonTorturePipeline(dk2::MyComputerPlayer *cp, char 
                         bool isLowFodderAll = (best.level <= 2 && rawPower1v1(bTid, best.level) < 500
                                                && heroConversionTier(bTid) < 3);
                         bool isLowFiller = (best.level <= 2 && (bTid == 7 || bTid == 10 || bTid == 12));
+                        // v31.0 Wave E12-2: Under !enableDoors() && !enableTraps(), never torture Lv1-2 Trolls (typeId==10) —
+                        // let them starve in Prison into free 0-wage Skeletons!
+                        if (!enableDoors() && !enableTraps() && bTid == 10u && best.level <= 2) {
+                            if (tactics->lastE12TrollLeanLogTick == 0u || tick < tactics->lastE12TrollLeanLogTick
+                                || (tick - tactics->lastE12TrollLeanLogTick) >= 600u) {
+                                tactics->lastE12TrollLeanLogTick = tick;
+                                aiLog("[smart_ai] [e12-troll-lean] player=%d tick=%u action=torture-skip tag=%d lvl=%d",
+                                      (int) cp->cplayer->f0_tagId, tick, (int) best.creature->f0_tagId, best.level);
+                            }
+                            continue;
+                        }
                         if (poorOrNecroSkel && isLowFodderAll) {
                             continue;
                         }
@@ -3366,6 +3377,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (cp->world->callActionHandler(&act) != 0) {
                 tactics->lastWorkSlapTick = tick;
                 slappedMistressTagThisTick = c->f0_tagId;
+                recordTagCooldown(tactics->combatMicroCooldowns, 64, tactics->combatMicroCooldownNext,
+                                  c->f0_tagId, tick, true);
                 --tendancySpeedLeft;
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%u lvl=%d hp=%d%%",
                       (int) myTag, tick,

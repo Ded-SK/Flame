@@ -1847,27 +1847,9 @@ namespace patch::smart_ai::detail {
             }
             break;
         case CRoom_typeId_Graveyard: {
-            // v29.0 A16-65: Surplus-only late-game Graveyard gate for all live archetypes!
-            // Across 87 players in random30, early Graveyards spent 1.16M gold for 15 grown Vampires (77.3k/Vampire, 77% got 0!).
-            uint32_t gyTickNow = (cp && cp->world) ? cp->world->getGameTick() : 0u;
-            bool gySurplusReady = (gyTickNow >= 5500u && hasLib
-                                   && (rooms.combatPit.slabs >= 25 || isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
-                                   && (rooms.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop))
-                                   && !tactics.paydayTight
-                                   && (money >= 40000 || (tactics.hasSafeGem && money >= 28000))
-                                   && (tactics.situation.killsTotal + tactics.totalArmyLosses >= 8));
-            if (rooms.graveyard.rooms > 0) {
-                score = 80;
-            } else if (patch::smart_ai::smartGraveyardVampires() && gySurplusReady) {
-                score = 520;
-                if (rooms.prison.rooms > 0 && rooms.torture.rooms == 0
-                    && cp && cp->cplayer && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
-                    && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)) {
-                    score -= 220;
-                }
-            } else {
-                score = 60;  // Strictly defer unprofitable early/poor Graveyard!
-            }
+            // v31.0 Wave E12-1: Graveyard auto-build removed (77.3k/Vampire negative ROI; tickSmartGraveyardVampires
+            // remains active for pre-placed map Graveyards!).
+            score = 0;
             break;
         }
         default:
@@ -2600,14 +2582,7 @@ namespace patch::smart_ai::detail {
             && gold >= 27000) {
             s += 155;
         }
-        if (roomType == CRoom_typeId_Graveyard && inv.graveyard.rooms == 0 && inv.combatPit.rooms > 0
-            && tactics.synergy.necroWeight >= 55) {
-            s += 240;
-        }
-        if (roomType == CRoom_typeId_Prison && inv.prison.rooms == 0 && inv.combatPit.rooms > 0
-            && tactics.synergy.necroWeight >= 55) {
-            s += 135;
-        }
+        // v31.0 Wave E12-1: Dead necroWeight >= 55 Graveyard/Prison room boosts removed (NecroLord retired).
         // v29.0 A11-15 + v31.0 Wave E11-3: Archetype-specific room scoring (strictly synced with 2nd-Pit & Pit 5x5 gates!).
         if (tactics.synergy.juggernautWeight >= 55) {
             if (roomType == CRoom_typeId_CombatPit
@@ -2992,19 +2967,16 @@ namespace patch::smart_ai::detail {
             int casterPct = (stats.combatCount > 0) ? (stats.magicCount * 100 / stats.combatCount) : 0;
             bool prisonHasRoom = (inv.prison.rooms > 0 && inv.prison.used < std::max(1, inv.prison.capacity));
 
-            // v29.0 A15-13 (P1 #10): When traps AND doors are disabled, redirect Trapmaster away from dead
-            // TrapKillbox(w=100) into active Flank/Tempo pressure while keeping Poor[4] 0%-dupe pool intact!
-            bool trapsOrDoorsOn = (patch::smart_ai::enableTraps() || patch::smart_ai::enableDoors());
-            syn.trapKillboxWeight = trapsOrDoorsOn
-                ? (20
-                   + (arch == PlayerTactics::KeeperArchetype::Trapmaster ? 45 : 0)
-                   + (arch == PlayerTactics::KeeperArchetype::IronBastion ? 25 : 0)
-                   + (tactics.activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer ? 25 : 0)
-                   + (stats.trapCount + stats.doorCount >= 2 ? 15 : (inv.workshop.rooms > 0 ? 10 : 0))
-                   + ((opp == PlayerTactics::OpponentProfile::EarlyRaider
-                       || opp == PlayerTactics::OpponentProfile::HeavySiege
-                       || opp == PlayerTactics::OpponentProfile::FlankTunneler) ? 15 : 0))
-                : 15;
+            // v31.0 Wave E12-3 (Variant C Adaptive Traps Without Doors): Heart Killbox (5 slots) + up to 3 narrow-choke
+            // traps are always active even when !enableDoors(), so keep Trapmaster's trapKillboxWeight >= 65 intact!
+            syn.trapKillboxWeight = 20
+                + (arch == PlayerTactics::KeeperArchetype::Trapmaster ? 45 : 0)
+                + (arch == PlayerTactics::KeeperArchetype::IronBastion ? 25 : 0)
+                + (tactics.activeDoctrine == PlayerTactics::Doctrine::FortifiedEngineer ? 25 : 0)
+                + (stats.trapCount + stats.doorCount >= 2 ? 15 : (inv.workshop.rooms > 0 ? 10 : 0))
+                + ((opp == PlayerTactics::OpponentProfile::EarlyRaider
+                    || opp == PlayerTactics::OpponentProfile::HeavySiege
+                    || opp == PlayerTactics::OpponentProfile::FlankTunneler) ? 15 : 0);
 
             syn.captureWeight = 15
                 + (arch == PlayerTactics::KeeperArchetype::DarkInquisitor ? 50 : 0)
@@ -4371,24 +4343,27 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
         }
     }
 
-    // v29.0 A16-70: Sync sanitizeNextRoomToBuild with A16-65 surplus-only late-game Graveyard gate
-    // (stops vanilla DK2 from scheduling early/poor Graveyard and triggering 253x task-frontline-abort!).
-    if (baseType == CRoom_typeId_Graveyard && cp->world && cp->cplayer) {
-        RoomInventory gyInv;
-        collectRoomInventory(cp, gyInv);
-        if (gyInv.graveyard.rooms == 0) {
-            PlayerTactics *gyTac = findOrCreateTactics(cp);
-            bool gyCoreDone = (hasLibraryOrUnavailable(cp, gyInv)
-                               && (gyInv.combatPit.slabs >= 25 || isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
-                               && (gyInv.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop)));
-            bool gyRichSurplus = (money >= 40000 || (gyTac && gyTac->hasSafeGem && money >= 28000));
-            bool gyEnoughCorpses = (gyTac && (gyTac->situation.killsTotal + gyTac->totalArmyLosses) >= 8);
-            if (tick < 5500u || !gyCoreDone || !gyRichSurplus || !gyEnoughCorpses
-                || (gyTac && gyTac->paydayTight)) {
-                cp->flags &= ~MCPF_NextRoomToBuildSet;
-                cp->nextRoomToBuild = CRoom_typeId_Entrance;
-                return;
+    // v31.0 Wave E12-1: Hard-disable Graveyard auto-build (never let vanilla DK2 schedule Graveyard!).
+    if (baseType == CRoom_typeId_Graveyard) {
+        cp->flags &= ~MCPF_NextRoomToBuildSet;
+        cp->nextRoomToBuild = CRoom_typeId_Entrance;
+        return;
+    }
+    // v31.0 Wave E12-1: Defer TortureRoom on pure non-Hero maps when money < 22000 || paydayTight.
+    if (baseType == CRoom_typeId_TortureRoom && cp->world && cp->cplayer) {
+        RoomInventory tortInv;
+        collectRoomInventory(cp, tortInv);
+        PlayerTactics *tortTac = findOrCreateTactics(cp);
+        if (shouldDeferNonHeroTorture(tortTac, tortInv, money)) {
+            cp->flags &= ~MCPF_NextRoomToBuildSet;
+            cp->nextRoomToBuild = CRoom_typeId_Entrance;
+            if (tortTac && (tortTac->lastE12NonHeroTortDeferLogTick == 0u || tick < tortTac->lastE12NonHeroTortDeferLogTick
+                            || (tick - tortTac->lastE12NonHeroTortDeferLogTick) >= 600u)) {
+                tortTac->lastE12NonHeroTortDeferLogTick = tick;
+                aiLog("[smart_ai] [e12-nonhero-tort-defer] player=%d tick=%u src=sanitize gold=%d paydayTight=%d",
+                      (int) cp->cplayer->f0_tagId, tick, money, (int) tortTac->paydayTight);
             }
+            return;
         }
     }
 
@@ -4649,7 +4624,6 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_Prison,
         CRoom_typeId_CombatPit,
         CRoom_typeId_TortureRoom,
-        CRoom_typeId_Graveyard,
         CRoom_typeId_Temple,
         CRoom_typeId_Casino,
     };
@@ -4664,7 +4638,6 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_TortureRoom,
         CRoom_typeId_CombatPit,
         CRoom_typeId_Temple,
-        CRoom_typeId_Graveyard,
         CRoom_typeId_Casino,
     };
     static const uint8_t kPriorityLategame[] = {
@@ -4673,7 +4646,6 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_Hatchery,
         CRoom_typeId_CombatPit,
         CRoom_typeId_Temple,
-        CRoom_typeId_Graveyard,
         CRoom_typeId_TortureRoom,
         CRoom_typeId_Workshop,
         CRoom_typeId_Prison,
@@ -4693,7 +4665,6 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_TortureRoom,  // v28.0 Phase F2 (#15): Untied from Prison -> early Dark Mistresses!
         CRoom_typeId_Prison,
         CRoom_typeId_unk_7,        // Training Room (soft mid/late via isTrainingRoomWantedNow)
-        CRoom_typeId_Graveyard,
         CRoom_typeId_Temple,
         CRoom_typeId_Casino,
     };
@@ -4707,7 +4678,6 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         CRoom_typeId_TortureRoom,
         CRoom_typeId_Prison,
         CRoom_typeId_unk_7,        // Training Room
-        CRoom_typeId_Graveyard,
         CRoom_typeId_Temple,
         CRoom_typeId_Casino,
     };
@@ -4851,7 +4821,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                                         || (capTight && ((tactics && tactics->lairExpandBlocked)
                                                                          || lairDemand >= preInv.lair.capacity + 1))))));
         }
+        bool deferNonHeroTortureNow = shouldDeferNonHeroTorture(tactics, preInv, money);
         bool needTortureAfterPrison = (preInv.prison.rooms > 0 && preInv.torture.rooms == 0
+                                       && !deferNonHeroTortureNow
                                        && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
                                        && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom));
         bool allowSecondPit = false;
@@ -5004,27 +4976,18 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                 continue;
             }
         }
-        // v29.0 A16-65: Hard surplus-only late-game gate for Graveyard (saves ~700-900k gold/random30!).
-        if (roomTy == CRoom_typeId_Graveyard && preInv.graveyard.rooms == 0) {
-            bool gyCoreDone = (hasLibraryOrUnavailable(cp, preInv)
-                               && (preInv.combatPit.slabs >= 25 || isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
-                               && (preInv.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop)));
-            bool gyRichSurplus = (money >= 40000 || (tactics && tactics->hasSafeGem && money >= 28000));
-            bool gyEnoughCorpses = (tactics && (tactics->situation.killsTotal + tactics->totalArmyLosses) >= 8);
-            if (tick < 5500u || !gyCoreDone || !gyRichSurplus || !gyEnoughCorpses
-                || (tactics && tactics->paydayTight)) {
-                continue;
-            }
+        // v31.0 Wave E12-1: Hard-disable Graveyard auto-build (tickSmartGraveyardVampires kept for pre-placed maps!).
+        if (roomTy == CRoom_typeId_Graveyard) {
+            continue;
         }
-        // v21.2 + v26.0 + v28.0 Phase F2 (#15): NecroLord Graveyard doesn't wait for deferred Prison!
-        if (tactics && tactics->synergy.necroWeight >= 55
-            && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
-            && preInv.library.rooms > 0
-            && (preInv.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop))
-            && cp->cplayer->fun_4BAB20(CRoom_typeId_Graveyard) == 3
-            && !isRoomBuildDisabled(cp, CRoom_typeId_Graveyard)
-            && money >= 8500 && money < 18500
-            && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino || roomTy == CRoom_typeId_Temple)) {
+        // v31.0 Wave E12-1: Defer TortureRoom on pure non-Hero maps when money < 22000 || paydayTight.
+        if (roomTy == CRoom_typeId_TortureRoom && preInv.torture.rooms == 0 && deferNonHeroTortureNow) {
+            if (tactics && (tactics->lastE12NonHeroTortDeferLogTick == 0u || tick < tactics->lastE12NonHeroTortDeferLogTick
+                            || (tick - tactics->lastE12NonHeroTortDeferLogTick) >= 600u)) {
+                tactics->lastE12NonHeroTortDeferLogTick = tick;
+                aiLog("[smart_ai] [e12-nonhero-tort-defer] player=%d tick=%u src=select gold=%d paydayTight=%d",
+                      (int) cp->cplayer->f0_tagId, tick, money, (int) tactics->paydayTight);
+            }
             continue;
         }
         // v27.0 Coordinated Build Order + v29.0 Stage 1 (#36 deadlock break):
@@ -5115,10 +5078,8 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                     || (hasVipPris && roomTy == CRoom_typeId_CombatPit))) {
                 continue;
             }
-            bool isNecroArch = tactics && tactics->synergy.necroWeight >= 55;
             if (!highCapPrio && preInv.workshop.rooms > 0 && money >= 8000 && money < 16000
-                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino
-                    || (!isNecroArch && roomTy == CRoom_typeId_Graveyard))) {
+                && (roomTy == CRoom_typeId_unk_7 || roomTy == CRoom_typeId_Casino)) {
                 continue;
             }
         }
@@ -5282,23 +5243,19 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                     && preInv.prison.rooms > 0 && preInv.prison.used > 0);
         bool sigTortureExit = (eligible[i].typeId == CRoom_typeId_TortureRoom
                                && preInv.torture.rooms == 0 && preInv.combatPit.rooms > 0
+                               && !shouldDeferNonHeroTorture(tactics, preInv, money)
                                && tactics && (tactics->synergy.captureWeight >= 55 || tactics->synergy.assassinWeight >= 55));
-        // v21.1 NecroLord: allow early Graveyard through midTechExit once CombatPit is online so NecroLord actually builds Graveyards!
-        bool necroGraveyardExit = (eligible[i].typeId == CRoom_typeId_Graveyard
-                                   && preInv.graveyard.rooms == 0 && preInv.combatPit.rooms > 0
-                                   && tactics && tactics->synergy.necroWeight >= 55);
         int midTechBuffer = livePrisonerTorture
                             ? 1000
-                            : ((necroGraveyardExit || sigTortureExit) ? 1500
+                            : (sigTortureExit ? 1500
                                : std::max((preStats.totalWage * wagePct) / 100,
                                           (paydayBudget && preStats.ticksToPayday <= 900) ? 1500 : 500));
         bool midTechExit = (smartManaArbitrage() || paydayBudget) && tactics && hasLibraryOrUnavailable(cp, preInv)
-                           && (allowMidPaydayExit || necroGraveyardExit || sigTortureExit)
+                           && (allowMidPaydayExit || sigTortureExit)
                            && preStats.ticksToPayday > (livePrisonerTorture ? 300 : 500)
-                           && (livePrisonerTorture || necroGraveyardExit || sigTortureExit || tactics->goldNetPer300Ticks >= 0
+                           && (livePrisonerTorture || sigTortureExit || tactics->goldNetPer300Ticks >= 0
                                || (paydayBudget && isCoreTechRoom && preStats.ticksToPayday > 900))
                            && (isCoreTechRoom
-                               || necroGraveyardExit
                                || sigTortureExit
                                || (eligible[i].typeId == CRoom_typeId_Temple
                                    && !deferTempleNow
@@ -6289,7 +6246,6 @@ char patch::smart_ai::tickParallelRoomBuilder(dk2::MyComputerPlayer *cp, char te
                : (darkTemplarOrder ? (uint8_t) CRoom_typeId_Temple : (uint8_t) CRoom_typeId_TortureRoom)),
         CRoom_typeId_TortureRoom,
         CRoom_typeId_Prison,
-        CRoom_typeId_Graveyard,
         CRoom_typeId_Temple,
         CRoom_typeId_unk_7         // Training Room (strictly fallback when CombatPit is disabled on map!)
     };
@@ -6318,14 +6274,14 @@ char patch::smart_ai::tickParallelRoomBuilder(dk2::MyComputerPlayer *cp, char te
             if (!isPrisonWantedNow(cp, *tactics, inv, money)) continue;
             if (money < roomSlabCost(cp->world, (int) rt) * 16 && !impsHaveSpareDig) continue;
         }
-        if (rt == CRoom_typeId_Graveyard) {
-            // v29.0 A16-65: Never parallel-dig early Graveyard (77.3k/Vampire loss in random30)!
-            bool gySurplusPar = (tick >= 5500u && !paydayTight
-                                 && (inv.combatPit.slabs >= 25 || isRoomBuildDisabled(cp, CRoom_typeId_CombatPit))
-                                 && (inv.workshop.rooms > 0 || isRoomBuildDisabled(cp, CRoom_typeId_Workshop))
-                                 && (money >= 40000 || (tactics->hasSafeGem && money >= 28000))
-                                 && (tactics->situation.killsTotal + tactics->totalArmyLosses >= 8));
-            if (!gySurplusPar) continue;
+        if (rt == CRoom_typeId_TortureRoom && shouldDeferNonHeroTorture(tactics, inv, money)) {
+            if (tactics->lastE12NonHeroTortDeferLogTick == 0u || tick < tactics->lastE12NonHeroTortDeferLogTick
+                || (tick - tactics->lastE12NonHeroTortDeferLogTick) >= 600u) {
+                tactics->lastE12NonHeroTortDeferLogTick = tick;
+                aiLog("[smart_ai] [e12-nonhero-tort-defer] player=%d tick=%u src=parallel gold=%d paydayTight=%d",
+                      (int) myTag, tick, money, (int) tactics->paydayTight);
+            }
+            continue;
         }
         if (rt == CRoom_typeId_Temple) {
             int templeGoldGate = 27000 + std::min(tactics->totalArmyWage, 5000);

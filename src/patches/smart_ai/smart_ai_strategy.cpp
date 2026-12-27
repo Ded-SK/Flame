@@ -2740,9 +2740,10 @@ namespace patch::smart_ai::detail {
         });
         auto pickFundedPayRoom = [&](int wageNeed) -> dk2::CRoom * {
             uint32_t req = (uint32_t) std::max(1, wageNeed);
-            // Prefer funded DungeonHeart (central + doesn't clog Treasury slabs!), else funded Treasury!
-            if (heartRoomMood && heartStoredGold >= req) return heartRoomMood;
+            // v31.0 Wave E12-6: Strictly prefer funded goldTreasury over heartRoomMood so creatures walk
+            // directly onto Treasury gold piles instead of bouncing around DungeonHeart perimeter!
             if (goldTreasury && bestTreasuryGold >= req) return goldTreasury;
+            if (heartRoomMood && heartStoredGold >= req) return heartRoomMood;
             if (goldTreasury && bestTreasuryGold > 0u) return goldTreasury;
             if (heartRoomMood && heartStoredGold > 0u) return heartRoomMood;
             return nullptr;
@@ -2797,7 +2798,7 @@ namespace patch::smart_ai::detail {
                 if (wasRecentlyEvacuated(tactics, c->f0_tagId, tick)
                     || (!allowAngryOutOfRec && isWoundedRecoveryActive(cp, c))
                     || wasTagOnCooldown(tactics.combatMicroCooldowns, 64, c->f0_tagId, tick, 90u)
-                    || wasTagOnCooldown(tactics.moodCareCooldowns, 16, c->f0_tagId, tick, 180u)) {
+                    || wasTagOnCooldown(tactics.moodCareCooldowns, 16, c->f0_tagId, tick, 360u)) {
                     continue;
                 }
                 if (hotCount > 0 && isNearAnyHotPoint(c, hotPoints, hotCount, 8)) continue;
@@ -2836,14 +2837,25 @@ namespace patch::smart_ai::detail {
                 }
                 if (c->cstate.anger.state > 0 || c->paymentAttempts > 0) {
                     bool isUndead = isSkeletonCreature(c) || isVampireCreature(c);
-                    // v29.0 A7-2 + A11-17 + v30.0 Wave E4a-7 (S8-01): Priority #1 — unpaid creature -> Treasury/Heart,
-                    // respecting active CTA unless creature is near mutiny (anger.state >= 2)!
+                    // v29.0 A7-2 + A11-17 + v30.0 Wave E4a-7 + v31.0 Wave E12-6:
+                    // Priority #1 — unpaid creature -> funded Treasury/Heart, skipping mood-treasury during
+                    // distant offensive CTA so fighting/marching units are never yanked off the assault!
+                    bool distantOffCtaMood = ((cp->flags & MCPF_CallToArmsInUse) != 0 && !tactics.situation.heartInDanger);
                     dk2::CRoom *payRmFallback = pickFundedPayRoom(std::max(100, (int) c->paymentNeeded));
                     if (!isSkeletonCreature(c) && c->paymentNeeded > 0
-                        && ((cp->flags & MCPF_CallToArmsInUse) == 0 || c->cstate.anger.state >= 2)
                         && (c->paymentAttempts > 0 || c->cstate.anger.state >= 1)
                         && cp->cplayer->money >= std::max(100, (int) c->paymentNeeded)
                         && payRmFallback && !isPhysicallyInRoom(c, payRmFallback)) {
+                        if (distantOffCtaMood) {
+                            if (tactics.lastE12MoodSkipLogTick == 0u || tick < tactics.lastE12MoodSkipLogTick
+                                || (tick - tactics.lastE12MoodSkipLogTick) >= 600u) {
+                                tactics.lastE12MoodSkipLogTick = tick;
+                                aiLog("[smart_ai] [e12-mood-treasury] player=%d tick=%u action=skip-off-cta tag=%d wage=%d anger=%d",
+                                      (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId,
+                                      (int) c->paymentNeeded, (int) c->cstate.anger.state);
+                            }
+                            continue;
+                        }
                         int sc = 450 + (int) c->cstate.anger.state * 80;
                         if (sc > bestMoodScore) {
                             bestMoodScore = sc; unhappy = c; destRoom = payRmFallback; moodLabel = "mood-treasury";
@@ -2862,7 +2874,8 @@ namespace patch::smart_ai::detail {
                         candRm = hatch; candLbl = "mood-feed";
                     } else if (isMistressCreature(c) && torture && !isPhysicallyInRoom(c, torture)) {
                         candRm = torture; candLbl = "mistress-torture-mood";
-                    } else if (temple && !isPhysicallyInRoom(c, temple)) {
+                    } else if (temple && c->paymentNeeded <= 0 && !isPhysicallyInRoom(c, temple)) {
+                        // v31.0 Wave E12-6: NEVER send unpaid creatures (c->paymentNeeded > 0) to Temple!
                         candRm = temple; candLbl = "mood care";
                     } else if (casino && !isPhysicallyInRoom(c, casino)) {
                         candRm = casino; candLbl = "mood-casino";
@@ -2894,12 +2907,15 @@ namespace patch::smart_ai::detail {
                 // NEVER ping-pongs an unhappy Warlock straight back out of Lair/Temple (M04 L1745..L1844)!
                 recordTagCooldown(tactics.roleMicroCooldowns, tactics.roleMicroCooldownNext,
                                   unhappy->f0_tagId, tick, true);
-                aiLog("[smart_ai] smart-macro-strategy: %s player=%d tick=%u tag=%d -> %s(%u,%u)",
+                bool isMoodTreas = (std::strcmp(moodLabel, "mood-treasury") == 0
+                                    || std::strcmp(moodLabel, "payday-express") == 0);
+                aiLog("[smart_ai] smart-macro-strategy: %s player=%d tick=%u tag=%d -> %s(%u,%u)%s",
                       moodLabel, (int) cp->cplayer->f0_tagId, tick, (int) unhappy->f0_tagId,
-                      friendlyRoomName((int) destRoom->typeId), (unsigned) dx, (unsigned) dy);
+                      friendlyRoomName((int) destRoom->typeId), (unsigned) dx, (unsigned) dy,
+                      isMoodTreas ? " [e12-mood-treasury]" : "");
             } else {
-                // v29.0 A5-3 (#15) + A7-2: Sync shortMoodStamp (tick - 90u vs 180u window = genuine 90t CD on failed move!)
-                uint32_t shortMoodStamp = (tick > 90u) ? (tick - 90u) : 0u;
+                // v29.0 A5-3 (#15) + A7-2 + v31.0 Wave E12-6: Sync shortMoodStamp (tick - 270u vs 360u window = genuine 90t CD!)
+                uint32_t shortMoodStamp = (tick > 270u) ? (tick - 270u) : 0u;
                 recordTagCooldown(tactics.moodCareCooldowns, 16, tactics.moodCareCooldownNext,
                                   unhappy->f0_tagId, shortMoodStamp, false);
                 if (movedCount < 3) movedTags[movedCount++] = unhappy->f0_tagId;
@@ -4485,15 +4501,25 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     bool allowTrapsNow = coreRoomsReadyForTraps || urgentThreatForTraps || (cp->cplayer->money >= 18000);
     int effectiveMaxTraps = chokepointMaxTraps();
     bool heartTurretsOnly = !enableTraps();
+    int trapManaPct = (cp->cplayer->maxMana > 0)
+                      ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
+                      : 100;
+    // v31.0 Wave E12-3 (Variant C Adaptive Traps Without Doors): Allow up to +3 narrow-choke traps
+    // (total base cap 7-8) once economy/temple/mana are healthy, mfgQueue == 0 & !isHornyManaBankingActive!
+    int hCap = (cp->cplayer->money >= 20000 || tactics->situation.heartInDanger) ? 5 : 4;
+    bool allowAdaptiveChokeTraps = (!enableDoors()
+                                    && tick >= 4000u
+                                    && (trapInv.temple.rooms > 0 || cp->cplayer->money >= 30000 || tactics->hasSafeGem)
+                                    && mfgQueue == 0
+                                    && !tactics->paydayTight
+                                    && trapManaPct >= 30
+                                    && !isHornyManaBankingActive(cp, tactics, tick));
     if (!allowTrapsNow) {
         effectiveMaxTraps = 0;
     } else if (heartTurretsOnly) {
-        // v28.0 Phase F3 + v29.0 A16-106: When general trap spam is off (enable-traps = false), allow up to 4
-        // ranged/freeze Heart-defense turrets (or 5 when rich >= 20k / Heart in danger so 1 Fear Trap fits
-        // cleanly alongside >= 2 Sentry/Lightning + Freeze without displacing damage turrets!).
-        int hCap = (cp->cplayer->money >= 20000 || tactics->situation.heartInDanger) ? 5 : 4;
+        int totalCapC = hCap + (allowAdaptiveChokeTraps ? 3 : 0);
         effectiveMaxTraps = (cp->cplayer->money >= 12000 || tactics->situation.heartInDanger)
-                            ? std::min(hCap, chokepointMaxTraps()) : 0;
+                            ? std::min(totalCapC, chokepointMaxTraps()) : 0;
     } else {
         if (smartTrapChains() && smartBreachDetection()
             && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
@@ -4513,6 +4539,14 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         int ownedSentries = 0;
         int ownedLightnings = 0;
         int ownedJackInBoxes = 0;
+        int ownedFreezes = 0;
+        int ownedHeartTraps = 0;
+        int ownedHeartSentries = 0;
+        int ownedHeartFears = 0;
+        int ownedHeartLightnings = 0;
+        int ownedHeartFreezes = 0;
+        int ownedChokeTraps = 0;
+        dk2::Pos2us *htpOwn = cp->cplayer->getDungeonHeartPosition();
         {
             uint16_t ftTag = (uint16_t) cp->cplayer->ownedTrap_first;
             for (int guard = 0; guard < 128 && ftTag > 0 && ftTag < 4096; ++guard) {
@@ -4523,12 +4557,26 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     else if (t->typeId == 2) ++ownedBoulders;
                     else if (t->typeId == 3) ++ownedSentries;
                     else if (t->typeId == 6) ++ownedLightnings;
+                    else if (t->typeId == 7) ++ownedFreezes;
                     else if (t->typeId == 16) ++ownedJackInBoxes;
+                    int trx = (int) (t->f16_pos.x >> 12);
+                    int try_ = (int) (t->f16_pos.y >> 12);
+                    bool inHeartBox = (htpOwn && std::max(std::abs(trx - (int) htpOwn->x), std::abs(try_ - (int) htpOwn->y)) <= 7);
+                    if (inHeartBox) {
+                        ++ownedHeartTraps;
+                        if (t->typeId == 3) ++ownedHeartSentries;
+                        else if (t->typeId == 8) ++ownedHeartFears;
+                        else if (t->typeId == 6) ++ownedHeartLightnings;
+                        else if (t->typeId == 7) ++ownedHeartFreezes;
+                    } else {
+                        ++ownedChokeTraps;
+                    }
                 }
                 if (t->fC_playerNodeY == ftTag) break;
                 ftTag = t->fC_playerNodeY;
             }
         }
+        (void) ownedFreezes;
         auto countTrapsNear = [&](int tx, int ty, int radius) {
             int cnt = 0;
             uint16_t tTag = (uint16_t) cp->cplayer->ownedTrap_first;
@@ -4553,6 +4601,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             int bestTy = -1;
             int secondTrapType = 0;
             uint8_t bestRole = 0;
+            bool bestIsChokeE12 = false;
+            bool bestIsKillboxE12 = false;
             // v29.0 Stage 1 (#40): Build room footprint reservation table once so Heart turrets never
             // block expanding rooms (with fallback allowed during heartInDanger!).
             RoomReservation trapResRects[16];
@@ -4593,29 +4643,45 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     else if (nearTraps2 == 2) chainBonus = 55;
                 }
 
+                bool nearHeartSpot = (htpOwn && std::max(std::abs(tx - (int) htpOwn->x), std::abs(ty - (int) htpOwn->y)) <= 7);
+                bool isAdaptiveChokeSpot = (!enableDoors() && !nearHeartSpot && allowAdaptiveChokeTraps
+                                            && ownedChokeTraps < 3 && (role == 1 || role == 2 || role == 3));
+                bool manaTurretAllowed = (trapManaPct >= 25 && netMana >= 20);
+
                 for (int tt = 1; tt <= trapTypesCount; ++tt) {
                     // Skip utility/hero non-defense IDs: 9=Trigger, 11=GuardPost, 12..15=Door/Hero slots
                     if (tt == 9 || tt == 11 || (tt >= 12 && tt <= 15)) continue;
-                    // v28.0 Phase F3 + F8 (#20) + v29.0 A16-106: In heartTurretsOnly mode, build strictly Sentry(3),
-                    // Lightning(6), Freeze(7), plus AT MOST 1 Fear Trap(8) strictly AFTER >= 2 Sentry/Lightning are
-                    // online and within r<=4 of them (1500 mfg, 125 mana/shot, fear=600, range=6.0 in Traps.kwd!).
-                    bool allowHeartFear = (ownedFearTraps == 0
-                                           && (ownedSentries + ownedLightnings >= 2)
+                    // v31.0 Wave E12-3: Hard-ban low-ROI / door-dependent traps whenever !enableDoors()!
+                    if (!enableDoors() && (tt == 2 || tt == 4 || tt == 5 || tt == 9 || tt == 10 || tt == 16)) {
+                        continue;
+                    }
+                    // v28.0 Phase F3 + v29.0 A16-106 + v31.0 Wave E12-3:
+                    // Heart Killbox (5 slots): 2x Sentry(3) -> 1x Fear(8) -> 1x Lightning(6) -> 1x Freeze(7).
+                    // Narrow Chokes (up to +3 slots): Sentry(3) / Gas(1) / Freeze(7) / Fear(8) (max 1 Fear/node).
+                    bool allowHeartFear = (ownedHeartFears == 0
+                                           && ownedHeartSentries >= 2
                                            && (hasSentryNear4 || hasLightningNear4)
                                            && !hasFearNearby);
                     if (heartTurretsOnly) {
-                        if (tt != 3 && tt != 6 && tt != 7 && !(tt == 8 && allowHeartFear)) continue;
-                        dk2::Pos2us *htp = cp->cplayer->getDungeonHeartPosition();
-                        bool nearHeartSpot = (role == 1)
-                                             || (htp && std::max(std::abs(tx - (int) htp->x), std::abs(ty - (int) htp->y)) <= 10);
-                        if (!nearHeartSpot) continue;
+                        if (nearHeartSpot) {
+                            if (ownedHeartTraps >= hCap) continue;
+                            if (tt != 3 && tt != 6 && tt != 7 && !(tt == 8 && allowHeartFear)
+                                && !(tt == 1 && !manaTurretAllowed)) {
+                                continue;
+                            }
+                        } else if (isAdaptiveChokeSpot) {
+                            if (tt != 3 && tt != 1 && tt != 7 && !(tt == 8 && !hasFearNearby)) continue;
+                        } else {
+                            continue;
+                        }
                     }
                     if (cp->cplayer->fun_4BAE30((uint8_t) tt) != 3) continue;
                     dk2::MyTrapDataObj *tdata = cp->world->v_f160_getMyTrapDataObj((uint8_t) tt);
                     if (!tdata) continue;
                     int cost = (int) (uint16_t) tdata->f92;
                     if (cost > spendableGold) continue;
-                    if (tdata->_manaCost > 0 && netMana < 15) continue;
+                    // v31.0 Wave E12-3: Block mana-consuming turrets when manaPct < 25% || netMana < 20 (leaving 0-mana Gas(1)!)
+                    if (tdata->_manaCost > 0 && !manaTurretAllowed) continue;
 
                     if (tt == 2) {
                         // v26.0 Wave 4H-B (#67): Boulder in genuine straight 1-tile corridor centers with run >= 3, capped at 2
@@ -4632,12 +4698,10 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         if (ownedJackInBoxes >= 2 || (role != 3 && role != 4 && role != 0)) continue;
                     }
                     // v15.6/v22.2 Fear Trap discipline & NecroLord Undead Immunity Synergy!
-                    // Undead (Skeletons & Vampires) are 100% immune to Fear Trap (tt == 8), while living
-                    // attackers flee in panic right through Sentry/Freeze fire and die on NecroLord's tiles!
                     bool isNecro = (tactics->synergy.necroWeight >= 55);
                     if (tt == 8) {
                         if (heartTurretsOnly) {
-                            if (!allowHeartFear) continue;
+                            if (nearHeartSpot ? !allowHeartFear : (!isAdaptiveChokeSpot || hasFearNearby)) continue;
                         } else {
                             int maxFear = isNecro ? 3 : 2;
                             if (hasFearNearby || ownedFearTraps >= maxFear || role == 4) continue;
@@ -4655,10 +4719,11 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         continue;
                     }
 
-                    // v15.6b fix: normalize durability & cost so high-HP Fireburst/Boulder never drown out
-                    // Sentry Cannons (3) & Lightning Traps (6) by +2000 raw health points!
-                    int baseDurability = std::min(160, (int) tdata->health / 40);
-                    int baseCostScore = std::min(120, cost / 35);
+                    // v15.6b + v31.0 Wave E12-3: Remove Lightning(6) cost-inflation bias when !enableDoors() so
+                    // Heart Killbox cleanly builds 2x Sentry(3) -> 1x Fear(8) -> 1x Lightning(6) -> 1x Freeze(7)!
+                    int baseDurability = enableDoors() ? std::min(160, (int) tdata->health / 40)
+                                                       : std::min(100, (int) tdata->health / 60);
+                    int baseCostScore = enableDoors() ? std::min(120, cost / 35) : 0;
                     int score = baseDurability + baseCostScore + chainBonus + extraBonus;
                     score += (role == 1) ? 140 : (role == 4) ? 135 : (role == 2) ? 115 : (role == 3) ? 95 : 25;
 
@@ -4736,8 +4801,26 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                             }
                         }
                     }
+                    bool e12KillboxSlot = false;
+                    if (!enableDoors() && nearHeartSpot) {
+                        // v31.0 Wave E12-3: Deterministic 5-slot Heart Killbox order:
+                        //   Slot 1-2: 2x Sentry(3) -> Slot 3: 1x Fear(8) -> Slot 4: 1x Lightning(6) -> Slot 5: 1x Freeze(7)
+                        if (ownedHeartSentries < 2) {
+                            if (tt == 3) { score += 520; e12KillboxSlot = true; }
+                            else if (tt == 6 || tt == 7) score -= 180;
+                        } else if (ownedHeartFears == 0 && allowHeartFear) {
+                            if (tt == 8) { score += 680; e12KillboxSlot = true; }
+                        } else if (ownedHeartLightnings == 0 && manaTurretAllowed) {
+                            if (tt == 6) { score += 540; e12KillboxSlot = true; }
+                        } else if (ownedHeartFreezes == 0 && manaTurretAllowed) {
+                            if (tt == 7) { score += 520; e12KillboxSlot = true; }
+                        }
+                    }
                     bool wantFreezeCombo = (tt == 7 && !hasFreezeNear4 && (hasSentryNear4 || hasLightningNear4)
-                                            && (ownedSentries + ownedLightnings >= 2));
+                                            && ((!enableDoors() && nearHeartSpot)
+                                                ? (ownedHeartSentries >= 2 && ownedHeartFears >= 1
+                                                   && (ownedHeartLightnings >= 1 || !manaTurretAllowed))
+                                                : (ownedSentries + ownedLightnings >= 2)));
                     if (wantFreezeCombo) {
                         score += (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? 210 : 145;
                     }
@@ -4807,6 +4890,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         bestTx = tx;
                         bestTy = ty;
                         bestRole = role;
+                        bestIsChokeE12 = isAdaptiveChokeSpot;
+                        bestIsKillboxE12 = e12KillboxSlot;
                     }
                 }
             };
@@ -4869,7 +4954,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
             };
             if (kbHeartTrap) {
                 int heartTrapsNow = countTrapsNear((int) kbHeartTrap->x, (int) kbHeartTrap->y, 7);
-                if (heartTrapsNow < 4) {
+                if (heartTrapsNow < hCap) {
                     int kbBonus = (heartTrapsNow < 2) ? 260 : 190;
                     for (int dy = -5; dy <= 5; ++dy) {
                         for (int dx = -5; dx <= 5; ++dx) {
@@ -5003,10 +5088,11 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                 ++tactics->nextTrapCategory;
                 ++tactics->outcome.fortifyPlacedWindow;
                 aiLog("[smart_ai] smart-chokepoint-defense: player=%d tick=%u placed trap type=%d(%s) "
-                      "role=%s cost=%d score=%d at (%d,%d) totalTraps=%d",
+                      "role=%s cost=%d score=%d at (%d,%d) totalTraps=%d%s",
                       (int) myTag, tick, bestTrapType, trapTypeName(bestTrapType),
                       chokeRoleName(bestRole), bestTrapCost, bestTrapScore,
-                      bestTx, bestTy, stats.trapCount + 1);
+                      bestTx, bestTy, stats.trapCount + 1,
+                      bestIsChokeE12 ? " [e12-trap-choke]" : (bestIsKillboxE12 ? " [e12-killbox-opt]" : ""));
                 if (aiTelemetrySnapshots()) {
                     char chosenBuf[64];
                     snprintf(chosenBuf, sizeof(chosenBuf), "Trap:%s(%d,%d)",

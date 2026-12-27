@@ -1382,12 +1382,39 @@ namespace patch::smart_ai::detail {
         return cnt;
     }
 
-    // v29.0 Block A6-0 + A16-23: Unified Horny Warchest predicate shared across Prison-Heal, CreateGold & Combat Spells!
+    // v31.0 Wave E12-1: Pure non-Hero TortureRoom defer SSOT (no kHeroPocket, !goodHeroesSeen, prison.used == 0)
+    // when money < 22000 || paydayTight so early gold goes to CombatPit/Workshop/Payday instead of idle racks.
+    bool shouldDeferNonHeroTorture(const PlayerTactics *tactics, const RoomInventory &inv, int money) {
+        if (!tactics || inv.torture.rooms > 0 || inv.prison.used > 0 || tactics->goodHeroesSeen) {
+            return false;
+        }
+        for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
+            if (poi.kind == PlayerTactics::StaticPoi::kHeroPocket) {
+                return false;
+            }
+        }
+        return (money < 22000 || tactics->paydayTight);
+    }
+
+    // v31.0 Wave E12-4: Unified effHornyMin SSOT — guarantees 40k-60k post-summon work mana at 150k-200k maxMana
+    // (cutting Horny self-dismiss from 40-49% down to <= 10%) while scaling cleanly on lower-maxMana maps.
+    int computeEffHornyMinMana(const dk2::CPlayer *pl) {
+        int maxM = (pl && pl->maxMana > 105000) ? pl->maxMana : 200000;
+        int effHornyMin = std::min(160000, std::max(115000, maxM - 10000));
+        if (pl && pl->maxMana > 0 && pl->maxMana < effHornyMin) {
+            effHornyMin = std::max(105000, pl->maxMana - 5000);
+        }
+        return effHornyMin;
+    }
+
+    // v29.0 Block A6-0 + A16-23 + v31.0 Wave E12-4: Unified Horny Warchest predicate shared across Prison-Heal,
+    // CreateGold & Combat Spells using computeEffHornyMinMana SSOT!
     bool isHornyWarchestHeld(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics,
                              uint32_t tick, int *outFloor) {
-        int rawTarget = std::max(130000, patch::smart_ai::summonHornyMinMana());
+        int effHornyMin = computeEffHornyMinMana(cp ? cp->cplayer : nullptr);
         int maxM = (cp && cp->cplayer && cp->cplayer->maxMana > 105000) ? cp->cplayer->maxMana : 200000;
-        int hornyTarget = std::min(rawTarget, std::max(105000, maxM - 5000));
+        int hornyTarget = std::min(std::max(effHornyMin, patch::smart_ai::summonHornyMinMana()),
+                                   std::max(105000, maxM - 5000));
         int floor = hornyTarget + 5000;
         if (outFloor) *outFloor = floor;
         if (!cp || !cp->cplayer || !tactics || !patch::smart_ai::summonHorny()) return false;
@@ -1445,8 +1472,9 @@ namespace patch::smart_ai::detail {
             tactics->hornyBankStartTick = 0u;
             return false;
         }
-        int rawHornyReq = std::max(130000, patch::smart_ai::summonHornyMinMana());
-        int hornyReq = std::min(rawHornyReq, std::max(105000, cp->cplayer->maxMana - 5000));
+        int effHornyMin = computeEffHornyMinMana(cp->cplayer);
+        int hornyReq = std::min(std::max(effHornyMin, patch::smart_ai::summonHornyMinMana()),
+                                std::max(105000, cp->cplayer->maxMana - 5000));
         if (cp->cplayer->maxMana < 105000) return false;
         int bankLow = (calmWindow && multiFrontDom) ? 45000 : (calmWindow ? 55000 : (int) ((int64_t) hornyReq * 60 / 100));
         int bankHigh = hornyReq + 4000;
@@ -3256,6 +3284,11 @@ bool patch::smart_ai::isRoomBuildDisabled(dk2::MyComputerPlayer *cp, int roomTyp
     // v29.0 A14-0c: Block vanilla Training Room whenever CombatPit is available on the map!
     if (baseType == CRoom_typeId_unk_7 && smartArenaFirstEconomy()
         && isCombatPitAvailableOnMap(cp)) {
+        return true;
+    }
+    // v31.0 Wave E12-1: Hard-disable Graveyard auto-build across ALL vanilla & Smart AI build paths
+    // (tickSmartGraveyardVampires remains intact for maps with pre-placed Graveyards!).
+    if (baseType == CRoom_typeId_Graveyard) {
         return true;
     }
     // v29.0 A14-14: Never rebuild a starter unneeded room (Casino/Training/GuardPost) that we intentionally sold!

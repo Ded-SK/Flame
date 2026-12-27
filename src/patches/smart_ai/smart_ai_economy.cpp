@@ -600,6 +600,26 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         if (skipFillersInPit && isEarlyFiller) {
             continue;
         }
+        // v31.0 Wave E12-2: Under !enableDoors() && !enableTraps(), skip excess Lv1-2 Trolls in CombatPit
+        // (keep 1 only if mfgQ > 0 && bileCount == 0, and never freeze Pit if map has < 2 non-filler units!).
+        if (!enableDoors() && !enableTraps() && c->typeId == CCreature_typeId_Troll && lvl <= 2
+            && nonFillerCombatTotal >= 2) {
+            int trollCntPit = (int) cp->cplayer->GetNumberOfCreaturesOfType(10u);
+            int bileCntPit = (int) cp->cplayer->GetNumberOfCreaturesOfType(3u)
+                             + (int) cp->cplayer->GetNumberOfCreaturesOfType(41u);
+            int mfgQPit = (int) cp->cplayer->manufactures.numberOfUsedItems;
+            int minTrollsPit = (mfgQPit > 0 && bileCntPit == 0) ? 1 : 0;
+            if (trollCntPit > minTrollsPit) {
+                if (tactics->lastE12TrollLeanLogTick == 0u || tick < tactics->lastE12TrollLeanLogTick
+                    || (tick - tactics->lastE12TrollLeanLogTick) >= 600u) {
+                    tactics->lastE12TrollLeanLogTick = tick;
+                    aiLog("[smart_ai] [e12-troll-lean] player=%d tick=%u action=pit-skip tag=%d lvl=%d trolls=%d/%d mfgQ=%d",
+                          (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId, lvl,
+                          trollCntPit, minTrollsPit, mfgQPit);
+                }
+                continue;
+            }
+        }
         bool isMistress = isMistressCreature(c);
         bool isBile = isBilePre;
         bool isVamp = isVampireCreature(c);
@@ -2946,27 +2966,31 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         int emLosses300 = 0;
         bool emDiscAllowed = updateAndCheckImpManaDiscipline(cp, *tactics, tick, currentImps, true,
                                                              underCombatStress, emDiscReason, emLosses300);
-        // v17.1 + v26.0 + v29.0 A6-9 + A10-5 + A16-17 + A16-52 + A16-97:
-        //  - Peacetime recovery (!fighting && <=4 Imps @ >=8k mana) returns cleanly to 6-7 Imps;
-        //  - In prolonged 4P combat with mana surplus (>=25k, !hornyBank) and moderate losses (emLosses300 2..4),
-        //    hold a 5-Imp floor (leaves >=23.5k >= 4x Heal) while keeping strict cap=4 under heavy meatgrinder (>=5)!
-        bool peaceImpRecover = (!fighting && !heartInDanger && currentImps <= 4 && cp->cplayer->mana >= 8000);
-        bool combat5ImpHold = (!heartInDanger && emLosses300 >= 2 && emLosses300 <= 4
+        // v17.1 + v26.0 + v29.0 A6-9 + A10-5 + A16-17 + A16-52 + A16-97 + v31.0 Wave E12-5:
+        //  - Require mana >= 12000 for emergency-imp whenever currentImps >= 4!
+        //  - Block emergency-imp during active CTA meatgrinder (emLosses300 >= 2 && CTA) at currentImps >= 4!
+        bool emCtaLossBrake = (emLosses300 >= 2 && (cp->flags & MCPF_CallToArmsInUse) != 0 && currentImps >= 4);
+        bool emLowManaBrake = (currentImps >= 4 && cp->cplayer->mana < 12000);
+        bool peaceImpRecover = (!fighting && !heartInDanger && currentImps <= 4
+                                && cp->cplayer->mana >= (currentImps >= 4 ? 12000 : 8000));
+        bool combat5ImpHold = (!heartInDanger && !emCtaLossBrake && emLosses300 >= 2 && emLosses300 <= 4
                                && currentImps < 5 && cp->cplayer->mana >= 25000
                                && !isHornyManaBankingActive(cp, tactics, tick));
-        bool criticalZeroImp = (currentImps <= 2 && cp->cplayer->mana >= 3000)
-                               || peaceImpRecover
-                               || combat5ImpHold
-                               || (!heartInDanger && emLosses300 < 2
-                                   && ((currentImps < 5 && cp->cplayer->mana >= 5000)
-                                       || (currentImps < 7 && cp->cplayer->mana >= 12000)))
-                               || (!heartInDanger && emLosses300 >= 2
-                                   && currentImps < 4 && cp->cplayer->mana >= 12000);
+        bool criticalZeroImp = !emCtaLossBrake && !emLowManaBrake
+                               && ((currentImps <= 2 && cp->cplayer->mana >= 3000)
+                                   || peaceImpRecover
+                                   || combat5ImpHold
+                                   || (!heartInDanger && emLosses300 < 2
+                                       && ((currentImps < 4 && cp->cplayer->mana >= 5000)
+                                           || (currentImps < 7 && cp->cplayer->mana >= 12000)))
+                                   || (!heartInDanger && emLosses300 >= 2
+                                       && currentImps < 4 && cp->cplayer->mana >= 12000));
         int effMinFloor = criticalZeroImp
                           ? std::max(minFloor, (emLosses300 >= 2 && !peaceImpRecover) ? (combat5ImpHold ? 5 : 4) : 7)
                           : minFloor;
         int emImpTarget = std::min(effMinFloor, (int) cp->maximumImps);
-        if (emImpTarget > 0 && currentImps < emImpTarget && (!heartInDanger || criticalZeroImp)) {
+        if (emImpTarget > 0 && currentImps < emImpTarget && !emCtaLossBrake && !emLowManaBrake
+            && (!heartInDanger || criticalZeroImp)) {
             if (!emDiscAllowed && !criticalZeroImp) {
                 if (shouldLogThrottled(tactics->impDisciplineSkipLogged,
                                        tactics->lastImpDisciplineLogTick, tick, 300u)) {
@@ -3051,11 +3075,17 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         bool cgEnemyPressure = (tactics->situation.observedEnemyContacts > 0 || tactics->situation.recentAttackCount > 0);
         bool hornyBankActiveCg = isHornyManaBankingActive(cp, tactics, tick);
         int hornyFloor = (cgHornyReady && cgEnemyPressure)
-                         ? std::min(std::max(130000, summonHornyMinMana()), std::max(105000, cgMaxMana - 5000))
+                         ? computeEffHornyMinMana(cp->cplayer)
                          : 0;
         int safePeaceFloor = cgEnemyPressure ? 45000 : 25000;
         int paybackSec = (cgNetMana > 0) ? (estCost / cgNetMana) : 999;
         int cgYield = 1000;  // Conservative Lv1 yield (Lv2 = 2000g gives extra safety margin)
+
+        // v31.0 Wave E12-5: Prioritize CreateGold(13) before Payday when ticksToPayday <= 1200 && money < totalArmyWage
+        // && mana >= 35000 && !heartInDanger && !isHornyManaBankingActive (prevents unpaid wage spirals!).
+        bool paydayCgUrgent = (!hornyBankActiveCg && cgArmyWage > 0
+                               && tactics->ticksToPayday > 0 && tactics->ticksToPayday <= 1200
+                               && curGold < cgArmyWage && cgCurMana >= 35000);
 
         int cgTier = -1;
         int cgCd = createGoldCooldownTicks();
@@ -3064,12 +3094,17 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
 
         if (!heartInDanger && tendancySpeedLeft > 0) {
             if (fighting) {
-                // Combat: STRICTLY emergency mutiny guard (cuts 187x combat CreateGold spam to <20!)
+                // Combat: emergency mutiny guard OR imminent payday solvency with safe combat Heal reserve!
                 if (curGold < 1000 && tactics->unhappyCount >= 2 && cgCurMana >= 45000) {
                     cgTier = 9;
                     cgCd = 90;
                     cgPostReserve = 30000;  // Keep 30k = 6x Heal!
                     cgTierName = "combat-mutiny";
+                } else if (paydayCgUrgent) {
+                    cgTier = 9;
+                    cgCd = 90;
+                    cgPostReserve = 20000;  // Keep 20k = 4x Heal during distant skirmish!
+                    cgTierName = "[e12-payday-cg]";
                 }
             } else {
                 // Peacetime 4-Tier Optimizer!
@@ -3081,6 +3116,12 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                     cgCd = 45;
                     cgPostReserve = std::max(spellMinMana(), overcapTrigger - estCost);
                     cgTierName = "anti-overcap";
+                } else if (paydayCgUrgent) {
+                    // Tier 1-E12: Urgent Payday Solvency (even if gemEconomyOnline briefly lags behind wage!)
+                    cgTier = 1;
+                    cgCd = (tactics->ticksToPayday <= 600) ? 45 : 60;
+                    cgPostReserve = 15000;
+                    cgTierName = "[e12-payday-cg]";
                 } else if (!tactics->gemEconomyOnline) {
                     // Tier 1: Proactive Payday Solvency (exact deficit math!)
                     int deficit = std::max(0, cgArmyWage + 2000 - curGold);

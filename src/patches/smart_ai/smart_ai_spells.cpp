@@ -1295,6 +1295,11 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             uint8_t tid = sc.creature ? sc.creature->typeId : 0u;
             int effV = sc.creature ? effectiveUnitValue(tid, sc.level) : 0;
             bool isVipUnit = isVipHealUnit(tid) || effV >= 2500 || (sc.creature && isHeroBossCreature(sc.creature));
+            // v31.0 Wave E12-5: Below 50% mana outside Heart crisis, cap non-VIP Heal at <= 40% HP (Lv1-2 <= 35%)!
+            if (combatManaPct < 50 && !isVipUnit) {
+                int nonVipMaxHp = (sc.level <= 2) ? 35 : 40;
+                if (sc.hpPercent > nonVipMaxHp) return true;
+            }
             if ((combatManaPct < 15 || manaStarvedForImps) && !isVipUnit) {
                 if (effV < 900 && sc.hpPercent > 20) return true;
                 if (effV < 1500 && sc.hpPercent > 30) return true;
@@ -1308,6 +1313,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         bool healCastableUrgent = !healCandidates.empty()
                                   && canPlayerCastSpellNow(cp, kSpellHeal, healReserve, healSpellCostChk, healSpellReasonChk);
         bool hasUrgentAllyHeal = false;
+        bool hasSub40AllyHeal = false;
         bool hasCriticalAllyHeal = false;
         if (healFirstEco && healCastableUrgent) {
             for (const SpellCandidate &hc : healCandidates) {
@@ -1316,7 +1322,8 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 if ((hc.level >= 3 && hc.hpPercent <= 72) || hc.hpPercent <= 55) {
                     hasUrgentAllyHeal = true;
                 }
-                if (hc.hpPercent <= 45 || (hc.level >= 4 && hc.hpPercent <= 55)) {
+                if (hc.hpPercent <= 40) {
+                    hasSub40AllyHeal = true;
                     hasCriticalAllyHeal = true;
                 }
             }
@@ -1670,11 +1677,15 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             if (!heartClutch && !possessedPack && combatManaPct < 35 && c.allyCluster < 2) {
                                 return INT32_MIN;
                             }
-                            int minCluster = (heartClutch || possessedPack) ? 3 : 4;
+                            // v31.0 Wave E12-5: Allow Turncoat(7) at nearbyCombatEnemies >= 3 && tcRawPwr >= 2500
+                            // && mana >= 60000 while strictly preserving HARD ZERO #36 (nearby >= 3 && targetLvl >= 3)!
+                            bool richTurncoat3 = (cp->cplayer->mana >= 60000 && c.nearbyCombatEnemies >= 3);
+                            int minCluster = (heartClutch || possessedPack || richTurncoat3) ? 3 : 4;
                             if (c.hpPercent < 55 || c.nearbyCombatEnemies < minCluster) return INT32_MIN;
                             int tcRawPwr = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 500;
+                            int minTcPwr = richTurncoat3 ? 2500 : 3000;
                             // v29.0 A16-138 (HARD ZERO #36 wasted_turncoat == 0): Require level >= 3 for non-possessed Turncoat!
-                            if (!possessedPack && (tcRawPwr < 3000 || c.level < 3)) return INT32_MIN;
+                            if (!possessedPack && (tcRawPwr < minTcPwr || c.level < 3)) return INT32_MIN;
                             dk2::CRoom *torChkTc = nullptr;
                             bool hasTorForCap = (cp->cplayer->findRoomOfType(CRoom_typeId_TortureRoom, &torChkTc) != 0
                                                  && torChkTc && !torChkTc->destroyed);
@@ -1713,9 +1724,9 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                              ? 45 : 0;
                 int chArchBonus = (tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
                                    || tactics->synergy.assassinWeight >= 55) ? 90 : 30;
-                // v30.0 E2-2 (BUG-S4-03): Never block Chicken on hasUrgentAllyHeal when mana >= 35k
-                // (inner lambda still enforces hornyManaBank & 10k post-cast critical Heal reserve!).
-                bool allowChickenNow = (!hasUrgentAllyHeal || cp->cplayer->mana >= 35000
+                // v30.0 E2-2 + v31.0 Wave E12-5: Never let 41-55% Heal suppress Chicken(11) — only <= 40%
+                // dying-ally Heal holds Chicken below 35k mana!
+                bool allowChickenNow = (!hasSub40AllyHeal || cp->cplayer->mana >= 35000
                                         || tactics->situation.heartInDanger || lastStandDump)
                                        && (!minorSkirmishManaSave || tactics->situation.heartInDanger || lastStandDump);
                 if (allowChickenNow) {
@@ -2081,10 +2092,25 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
     }
 
     const char *dismissReason = nullptr;
+    uint32_t reaperAge = (tactics->hornyAttempted && tick >= tactics->lastHornyTick)
+                         ? (tick - tactics->lastHornyTick) : 0u;
+    bool offCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0 && !tactics->situation.heartInDanger);
     if (noTargets && tactics->reaperIdleSinceTick > 0u && (tick - tactics->reaperIdleSinceTick) >= 50u) {
         dismissReason = "no-targets-idle";
     } else if (cp->cplayer->mana < 12000 && !visEnemyHeartNear && !visEnemyRoomNear && visEnemiesNear < 2
                && !tactics->situation.heartInDanger) {
+        // v31.0 Wave E12-4: Prevent premature low-mana-preserve self-dismiss during first 500t (25s)
+        // OR while offensive CTA is active with mana >= 6000!
+        if (reaperAge < 500u || (offCtaActive && cp->cplayer->mana >= 6000)) {
+            if (tactics->lastE12HornyHoldLogTick == 0u || tick < tactics->lastE12HornyHoldLogTick
+                || (tick - tactics->lastE12HornyHoldLogTick) >= 120u) {
+                tactics->lastE12HornyHoldLogTick = tick;
+                aiLog("[smart_ai] [e12-horny-hold] player=%d tick=%u reaperTag=%d age=%ut mana=%d offCta=%d visEn=%d",
+                      (int) myTag, tick, (int) reaper->f0_tagId, reaperAge,
+                      cp->cplayer->mana, (int) offCtaActive, visEnemiesNear);
+            }
+            return tendancySpeedLeft;
+        }
         dismissReason = "low-mana-preserve";
     }
     if (!dismissReason) return tendancySpeedLeft;
@@ -2310,11 +2336,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                     dTag = nextD;
                 }
             }
-            bool lateStalemateHornyB = (tick >= 10000u
-                                        && (tactics->passport.playerCount >= 3u
-                                            || tactics->activeTempoMode == PlayerTactics::TempoModeKind::TimingPush
-                                            || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear));
-            int doorlessHornyManaGate = lateStalemateHornyB ? 115000 : 130000;
+            int doorlessHornyManaGate = computeEffHornyMinMana(cp->cplayer);
             if (bestDoorX < 0 && (cp->flags & MCPF_CallToArmsInUse) == 0 && cp->cplayer->mana >= doorlessHornyManaGate) {
                 // v29.0 A14-18 + A16-22: Doorless Bunker-Breach Horny Summon — strictly ONLY on a visible
                 // enemy DungeonHeart OR a contested enemy room with >=3 visible enemies & >=5 own fighters nearby
@@ -2544,23 +2566,20 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             ownHeartHpPctH = std::clamp((int) ((int64_t) hRm->health * 100 / std::max(1, refMaxH)), 0, 100);
         }
     }
+    // v22.9 + v29.0 A16-23 + v31.0 Wave E12-4: Unified effHornyMin = min(160k, max(115k, maxMana-10k))
+    // guarantees 40k-60k post-summon work mana (cutting self-dismiss 40-49% -> <= 10%), while preserving
+    // the heartInDanger / trueHeartCrisis emergency exception (>= 105k)!
     bool emergencyHorny = (siegeAlarm || tactics->situation.heartInDanger);
     bool trueHeartCrisis = (ownHeartHpPctH < 90 || visEnemiesAtHeart >= 4
                             || (tactics->situation.heartInDanger && visEnemiesAtAnchor >= 5));
-    // v29.0 A16-124: In lategame 3P/4P stalemates or active finisher tempo (>=10k), allow offensive Horny
-    // at spellCost + 15k (115k, still leaving 15k work mana + 0xF2 slap-dismiss!) instead of holding to 130k!
-    bool lateStalemateHorny = (tick >= 10000u
-                               && (tactics->passport.playerCount >= 3u
-                                   || tactics->activeTempoMode == PlayerTactics::TempoModeKind::TimingPush
-                                   || tactics->activeTempoMode == PlayerTactics::TempoModeKind::ExposedRear));
-    int offensiveExtraWork = lateStalemateHorny ? 15000 : 30000;
+    int effHornyMin = computeEffHornyMinMana(cp->cplayer);
     int maxWorkFloor = std::max(spellCost + 5000, cp->cplayer->maxMana - 5000);
     int requiredMana = trueHeartCrisis
                        ? (spellCost + 5000)
                        : (emergencyHorny
                           ? std::min(spellCost + 15000, maxWorkFloor)
-                          : std::min(std::max({spellCost + offensiveExtraWork,
-                                               lateStalemateHorny ? (spellCost + 15000) : summonHornyMinMana(),
+                          : std::min(std::max({effHornyMin,
+                                               summonHornyMinMana(),
                                                smartManaArbitrage() ? arbReserve : 0}),
                                      maxWorkFloor));
     if (cp->cplayer->mana < requiredMana || !cp->cplayer->fun_4C1740(spellCost)) {

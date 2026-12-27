@@ -896,7 +896,7 @@ namespace patch::smart_ai::detail {
         // Workshop 5x5 & perpetual +48000 Temple 5x5 that pinned stopCap to 95k so SmartGemCap actually fires!
         addIfNeeded(CRoom_typeId_Prison,      inv.prison.rooms,     6750);
         addIfNeeded(CRoom_typeId_TortureRoom, inv.torture.rooms,   13500);
-        addIfNeeded(CRoom_typeId_Graveyard,   inv.graveyard.rooms, 18000);
+        // v31.0 Wave E12-1: Graveyard auto-build removed (0 ROI in random30) -> no +18000 pendingBuild bloat!
         if (inv.combatPit.rooms > 0 && inv.combatPit.slabs < 25 && !tactics.pitExpandBlocked) pendingBuild += 8000;
         if (inv.library.rooms > 0 && inv.library.slabs < 25 && !tactics.libExpandBlocked) pendingBuild += 6000;
         bool templeAvailGem = (cp->cplayer->fun_4BAB20(CRoom_typeId_Temple) == 3

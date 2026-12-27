@@ -1582,6 +1582,10 @@ namespace patch::smart_ai::detail {
         bool patternLogged = false;
         int patternBaseLosses = 0;
         uint32_t lastE11ArchTuneLogTick = 0;
+        uint32_t lastE12NonHeroTortDeferLogTick = 0;
+        uint32_t lastE12TrollLeanLogTick = 0;
+        uint32_t lastE12HornyHoldLogTick = 0;
+        uint32_t lastE12MoodSkipLogTick = 0;
 
         uint32_t lastTrapAlertTick = 0;
 
@@ -3514,6 +3518,8 @@ namespace patch::smart_ai::detail {
     bool roomHasFreeBookcaseSlot(dk2::CWorld *world, const dk2::CRoom *r);
     bool hasFreeLibraryBookcaseSlot(dk2::CWorld *world, dk2::CPlayer *player);
     bool hasFreeLibraryBookcaseSlotCached(dk2::MyComputerPlayer *cp);
+    int computeEffHornyMinMana(const dk2::CPlayer *pl);
+    bool shouldDeferNonHeroTorture(const PlayerTactics *tactics, const RoomInventory &inv, int money);
     bool isHornyManaBankingActive(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick);
     bool isCreatureHornedReaper(const dk2::CWorld *world, const dk2::CCreature *c);
     void recordSightOfEvilReveal(PlayerTactics &tactics, int x, int y, uint32_t tick);

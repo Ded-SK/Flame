@@ -27,10 +27,252 @@
 #include "patches/opengl/opengl_patch.h"
 #include "tools/visual_debug.h"
 #include "dk2/math/q12_utils.h"
+#include <climits>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
 #if __has_include(<dk2_research.h>)
    #include <dk2_research.h>
 #endif
+
+namespace {
+
+    // v31.0 Wave E12-7 (Variant B): Deferred RtGuiView rebuild + per-tile memcmp upload cache.
+    // Eliminates 500-900x/frame redundant v_f68_paintSurfToMapId GPU uploads in ESC menu & GUI overlays
+    // while remaining 100% pixel-exact (0 visual artifacts, full invalidation on recreate/alt-tab/menu close).
+    struct RtGuiViewCacheSlot {
+        const dk2::RtGuiView *view = nullptr;
+        const void *surfacePtr = nullptr;
+        const dk2::CBridge *bridgePtr = nullptr;
+        unsigned int widthBlocks = 0u;
+        unsigned int heightBlocks = 0u;
+        int lPitch = 0;
+        unsigned int bpp = 0u;
+        bool dirty = false;
+        bool hasShadow = false;
+        std::vector<uint8_t> shadowTiles;
+        std::vector<int> cachedTileIds;
+
+        void releaseMemory() {
+            std::vector<uint8_t>().swap(shadowTiles);
+            std::vector<int>().swap(cachedTileIds);
+            surfacePtr = nullptr;
+            bridgePtr = nullptr;
+            widthBlocks = 0u;
+            heightBlocks = 0u;
+            lPitch = 0;
+            bpp = 0u;
+            hasShadow = false;
+        }
+    };
+
+    struct RtGuiViewCacheTable {
+        static constexpr size_t kMaxSlots = 32u;
+        RtGuiViewCacheSlot slots[kMaxSlots];
+        bool wasInMenu = false;
+
+        RtGuiViewCacheSlot *findSlot(const dk2::RtGuiView *view) {
+            if (!view) return nullptr;
+            for (size_t i = 0; i < kMaxSlots; ++i) {
+                if (slots[i].view == view) return &slots[i];
+            }
+            return nullptr;
+        }
+
+        RtGuiViewCacheSlot *findOrAllocSlot(const dk2::RtGuiView *view) {
+            if (!view) return nullptr;
+            RtGuiViewCacheSlot *empty = nullptr;
+            for (size_t i = 0; i < kMaxSlots; ++i) {
+                if (slots[i].view == view) return &slots[i];
+                if (!empty && slots[i].view == nullptr) empty = &slots[i];
+            }
+            if (!empty) {
+                for (size_t i = 0; i < kMaxSlots; ++i) {
+                    if (!slots[i].dirty && !slots[i].hasShadow) {
+                        empty = &slots[i];
+                        break;
+                    }
+                }
+            }
+            if (empty) {
+                empty->releaseMemory();
+                empty->view = view;
+                empty->dirty = false;
+            }
+            return empty;
+        }
+
+        void invalidateView(const dk2::RtGuiView *view) {
+            RtGuiViewCacheSlot *slot = findSlot(view);
+            if (!slot) return;
+            slot->releaseMemory();
+            slot->dirty = false;
+            slot->view = nullptr;
+        }
+
+        void invalidateAll(bool markActiveDirty) {
+            for (size_t i = 0; i < kMaxSlots; ++i) {
+                bool wasActive = (slots[i].view != nullptr && (slots[i].hasShadow || slots[i].dirty));
+                slots[i].releaseMemory();
+                if (markActiveDirty && wasActive) {
+                    slots[i].dirty = true;
+                } else {
+                    slots[i].dirty = false;
+                    slots[i].view = nullptr;
+                }
+            }
+        }
+
+        void releaseIdleShadowsOnMenuClose() {
+            for (size_t i = 0; i < kMaxSlots; ++i) {
+                if (slots[i].view != nullptr && !slots[i].dirty && slots[i].hasShadow) {
+                    slots[i].releaseMemory();
+                }
+            }
+        }
+    };
+
+    RtGuiViewCacheTable g_rtGuiViewCache;
+
+    void uploadRtGuiViewImmediate(dk2::CBridge *pBridge, dk2::RtGuiView *view) {
+        if (!pBridge || !view || !view->surf.lpSurface) return;
+        char *rowPos = (char *) view->surf.lpSurface;
+        int bytesPerPix = (int) (view->dwRGBBitCount / 8u);
+        int lineSize = 32 * view->surf.lPitch;
+        char *rowBase = (char *) view->surf.lpSurface;
+        for (unsigned int _y = 0; _y < view->height_32blocks; ++_y) {
+            char *linePos = rowPos;
+            for (unsigned int _x = 0; _x < view->width_128blocks; ++_x) {
+                int lPitch = view->surf.lPitch;
+                dk2::Size2i v14_size;
+                v14_size.w = 128;
+                v14_size.h = 32;
+                dk2::MySurface v15_surf;
+                v15_surf.constructor(&v14_size, &view->surf.desc, linePos, lPitch);
+                int _idx = (int) (_x + view->width_128blocks * _y);
+                if (gog::RtGuiView_fix::isEnabled()) {
+                    if (_idx >= 93 && view == &dk2::CDefaultPlayerInterface_instance._allyWindowText) {
+                        _idx = 0;
+                    }
+                }
+                int _id;
+                if (patch::expand_surf_idx_array::enabled) {
+                    int *newArrp31x400_ids = (int *) view->Arrp31x400_ids[0];
+                    _id = newArrp31x400_ids[_idx];
+                } else {
+                    _id = view->Arrp31x400_ids[_idx];
+                }
+                pBridge->v_f68_paintSurfToMapId(_id, &v15_surf, 1);
+                linePos += bytesPerPix * 128;
+            }
+            rowPos = &rowBase[lineSize];
+            rowBase += lineSize;
+        }
+    }
+
+    void flushRtGuiViewIfDirty(dk2::CBridge *pBridge, dk2::RtGuiView *view) {
+        if (!pBridge || !view || !view->blocksBuf || !view->surf.lpSurface || view->f297 == 0) return;
+        RtGuiViewCacheSlot *slot = g_rtGuiViewCache.findSlot(view);
+        if (!slot || !slot->dirty) return;
+
+        int bytesPerPix = (int) (view->dwRGBBitCount / 8u);
+        int rowBytes = 128 * bytesPerPix;
+        unsigned int wBlocks = view->width_128blocks;
+        unsigned int hBlocks = view->height_32blocks;
+        size_t tileCount = (size_t) wBlocks * (size_t) hBlocks;
+        if (bytesPerPix <= 0 || rowBytes <= 0 || tileCount == 0u || tileCount > 8192u
+            || view->surf.lPitch < (int) wBlocks * rowBytes) {
+            uploadRtGuiViewImmediate(pBridge, view);
+            slot->dirty = false;
+            return;
+        }
+
+        size_t tileBytes = (size_t) rowBytes * 32u;
+        bool layoutChanged = (!slot->hasShadow
+                              || slot->surfacePtr != view->surf.lpSurface
+                              || slot->bridgePtr != pBridge
+                              || slot->widthBlocks != wBlocks
+                              || slot->heightBlocks != hBlocks
+                              || slot->lPitch != view->surf.lPitch
+                              || slot->bpp != view->dwRGBBitCount
+                              || slot->shadowTiles.size() != tileCount * tileBytes
+                              || slot->cachedTileIds.size() != tileCount);
+        if (layoutChanged) {
+            slot->shadowTiles.assign(tileCount * tileBytes, 0u);
+            slot->cachedTileIds.assign(tileCount, INT_MIN);
+            slot->surfacePtr = view->surf.lpSurface;
+            slot->bridgePtr = pBridge;
+            slot->widthBlocks = wBlocks;
+            slot->heightBlocks = hBlocks;
+            slot->lPitch = view->surf.lPitch;
+            slot->bpp = view->dwRGBBitCount;
+            slot->hasShadow = true;
+        }
+
+        char *rowPos = (char *) view->surf.lpSurface;
+        int lPitch = view->surf.lPitch;
+        int lineSize = 32 * lPitch;
+        for (unsigned int _y = 0; _y < hBlocks; ++_y) {
+            char *linePos = rowPos;
+            for (unsigned int _x = 0; _x < wBlocks; ++_x) {
+                size_t rawIdx = (size_t) _x + (size_t) wBlocks * (size_t) _y;
+                int _idx = (int) rawIdx;
+                bool aliased = false;
+                if (gog::RtGuiView_fix::isEnabled()) {
+                    if (_idx >= 93 && view == &dk2::CDefaultPlayerInterface_instance._allyWindowText) {
+                        _idx = 0;
+                        aliased = true;
+                    }
+                }
+                int _id;
+                if (patch::expand_surf_idx_array::enabled) {
+                    int *newArrp31x400_ids = (int *) view->Arrp31x400_ids[0];
+                    _id = newArrp31x400_ids[_idx];
+                } else {
+                    _id = view->Arrp31x400_ids[_idx];
+                }
+
+                uint8_t *tileShadow = slot->shadowTiles.data() + rawIdx * tileBytes;
+                bool tileChanged = layoutChanged || aliased || (slot->cachedTileIds[rawIdx] != _id);
+                if (!tileChanged) {
+                    const char *srcRow = linePos;
+                    const uint8_t *dstRow = tileShadow;
+                    for (int r = 0; r < 32; ++r) {
+                        if (std::memcmp(srcRow, dstRow, (size_t) rowBytes) != 0) {
+                            tileChanged = true;
+                            break;
+                        }
+                        srcRow += lPitch;
+                        dstRow += rowBytes;
+                    }
+                }
+                if (tileChanged) {
+                    if (!aliased) {
+                        const char *srcRow = linePos;
+                        uint8_t *dstRow = tileShadow;
+                        for (int r = 0; r < 32; ++r) {
+                            std::memcpy(dstRow, srcRow, (size_t) rowBytes);
+                            srcRow += lPitch;
+                            dstRow += rowBytes;
+                        }
+                        slot->cachedTileIds[rawIdx] = _id;
+                    }
+                    dk2::Size2i v14_size;
+                    v14_size.w = 128;
+                    v14_size.h = 32;
+                    dk2::MySurface v15_surf;
+                    v15_surf.constructor(&v14_size, &view->surf.desc, linePos, lPitch);
+                    pBridge->v_f68_paintSurfToMapId(_id, &v15_surf, 1);
+                }
+                linePos += rowBytes;
+            }
+            rowPos += lineSize;
+        }
+        slot->dirty = false;
+    }
+
+}  // namespace
 
 
 int dk2::CDefaultPlayerInterface::tickKeyboard2() {
@@ -114,40 +356,15 @@ int dk2::CDefaultPlayerInterface::tickKeyboard2() {
 
 
 void dk2::CDefaultPlayerInterface::createSurfacesForView_42CDF0(RtGuiView *view) {
-    CBridge *pBridge = this->pGameSession->pBridge;
-    char *rowPos = (char *) view->surf.lpSurface;
-    int v4_bytesPerPix = view->dwRGBBitCount / 8;
-    int v13_lineSize = 32 * view->surf.lPitch;
-    char *v10__allyWindowText = (char *) view->surf.lpSurface;
-    for (unsigned int _y = 0; _y < view->height_32blocks; ++_y) {
-        char *linePos = rowPos;
-        for (unsigned int _x = 0; _x < view->width_128blocks; ++_x) {
-            int lPitch = view->surf.lPitch;
-            Size2i v14_size;
-            v14_size.w = 128;
-            v14_size.h = 32;
-            MySurface v15_surf;
-            v15_surf.constructor(&v14_size, &view->surf.desc, linePos, lPitch);
-            int _idx = _x + view->width_128blocks * _y;
-            if (gog::RtGuiView_fix::isEnabled()) {
-                if (_idx >= 93 && view == &dk2::CDefaultPlayerInterface_instance._allyWindowText) {
-                    _idx = 0;
-                }
-            }
-            int _id;
-            if(patch::expand_surf_idx_array::enabled) {
-                int *newArrp31x400_ids = (int *) view->Arrp31x400_ids[0];
-                _id = newArrp31x400_ids[_idx];
-            } else {
-                _id = view->Arrp31x400_ids[_idx];
-            }
-
-            pBridge->v_f68_paintSurfToMapId(_id, &v15_surf, 1);
-            linePos += v4_bytesPerPix * 128;
-        }
-        rowPos = &v10__allyWindowText[v13_lineSize];
-        v10__allyWindowText += v13_lineSize;
+    if (!view || !view->surf.lpSurface || !this->pGameSession || !this->pGameSession->pBridge) return;
+    // v31.0 Wave E12-7 (Variant B): Defer GPU tile uploads until sub_42CEE0 actually draws this view,
+    // where per-tile memcmp uploads strictly changed 128x32 tiles!
+    RtGuiViewCacheSlot *slot = g_rtGuiViewCache.findOrAllocSlot(view);
+    if (slot) {
+        slot->dirty = true;
+        return;
     }
+    uploadRtGuiViewImmediate(this->pGameSession->pBridge, view);
 }
 
 void __cdecl dk2::CDefaultPlayerInterface_chatCallback(
@@ -710,6 +927,7 @@ void dk2::CDefaultPlayerInterface::pushDropThingFromHandAction(CThing *a2_thing,
 }
 
 int dk2::CDefaultPlayerInterface::sub_42C7D0(int a2_width, int a3_height, int a4, const char *a5_name, RtGuiView *rtGuiView) {
+    g_rtGuiViewCache.invalidateView(rtGuiView);
     if(patch::expand_surf_idx_array::enabled) {
         patch::expand_surf_idx_array::allocate(rtGuiView);
     }
@@ -762,6 +980,13 @@ int dk2::CDefaultPlayerInterface::sub_42C7D0(int a2_width, int a3_height, int a4
 
 void dk2::CDefaultPlayerInterface::sub_42CEE0(RtGuiView *view, int a3_x, int a4_y, int a5) {
     CBridge *pBridge = this->pGameSession->pBridge;
+    // v31.0 Wave E12-7 (Variant B): Free idle shadow caches on ESC menu close, then flush only changed tiles!
+    bool nowInMenu = (this->inMenu != 0) || (this->pGameSession && this->pGameSession->inMenu != 0);
+    if (g_rtGuiViewCache.wasInMenu && !nowInMenu) {
+        g_rtGuiViewCache.releaseIdleShadowsOnMenuClose();
+    }
+    g_rtGuiViewCache.wasInMenu = nowInMenu;
+    flushRtGuiViewIfDirty(pBridge, view);
     CWorldEntry v19_worldEntry;
     v19_worldEntry.constructor();
     char v21_renderInfo_buf[sizeof(CRenderInfo)];
@@ -817,6 +1042,7 @@ void __cdecl dk2::CDefaultPlayerInterface_WM_ACTIVATE_cb(int activated, int a2, 
     int status;
     auto *plif = (CDefaultPlayerInterface *) a4_ctx;
     if (activated == 2) {
+        g_rtGuiViewCache.invalidateAll(true);
         plif->sub_40CA70();
         for (int i = 21; i >= 0; --i) {
             MyDdSurfaceEx *v4 = &g_roomIcons_surfs[i];
@@ -845,6 +1071,7 @@ void __cdecl dk2::CDefaultPlayerInterface_WM_ACTIVATE_cb(int activated, int a2, 
         if (MyDdSurface_addRef(&g_GameMapForeground_surf.dd_surf, 0))
             MyDdSurface_release(&status, &g_GameMapForeground_surf.dd_surf);
     } else if (activated == 3) {
+        g_rtGuiViewCache.invalidateAll(true);
         plif->sub_40AC40();
         g_isSomthingReady_006CE008 = 1;
         

@@ -148,10 +148,11 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
                 || c->cstate.currentStateId == 193) continue;
             if (c->lastDroppedCounter < 50u || isWoundedRecoveryActive(cp, c)) continue;
-            if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 180u)) continue;
+            if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 360u)) continue;
             uint32_t reqG = (uint32_t) std::max(1, c->paymentNeeded);
-            dk2::CRoom *dstPay = (payHeart && payHeartGold >= reqG) ? payHeart
-                                 : ((payTreas && payTreasGold >= reqG) ? payTreas
+            // v31.0 Wave E12-6: Strictly prefer funded payTreas over payHeart + share 360u moodCareCooldowns!
+            dk2::CRoom *dstPay = (payTreas && payTreasGold >= reqG) ? payTreas
+                                 : ((payHeart && payHeartGold >= reqG) ? payHeart
                                     : (payTreas ? payTreas : payHeart));
             if (!dstPay || c->roomId == dstPay->f0_tagId) continue;
             int cxP = (int) (c->f16_pos.x >> 12), cyP = (int) (c->f16_pos.y >> 12);
@@ -962,6 +963,8 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                                              && !tactics->passport.hasLava))
                                && (sacMeleeCnt * 100 >= std::max(1, totalCombatS) * wantMeleePctSac);
             if (totalCombatS >= 6) {
+                int sacMfgQ = (int) cp->cplayer->manufactures.numberOfUsedItems;
+                bool sacTrapsOrDoors = (enableDoors() || enableTraps());
                 if (guardHero && extraMistress && nMist >= 2) {
                     sacA = guardHero; sacB = extraMistress; recipeName = "Guard+Mistress->BlackKnight";
                 } else if (nSal >= 2 && allowSalSac) {
@@ -969,10 +972,13 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                 } else if (nRog >= 2 && tactics && tactics->passport.hasLava) {
                     // v29.0 A16-69: 2xRogue->Salamander has positive ROI strictly on Lava maps (otherwise free Portal cull!).
                     sacA = rogs[0]; sacB = rogs[1]; recipeName = "2xRogue->Salamander";
-                } else if (nDelf >= 2 && inv.workshop.rooms > 0 && nCraft == 0) {
+                } else if (nDelf >= 2 && inv.workshop.rooms > 0 && nCraft == 0 && (sacMfgQ > 0 || sacTrapsOrDoors)) {
                     sacA = delfs[0]; sacB = delfs[1]; recipeName = "2xDarkElf->Troll";
-                } else if (nTroll >= 2 && nCraft >= 4 && nWarlock <= 2 && inv.library.rooms > 0) {
-                    sacA = trolls[0]; sacB = trolls[1]; recipeName = "2xTroll->Warlock";
+                } else if (nTroll >= 2 && inv.library.rooms > 0
+                           && ((nCraft >= 4 && nWarlock <= 2)
+                               || (!sacTrapsOrDoors && sacMfgQ == 0 && nWarlock <= 3))) {
+                    sacA = trolls[0]; sacB = trolls[1];
+                    recipeName = (!sacTrapsOrDoors && sacMfgQ == 0) ? "2xTroll->Warlock [e12-troll-lean]" : "2xTroll->Warlock";
                 }
             }
             if (sacA && sacB && sacA != sacB) {
@@ -1160,6 +1166,12 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                            : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
                               : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25));
     bool protectMeleeQuota = (livingCombat >= 8 && cullMeleeCount * 100 < livingCombat * wantMeleePctCull);
+    // v31.0 Wave E12-2: Trolls-Lean under !enableDoors() && !enableTraps() (untouched when doors/traps enabled!).
+    bool trapsAndDoorsOffCull = (!enableDoors() && !enableTraps());
+    int mfgQCull = (int) cp->cplayer->manufactures.numberOfUsedItems;
+    int leanMinTrolls = trapsAndDoorsOffCull
+                        ? ((mfgQCull > 0 && bileCount == 0) ? 1 : 0)
+                        : ((bileCount < 2) ? 2 : ((bileCount == 2 || mfgQCull > 0) ? 1 : 0));
 
     for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
         if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
@@ -1172,7 +1184,9 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if (c->typeId >= 32 && c->typeId <= 45) continue;  // v24.2 + v26.0: NEVER dismiss unique Elites or Maiden of the Nest (45)!
         bool juggRogueCull = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide
                               && c->typeId == 24u /*Rogue*/ && c->level <= 2);
-        if (protectMeleeQuota && !needElitePortalSlot && !juggRogueCull && creatureDropRole(c) == DropRole::Melee
+        bool leanTrollCull = (trapsAndDoorsOffCull && c->typeId == 10u && trollCount > leanMinTrolls);
+        if (protectMeleeQuota && !needElitePortalSlot && !juggRogueCull && !leanTrollCull
+            && creatureDropRole(c) == DropRole::Melee
             && c->typeId != 7 && c->typeId != 33) {
             continue;
         }
@@ -1193,9 +1207,10 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                            ? 3
                            : 2;
         if (c->level > maxCullLevel) continue;  // preserve trained veterans
+        bool allowIdleWorkshopTrollCull = (trapsAndDoorsOffCull && tid == 10u && mfgQCull == 0 && trollCount > leanMinTrolls);
         if (isValidRoomTag(c->roomId)) {
             const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (r && (r->typeId == kRoomLibrary || r->typeId == kRoomWorkshop)) continue;
+            if (r && (r->typeId == kRoomLibrary || (r->typeId == kRoomWorkshop && !allowIdleWorkshopTrollCull))) continue;
         }
 
         int score = INT32_MIN;
@@ -1208,10 +1223,9 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         } else if (!allowGeneralNonTrashCull) {
             continue;  // Strictly gate Trolls/Salamanders by normal CD & normal minArmy (never instantTrashMode!)
         } else if (tid == 10 || tid == 35) {
-            // v28.0 Phase B (B2): Safe Troll quota — keep 2 when bile < 2, keep 1 when bile == 2 (backup while
-            // Bile Demons fight on CTA!), and only dismiss to 0 when bile >= 3 AND manufacture queue is empty!
-            int minTrollsToKeep = (bileCount < 2) ? 2
-                                  : ((bileCount == 2 || cp->cplayer->manufactures.numberOfUsedItems > 0) ? 1 : 0);
+            // v28.0 Phase B (B2) + v31.0 Wave E12-2: When !enableDoors() && !enableTraps(), leanMinTrolls = (q>0 && bile==0)?1:0;
+            // when doors or traps are enabled, original quota (2 / 1 / 0) is 100% preserved!
+            int minTrollsToKeep = leanMinTrolls;
             if (trollCount > minTrollsToKeep) score = 650 - (int) c->level * 120;
         } else if (tid == 11 || tid == 39) {
             // v28.0 Phase B (B3) + F11 (#66): NEVER dismiss Salamanders on any lava/liquid map (hasLava || >=6%);
@@ -1240,15 +1254,16 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         // in ordinary ecoCullMode — prevents building GuardPost for 5.4k and immediately firing its own Dark Elves!
         bool keepOwnGuardDarkElf = (tid == 6u && hasGuardPost
                                     && cp->cplayer->GetNumberOfCreaturesOfType(6u) <= 3u);
+        int ecoTrollFloor = trapsAndDoorsOffCull ? leanMinTrolls : 1;
         bool severe4pExhaust = (brokeDroughtTrim && cp->cplayer->money < 2000 && tactics->unhappyCount >= 4
                                 && livingCombat >= 14 && isMapGoldExhausted(cp, *tactics, tick)
                                 && c->level <= 3
                                 && tid != 3u && tid != 4u && tid != 5u && tid != 8u && tid != 9u
                                 && tid != 16u && tid != 19u && tid != 22u && tid != 23u && tid != 34u
-                                && !keepForLava && !(tid == 10u && trollCount <= 1));
+                                && !keepForLava && !(tid == 10u && trollCount <= ecoTrollFloor));
         if (ecoCullMode && allowGeneralNonTrashCull && (unitEffCull < 500 || severe4pExhaust) && c->level <= maxCullLevel
             && tid != 4u && tid != 5u && tid != 9u && tid != 16u && tid != 19u && tid != 34u
-            && !keepForLava && !(keepOwnGuardDarkElf && !severe4pExhaust) && !(tid == 10u && trollCount <= 1)) {
+            && !keepForLava && !(keepOwnGuardDarkElf && !severe4pExhaust) && !(tid == 10u && trollCount <= ecoTrollFloor)) {
             score = std::max(score, (brokeDroughtTrim ? 900 : 820) - unitEffCull / 3 - (int) c->level * 90);
         }
         if (score <= INT32_MIN / 2) continue;
@@ -1307,10 +1322,11 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                           tactics->roleMicroCooldownNext, bestVictim->f0_tagId, tick, true);
         --tendancySpeedLeft;
         aiLog("[smart_ai] smart-roster-culling: player=%d tick=%u dismissed tag=%d(type=%u,lvl=%d) "
-              "-> Entrance(%u,%u) army=%d/%d culled=%d",
+              "-> Entrance(%u,%u) army=%d/%d culled=%d%s",
               (int) myTag, tick, (int) bestVictim->f0_tagId, (unsigned) bestVictim->typeId,
               (int) bestVictim->level, (unsigned) dropX, (unsigned) dropY,
-              livingCombat, maxCap, tactics->rosterCullCount);
+              livingCombat, maxCap, tactics->rosterCullCount,
+              (trapsAndDoorsOffCull && bestVictim->typeId == 10u) ? " [e12-troll-lean]" : "");
     }
     return tendancySpeedLeft;
 }
@@ -1414,6 +1430,20 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     for (int si = 0; si < 8; ++si) {
         uint32_t st = tactics->impSpawnTicks[si];
         if (st != 0u && tick >= st && (tick - st) <= 300u) ++recentSpawns300;
+    }
+    // v31.0 Wave E12-5: Hard combat CTA Imp respawn brake — never feed CreateImp during active CTA meatgrinder
+    // (dynLosses300 >= 2 && CTA) once >= 4 Imps are already alive!
+    if (dynLosses300 >= 2 && (cp->flags & MCPF_CallToArmsInUse) != 0 && currentImps >= 4) {
+        if (shouldLogThrottled(tactics->impDisciplineSkipLogged,
+                               tactics->lastImpDisciplineLogTick, tick, 300u)) {
+            int manaPct = (cp->cplayer->maxMana > 0)
+                          ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
+                          : 100;
+            aiLog("[smart_ai] imp-mana-discipline: skip player=%d tick=%u source=dynamic "
+                  "reason=e12-cta-loss-brake imps=%d/%d mana=%d%% losses300t=%d",
+                  cp->cplayer->f0_tagId, tick, currentImps, maxImps, manaPct, dynLosses300);
+        }
+        return tendancySpeedLeft;
     }
     bool criticalLowImpBypass = (!tactics->situation.heartInDanger && recentSpawns300 < 5
                                  && ((dynLosses300 < 2
@@ -2813,8 +2843,35 @@ char patch::smart_ai::tickRearLibraryDuringDistantCombat(dk2::MyComputerPlayer *
         if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 90u)) continue;
         if (wasTagOnCooldown(tactics->roleMicroCooldowns, c->f0_tagId, tick, rearRoleCd)) continue;
         if (hotCount > 0 && isNearAnyHotPoint(c, hotPoints, hotCount, 10)) continue;
-        // v29.0 A16-44/45 + A16-133: Seat Lv4-6 Warlocks FIRST (+500), then Lv7+ (+350), then spare Lv1 (+150),
-        // while penalizing Lv2-3 Warlocks (-250) so rear-combat-library NEVER steals a Lv3 Pit trainee right before Lv4!
+        // v31.0 Wave E12-6 (WARLOCK-PAIR-BROKEN hard fix): Never steal Lv2-3 Warlocks/Wizards on
+        // arenaCreatureCooldowns(..., 600u) or physically standing on an own CombatPit tile!
+        bool isLv23Scholar = ((isWarlockCreature(c) || isHeroWizard(c)) && (int) c->level >= 2 && (int) c->level <= 3);
+        if (isLv23Scholar) {
+            bool onArenaCd = wasTagOnCooldown(tactics->arenaCreatureCooldowns,
+                                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
+                                              c->f0_tagId, tick, 600u);
+            bool onOwnPitTile = false;
+            int cxW = (int) (c->f16_pos.x >> 12);
+            int cyW = (int) (c->f16_pos.y >> 12);
+            if (cp->world->v_testCoordsInBounds_509090((uint32_t) cxW, (uint32_t) cyW)) {
+                dk2::MyMapElement *meW = cp->world->v_getMapElem(cxW, cyW);
+                if (meW) {
+                    uint16_t rTagW = (uint16_t) (meW->_roomIdFFF & 0x0FFFu);
+                    if (rTagW != 0u && isValidRoomTag(rTagW)) {
+                        const dk2::CRoom *rmW = (const dk2::CRoom *) dk2::sceneObjects[rTagW];
+                        if (rmW && !rmW->destroyed && !rmW->beingDeleted
+                            && rmW->playerId == myTag && rmW->typeId == CRoom_typeId_CombatPit) {
+                            onOwnPitTile = true;
+                        }
+                    }
+                }
+            }
+            if (onArenaCd || onOwnPitTile) {
+                continue;
+            }
+        }
+        // v29.0 A16-44/45 + A16-133 + v31.0 Wave E12-6: Seat Lv4-6 Warlocks FIRST (+500), then Lv7+ (+350),
+        // then spare Lv1 (+150), while still deprioritizing any remaining non-Pit Lv2-3 scholars (-250).
         int lv4BoostRear = ((int) c->level >= 4 && (int) c->level <= 6) ? 500
                            : (((int) c->level >= 7) ? 350
                               : (((int) c->level == 1) ? 150
