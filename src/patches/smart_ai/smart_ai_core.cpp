@@ -2568,8 +2568,113 @@ namespace patch::smart_ai::detail {
             recordDigDangerZone(tactics, cx, cy, tick, 600u);
             aiLog("[smart_ai] imp-danger-untag: player=%d tick=%u cleared %d dig/gold task(s) near (%d,%d) r=%d (total=%d)",
                   (int) myTag, tick, cleared, cx, cy, radius, tactics.digDangerUntagged);
-            // v28.0 Phase F11 (#63): Immediately clean any corridor tail orphaned by untagging entrance tile(s)!
-            pruneOrphanedDigTasks(cp, tactics, tick, false);
+
+            // v31.0 Wave N1-2 (Cascade Local Tail-Prune, dt=0t async GameAction(41) safe!):
+            // callActionHandler(41) executes asynchronously on the next action pass, so tiles in `toUntag`
+            // are STILL in taskList[1] on this tick! Collect nearby taskList[1] tiles (<=8t from untagged
+            // area, NEVER touching taskList[2] gold veins!), run a tiny local connectivity BFS excluding
+            // `toUntag` against cached getHeartConnectedGrid(cp, true), collect cut-off tail first, then untag!
+            int wT = cp->world->v_getCMapWidth_508FA0();
+            int hT = cp->world->v_getCMapHeight_508FB0();
+            if (wT > 4 && hT > 4 && wT <= 512 && hT <= 512 && ts->numberInTaskList[1] > 0u) {
+                const std::vector<uint8_t> *hcGrid = getHeartConnectedGrid(cp, true);
+                if (hcGrid && hcGrid->size() == (size_t) (wT * hT)) {
+                    int tailWin = radius + 8;
+                    struct LocalDigTile { uint16_t x; uint16_t y; bool anchored; bool visited; };
+                    std::vector<LocalDigTile> localDigs;
+                    localDigs.reserve(64);
+                    auto isInUntag = [&](uint32_t pk) -> bool {
+                        for (uint32_t u : toUntag) {
+                            if (u == pk) return true;
+                        }
+                        return false;
+                    };
+                    dk2::MyTask lt{};
+                    if (ts->getTaskByListHeadIdx(1u, (char *) &lt)) {
+                        for (int guard = 0; guard < 256; ++guard) {
+                            uint32_t pk = ((uint32_t) lt.positionY << 16) | (uint32_t) lt.positionX;
+                            if (!isInUntag(pk)
+                                && lt.positionX >= 1u && lt.positionY >= 1u
+                                && (int) lt.positionX < wT - 1 && (int) lt.positionY < hT - 1) {
+                                int ch = std::max(std::abs((int) lt.positionX - cx),
+                                                  std::abs((int) lt.positionY - cy));
+                                if (ch <= tailWin) {
+                                    bool isAnchor = (ch > tailWin - 1);  // boundary tile may connect outside window
+                                    constexpr int kTD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                                    for (int d = 0; d < 4 && !isAnchor; ++d) {
+                                        int nx = (int) lt.positionX + kTD4[d][0];
+                                        int ny = (int) lt.positionY + kTD4[d][1];
+                                        size_t nIdx = (size_t) ny * (size_t) wT + (size_t) nx;
+                                        if ((*hcGrid)[nIdx] != 0u) {
+                                            dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                                            if (nme && isImpWalkableFloorOrBridge(cp->world, nme)) {
+                                                isAnchor = true;
+                                            }
+                                        }
+                                    }
+                                    localDigs.push_back({lt.positionX, lt.positionY, isAnchor, isAnchor});
+                                }
+                            }
+                            if (!ts->getTaskByIdx(lt.id, &lt)) break;
+                        }
+                    }
+                    if (!localDigs.empty()) {
+                        std::vector<size_t> bfsIdx;
+                        bfsIdx.reserve(localDigs.size());
+                        for (size_t li = 0; li < localDigs.size(); ++li) {
+                            if (localDigs[li].visited) bfsIdx.push_back(li);
+                        }
+                        for (size_t qh = 0; qh < bfsIdx.size(); ++qh) {
+                            const LocalDigTile &curT = localDigs[bfsIdx[qh]];
+                            for (size_t lj = 0; lj < localDigs.size(); ++lj) {
+                                if (localDigs[lj].visited) continue;
+                                int md = std::abs((int) localDigs[lj].x - (int) curT.x)
+                                         + std::abs((int) localDigs[lj].y - (int) curT.y);
+                                if (md == 1) {
+                                    localDigs[lj].visited = true;
+                                    bfsIdx.push_back(lj);
+                                }
+                            }
+                        }
+                        std::vector<uint32_t> tailToUntag;
+                        for (const LocalDigTile &ld : localDigs) {
+                            if (ld.visited) continue;
+                            bool nearUntagged = false;
+                            for (uint32_t u : toUntag) {
+                                int ux = (int) (u & 0xFFFFu);
+                                int uy = (int) (u >> 16);
+                                if (std::max(std::abs((int) ld.x - ux), std::abs((int) ld.y - uy)) <= 8) {
+                                    nearUntagged = true;
+                                    break;
+                                }
+                            }
+                            if (nearUntagged) {
+                                tailToUntag.push_back(((uint32_t) ld.y << 16) | (uint32_t) ld.x);
+                            }
+                        }
+                        int tailCleared = 0;
+                        for (uint32_t tpk : tailToUntag) {
+                            dk2::GameAction tact{};
+                            tact.data1 = tpk;
+                            tact.data2 = tpk;
+                            tact.data3 = 0;
+                            tact.actionKind = 41;
+                            tact.playerTagId = myTag;
+                            if (cp->world->callActionHandler(&tact) != 0) {
+                                ++tailCleared;
+                                toUntag.push_back(tpk);
+                            }
+                        }
+                        if (tailCleared > 0) {
+                            tactics.digDangerUntagged += tailCleared;
+                            aiLog("[smart_ai] imp-danger-untag: player=%d tick=%u cascaded %d cut-off tail tile(s) near (%d,%d) [N1-tail-prune]",
+                                  (int) myTag, tick, tailCleared, cx, cy);
+                        }
+                    }
+                }
+            }
+            // v28.0 Phase F11 (#63) + v31.0 Wave N1-2: Pass `toUntag` so same-tick orphan prune excludes async-queued removals!
+            pruneOrphanedDigTasks(cp, tactics, tick, false, &toUntag);
         }
         return cleared;
     }

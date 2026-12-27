@@ -1739,10 +1739,19 @@ namespace patch::smart_ai::detail {
         uint32_t lastTempleSacrificeTick = 0;
         int templeSacrificeCount = 0;
         uint32_t lastPortalDigTick = 0;
-        int16_t failedNeutralDigX[4] = {};
-        int16_t failedNeutralDigY[4] = {};
-        uint32_t failedNeutralDigUntil[4] = {};
+        // v31.0 Wave N1-3: 8-slot exponential backoff (300 -> 900 -> 1800t) + in-progress streak tracker.
+        int16_t failedNeutralDigX[8] = {};
+        int16_t failedNeutralDigY[8] = {};
+        uint32_t failedNeutralDigUntil[8] = {};
+        uint8_t failedNeutralDigFails[8] = {};
         int failedNeutralDigNext = 0;
+        int16_t lastNeutralInProgX = 0;
+        int16_t lastNeutralInProgY = 0;
+        uint32_t lastNeutralInProgTick = 0u;
+        uint8_t lastNeutralInProgStreak = 0u;
+        uint32_t lastProgressRejectLogTick = 0u;
+        uint32_t lastHeroPocketGuardLogTick = 0u;
+        uint32_t lastNeutralDedupLogTick = 0u;
         // v24.2 + v26.0 Elite Creature Pattern State (bits 0..8: Almeric, Knud, Bane, Furnace, Gervaise, Dominique, Kaleb, Zachariah, Bloz)
         uint16_t eliteAttractedMask = 0;
         uint8_t activeElitePattern = 0;      // 0=none, 1..5=5x5+4corners, 6=Dominique, 7=Kaleb, 8=Zachariah, 9=Bloz
@@ -2693,7 +2702,8 @@ namespace patch::smart_ai::detail {
     bool isTerrainWalkableFloor(const dk2::MyTerrainDataObj *td);
     bool isImpWalkableFloorOrBridge(dk2::CWorld *world, const dk2::MyMapElement *me);
     bool isTerrainPassableOrBridgeable(const dk2::MyTerrainDataObj *td, uint8_t terrIdx, bool canBridge);
-    int pruneOrphanedDigTasks(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick, bool isBackground);
+    int pruneOrphanedDigTasks(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                              bool isBackground, const std::vector<uint32_t> *excludePackedTasks = nullptr);
     bool isProtectedChokeWall(const PlayerTactics *tactics, int x, int y);
     bool isSkeletonCreature(const dk2::CCreature *c);
     bool isWarlockCreature(const dk2::CCreature *c);
@@ -2817,10 +2827,13 @@ namespace patch::smart_ai::detail {
 
     bool goldHintHasRemainingGold(dk2::CWorld *world, int gx, int gy, int radius,
                                   const PlayerTactics *exploredFilter = nullptr);
+    bool isHeroPocketBreachAllowed(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics);
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
                                   int &outStartX, int &outStartY, int &outBestFrontierDistSq,
                                   const std::vector<uint8_t> *seedMask = nullptr,
-                                  bool allowEnemyWall = false);
+                                  bool allowEnemyWall = false,
+                                  int maxDeviationFromGoal = -1,
+                                  bool allowHeroBreach = false);
     int collectStrictFogSectorTargets(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                       int maxOut, StrictFogTarget *outTargets);
     bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);

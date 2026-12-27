@@ -325,9 +325,35 @@ namespace patch::smart_ai::detail {
         return countGoldTilesNear(world, gx, gy, radius, exploredFilter) > 0;
     }
 
+    // v31.0 Wave N1-4: Unified SSOT HeroPocket breach readiness check.
+    // Exact DK2 Rooms.kwd semantics for fun_4BAB20: 0 = unavailable on map, 2 = researching in Library, 3 = buildable.
+    // Requires >= 10 combat fighters, not under Heart danger, functional Prison with free slots (when Prison exists
+    // on map), and functional TortureRoom (whenever TortureRoom exists on map, incl. status==2 still researching!).
+    bool isHeroPocketBreachAllowed(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics) {
+        if (!cp || !cp->cplayer) return false;
+        if (tactics && tactics->situation.heartInDanger) return false;
+        if (countLivingCombatCreatures(cp) < 10) return false;
+        RoomInventory inv;
+        collectRoomInventory(cp, inv);
+        int prisonState = (int) cp->cplayer->fun_4BAB20(CRoom_typeId_Prison);
+        if (prisonState != 0 && !isRoomBuildDisabled(cp, CRoom_typeId_Prison)) {
+            if (inv.prison.functionalRooms <= 0 || inv.prison.used >= inv.prison.capacity) {
+                return false;
+            }
+        }
+        int tortureState = (int) cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom);
+        if (tortureState != 0 && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)) {
+            if (inv.torture.functionalRooms <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     int dispatchDigCorridorToward(dk2::MyComputerPlayer *cp, int targetX, int targetY, int maxNewTiles,
                                   int &outStartX, int &outStartY, int &outBestFrontierDistSq,
-                                  const std::vector<uint8_t> *seedMask, bool allowEnemyWall) {
+                                  const std::vector<uint8_t> *seedMask, bool allowEnemyWall,
+                                  int maxDeviationFromGoal, bool allowHeroBreach) {
         outStartX = -1;
         outStartY = -1;
         outBestFrontierDistSq = INT32_MAX;
@@ -400,9 +426,10 @@ namespace patch::smart_ai::detail {
                          || patch::smart_ai::fairVisionAttacks();
         bool avoidHostileBreach = patch::smart_ai::smartDigLogistics()
                                   && (!tactics || tactics->activeOpPlan != PlayerTactics::OpPlan::PressAdvantage);
-        // v17.1 Self-Play Audit Fix: Do not blindly breach Good/Hero outpost walls (owner == g_goodPlayerId)
-        // during opening/early scouting when our combat army is still tiny (< 6 fighters)!
-        bool avoidEarlyHeroBreach = (countLivingCombatCreatures(cp) < 6);
+        // v17.1 + v31.0 Wave N1-4: Unified SSOT HeroPocket perimeter guard — never breach Good Hero outpost walls
+        // (g_goodPlayerId; never affects kPortal / kNeutralRoom / kManaVault!) until Prison+Torture+army>=10 unless allowHeroBreach!
+        bool avoidEarlyHeroBreach = !allowHeroBreach && !isHeroPocketBreachAllowed(cp, tactics);
+        int firstHeroGuardX = -1, firstHeroGuardY = -1;
 
         // v29.0 A7-9 + A11-6: Reuse PlayerTactics::digBuckets[32] scratch ring (0 heap allocations/call!)
         std::vector<int> *digBuckets = tacticsBuf->digBuckets;
@@ -522,6 +549,10 @@ namespace patch::smart_ai::detail {
                             }
                         }
                         if (touchesGoodOutpost) {
+                            if (firstHeroGuardX < 0) {
+                                firstHeroGuardX = nx;
+                                firstHeroGuardY = ny;
+                            }
                             stepCost = -1;
                         } else if (isEnemyOwner && terrIdx == kTerrainReinforcedWall) {
                             // v29.0 A16-99: Enemy ReinforcedWall is diggable by Imps (0 mana!), weighted higher (10)
@@ -599,10 +630,18 @@ namespace patch::smart_ai::detail {
             }
         }
 
-        if (bestReachedIdx < 0 || bestReachedDistSq >= outBestFrontierDistSq) {
+        if (firstHeroGuardX >= 0 && tactics
+            && (tactics->lastHeroPocketGuardLogTick == 0u || digTick < tactics->lastHeroPocketGuardLogTick
+                || (digTick - tactics->lastHeroPocketGuardLogTick) >= 300u)) {
+            tactics->lastHeroPocketGuardLogTick = digTick;
+            aiLog("[smart_ai] dig-corridor: player=%d tick=%u guarded HeroPocket wall at (%d,%d) toward (%d,%d) [N1-heropocket-guard]",
+                  (int) myTag, digTick, firstHeroGuardX, firstHeroGuardY, targetX, targetY);
+        }
+
+        int origFrontierDistSq = outBestFrontierDistSq;
+        if (bestReachedIdx < 0 || bestReachedDistSq >= origFrontierDistSq) {
             return 0;
         }
-        outBestFrontierDistSq = bestReachedDistSq;
 
         std::vector<int> path;
         for (int p = bestReachedIdx; p >= 0 && path.size() < 256; p = parent[p]) {
@@ -610,11 +649,18 @@ namespace patch::smart_ai::detail {
         }
         std::reverse(path.begin(), path.end());
 
-        int newlyTagged = 0;
-        int enemyWallTagged = 0;
-        int firstEnWallX = -1, firstEnWallY = -1;
+        // v31.0 Wave N1-1 (Progress & Reachability Gate): Pre-collect taggable prefix tiles along path[] BEFORE
+        // dispatching GameAction(40). Reject if (a) start tile exceeds maxDeviationFromGoal, OR (b) path broke on
+        // a hard barrier (rock/unbridged liquid/hostile floor) without making net progress vs origFrontierDistSq!
+        // Legitimate L-shaped rock detours where Dijkstra routed cleanly around rock (hitHardBarrier==false) pass!
+        int tagCap = std::min(32, std::max(0, maxNewTiles));
+        int candTagX[32] = {};
+        int candTagY[32] = {};
+        int candTagCount = 0;
+        bool hitHardBarrier = false;
+        int bestPrefixDistSq = origFrontierDistSq;
         for (int idx : path) {
-            if (newlyTagged >= maxNewTiles) break;
+            if (candTagCount >= tagCap) break;
             int px = idx % w;
             int py = idx / w;
             dk2::MyMapElement *pme = cp->world->v_getMapElem(px, py);
@@ -639,20 +685,29 @@ namespace patch::smart_ai::detail {
                             ++tactics->blockedRockNext;
                         }
                     }
+                    hitHardBarrier = true;
                     break;
                 }
                 if (!pme || !isImpWalkableFloorOrBridge(cp->world, pme)) {
+                    hitHardBarrier = true;
                     break;
                 }
                 uint16_t pOwner = (uint16_t) (pme->_playerIdFFF & 0x0FFFu);
                 if (pOwner != 0u && pOwner != myTag && pOwner != dk2::g_neutralPlayerId
                     && isHostileKeeperId(cp, pOwner)) {
+                    hitHardBarrier = true;
                     break;
                 }
+                int dSqStep = (px - targetX) * (px - targetX) + (py - targetY) * (py - targetY);
+                if (dSqStep < bestPrefixDistSq) bestPrefixDistSq = dSqStep;
                 continue;
             }
-            if (hasTileDigTask(cp->cplayer, px, py)) continue;
-            if (cp->cplayer->taskStack->numberOfFreeTasks <= 20) break;
+            if (hasTileDigTask(cp->cplayer, px, py)) {
+                int dSqStep = (px - targetX) * (px - targetX) + (py - targetY) * (py - targetY);
+                if (dSqStep < bestPrefixDistSq) bestPrefixDistSq = dSqStep;
+                continue;
+            }
+            if (cp->cplayer->taskStack->numberOfFreeTasks <= 20 + candTagCount) break;
 
             // Temporary macro-test peace truce (flame:ai:peace-truce-ticks): stop corridor digs before
             // crossing onto another Keeper's half of the map or approaching any hostile Keeper tiles!
@@ -696,17 +751,19 @@ namespace patch::smart_ai::detail {
                         }
                     }
                 }
-                if (crossesEnemyHalf) break;
+                if (crossesEnemyHalf) {
+                    hitHardBarrier = true;
+                    break;
+                }
             }
 
             // v27.0 Live-Spectator Fix: Skip tagging useless dead-end dirt pockets boxed in on >=3 sides
             // by explored ImpenetrableRock (strictly fair — ignores fogged rock, never leaves dead rock tags!).
             {
-                dk2::MyMapElement *pme = cp->world->v_getMapElem(px, py);
                 bool isValuable = (pme && (pme->arr6DA4A8_idx == kTerrainGold || pme->arr6DA4A8_idx == kTerrainGems));
                 if (!isValuable) {
                     int rockSides = 0;
-                    static const int kRD[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
+                    constexpr int kRD[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
                     for (int d = 0; d < 4; ++d) {
                         int nx = px + kRD[d][0], ny = py + kRD[d][1];
                         if (nx < 1 || ny < 1 || nx >= w - 1 || ny >= h - 1) {
@@ -716,10 +773,49 @@ namespace patch::smart_ai::detail {
                             if (nme && nme->arr6DA4A8_idx == kTerrainImpenetrableRock) ++rockSides;
                         }
                     }
-                    if (rockSides >= 3) break;
+                    if (rockSides >= 3) {
+                        hitHardBarrier = true;
+                        break;
+                    }
                 }
             }
 
+            candTagX[candTagCount] = px;
+            candTagY[candTagCount] = py;
+            ++candTagCount;
+            int dSqStep = (px - targetX) * (px - targetX) + (py - targetY) * (py - targetY);
+            if (dSqStep < bestPrefixDistSq) bestPrefixDistSq = dSqStep;
+        }
+
+        if (candTagCount == 0) {
+            return 0;
+        }
+        int firstStartDistSq = (candTagX[0] - targetX) * (candTagX[0] - targetX)
+                               + (candTagY[0] - targetY) * (candTagY[0] - targetY);
+        bool devRejected = (maxDeviationFromGoal > 0
+                            && firstStartDistSq > maxDeviationFromGoal * maxDeviationFromGoal);
+        bool barrierNoProgress = (hitHardBarrier && bestPrefixDistSq >= origFrontierDistSq);
+        if (devRejected || barrierNoProgress) {
+            if (tactics && (tactics->lastProgressRejectLogTick == 0u || digTick < tactics->lastProgressRejectLogTick
+                            || (digTick - tactics->lastProgressRejectLogTick) >= 300u)) {
+                tactics->lastProgressRejectLogTick = digTick;
+                aiLog("[smart_ai] dig-corridor: player=%d tick=%u rejected non-progress dig at (%d,%d) -> (%d,%d) "
+                      "reason=%s prefixSq=%d frontierSq=%d [N1-progress-reject]",
+                      (int) myTag, digTick, candTagX[0], candTagY[0], targetX, targetY,
+                      devRejected ? "max-deviation" : "barrier-no-progress",
+                      bestPrefixDistSq, origFrontierDistSq);
+            }
+            return 0;
+        }
+        outBestFrontierDistSq = bestReachedDistSq;
+
+        int newlyTagged = 0;
+        int enemyWallTagged = 0;
+        int firstEnWallX = -1, firstEnWallY = -1;
+        for (int ci = 0; ci < candTagCount; ++ci) {
+            int px = candTagX[ci];
+            int py = candTagY[ci];
+            dk2::MyMapElement *pme = cp->world->v_getMapElem(px, py);
             uint32_t packed = ((uint32_t) (uint16_t) py << 16) | (uint16_t) px;
             dk2::GameAction act{};
             act.data1 = packed;
@@ -756,7 +852,8 @@ namespace patch::smart_ai::detail {
     // Any queued dig/gold task (taskList[1] / taskList[2]) unreachable by a 4-way chain from real
     // reachable floor/bridges (strictly honoring strict-fog on neutral floor & skipping locked hostile doors)
     // is physically undiggable by Imps and immediately untagged via MP-safe GameAction(41)!
-    int pruneOrphanedDigTasks(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick, bool isBackground) {
+    int pruneOrphanedDigTasks(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
+                              bool isBackground, const std::vector<uint32_t> *excludePackedTasks) {
         if (!cp || !cp->cplayer || !cp->world || !cp->cplayer->taskStack) return 0;
         dk2::MyTaskStack *ts = cp->cplayer->taskStack;
         // O(1) fast exit when no dig/gold tasks are queued!
@@ -787,10 +884,19 @@ namespace patch::smart_ai::detail {
                     int tx = (int) task.positionX;
                     int ty = (int) task.positionY;
                     if (tx >= 1 && ty >= 1 && tx < w - 1 && ty < h - 1) {
-                        size_t idx = (size_t) ty * (size_t) w + (size_t) tx;
-                        if (isTask[idx] == 0u) {
-                            isTask[idx] = 1u;
-                            tasks.push_back({task.positionX, task.positionY});
+                        bool excluded = false;
+                        if (excludePackedTasks && !excludePackedTasks->empty()) {
+                            uint32_t pk = ((uint32_t) task.positionY << 16) | (uint32_t) task.positionX;
+                            for (uint32_t exPk : *excludePackedTasks) {
+                                if (exPk == pk) { excluded = true; break; }
+                            }
+                        }
+                        if (!excluded) {
+                            size_t idx = (size_t) ty * (size_t) w + (size_t) tx;
+                            if (isTask[idx] == 0u) {
+                                isTask[idx] = 1u;
+                                tasks.push_back({task.positionX, task.positionY});
+                            }
                         }
                     }
                     if (!ts->getTaskByIdx(task.id, &task)) break;
@@ -4374,6 +4480,48 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         dk2::CPlayer *neutralPl = (dk2::CPlayer *) getSceneObjectSafe(dk2::g_neutralPlayerId);
         dk2::Pos2us *pHeart = cp->cplayer->getDungeonHeartPosition();
         if (neutralPl && pHeart) {
+            auto recordFailedNeutralDig = [&](int fx, int fy, const char *reasonTag) -> uint32_t {
+                int slot = -1;
+                for (int fi = 0; fi < 8; ++fi) {
+                    if ((tactics->failedNeutralDigX[fi] != 0 || tactics->failedNeutralDigY[fi] != 0)
+                        && std::abs((int) tactics->failedNeutralDigX[fi] - fx) <= 3
+                        && std::abs((int) tactics->failedNeutralDigY[fi] - fy) <= 3) {
+                        slot = fi;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    slot = tactics->failedNeutralDigNext & 7;
+                    tactics->failedNeutralDigNext = (slot + 1) & 7;
+                    tactics->failedNeutralDigFails[slot] = 0u;
+                }
+                uint8_t fails = (tactics->failedNeutralDigFails[slot] < 3u)
+                                ? (uint8_t) (tactics->failedNeutralDigFails[slot] + 1u)
+                                : 3u;
+                tactics->failedNeutralDigFails[slot] = fails;
+                constexpr uint32_t kNeutralBackoff[3] = {300u, 900u, 1800u};
+                uint32_t dur = kNeutralBackoff[fails - 1u];
+                tactics->failedNeutralDigX[slot] = (int16_t) fx;
+                tactics->failedNeutralDigY[slot] = (int16_t) fy;
+                tactics->failedNeutralDigUntil[slot] = tick + dur;
+                if (tactics->lastNeutralDedupLogTick == 0u || tick < tactics->lastNeutralDedupLogTick
+                    || (tick - tactics->lastNeutralDedupLogTick) >= 300u) {
+                    tactics->lastNeutralDedupLogTick = tick;
+                    aiLog("[smart_ai] fair-neutral-room-dig: player=%d tick=%u backoff (%d,%d) dur=%ut fails=%u reason=%s [N1-ndig-dedup]",
+                          (int) cp->cplayer->f0_tagId, tick, fx, fy, dur, (unsigned) fails, reasonTag);
+                }
+                return dur;
+            };
+            auto isNeutralDigOnBackoff = [&](int fx, int fy) -> bool {
+                for (int fi = 0; fi < 8; ++fi) {
+                    if (tactics->failedNeutralDigUntil[fi] > tick
+                        && std::abs((int) tactics->failedNeutralDigX[fi] - fx) <= 3
+                        && std::abs((int) tactics->failedNeutralDigY[fi] - fy) <= 3) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             int bestPX = -1, bestPY = -1, bestPScore = INT32_MAX;
             uint8_t bestPType = 0;
             uint16_t nrt = neutralPl->roomList;
@@ -4415,17 +4563,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                             int dSq = (px - (int) pHeart->x) * (px - (int) pHeart->x)
                                       + (py - (int) pHeart->y) * (py - (int) pHeart->y);
                             if (isWantPortal || dSq <= 26 * 26) {
-                                // Audit Fix (3.4): Skip neutral rooms recently failed (behind lava/water/rock on island maps)!
-                                bool onFailCd = false;
-                                for (int fi = 0; fi < 4; ++fi) {
-                                    if (tactics->failedNeutralDigUntil[fi] > tick
-                                        && std::abs((int) tactics->failedNeutralDigX[fi] - px) <= 3
-                                        && std::abs((int) tactics->failedNeutralDigY[fi] - py) <= 3) {
-                                        onFailCd = true;
-                                        break;
-                                    }
-                                }
-                                if (onFailCd) continue;
+                                // Audit Fix (3.4) + v31.0 Wave N1-3: 8-slot exponential backoff cooldown!
+                                if (isNeutralDigOnBackoff(px, py)) continue;
                                 dk2::CRoom *alreadyOwn = nullptr;
                                 bool missingThisRoom = (cp->cplayer->findRoomOfType((char) rty, &alreadyOwn) == 0);
                                 int sc = dSq;
@@ -4452,20 +4591,25 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
             if (bestPX <= 0 && patch::smart_ai::fairStaticMapBriefing()) {
                 for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
                     if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
-                    // Audit Fix (#4): Respect failedNeutralDigUntil cooldown for briefingPois too!
-                    bool bpOnFailCd = false;
-                    for (int fi = 0; fi < 4; ++fi) {
-                        if (tactics->failedNeutralDigUntil[fi] > tick
-                            && std::abs((int) tactics->failedNeutralDigX[fi] - (int) poi.x) <= 3
-                            && std::abs((int) tactics->failedNeutralDigY[fi] - (int) poi.y) <= 3) {
-                            bpOnFailCd = true;
-                            break;
+                    // Audit Fix (#4) + v31.0 Wave N1-3: Respect 8-slot exponential backoff for briefingPois too!
+                    if (isNeutralDigOnBackoff((int) poi.x, (int) poi.y)) continue;
+                    bool isBPortal = (poi.kind == PlayerTactics::StaticPoi::kPortal && ownedPortals < 2);
+                    bool isBNeutralRoom = (poi.kind == PlayerTactics::StaticPoi::kNeutralRoom);
+                    if (!isBPortal && !isBNeutralRoom) continue;
+                    // v31.0 Wave N1-3 (100% Fair visGrid-only): Skip Portals/NeutralRooms already visibly owned
+                    // by us or a hostile Keeper (NEVER reads _playerIdFFF without isGridCellVisible!).
+                    if (isGridCellVisible(visGrid, visW, visH, (int) poi.x, (int) poi.y)) {
+                        dk2::MyMapElement *pmeV = cp->world->v_getMapElem((int) poi.x, (int) poi.y);
+                        if (pmeV) {
+                            uint16_t pOwnV = (uint16_t) (pmeV->_playerIdFFF & 0x0FFFu);
+                            if (pOwnV == cp->cplayer->f0_tagId
+                                || (pOwnV != 0u && pOwnV != dk2::g_neutralPlayerId
+                                    && isHostileKeeperId(cp, pOwnV))) {
+                                recordFailedNeutralDig((int) poi.x, (int) poi.y, "visibly-owned");
+                                continue;
+                            }
                         }
                     }
-                    if (bpOnFailCd) continue;
-                    bool isBPortal = (poi.kind == 1u && ownedPortals < 2);
-                    bool isBNeutralRoom = (poi.kind == 2u);
-                    if (!isBPortal && !isBNeutralRoom) continue;
                     int dSq = ((int) poi.x - (int) pHeart->x) * ((int) poi.x - (int) pHeart->x)
                               + ((int) poi.y - (int) pHeart->y) * ((int) poi.y - (int) pHeart->y);
                     if (!isBPortal && dSq > 26 * 26) continue;
@@ -4631,42 +4775,71 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                         }
                     }
                     if (!portalImpClaimed) {
-                        // v29.0 A16-91 (Anti-False-900t-Ban on Active Portal Tunnel):
-                        // When dispatchDigCorridorToward returns dug==0 because the corridor toward this neutral
-                        // Portal ALREADY has active pending dig tasks in flight (e.g. AI_MireDelta t=544 at (21..29,10)),
-                        // do NOT slap a 900t failedNeutralDigUntil ban that abandons the tunnel 2 tiles short of water!
+                        // v29.0 A16-91 + v31.0 Wave N1-3 (Narrow <=3t Corridor Strip + In-Progress Streak Backoff):
+                        // Scan taskList[1] directly (O(tasks), 0 W*H loop!) for tiles strictly within <= 8t of
+                        // target OR within a <= 3t perpendicular corridor strip along Heart -> Portal!
                         int activePortalDigTasks = 0;
-                        if (bestPType == CRoom_typeId_Entrance && cp->cplayer->taskStack) {
-                            int bMinX = std::max(1, std::min((int) pHeart->x, bestPX) - 2);
-                            int bMaxX = std::min(w - 2, std::max((int) pHeart->x, bestPX) + 2);
-                            int bMinY = std::max(1, std::min((int) pHeart->y, bestPY) - 2);
-                            int bMaxY = std::min(h - 2, std::max((int) pHeart->y, bestPY) + 2);
-                            int dHeartToPortalSq = (bestPX - (int) pHeart->x) * (bestPX - (int) pHeart->x)
-                                                   + (bestPY - (int) pHeart->y) * (bestPY - (int) pHeart->y);
-                            for (int ty = bMinY; ty <= bMaxY && activePortalDigTasks < 3; ++ty) {
-                                for (int tx = bMinX; tx <= bMaxX && activePortalDigTasks < 3; ++tx) {
-                                    if (!hasTileDigTask(cp->cplayer, tx, ty)) continue;
-                                    int dTileSq = (tx - bestPX) * (tx - bestPX) + (ty - bestPY) * (ty - bestPY);
-                                    if (dTileSq < dHeartToPortalSq
-                                        && (std::abs(ty - bestPY) <= 6 || std::abs(tx - bestPX) <= 6)) {
+                        if (bestPType == CRoom_typeId_Entrance && cp->cplayer->taskStack
+                            && cp->cplayer->taskStack->numberInTaskList[1] > 0u) {
+                            int64_t hxP = (int64_t) pHeart->x;
+                            int64_t hyP = (int64_t) pHeart->y;
+                            int64_t segDx = (int64_t) bestPX - hxP;
+                            int64_t segDy = (int64_t) bestPY - hyP;
+                            int64_t segLenSq = segDx * segDx + segDy * segDy;
+                            dk2::MyTask pTask{};
+                            if (cp->cplayer->taskStack->getTaskByListHeadIdx(1u, (char *) &pTask)) {
+                                for (int pg = 0; pg < 256 && activePortalDigTasks < 3; ++pg) {
+                                    int64_t txP = (int64_t) pTask.positionX;
+                                    int64_t tyP = (int64_t) pTask.positionY;
+                                    int chebToGoal = (int) std::max(std::abs(txP - (int64_t) bestPX),
+                                                                    std::abs(tyP - (int64_t) bestPY));
+                                    bool onNarrowStrip = (chebToGoal <= 8);
+                                    if (!onNarrowStrip && segLenSq > 0) {
+                                        int64_t relX = txP - hxP;
+                                        int64_t relY = tyP - hyP;
+                                        int64_t dot = relX * segDx + relY * segDy;
+                                        int64_t cross = relX * segDy - relY * segDx;
+                                        int64_t dTileSq = (txP - (int64_t) bestPX) * (txP - (int64_t) bestPX)
+                                                          + (tyP - (int64_t) bestPY) * (tyP - (int64_t) bestPY);
+                                        if (dot >= 0 && dot <= segLenSq && dTileSq < segLenSq
+                                            && (cross * cross) <= 9 * segLenSq) {
+                                            onNarrowStrip = true;
+                                        }
+                                    }
+                                    if (onNarrowStrip) {
                                         ++activePortalDigTasks;
                                     }
+                                    if (!cp->cplayer->taskStack->getTaskByIdx(pTask.id, &pTask)) break;
                                 }
                             }
                         }
+                        bool repeatInProgStall = false;
                         if (activePortalDigTasks > 0) {
+                            bool sameInProg = (std::abs((int) tactics->lastNeutralInProgX - bestPX) <= 3
+                                               && std::abs((int) tactics->lastNeutralInProgY - bestPY) <= 3
+                                               && tactics->lastNeutralInProgTick > 0u
+                                               && tick >= tactics->lastNeutralInProgTick
+                                               && (tick - tactics->lastNeutralInProgTick) <= 480u);
+                            if (sameInProg) {
+                                if (tactics->lastNeutralInProgStreak < 10u) ++tactics->lastNeutralInProgStreak;
+                            } else {
+                                tactics->lastNeutralInProgX = (int16_t) bestPX;
+                                tactics->lastNeutralInProgY = (int16_t) bestPY;
+                                tactics->lastNeutralInProgStreak = 1u;
+                            }
+                            tactics->lastNeutralInProgTick = tick;
+                            if (tactics->lastNeutralInProgStreak >= 3u) {
+                                repeatInProgStall = true;
+                            }
+                        }
+                        if (activePortalDigTasks > 0 && !repeatInProgStall) {
                             neutralDigSucceeded = true;
                             tactics->lastPortalDigTick = tick;
                             aiLog("[smart_ai] fair-neutral-room-dig: player=%d tick=%u in-progress (%d active dig tiles) -> neutral room=%u(%d,%d)",
                                   (int) cp->cplayer->f0_tagId, tick, activePortalDigTasks, (unsigned) bestPType, bestPX, bestPY);
                         } else {
-                            // Audit Fix (3.4): Truly unreachable across lava/water/rock -> 900t cooldown so briefingPois
-                            // & 0-portal radial search are NEVER permanently blocked!
-                            int slot = tactics->failedNeutralDigNext & 3;
-                            tactics->failedNeutralDigX[slot] = (int16_t) bestPX;
-                            tactics->failedNeutralDigY[slot] = (int16_t) bestPY;
-                            tactics->failedNeutralDigUntil[slot] = tick + 900u;
-                            tactics->failedNeutralDigNext = (slot + 1) & 3;
+                            // Audit Fix (3.4) + v31.0 Wave N1-3: Exponential 300->900->1800t backoff in 8-slot table!
+                            recordFailedNeutralDig(bestPX, bestPY, repeatInProgStall ? "in-progress-stall" : "unreachable");
                         }
                     }
                 }
