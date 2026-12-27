@@ -1549,12 +1549,13 @@ namespace patch::smart_ai::detail {
     bool hasCoreRoomsBeforeTemple(dk2::MyComputerPlayer *cp, const RoomInventory &inv) {
         if (!cp || !cp->cplayer) return true;
         PlayerTactics *tactics = findTactics(cp);
-        // v29.0 A8-2 + A11-15: DarkTemplar builds early Temple right after Library + CombatPit (4x4+) + Workshop!
+        // v29.0 A8-2 + A11-15 + v31.0 Wave E11-3: DarkTemplar builds early Temple strictly AFTER CombatPit 5x5 (>=25 slabs)
+        // + Library + Workshop + >= 32k+wage (prevents Pit 4x4 stall / PitT regression while delivering strong Dark Angels!).
         bool wkspReadyDT = (inv.workshop.rooms > 0 || cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) != 3
                             || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Workshop));
         if (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::DarkTemplar
-            && inv.library.functionalRooms > 0 && inv.combatPit.slabs >= 16 && wkspReadyDT
-            && cp->cplayer->money >= 27000 + tactics->totalArmyWage) {
+            && inv.library.functionalRooms > 0 && inv.combatPit.slabs >= 25 && wkspReadyDT
+            && cp->cplayer->money >= 32000 + tactics->totalArmyWage) {
             return true;
         }
         static const uint8_t kPreTempleRooms[] = {
@@ -1656,8 +1657,7 @@ namespace patch::smart_ai::detail {
                                       && cp->cplayer->fun_4BAB20(CRoom_typeId_Library) == 3
                                       && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_Library)
                                       && tactics.roomBuildFailCount[CRoom_typeId_Library] == 0);
-                score = libCleanStart ? 1060
-                        : ((tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::TechLibraryFirst) ? 950 : 935);
+                score = libCleanStart ? 1060 : 945;
                 if (isSpellPendingResearch(cp, kSpellCreateGold)) score += 60;
                 if (cp && cp->cplayer && cp->cplayer->mana >= 15000) score += 40;
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) score += 45;
@@ -1679,12 +1679,10 @@ namespace patch::smart_ai::detail {
                 if (isCombatPitAvailableOnMap(cp)) {
                     // v29.0 A14-0c: Never build vanilla Training Room when CombatPit is available!
                     score = -500;
-                } else if (tactics.roomStrategyMode == PlayerTactics::RoomStrategyMode::EarlyMilitaryDefense) {
-                    score = 830;
                 } else if (!hasLib && libBuildable) {
                     score = 620;
                 } else {
-                    score = 720;
+                    score = (contacts > 0) ? 800 : 720;
                 }
             } else {
                 score = (!hasLib && libBuildable) ? 50 : 120;
@@ -1788,18 +1786,20 @@ namespace patch::smart_ai::detail {
                     ? (patch::smart_ai::smartArenaFirstEconomy() ? (hasLib ? 930 : 620)
                                                                  : (hasLib ? 890 : 480))
                     : (allow2ndPitScore ? 740 : 140);
-            // v26.0 Wave 4H-C (#12): Include PyroDespot & ArcaneOverlord in early CombatPit priority
-            // (previously omitted -> worst avgLv 2.41 / 2.04 and 0/11 & 1/5 KO winrates!).
+            // v26.0 Wave 4H-C (#12) + v31.0 Wave E11-3: Include ALL 15 live archetypes (restoring ShadowRaider &
+            // GoldenTycoon!) in early CombatPit priority after Library.
             if (rooms.combatPit.functionalRooms == 0 && hasLib
                 && (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor
                     || tactics.archetype == PlayerTactics::KeeperArchetype::BloodWarlord
                     || tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
                     || tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor
                     || tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::ShadowRaider
                     || tactics.archetype == PlayerTactics::KeeperArchetype::Trapmaster
                     || tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion
                     || tactics.archetype == PlayerTactics::KeeperArchetype::PyroDespot
                     || tactics.archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord
+                    || tactics.archetype == PlayerTactics::KeeperArchetype::GoldenTycoon
                     || tactics.archetype == PlayerTactics::KeeperArchetype::JuggernautTide
                     || tactics.archetype == PlayerTactics::KeeperArchetype::DarkTemplar
                     || tactics.archetype == PlayerTactics::KeeperArchetype::HeroCrusader
@@ -1808,10 +1808,11 @@ namespace patch::smart_ai::detail {
                           || tactics.archetype == PlayerTactics::KeeperArchetype::JuggernautTide) ? 95
                          : ((tactics.archetype == PlayerTactics::KeeperArchetype::SiegeBreaker) ? 120 : 90);
             }
+            // v31.0 Wave E11-2: Require money >= 12000 (full 4x4 CombatPit cost) so Pit->Lib never freezes Library!
             if (rooms.combatPit.functionalRooms == 0 && !hasLib
                 && tactics.openingBranch == PlayerTactics::OpeningBranch::PitToLib
-                && !tactics.phase2Specialized && money >= 5400) {
-                score = 1075;  // Phase 1 Pit->Lib opening branch!
+                && !tactics.phase2Specialized && money >= 12000) {
+                score = 1075;  // Phase 1 Pit->Lib opening branch (rich starts only)!
             }
             if (speciesDeficitNow && rooms.combatPit.functionalRooms == 0) {
                 score += 110;  // #1 Elite Portal Species Cap priority (Black Knights: 1->4->9!)
@@ -1825,10 +1826,11 @@ namespace patch::smart_ai::detail {
                     if (!hasCoreRoomsBeforeTemple(cp, rooms) && stats.unhappyCount < 3) {
                         score = 100;
                     } else if (money >= 16000 || stats.unhappyCount >= 2 || tNow >= 4800u) {
-                        // v22.2 + v26.0 + v27.0 Wave 1 Polish: Lift Temple adoption (20% -> 45%+) once core rooms
-                        // are up, unlocking Warlock mana prayer, Dark Angels & all 5 sacrifice recipes!
+                        // v22.2 + v26.0 + v27.0 Wave 1 Polish + v31.0 Wave E11-3: Lift Temple adoption once core rooms
+                        // are up; GoldenTycoon waits for full 3x3 Temple cost (27k) + wage cushion!
                         score = (stats.unhappyCount >= 2) ? 920
-                                : ((tactics.archetype == PlayerTactics::KeeperArchetype::GoldenTycoon && money >= 18000) ? 910
+                                : ((tactics.archetype == PlayerTactics::KeeperArchetype::GoldenTycoon
+                                    && money >= 27000 + tactics.totalArmyWage) ? 910
                                    : ((tNow >= 4800u && money >= 20000) ? 890
                                       : ((money >= 16000) ? 820 : 720)));
                     } else {
@@ -2606,15 +2608,21 @@ namespace patch::smart_ai::detail {
             && tactics.synergy.necroWeight >= 55) {
             s += 135;
         }
-        // v29.0 A11-15: Archetype-specific room scoring for the 4 new A8 archetypes!
+        // v29.0 A11-15 + v31.0 Wave E11-3: Archetype-specific room scoring (strictly synced with 2nd-Pit & Pit 5x5 gates!).
         if (tactics.synergy.juggernautWeight >= 55) {
-            if (roomType == CRoom_typeId_CombatPit && inv.combatPit.rooms < 2) s += 160;
-            else if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) s += 110;
-            else if (roomType == CRoom_typeId_GuardPost) s -= 250;
+            if (roomType == CRoom_typeId_CombatPit
+                && (inv.combatPit.rooms == 0
+                    || isSecondCombatPitAllowed(cp, &tactics, inv, &stats, gold, false))) {
+                s += 160;
+            } else if (roomType == CRoom_typeId_Workshop && inv.workshop.rooms == 0) {
+                s += 110;
+            } else if (roomType == CRoom_typeId_GuardPost) {
+                s -= 250;
+            }
         }
         if (tactics.synergy.templarWeight >= 55) {
             if (roomType == CRoom_typeId_Temple && inv.temple.rooms == 0 && hasCoreRoomsBeforeTemple(cp, inv)
-                && gold >= 27000) s += 240;
+                && inv.combatPit.slabs >= 25 && gold >= 32000 + tactics.totalArmyWage) s += 240;
             else if (roomType == CRoom_typeId_Library && inv.library.rooms == 0) s += 120;
         }
         if (tactics.synergy.crusaderWeight >= 55) {
@@ -2851,6 +2859,9 @@ namespace patch::smart_ai::detail {
         case PlayerTactics::KeeperArchetype::ShadowRaider:
             scores[3] += 14;
             scores[4] += 10;
+            if (healPendingDoc && cp->cplayer->statictics.numberOfThingsResearched < 6 && pendingRes > 0) {
+                scores[1] += 26;
+            }
             break;
         case PlayerTactics::KeeperArchetype::Deprecated_Unused6:
             break;
@@ -3253,13 +3264,8 @@ namespace patch::smart_ai::detail {
         int killsAdv = std::max(0, (int) cp->cplayer->statictics.enemyCreaturesKilled - tactics.totalArmyLosses);
         int effObsPower = std::max(targetObsPower * 55 / 100, targetObsPower - killsAdv * 55);
         bool goldExhausted = isMapGoldExhausted(cp, tactics, tick);
-        // v26.0 Wave 4H-B (#64): Restrain ShadowRaider early aggressive push until Heal is unlocked AND
-        // army >= 8 combat units (fixes 1/7 winrate from premature early feed!).
-        bool shadowRaiderEarlyHold = (tactics.archetype == PlayerTactics::KeeperArchetype::ShadowRaider
-                                      && !goldExhausted
-                                      && (cp->cplayer->fun_4BAFA0(kSpellHeal) != 3 || stats.combatCount < 8));
-        if (!shadowRaiderEarlyHold
-            && anyKnownTarget && stats.combatCount >= std::max(4, (int) cp->iAMinimumCreatures)
+        // v31.0 Wave E11-3: Removed contradictory shadowRaiderEarlyHold so ShadowRaider preserves its tempo identity!
+        if (anyKnownTarget && stats.combatCount >= std::max(4, (int) cp->iAMinimumCreatures)
             && stats.avgHpPercent >= 68 && (!tactics.paydayTight || goldExhausted)
             && ownPower * 100 >= std::max(300, effObsPower) * 110) {
             scores[1] = 88;
@@ -3378,26 +3384,54 @@ namespace patch::smart_ai::detail {
         }
     }
 
+    // v31.0 Wave E11-5: Deterministic archetype -> StyleBias mapping (replaces random h%5u that cost -20 p.p. WR!).
+    PlayerTactics::StyleBias styleBiasForArchetype(const dk2::MyComputerPlayer *cp,
+                                                   PlayerTactics::KeeperArchetype arch) {
+        if (cp && (((cp->flags2 & MCPF2_NeverAttack) != 0)
+                   || ((cp->buildFlags & MCPBF_IAOnlyAttackAttackers) != 0))) {
+            return PlayerTactics::StyleBias::Fortress;
+        }
+        switch (arch) {
+        case PlayerTactics::KeeperArchetype::TempoAggressor:
+        case PlayerTactics::KeeperArchetype::ShadowRaider:
+        case PlayerTactics::KeeperArchetype::CrimsonAssassin:
+        case PlayerTactics::KeeperArchetype::SiegeBreaker:
+            return PlayerTactics::StyleBias::Aggressive;
+        case PlayerTactics::KeeperArchetype::IronBastion:
+        case PlayerTactics::KeeperArchetype::Trapmaster:
+            return PlayerTactics::StyleBias::Fortress;
+        case PlayerTactics::KeeperArchetype::ArcaneOverlord:
+        case PlayerTactics::KeeperArchetype::PyroDespot:
+        case PlayerTactics::KeeperArchetype::DarkTemplar:
+            return PlayerTactics::StyleBias::Arcane;
+        case PlayerTactics::KeeperArchetype::GoldenTycoon:
+        case PlayerTactics::KeeperArchetype::RiftTactician:
+        case PlayerTactics::KeeperArchetype::DarkInquisitor:
+            return PlayerTactics::StyleBias::Opportunist;
+        case PlayerTactics::KeeperArchetype::BloodWarlord:
+        case PlayerTactics::KeeperArchetype::JuggernautTide:
+        case PlayerTactics::KeeperArchetype::HeroCrusader:
+        default:
+            return PlayerTactics::StyleBias::Measured;
+        }
+    }
+
     void evaluateTacticalPattern(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick,
                                  const PlayerEconomyStats *cachedStats, const RoomInventory *cachedInv) {
         if (!patch::smart_ai::smartTacticalPatterns() || !cp || !cp->cplayer || !cp->world) return;
         if (!g_aiState.tacticalPatternsInitLogged) {
             g_aiState.tacticalPatternsInitLogged = true;
-            aiLog("[smart_ai] smart-tactical-patterns enabled: 5 patterns + per-player StyleBias with 240t hysteresis");
+            aiLog("[smart_ai] smart-tactical-patterns enabled: 5 patterns + archetype-locked StyleBias with 720t hysteresis");
         }
 
+        // Always keep StyleBias deterministically locked to current archetype (+ map defensive flags)!
+        PlayerTactics::StyleBias expectedStyle = styleBiasForArchetype(cp, tactics.archetype);
         if (!tactics.styleBiasInit) {
             tactics.styleBiasInit = true;
-            uint32_t h = (effectiveMatchSeed(cp) ^ ((uint32_t) cp->cplayer->f0_tagId * 2654435761u)) >> 8;
-            if ((cp->flags2 & MCPF2_NeverAttack) != 0) {
-                tactics.styleBias = ((h & 1u) != 0) ? PlayerTactics::StyleBias::Fortress
-                                                     : PlayerTactics::StyleBias::Arcane;
-            } else if ((cp->buildFlags & MCPBF_IAOnlyAttackAttackers) != 0) {
-                tactics.styleBias = PlayerTactics::StyleBias::Fortress;
-            } else {
-                tactics.styleBias = (PlayerTactics::StyleBias) (h % 5u);
-            }
+            tactics.styleBias = expectedStyle;
             tactics.patternBaseLosses = tactics.totalArmyLosses;
+        } else if (tactics.archetypeInitialized && tactics.styleBias != expectedStyle) {
+            tactics.styleBias = expectedStyle;
         }
 
         PlayerEconomyStats localStats;
@@ -3591,8 +3625,12 @@ namespace patch::smart_ai::detail {
             bool urgentEco = (bestPat == PlayerTactics::TacticalPattern::ResourcePush)
                              && (!heartThreat && !fighting && gold < 1200);
             bool outcomeForced = patch::smart_ai::smartOutcomeReflection() && tactics.outcome.forcePatternReeval;
-            bool cooldownOk = (tick < tactics.patternChangeTick) || ((tick - tactics.patternChangeTick) >= 480u);
-            if (urgentRecover || urgentEco || outcomeForced
+            // v31.0 Wave E11-5: Raise hysteresis 480t -> 720t while adding staleEcoExit so rich Keepers
+            // (>=16k gold, !paydayTight) NEVER stay locked in ResourcePush after GreedScaleBoom!
+            bool staleEcoExit = (tactics.activePattern == PlayerTactics::TacticalPattern::ResourcePush
+                                 && gold >= 16000 && !tactics.paydayTight && payRisk < 20 && scores[bestIdx] >= 65);
+            bool cooldownOk = (tick < tactics.patternChangeTick) || ((tick - tactics.patternChangeTick) >= 720u);
+            if (urgentRecover || urgentEco || staleEcoExit || outcomeForced
                 || (cooldownOk && scores[bestIdx] >= scores[curIdx] + 20)) {
                 PlayerTactics::TacticalPattern prevPat = tactics.activePattern;
                 tactics.activePattern = bestPat;
@@ -3954,10 +3992,12 @@ namespace patch::smart_ai::detail {
             }
             if (newArch != oldArch && pivotReason) {
                 tactics.archetype = newArch;
+                tactics.styleBias = styleBiasForArchetype(cp, newArch);
+                tactics.styleBiasInit = true;
                 tactics.archetypePivoted = true;
-                aiLog("[smart_ai] midgame-pivot: player=%d tick=%u %s -> %s (reason=%s fort=%d obsPwr=%d ownArmy=%d)",
+                aiLog("[smart_ai] midgame-pivot: player=%d tick=%u %s -> %s (reason=%s style=%s fort=%d obsPwr=%d ownArmy=%d)",
                       (int) cp->cplayer->f0_tagId, tick, keeperArchetypeName(oldArch), keeperArchetypeName(newArch),
-                      pivotReason, totObsDoors + totObsTraps, maxObsPwr, ownArmy);
+                      pivotReason, styleBiasName(tactics.styleBias), totObsDoors + totObsTraps, maxObsPwr, ownArmy);
             }
         }
 
@@ -3979,9 +4019,12 @@ namespace patch::smart_ai::detail {
                 && recentAtk >= 2 && tick < 12000u) {
                 considerProf(PlayerTactics::OpponentProfile::EarlyRaider, 60 + recentAtk * 10);
             }
-            if ((totObsDoors + totObsTraps) >= 4
-                || (anyWorkshop && recentAtk == 0 && tick > 5000u)) {
-                considerProf(PlayerTactics::OpponentProfile::TurtleFortifier, 52 + (totObsDoors + totObsTraps) * 7);
+            // v31.0 Wave E11-1: Require genuine fortification (>=6 total OR >=2 doors with >=4 total) so normal
+            // Workshop + 4-5 Heart Killbox turrets never misclassify 64% of opponents as TurtleFortifier!
+            bool realEnemyFort = ((totObsDoors + totObsTraps) >= 6)
+                                 || (totObsDoors >= 2 && (totObsDoors + totObsTraps) >= 4);
+            if (realEnemyFort) {
+                considerProf(PlayerTactics::OpponentProfile::TurtleFortifier, 52 + (totObsDoors + totObsTraps) * 6);
             }
             if (totObsCombat >= 3 && (totObsMagic * 100) / totObsCombat >= 40) {
                 considerProf(PlayerTactics::OpponentProfile::ArcaneController,
@@ -4049,14 +4092,31 @@ namespace patch::smart_ai::detail {
         if (inv.combatPit.functionalRooms == 0 && tactics && tactics->pitExpandBlocked) {
             return true;  // allowDupPit replacement for blocked non-functional 1st Pit
         }
-        if (inv.combatPit.slabs < 20) return false;
+        // v31.0 Wave E11-3: Strictly forbid 2nd CombatPit until 1st Pit is full 5x5 (>=25 slabs), army >= 14,
+        // and gold >= 28000 (kills JuggernautTide/BloodWarlord two-half-empty-Pit self-sabotage & Temple delay!).
         PlayerEconomyStats localStats;
         const PlayerEconomyStats &st = stats ? *stats : (localStats = computePlayerEconomyStats(cp->world, cp->cplayer));
+        if (inv.combatPit.slabs < 25 || st.combatCount < 14 || money < 28000) {
+            if (tactics && inv.combatPit.slabs >= 20 && inv.workshop.rooms > 0 && money >= 16000
+                && (tactics->archetype == PlayerTactics::KeeperArchetype::BloodWarlord
+                    || tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide)) {
+                PlayerTactics *mutTac = findTactics(cp);
+                uint32_t gTick = cp->world->getGameTick();
+                if (mutTac && (mutTac->lastE11ArchTuneLogTick == 0u || gTick < mutTac->lastE11ArchTuneLogTick
+                               || (gTick - mutTac->lastE11ArchTuneLogTick) >= 360u)) {
+                    mutTac->lastE11ArchTuneLogTick = gTick;
+                    aiLog("[smart_ai] [e11-arch-tune] player=%d tick=%u tag=2nd-pit-gate arch=%s slabs=%d army=%d gold=%d",
+                          (int) cp->cplayer->f0_tagId, gTick, keeperArchetypeName(tactics->archetype),
+                          inv.combatPit.slabs, st.combatCount, money);
+                }
+            }
+            return false;
+        }
         bool bwSecondPitEligible = (tactics
                                     && (tactics->archetype == PlayerTactics::KeeperArchetype::BloodWarlord
                                         || tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide)
                                     && inv.workshop.rooms > 0
-                                    && money >= (tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide ? 18000 : 16000)
+                                    && money >= 28000
                                     && st.avgLevelTenths < 50);
         bool surplus2ndPitEligible = (inv.workshop.functionalRooms > 0 && money >= 38000
                                       && st.combatCount >= 14 && st.avgLevelTenths < 55
@@ -4149,7 +4209,8 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
                                          && libGateTac
                                          && libGateTac->openingBranch == PlayerTactics::OpeningBranch::PitToLib
                                          && !libGateTac->phase2Specialized
-                                         && libChkInv.combatPit.functionalRooms == 0);
+                                         && libChkInv.combatPit.functionalRooms == 0
+                                         && money >= 12000);
             if (!allowPitToLibOpening && libChkInv.library.rooms == 0
                 && libChkInv.lair.rooms > 0 && libChkInv.hatchery.rooms > 0) {
                 cp->flags &= ~MCPF_NextRoomToBuildSet;
@@ -4363,7 +4424,8 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
                                        && tactics
                                        && tactics->openingBranch == PlayerTactics::OpeningBranch::PitToLib
                                        && !tactics->phase2Specialized
-                                       && rooms.combatPit.functionalRooms == 0);
+                                       && rooms.combatPit.functionalRooms == 0
+                                       && money >= 12000);
 
             if (duplicateTraining || (!allowSingleEarlyTraining && !allowPitToLibGate2 && (holdTechFirst || money < minCost3x3 + reserve))) {
                 cp->flags &= ~MCPF_NextRoomToBuildSet;
@@ -4873,8 +4935,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                        || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
                                        || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
                                        || (tactics->gambitInitialized
-                                           ? (tactics->activeGambit == PlayerTactics::GambitKind::MagicFortressShift)
-                                           : (tactics->midgameGambit == 3u)));
+                                           && tactics->activeGambit == PlayerTactics::GambitKind::MagicFortressShift));
             bool gpUnderSiege = (tactics && (tactics->macroPhase == PlayerTactics::MacroPhase::UnderSiege
                                              || tactics->situation.heartInDanger));
             if (!defArch || gpUnderSiege || preStats.combatCount < 10
@@ -4901,10 +4962,21 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         }
         bool wkspReadySelDT = (preInv.workshop.rooms > 0 || cp->cplayer->fun_4BAB20(CRoom_typeId_Workshop) != 3
                                || isRoomBuildDisabled(cp, CRoom_typeId_Workshop));
+        // v31.0 Wave E11-3: DarkTemplar finishes CombatPit 5x5 (>=25 slabs) & >= 32k+wage before early Temple!
         bool darkTemplarEarlyTemple = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::DarkTemplar
-                                       && preInv.library.functionalRooms > 0 && preInv.combatPit.slabs >= 16
+                                       && preInv.library.functionalRooms > 0 && preInv.combatPit.slabs >= 25
                                        && wkspReadySelDT
-                                       && money >= 27000 + tactics->totalArmyWage);
+                                       && money >= 32000 + tactics->totalArmyWage);
+        if (roomTy == CRoom_typeId_Temple && !darkTemplarEarlyTemple
+            && tactics && tactics->archetype == PlayerTactics::KeeperArchetype::DarkTemplar
+            && preInv.library.functionalRooms > 0 && preInv.combatPit.slabs >= 16 && preInv.combatPit.slabs < 25
+            && wkspReadySelDT && money >= 27000 + tactics->totalArmyWage
+            && (tactics->lastE11ArchTuneLogTick == 0u || tick < tactics->lastE11ArchTuneLogTick
+                || (tick - tactics->lastE11ArchTuneLogTick) >= 360u)) {
+            tactics->lastE11ArchTuneLogTick = tick;
+            aiLog("[smart_ai] [e11-arch-tune] player=%d tick=%u tag=templar-pit-first pitSlabs=%d gold=%d",
+                  (int) cp->cplayer->f0_tagId, tick, preInv.combatPit.slabs, money);
+        }
         if (roomTy == CRoom_typeId_Temple && !darkTemplarEarlyTemple
             && (deferTempleNow || (tactics && tactics->safeEcoDeficitMode && preStats.unhappyCount < 3))) continue;
         // v27.0 + v28.0 Phase F2 (#15) + v29.0 A8-2: DarkTemplar bypasses Prison/Workshop gates for early Temple!
@@ -5113,11 +5185,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         return false;
     }
 
+    // v31.0 Wave E11-5: Detached dead RoomStrategyMode evaluation from selectSmartNextRoom (kept compiling for config/reserve).
     bool contextualActive = smartContextualStrategy() && tactics != nullptr;
     if (contextualActive || doctrineActive) {
-        if (contextualActive) {
-            evaluateContextualRoomStrategy(cp, *tactics);
-        }
         RoomInventory ctxRooms;
         collectRoomInventory(cp, ctxRooms);
         PlayerEconomyStats ctxStats = computePlayerEconomyStats(cp->world, cp->cplayer);
@@ -5152,7 +5222,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
     // enabled so the AI can always establish initial gold storage).
     bool fairPay = fairRoomPayment();
     bool holdForLibrary = shouldHoldGoldForLibrary(cp);
-    int libReserve = (contextualActive && tactics) ? tactics->effectiveLibraryReserve : libraryReserveGold();
+    int libReserve = libraryReserveGold();
     // v28.0 Phase F8 (#38) + F9 (#41): Hold for opening Library 3x3 until openLibHoldExpired (240t stagnation)
     // WITHOUT dropping prematurely at tick==120 when Imps haven't delivered the first gold yet!
     int vaultFreeLib = (preInv.treasury.slabs * 3000 + 16000) - money;

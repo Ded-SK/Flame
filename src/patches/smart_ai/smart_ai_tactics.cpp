@@ -471,7 +471,8 @@ namespace patch::smart_ai::detail {
         updateInfluenceMaps(cp, tactics, tick);
 
         // 1. Deterministic initial gambit selection (seed + archetype + coordinate-free MapPassport)
-        if (!tactics.passport.computed) return;
+        // v31.0 Wave E11-1: Never initialize gambit before archetypeInitialized (fixes 76.7% archetype=0 bug!).
+        if (!tactics.passport.computed || !tactics.archetypeInitialized) return;
         if (!tactics.gambitInitialized) {
             tactics.gambitInitialized = true;
             tactics.gambitPhaseStartTick = tick;
@@ -511,21 +512,32 @@ namespace patch::smart_ai::detail {
             }
             tactics.activeGambit = pick;
             tactics.activeGambitPhase = PlayerTactics::GambitPhase::Prep;
-            aiLog("[smart_ai] gambit-init: player=%d tick=%u gambit=%s archetype=%d island=%d",
+            aiLog("[smart_ai] gambit-init: player=%d tick=%u gambit=%s archetype=%d island=%d archName=%s [e11-gambit-fix]",
                   (int) cp->cplayer->f0_tagId, tick, gambitName(pick),
-                  (int) tactics.archetype, (int) tactics.passport.isIslandMap);
+                  (int) tactics.archetype, (int) tactics.passport.isIslandMap,
+                  keeperArchetypeName(tactics.archetype));
         }
 
         // 2. Fair 1x Gambit-Pivot (strictly tick >= 3,600t AND (conf >= 45 or verified battlefield trigger!))
+        // v31.0 Wave E11-1: Require genuine fortification (observedEnemyFortCount >= 6/7 OR doors >= 2 with >= 4/5)
+        // so base Heart Killbox turrets (4-5 traps, 0 doors) don't collapse 64% of Keepers into FlankVectorShift!
         if (!tactics.gambitPivoted && tick >= 3600u
             && tactics.activeGambitPhase != PlayerTactics::GambitPhase::Completed) {
             bool highConf = (tactics.opponentConfidence >= 45);
+            int totObsDoors = 0;
+            for (int mi = 0; mi < 16; ++mi) {
+                if (tactics.enemyMemory[mi].seen) totObsDoors += tactics.enemyMemory[mi].obsDoors;
+            }
+            bool realFortEarly = (tactics.observedEnemyFortCount >= 6)
+                                 || (totObsDoors >= 2 && tactics.observedEnemyFortCount >= 4);
+            bool realFortHeavy = (tactics.observedEnemyFortCount >= 7)
+                                 || (totObsDoors >= 2 && tactics.observedEnemyFortCount >= 5);
             PlayerTactics::GambitKind newGambit = tactics.activeGambit;
             const char *pivotReason = nullptr;
 
             if (tactics.activeGambit == PlayerTactics::GambitKind::EarlyTempoSpike) {
-                if ((highConf && tactics.opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier)
-                    || tactics.observedEnemyFortCount >= 2) {
+                if ((highConf && tactics.opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier && realFortEarly)
+                    || realFortEarly) {
                     newGambit = PlayerTactics::GambitKind::FlankVectorShift;
                     pivotReason = "counter-turtle-fortifier";
                 } else if (tick >= 7200u && tactics.activeGambitPhase == PlayerTactics::GambitPhase::Prep) {
@@ -533,13 +545,13 @@ namespace patch::smart_ai::detail {
                     pivotReason = "delayed-tempo-to-elite";
                 }
             } else if (tactics.activeGambit == PlayerTactics::GambitKind::ElitePowerSpike) {
-                if (((highConf && tactics.opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier)
-                     || tactics.observedEnemyFortCount >= 3) && tick >= 8400u) {
+                if (((highConf && tactics.opponentProfile == PlayerTactics::OpponentProfile::TurtleFortifier && realFortHeavy)
+                     || realFortHeavy) && tick >= 8400u) {
                     newGambit = PlayerTactics::GambitKind::MagicFortressShift;
                     pivotReason = "break-turtle-fortress";
                 }
             } else if (tactics.activeGambit == PlayerTactics::GambitKind::FlankVectorShift) {
-                if (tactics.observedEnemyFortCount >= 3 && tick >= 9600u) {
+                if (realFortHeavy && tick >= 9600u) {
                     newGambit = PlayerTactics::GambitKind::MagicFortressShift;
                     pivotReason = "fortress-spearhead-pivot";
                 }
@@ -557,9 +569,9 @@ namespace patch::smart_ai::detail {
                 tactics.activeGambitPhase = PlayerTactics::GambitPhase::Prep;
                 tactics.gambitPhaseStartTick = tick;
                 tactics.gambitPivoted = true;
-                aiLog("[smart_ai] gambit-pivot: player=%d tick=%u %s -> %s reason=%s oppConf=%d",
+                aiLog("[smart_ai] gambit-pivot: player=%d tick=%u %s -> %s reason=%s oppConf=%d fort=%d doors=%d [e11-gambit-fix]",
                       (int) cp->cplayer->f0_tagId, tick, gambitName(oldG), gambitName(newGambit),
-                      pivotReason, tactics.opponentConfidence);
+                      pivotReason, tactics.opponentConfidence, tactics.observedEnemyFortCount, totObsDoors);
             }
         }
 
@@ -574,7 +586,11 @@ namespace patch::smart_ai::detail {
             bool triggerMet = false;
             switch (tactics.activeGambit) {
             case PlayerTactics::GambitKind::ElitePowerSpike:
-                triggerMet = (tactics.eliteAttractedMask != 0u || bb.avgCombatLevelX10 >= 42)
+                // v31.0 Wave E11-1: Lower avgLv 4.2 -> 3.6 (or attackReadyLv4Plus >= 3, or eliteAttractedMask with avgLv >= 2.6)
+                // so ElitePowerSpike executes reliably at t~3800-4600 (65-80%+ Execute) without misfiring on Lv1 armies!
+                triggerMet = ((tactics.eliteAttractedMask != 0u && bb.avgCombatLevelX10 >= 26)
+                              || bb.avgCombatLevelX10 >= 36
+                              || tactics.attackReadyLv4Plus >= 3)
                              && bb.livingCombatCount >= 10 && hasHeal;
                 break;
             case PlayerTactics::GambitKind::EarlyTempoSpike: {
@@ -588,8 +604,12 @@ namespace patch::smart_ai::detail {
                 break;
             }
             case PlayerTactics::GambitKind::FlankVectorShift:
+                // v31.0 Wave E11-1: Require hasHeal & avgLv >= 2.3 (or t>=5400) + avgHp >= 72% so FlankVectorShift
+                // never throws untrained Lv1.1-1.7 armies without Heal into premature suicide pushes!
                 triggerMet = (hasTremor || tactics.influence.bestFlankScore >= 85)
-                             && bb.livingCombatCount >= 10 && mana >= 45000;
+                             && hasHeal && (bb.avgCombatLevelX10 >= 23 || tick >= 5400u)
+                             && stats.avgHpPercent >= 72
+                             && bb.livingCombatCount >= 10 && mana >= 40000;
                 break;
             case PlayerTactics::GambitKind::MagicFortressShift: {
                 dk2::CRoom *wkChkG = nullptr;
@@ -597,9 +617,11 @@ namespace patch::smart_ai::detail {
                                  && wkChkG && !wkChkG->destroyed && !wkChkG->beingDeleted);
                 bool fortReady = (patch::smart_ai::enableTraps() && hasWkspG)
                                  ? (stats.doorCount >= 2 && stats.trapCount >= 4)
-                                 : (bb.avgCombatLevelX10 >= 42);
+                                 : (bb.avgCombatLevelX10 >= 32);
+                // v31.0 Wave E11-1: Trigger MagicFortressShift from t>=4500 with healed midgame army (not dead until 12k!)
                 triggerMet = (hasHorny && mana >= 115000)
-                             || (bb.livingCombatCount >= 14 && fortReady && tick >= 12000u);
+                             || (bb.livingCombatCount >= 12 && hasHeal
+                                 && (fortReady || bb.avgCombatLevelX10 >= 32) && tick >= 4500u);
                 break;
             }
             }
@@ -651,19 +673,24 @@ namespace patch::smart_ai::detail {
         uint32_t sinceAttack = (tick >= tactics.lastMajorAttackTick) ? (tick - tactics.lastMajorAttackTick) : 0u;
         bool ironBastionSteamroller = (tactics.archetype == PlayerTactics::KeeperArchetype::IronBastion
                                        && bb.avgCombatLevelX10 >= 50 && bb.livingCombatCount >= 16);
+        // v31.0 Wave E11-1: Prevent lanchesterHoldActive from paralyzing non-EarlyTempoSpike Keepers (82% of roster!)
+        // once their Gambit reaches Trigger/Execute or they hold a healed 14+ army with >= 60k mana!
         bool bypassLanchester = (tactics.archetype == PlayerTactics::KeeperArchetype::TempoAggressor)
                                 || ironBastionSteamroller
+                                || (tactics.activeGambitPhase == PlayerTactics::GambitPhase::Trigger
+                                    || tactics.activeGambitPhase == PlayerTactics::GambitPhase::Execute)
+                                || (bb.livingCombatCount >= 14 && hasHeal && mana >= 60000)
                                 || (tactics.activeGambit == PlayerTactics::GambitKind::EarlyTempoSpike
                                     && tactics.activeGambitPhase != PlayerTactics::GambitPhase::Completed);
 
-        // Linear ratio 115% ≈ Lanchester squared 1.32x! Smoothly decays 115% -> 100% after 3,000t idle
-        // (or immediately to 100% when army >= 16 && mana >= 120k so 4P never stalls!).
-        int reqPct = 115;
+        // Balanced Lanchester threshold 105% (was 115% hidden by the 77% arch=0 EarlyTempoSpike bug),
+        // smoothly decaying to 100% after 3,000t idle.
+        int reqPct = 105;
         if (bypassLanchester || (bb.livingCombatCount >= 16 && mana >= 120000)) {
             reqPct = 100;
         } else if (sinceAttack >= 3000u) {
-            int decay = std::min(15, (int) ((sinceAttack - 3000u) / 100u));
-            reqPct = std::max(100, 115 - decay);
+            int decay = std::min(5, (int) ((sinceAttack - 3000u) / 200u));
+            reqPct = std::max(100, 105 - decay);
         }
         tactics.lanchesterHoldActive = (!bypassLanchester && seenContacts > 0
                                         && ownPwr * 100 < refEnemyPwr * reqPct
@@ -1029,10 +1056,10 @@ namespace patch::smart_ai::detail {
                              || arch == PlayerTactics::KeeperArchetype::JuggernautTide);
             bool smallMap = (tactics.passport.computed && std::max(tactics.passport.mapW, tactics.passport.mapH) <= 58);
 
-            // v28.0 Phase F9 (#50b): Gently tune readiness targets (-0.4 Lv) & decay start (t=3600) so 3P/4P
-            // Keepers push decisively after building their core spike instead of turtling to 45k timeout!
-            int targetTenths = (aggroArch || smallMap) ? 31 : (lateArch ? 44 : 38);
-            int reqLv4 = (aggroArch || smallMap) ? 3 : (lateArch ? 5 : 4);
+            // v28.0 Phase F9 (#50b) + v31.0 Wave E11-3: Keep lateArch scaling identity (40/4 vs Mid 38/4, Aggro 31/3)
+            // without locking Rich archetypes passive at 44+4=48 while rivals strike at t=3600!
+            int targetTenths = (aggroArch || smallMap) ? 31 : (lateArch ? 40 : 38);
+            int reqLv4 = (aggroArch || smallMap) ? 3 : 4;
 
             // SafeEconomyBudget modifier: rich/gem maps push slightly higher spike; poor/depleted push earlier!
             if (tactics.hasSafeGem || tactics.safePaydayRunwayTenths >= 50) {

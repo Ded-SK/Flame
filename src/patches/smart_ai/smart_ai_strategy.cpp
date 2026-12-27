@@ -1899,7 +1899,18 @@ namespace patch::smart_ai::detail {
 
         tactics.totalArmyWage = stats.totalWage;
         tactics.ticksToPayday = stats.ticksToPayday;
-        tactics.paydayProtectedBuffer = buffer;
+        // v31.0 Wave E11-3: GoldenTycoon keeps an extra +25% spending-protection Payday cushion (without inflating
+        // canonical paydayTight telemetry!) so it stops luxury spending well before Payday (curing PayT=60.3%/Unhap=49.1%).
+        int protectedBuf = buffer;
+        if (stats.totalWage > 0
+            && (tactics.archetype == PlayerTactics::KeeperArchetype::GoldenTycoon
+                || tactics.synergy.tycoonWeight >= 55)) {
+            int tycoonFloor = (stats.ticksToPayday <= window)
+                              ? (stats.totalWage * (mult + 20)) / 100
+                              : (stats.totalWage * 60) / 100;
+            protectedBuf = std::max(buffer, tycoonFloor);
+        }
+        tactics.paydayProtectedBuffer = protectedBuf;
         tactics.paydayTight = (stats.totalWage > 0 && cp->cplayer->money < buffer);
         tactics.unhappyCount = stats.unhappyCount;
         int lairDemand = std::max(inv.lair.used, stats.combatCount);
@@ -2072,7 +2083,8 @@ namespace patch::smart_ai::detail {
         bool hasHealSpell = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3);
         bool hasManaSupport = (cp->cplayer->mana >= patch::smart_ai::proactiveSkirmishManaReserve());
         int minArmy = patch::smart_ai::proactivePowerWindowMinArmy();
-        if (tactics.midgameGambit == 1u && minArmy > 4) {
+        if (tactics.gambitInitialized && tactics.activeGambit == PlayerTactics::GambitKind::EarlyTempoSpike
+            && minArmy > 4) {
             --minArmy;  // EarlyTempoSpike gambit: slightly sharper midgame timing wave
         }
         bool compBalanced = (stats.meleeCount >= 2 && stats.rangedCount >= 1)
@@ -4690,7 +4702,8 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     bool defComplexArch = (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster
                                            || tactics->archetype == PlayerTactics::KeeperArchetype::IronBastion
                                            || tactics->archetype == PlayerTactics::KeeperArchetype::SiegeBreaker
-                                           || tactics->midgameGambit == 3u);
+                                           || (tactics->gambitInitialized
+                                               && tactics->activeGambit == PlayerTactics::GambitKind::MagicFortressShift));
                     if (defComplexArch && nearOwnedDoor) {
                         dk2::Pos2us *kbHeart = cp->cplayer->getDungeonHeartPosition();
                         if (kbHeart) {

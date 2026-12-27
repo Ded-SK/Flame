@@ -55,24 +55,15 @@ namespace patch::smart_ai::detail {
             if (roomAvail(CRoom_typeId_Prison) && roomAvail(CRoom_typeId_TortureRoom)) {
                 pool[n++] = KA::HeroCrusader;
                 if (tactics) {
-                    // v29.0 A11-15 + A12-11: Boost HeroCrusader ONLY on true Hero maps (>=4 living non-worker Heroes)!
-                    bool mapHasHeroes = (tactics->goodHeroesSeenCount >= 4u);
-                    if (!mapHasHeroes && patch::smart_ai::fairStaticMapBriefing() && cp && cp->world
-                        && dk2::g_goodPlayerId != 0 && dk2::g_goodPlayerId < 4096u
-                        && dk2::sceneObjectsPresent[dk2::g_goodPlayerId]) {
-                        auto *gp = (dk2::CPlayer *) dk2::sceneObjects[dk2::g_goodPlayerId];
-                        if (gp) {
-                            int gHeroCnt = 0;
-                            uint16_t hcTag = (uint16_t) gp->ownedCreature_first;
-                            for (int hg = 0; hg < 64 && hcTag > 0u && hcTag < 4096u; ++hg) {
-                                auto *hc = (dk2::CCreature *) getSceneObjectSafe(hcTag);
-                                if (!hc) break;
-                                uint16_t nextHC = hc->fC_playerNodeY;
-                                if (hc->f3C_health > 0 && hc->creatureData && !isWorker(hc)) {
-                                    if (++gHeroCnt >= 4) { mapHasHeroes = true; break; }
-                                }
-                                if (nextHC == hcTag) break;
-                                hcTag = nextHC;
+                    // v29.0 A11-15 + A12-11 + v31.0 Wave E11-4: Boost HeroCrusader STRICTLY on true Hero maps
+                    // (StaticPoi::kHeroPocket in fairStaticMapBriefing OR >= 6 honestly seen living Good Heroes),
+                    // preventing HeroCrusader from crowding out ordinary skirmish Mid-tier shuffles!
+                    bool mapHasHeroes = (tactics->goodHeroesSeenCount >= 6u);
+                    if (!mapHasHeroes && patch::smart_ai::fairStaticMapBriefing()) {
+                        for (const auto &poi : tactics->briefingPois) {
+                            if (poi.kind == PlayerTactics::StaticPoi::kHeroPocket) {
+                                mapHasHeroes = true;
+                                break;
                             }
                         }
                     }
@@ -425,14 +416,17 @@ namespace patch::smart_ai::detail {
                 briefingRichMap = true;
             }
         }
-        bool richSignals = (tactics.gemEconomyOnline && totalWealth >= 95000)
+        // v31.0 Wave E11-4: Calibrate Poor / Mid / Rich economy tiers (~28-33% Poor, ~35-42% Mid, ~28-33% Rich)
+        // instead of Mid absorbing 68.6% of all slots (lifting Poor[5] & Rich[5] archetype representation cleanly).
+        bool richSignals = (knownGemRich && totalWealth >= 24000)
                            || briefingRichMap
                            || (tactics.hasSafeGem && ownedPortals >= 2)
-                           || totalWealth >= 115000;
-        bool poorSignals = !richSignals && !tactics.hasSafeGem && ownedPortals <= 1
+                           || totalWealth >= 56000;
+        bool poorSignals = !richSignals && !knownGemRich && ownedPortals <= 1
                            && (briefingPoorMap
                                || tactics.passport.isIslandMap
                                || tactics.safeEcoDeficitMode
+                               || totalWealth < 24500
                                || (tactics.safeEcoComputed && tactics.safeGoldRemaining < 65000 && cp->cplayer->money < 26000));
         PlayerTactics::EconomyTier evalTier = richSignals ? PlayerTactics::EconomyTier::Rich
                                                           : (poorSignals ? PlayerTactics::EconomyTier::Poor
@@ -447,13 +441,16 @@ namespace patch::smart_ai::detail {
             tactics.economyTier = evalTier;
             PlayerTactics::KeeperArchetype prevArch = tactics.archetype;
             tactics.archetype = pickTierArchetype(evalTier);
+            tactics.styleBias = styleBiasForArchetype(cp, tactics.archetype);
+            tactics.styleBiasInit = true;
             // v29.0 A5-2 (#4): Re-initialize gambit on archetype specialization while still in Prep so EarlyTempoSpike works!
             if (tactics.archetype != prevArch && tactics.activeGambitPhase == PlayerTactics::GambitPhase::Prep) {
                 tactics.gambitInitialized = false;
             }
-            aiLog("[smart_ai] phase2-archetype: player=%d tick=%u opening=%s tier=%s -> archetype=%s (portals=%d gems=%d wealth=%d)",
+            aiLog("[smart_ai] phase2-archetype: player=%d tick=%u opening=%s tier=%s -> archetype=%s style=%s (portals=%d gems=%d wealth=%d)",
                   (int) cp->cplayer->f0_tagId, tick, openingBranchName(tactics.openingBranch),
                   economyTierName(evalTier), keeperArchetypeName(tactics.archetype),
+                  styleBiasName(tactics.styleBias),
                   ownedPortals, (int) knownGemRich, totalWealth);
             return;
         }
@@ -467,12 +464,15 @@ namespace patch::smart_ai::detail {
             tactics.economyTier = evalTier;
             tactics.strictFogTierUpgraded = true;
             tactics.archetype = pickTierArchetype(evalTier);
+            tactics.styleBias = styleBiasForArchetype(cp, tactics.archetype);
+            tactics.styleBiasInit = true;
             if (tactics.archetype != prevArchUp && tactics.activeGambitPhase == PlayerTactics::GambitPhase::Prep) {
                 tactics.gambitInitialized = false;
             }
-            aiLog("[smart_ai] strict-fog-tier-upgrade: player=%d tick=%u %s -> %s archetype=%s (portals=%d gems=%d)",
+            aiLog("[smart_ai] strict-fog-tier-upgrade: player=%d tick=%u %s -> %s archetype=%s style=%s (portals=%d gems=%d)",
                   (int) cp->cplayer->f0_tagId, tick, economyTierName(oldTier), economyTierName(evalTier),
-                  keeperArchetypeName(tactics.archetype), ownedPortals, (int) tactics.gemEconomyOnline);
+                  keeperArchetypeName(tactics.archetype), styleBiasName(tactics.styleBias),
+                  ownedPortals, (int) tactics.gemEconomyOnline);
         }
     }
 
@@ -486,21 +486,31 @@ namespace patch::smart_ai::detail {
             uint32_t pSlot = (pNum >= 3u && pNum <= 14u) ? (pNum - 3u) : ((uint32_t) cp->cplayer->f0_tagId & 15u);
             t.archSeedSaved = seed;
             t.archPlayerSlot = (uint8_t) (pSlot & 15u);
-            t.midgameGambit = (uint8_t) (((seed >> 4) ^ ((uint32_t) cp->cplayer->f0_tagId * 131u)) & 3u);
-            // Phase 1 competitive opening branch: Lib->Pit (default), Pit->Lib, or Lib->Train/Wksp (no Pit!)
+            t.midgameGambit = 0u;
+            // v31.0 Wave E11-2: Allow OpeningBranch::Pit->Lib STRICTLY on rich starts (startGold >= 13500) so
+            // 4x4 CombatPit (12k) builds immediately without freezing Library; otherwise strictly Lib->Pit!
+            int startGold = cp->cplayer->money;
             bool pitOk = (cp->cplayer->fun_4BAB20(CRoom_typeId_CombatPit) == 3
                           && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_CombatPit));
+            bool pitRoll = (((seed >> 2) + pSlot) & 3u) == 0u;
+            bool pitBranchGuarded = false;
             if (!pitOk) {
                 t.openingBranch = PlayerTactics::OpeningBranch::LibToTrainWksp;
+            } else if (pitRoll && startGold >= 13500) {
+                t.openingBranch = PlayerTactics::OpeningBranch::PitToLib;
             } else {
-                t.openingBranch = (((seed >> 2) + pSlot) & 3u) == 0u
-                                  ? PlayerTactics::OpeningBranch::PitToLib
-                                  : PlayerTactics::OpeningBranch::LibToPit;
+                t.openingBranch = PlayerTactics::OpeningBranch::LibToPit;
+                if (pitRoll && startGold < 13500) pitBranchGuarded = true;
             }
+            t.styleBias = styleBiasForArchetype(cp, t.archetype);
+            t.styleBiasInit = true;
+            t.gambitInitialized = false;
             t.archetypeInitialized = true;
-            aiLog("[smart_ai] keeper-archetype: player=%d opening=%s initialArch=%s gambit=%u (seed=%u slot=%u)",
+            aiLog("[smart_ai] keeper-archetype: player=%d opening=%s initialArch=%s style=%s startGold=%d (seed=%u slot=%u) [e11-opening]%s",
                   (int) cp->cplayer->f0_tagId, openingBranchName(t.openingBranch),
-                  keeperArchetypeName(t.archetype), (unsigned) t.midgameGambit, seed, (unsigned) pSlot);
+                  keeperArchetypeName(t.archetype), styleBiasName(t.styleBias),
+                  startGold, seed, (unsigned) pSlot,
+                  pitBranchGuarded ? " [e11-pit-branch-guard]" : "");
         };
         const wchar_t *curLvlName = dk2::MyResources_instance.gameCfg.levelName;
         bool realMatchMapReady = (g_aiState.matchStarted && cp->world != nullptr && g_aiState.lastWorldPtr == cp->world

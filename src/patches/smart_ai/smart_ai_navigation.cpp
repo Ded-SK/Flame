@@ -8260,7 +8260,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                                + (cur.y - (int) ownHeart->y) * (cur.y - (int) ownHeart->y);
                                 if (dHeartSq > ctaHeartDistSq + 9
                                     && !isCtaTargetBlocked(*tactics, (uint16_t) cur.x, (uint16_t) cur.y, tick)) {
-                                    int lateralTie = (tactics->midgameGambit == 2u) ? ((cur.x - cur.y) & 3) * 4 : 0;
+                                    int lateralTie = (tactics->gambitInitialized
+                                                      && tactics->activeGambit == PlayerTactics::GambitKind::FlankVectorShift)
+                                                     ? ((cur.x - cur.y) & 3) * 4 : 0;
                                     int sc = dHeartSq + cur.dist * 12 + lateralTie;
                                     if (sc > bestCorridorScore) {
                                         bestCorridorScore = sc;

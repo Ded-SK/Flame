@@ -1368,8 +1368,14 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     tactics->lastDynamicImpTick = tick;
 
     int currentImps = (int) cp->cplayer->GetNumberOfCreaturesOfType(1u);
-    // v26.0 (#12): Balanced pro Imp ceiling (15 normal, 18 GoldenTycoon) + shared cooldown with emergency-imp!
-    int archImpCap = (tactics->synergy.tycoonWeight >= 55) ? 18 : 15;
+    // v26.0 (#12) + v31.0 Wave E11-3: Balanced pro Imp ceiling (15 normal; GoldenTycoon respects E6/E8 eco brake
+    // and never bloats Imps above 8 while paydayTight or low mana < 35%!).
+    int dynManaPctPreChk = (cp->cplayer->maxMana > 0)
+                           ? std::clamp((int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana), 0, 100)
+                           : 100;
+    int archImpCap = (tactics->synergy.tycoonWeight >= 55)
+                     ? ((tactics->paydayTight || dynManaPctPreChk < 35) ? 8 : 15)
+                     : 15;
     // v29.0 A4-1 (#68, Tech #5) + A10-11 + A11-3: Throttle untag at 60t via lastDynImpUntagTick & raise floor 6->7!
     bool dynFighting = hasRealCombatImpl(cp);
     const char *dynDiscReason = nullptr;
@@ -1461,11 +1467,11 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         desiredImps = std::min(maxImps, std::max(desiredImps, workFloor));
     }
     if (dynFighting) {
-        // v26.0 (#12): Stop feeding 67 Imps into battle meatgrinders while keeping 9 working Imps alive
-        // (11 for GoldenTycoon when mana >= 25% & Heart safe)!
+        // v26.0 (#12) + v31.0 Wave E11-3: Stop feeding Imps into battle meatgrinders while keeping 9 working Imps alive
+        // (GoldenTycoon stays <= 9 when paydayTight or mana < 45%, 10 max when healthy & rich!).
         int maxFightImps = (tactics->synergy.tycoonWeight >= 55 && !tactics->situation.heartInDanger
-                            && cp->cplayer->maxMana > 0
-                            && (int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana >= 25) ? 11 : 9;
+                            && !tactics->paydayTight && cp->cplayer->maxMana > 0
+                            && (int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana >= 45) ? 10 : 9;
         desiredImps = std::min(desiredImps, std::min(maxImps, maxFightImps));
     }
     if (manaExpansionFocus() && cp->cplayer->maxManaGainPerSecond > 0u

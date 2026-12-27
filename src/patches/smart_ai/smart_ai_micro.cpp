@@ -4067,8 +4067,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             const AllyInfo *bestTank = nullptr;
             int bestTankScore = INT32_MIN;
             for (const AllyInfo &a : allies) {
-                // v29.0 A10-2: Require hp >= 75% (72% CrimsonAssassin Mistress) so 28t drop-stun doesn't cascade into pull-out!
-                int mistressHpFloor = (syn.assassinWeight >= 55) ? 72 : 75;
+                // v29.0 A10-2 + v31.0 Wave E11-3: Raise CrimsonAssassin Mistress HP floor 72% -> 82%,
+                // minSnipeDist 4 -> 6, sniperCd 240t -> 330t (450t for ShadowRaider to stop 43.6/slot spam!).
+                int mistressHpFloor = (syn.assassinWeight >= 55) ? 82 : 75;
                 if (!a.pickable || a.isScout || a.busyEco || a.hpPct < mistressHpFloor) continue;
                 bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= mistressHpFloor);
                 if (!healthyMistress && a.hpPct < 75) continue;
@@ -4088,10 +4089,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (wasTagOnCooldown(tactics->roleMicroCooldowns,
                                      (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
                                      a.c->f0_tagId, tick, 300u)) continue;
-                uint32_t sniperCd = (syn.assassinWeight >= 55) ? 240u : 360u;
+                uint32_t sniperCd = (syn.assassinWeight >= 55) ? 330u : 360u;
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, sniperCd)) continue;
                 int dToTgt = std::max(std::abs(a.x - tgt.x), std::abs(a.y - tgt.y));
-                int minSnipeDist = (syn.assassinWeight >= 55) ? 4 : 6;
+                int minSnipeDist = 6;
                 if (dToTgt < minSnipeDist) continue;
                 if (countEnemiesWithin(a.x, a.y, 1, false, true) > 0) continue;
 
@@ -4108,6 +4109,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (bestTank) {
                 int dropX = -1, dropY = -1, bestDropScore = INT32_MIN;
+                bool guardedSnipeCrowd = false;
+                bool isCrimsonAssassinDrop = (syn.assassinWeight >= 55);
+                bool isShadowRaiderFragile = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider
+                                              && bestTank->level <= 3);
                 for (int dy = -2; dy <= 2; ++dy) {
                     for (int dx = -2; dx <= 2; ++dx) {
                         int d = std::max(std::abs(dx), std::abs(dy));
@@ -4124,6 +4129,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         int localAl3 = countFriendlyTanksNear(tx, ty, 3, bestTank->c);
                         if (localEn4 >= 6 && localAl3 < 3) continue;
                         if (localEn4 >= localAl3 + 3) continue;
+                        // v31.0 Wave E11-3: Require localEn2 <= 2 strictly for CrimsonAssassin & fragile ShadowRaider
+                        // drops (never nerfing other archetypes' Mistresses/tanks!).
+                        if ((isCrimsonAssassinDrop || isShadowRaiderFragile) && localEn2 > 2) {
+                            guardedSnipeCrowd = true;
+                            continue;
+                        }
                         // v29.0 A12-8: Never sniper-drop fragile Lv1 (incl. Mistress!) or Lv2 non-elite into >=3 enemies!
                         if ((bestTank->level == 1 || (bestTank->level == 2 && !bestTank->isElite))
                             && localEn2 >= 3 && localAl3 <= localEn2) continue;
@@ -4135,6 +4146,14 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             dropY = ty;
                         }
                     }
+                }
+                if (dropX < 0 && guardedSnipeCrowd
+                    && (tactics->lastE11ArchTuneLogTick == 0u || tick < tactics->lastE11ArchTuneLogTick
+                        || (tick - tactics->lastE11ArchTuneLogTick) >= 360u)) {
+                    tactics->lastE11ArchTuneLogTick = tick;
+                    aiLog("[smart_ai] [e11-arch-tune] player=%d tick=%u tag=%s unit=%d(lv%d,hp%d%%) blocked-crowd-drop",
+                          (int) myTag, tick, isCrimsonAssassinDrop ? "crimson-snipe-guard" : "raider-snipe-guard",
+                          (int) bestTank->c->typeId, bestTank->level, bestTank->hpPct);
                 }
                 if (dropX >= 0 && safeMoveCreatureToTile(cp, bestTank->c,
                                                          (uint16_t) dropX, (uint16_t) dropY, "pro-micro-sniper")) {

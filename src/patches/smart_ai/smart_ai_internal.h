@@ -1581,6 +1581,7 @@ namespace patch::smart_ai::detail {
         uint32_t patternChangeTick = 0;
         bool patternLogged = false;
         int patternBaseLosses = 0;
+        uint32_t lastE11ArchTuneLogTick = 0;
 
         uint32_t lastTrapAlertTick = 0;
 
@@ -2654,6 +2655,8 @@ namespace patch::smart_ai::detail {
     const char *trapTypeName(int trapType);
     const char *chokeRoleName(uint8_t role);
     const char *styleBiasName(PlayerTactics::StyleBias b);
+    PlayerTactics::StyleBias styleBiasForArchetype(const dk2::MyComputerPlayer *cp,
+                                                   PlayerTactics::KeeperArchetype arch);
     const char *tacticalPatternName(PlayerTactics::TacticalPattern p);
     bool shouldLogThrottled(bool &loggedFlag, uint32_t &lastTick, uint32_t tick, uint32_t cooldown);
     bool isValidCreatureTag(uint16_t tag);

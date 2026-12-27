@@ -1346,10 +1346,24 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                     // v29.0 A16-30/31: Unified ECS/1k-Mana Heal scorer (scaled *75/100 into 250..1900 to harmonize
                     // cleanly with Thunderbolt, Chicken, Turncoat & Inferno without drowning out AOE/Turncoat!).
                     int healEcs = computeHealEcs1k(c);
+                    // v31.0 Wave E11-3: JuggernautTide frontline tank Heal priority (+20 on Black Knight / Bile Demon).
+                    int juggTankBonus = 0;
+                    if (tactics->synergy.juggernautWeight >= 55 && c.creature
+                        && (c.creature->typeId == CCreature_typeId_BlackKnight
+                            || isBileDemonCreature(c.creature))) {
+                        juggTankBonus = 20;
+                        if (tactics->lastE11ArchTuneLogTick == 0u || tick < tactics->lastE11ArchTuneLogTick
+                            || (tick - tactics->lastE11ArchTuneLogTick) >= 360u) {
+                            tactics->lastE11ArchTuneLogTick = tick;
+                            aiLog("[smart_ai] [e11-arch-tune] player=%d tick=%u tag=jugg-heal-prio unit=%d(lv%d,hp%d%%) bonus=+%d",
+                                  (int) cp->cplayer->f0_tagId, tick, (int) c.creature->typeId,
+                                  c.level, c.hpPercent, juggTankBonus);
+                        }
+                    }
                     int val = std::min(1900, (healEcs * 75) / 100)
                               + (c.hpPercent <= 22 ? 220 : (c.hpPercent <= 35 ? 120 : 0))
                               + (tactics->situation.heartInDanger ? 140 : 0)
-                              + (regroupBonus ? 30 : 0) - manaPen / 2;
+                              + (regroupBonus ? 30 : 0) + juggTankBonus - manaPen / 2;
                     if (c.hpPercent <= 35 && (c.nearbyEnemies >= 1 || (c.creature && c.creature->isInBattleFlag != 0))) {
                         val = std::max(val, healLightSyn ? 320 : 220);
                     }
