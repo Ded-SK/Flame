@@ -1011,6 +1011,9 @@ namespace patch::smart_ai::detail {
             bool sawLibrary = false;
             bool sawCombatPit = false;
             uint32_t lastSightScoutTick = 0;
+            // v31.0 Wave N4-2: Empty-contact Sight backoff (1200 -> 2400 -> 4800t; preserves E9-3 lastContactTick!)
+            uint32_t lastSightCheckedTick = 0u;
+            uint8_t emptySightStreak = 0u;
         };
 
         bool fairRoomShortfallLogged = false;
@@ -1169,6 +1172,9 @@ namespace patch::smart_ai::detail {
             uint8_t failCount = 0;
             uint32_t cooldownUntilTick = 0;
             uint16_t lastBestDistSq = 0xFFFFu;
+            // v31.0 Wave N4-3: Synchronously harvested verified Hero garrison from PreDigSafety Sight (100% visGrid!)
+            int verifiedHeroPwr = 0;
+            uint8_t verifiedHeroCnt = 0u;
         };
         struct ChokepointTile {
             uint16_t x = 0;
@@ -1766,6 +1772,29 @@ namespace patch::smart_ai::detail {
         ActiveObjective activeObjective;
         uint32_t lastObjectiveEvalTick = 0u;
         uint32_t lastHeroPipelineGateLogTick = 0u;
+        // v31.0 Wave N4-1/N4-3: Closed-Loop Sight of Evil LRU Intel Cache (16 slots, strict LRU by castTick, 0 nextIdx%)
+        // + SightDanger offensive CTA avoidance zone (never blocks heartInDanger/backstab-defense/heartFinisherHold!).
+        struct SightIntelSlot {
+            uint16_t x = 0u;
+            uint16_t y = 0u;
+            uint32_t castTick = 0u;
+            uint8_t kind = 0u;       // 1=Combat/Beam/DoorSniper, 2=PreBridge/Route, 3=PreDig/Poi, 4=Contact, 5=Sweep/Sector
+            uint8_t sawEnemies = 0u;
+            int enemyPower = 0;
+            uint8_t sawNeutrals = 0u;
+            uint8_t sawSpecials = 0u;
+            uint8_t sawLiquid = 0u;
+            uint8_t sawRock = 0u;
+            uint8_t actionTaken = 0u;
+            bool used = false;
+        };
+        SightIntelSlot sightIntel[16] = {};
+        uint16_t sightDangerX = 0u;
+        uint16_t sightDangerY = 0u;
+        int sightDangerPower = 0;
+        uint32_t sightDangerUntilTick = 0u;
+        uint32_t lastSightDedupLogTick = 0u;
+        uint32_t lastDeepSectorSightTick = 0u;
         // v24.2 + v26.0 Elite Creature Pattern State (bits 0..8: Almeric, Knud, Bane, Furnace, Gervaise, Dominique, Kaleb, Zachariah, Bloz)
         uint16_t eliteAttractedMask = 0;
         uint8_t activeElitePattern = 0;      // 0=none, 1..5=5x5+4corners, 6=Dominique, 7=Kaleb, 8=Zachariah, 9=Bloz
@@ -3473,6 +3502,12 @@ namespace patch::smart_ai::detail {
     bool isHornyManaBankingActive(dk2::MyComputerPlayer *cp, PlayerTactics *tactics, uint32_t tick);
     bool isCreatureHornedReaper(const dk2::CWorld *world, const dk2::CCreature *c);
     void recordSightOfEvilReveal(PlayerTactics &tactics, int x, int y, uint32_t tick);
+    uint32_t computeEmptyContactSightBackoff(uint8_t emptySightStreak);
+    bool isPointInSightDanger(const PlayerTactics &tactics, int x, int y, uint32_t tick);
+    bool tryCastFairSightOfEvil(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                int targetX, int targetY, const char *kindName,
+                                uint32_t tick, int contactIdx = -1,
+                                bool isUrgentCombat = false, bool bypassHornyBank = false);
     void updateGoldFlowSample(int curMoney, uint32_t tick, bool &init, int &sampleMoney,
                               uint32_t &sampleTick, int &netPer300Ticks);
     void updateRollingStatWindow(int curMined, int curSpent, uint32_t tick, bool &init,

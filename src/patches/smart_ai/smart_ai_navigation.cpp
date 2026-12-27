@@ -545,6 +545,10 @@ namespace patch::smart_ai::detail {
                             return true;
                         });
                     }
+                    if (poi.verifiedHeroPwr > 0 && poi.verifiedHeroCnt > 0u) {
+                        vCnt = std::max(vCnt, (int) poi.verifiedHeroCnt);
+                        vPwr = std::max(vPwr, poi.verifiedHeroPwr);
+                    }
                     int hpBonus = (tactics.archetype == PlayerTactics::KeeperArchetype::HeroCrusader) ? 600 : 0;
                     consider(poi.x, poi.y, poi.kind, 2u, 4200 + hpBonus - dSq, vPwr, (uint8_t) std::min(vCnt, 255));
                 }
@@ -4745,6 +4749,417 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
     return 1;
 }
 
+namespace patch::smart_ai::detail {
+
+    uint32_t computeEmptyContactSightBackoff(uint8_t emptySightStreak) {
+        if (emptySightStreak == 0u) return 0u;
+        if (emptySightStreak == 1u) return 1200u;
+        if (emptySightStreak == 2u) return 2400u;
+        return 4800u;
+    }
+
+    bool isPointInSightDanger(const PlayerTactics &tactics, int x, int y, uint32_t tick) {
+        if (tactics.sightDangerUntilTick == 0u || tick >= tactics.sightDangerUntilTick) return false;
+        if (tactics.sightDangerX == 0u && tactics.sightDangerY == 0u) return false;
+        return std::max(std::abs((int) tactics.sightDangerX - x),
+                        std::abs((int) tactics.sightDangerY - y)) <= 8;
+    }
+
+    static uint8_t classifySightKindCode(const char *kindName) {
+        if (!kindName) return 5u;
+        if (std::strcmp(kindName, "DoorSniper") == 0
+            || std::strcmp(kindName, "ActiveCtaBeam") == 0
+            || std::strcmp(kindName, "CombatRear") == 0) {
+            return 1u;
+        }
+        if (std::strcmp(kindName, "PreBridgeRecon") == 0
+            || std::strcmp(kindName, "RouteRecon") == 0) {
+            return 2u;
+        }
+        if (std::strcmp(kindName, "PreDigSafety") == 0
+            || std::strcmp(kindName, "Poi") == 0
+            || std::strcmp(kindName, "DebriefCheck") == 0) {
+            return 3u;
+        }
+        if (std::strcmp(kindName, "QuietContact") == 0
+            || std::strcmp(kindName, "StaleContact") == 0
+            || std::strcmp(kindName, "PreAssault") == 0) {
+            return 4u;
+        }
+        return 5u;
+    }
+
+    // v31.0 Wave N4-3/N4-4: Synchronous post-Sight intel harvest (dt = 0t, 13x13 window r=6).
+    // 100% Fair visGrid-only (0 maphack): registers Specials immediately, populates HeroPocket verifiedHeroPwr,
+    // triggers routeOrder replan on Rock/Lava/Turrets, marks sightDanger for suicide-assault avoidance,
+    // and enforces empty-contact exponential backoff (1200 -> 2400 -> 4800t)!
+    void harvestPostSightIntel(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                               int targetX, int targetY, const char *kindName,
+                               int contactIdx, uint32_t tick) {
+        if (!cp || !cp->world || !cp->cplayer) return;
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (w <= 6 || h <= 6) return;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int visW = 0, visH = 0;
+        const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, tactics, 3, 5, visW, visH);
+
+        int sawLiquid = 0;
+        int sawLava = 0;
+        int sawRock = 0;
+        int sawHostileRoom = 0;
+        int sawTurrets = 0;
+        int y0 = std::max(1, targetY - 6);
+        int y1 = std::min(h - 2, targetY + 6);
+        int x0 = std::max(1, targetX - 6);
+        int x1 = std::min(w - 2, targetX + 6);
+        for (int ty = y0; ty <= y1; ++ty) {
+            for (int tx = x0; tx <= x1; ++tx) {
+                if (!isGridCellVisible(visGrid, visW, visH, tx, ty)) continue;
+                dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
+                if (!me) continue;
+                uint8_t terr = me->arr6DA4A8_idx;
+                if (terr == kTerrainWater) {
+                    ++sawLiquid;
+                } else if (terr == kTerrainLava) {
+                    ++sawLiquid;
+                    ++sawLava;
+                } else if (terr == kTerrainImpenetrableRock) {
+                    ++sawRock;
+                }
+                uint16_t ow = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+                uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+                if (ow != 0u && ow != myTag && ow != dk2::g_neutralPlayerId && isHostileKeeperId(cp, ow)) {
+                    if (rTag != 0u) ++sawHostileRoom;
+                }
+                if (isTileOrWorkPosInFiringZone(tactics, tx, ty, tick)) {
+                    ++sawTurrets;
+                }
+            }
+        }
+
+        // Scan visible living enemies, Good Heroes, free neutrals & DungeonSpecial boxes strictly under isGridCellVisible!
+        int sawEnemies = 0;
+        int enemyPower = 0;
+        int goodHeroCnt = 0;
+        int goodHeroPwr = 0;
+        int goodHeroX = 0, goodHeroY = 0;
+        int sawNeutrals = 0;
+        int sawSpecials = 0;
+        int pGuard = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && pGuard < 32; ++pGuard) {
+            dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!op) break;
+            pTag = op->nextIdx;
+            if (op->f0_tagId == myTag) continue;
+            bool isGood = (op->f0_tagId == dk2::g_goodPlayerId);
+            bool isNeutral = (op->f0_tagId == dk2::g_neutralPlayerId);
+            bool isHostile = isGood || (!isNeutral && isHostileKeeperId(cp, op->f0_tagId));
+
+            // FOW-OK: guarded by isGridCellVisible before reading any enemy/neutral creature fields!
+            forEachOwnedCreatureSafe(op, [&](dk2::CCreature *ec) -> bool {
+                int cx = (int) (ec->f16_pos.x >> 12);
+                int cy = (int) (ec->f16_pos.y >> 12);
+                if (std::max(std::abs(cx - targetX), std::abs(cy - targetY)) > 6) return true;
+                if (!isGridCellVisible(visGrid, visW, visH, cx, cy)) return true;
+                if (ec->f3C_health <= 0 || !ec->creatureData || isWorker(ec)
+                    || isUnconsciousBody(ec) || isEnemyHiddenOrCaptive(ec)) return true;
+                int pwr = std::max(50, defenceFor(ec));
+                if (isNeutral) {
+                    ++sawNeutrals;
+                } else if (isHostile) {
+                    ++sawEnemies;
+                    enemyPower += pwr;
+                    if (isGood) {
+                        ++goodHeroCnt;
+                        goodHeroPwr += pwr;
+                        goodHeroX = cx;
+                        goodHeroY = cy;
+                    }
+                }
+                return true;
+            });
+
+            // 1) Immediately register visible Magic Special Boxes in r<=6 into discoveredSpecials[16] (LRU by seenTick!)
+            // FOW-OK: guarded by isGridCellVisible before reading CObject fields!
+            int16_t objTag = op->ownedObject_first;
+            for (int oGuard = 0; oGuard < 512 && objTag > 0 && objTag < 4096; ++oGuard) {
+                if (!dk2::sceneObjectsPresent[objTag]) break;
+                dk2::CThing *th = (dk2::CThing *) dk2::sceneObjects[objTag];
+                if (!th) break;
+                int16_t nextObj = (int16_t) th->fC_playerNodeY;
+                if (th->fE_type == 2) {
+                    const dk2::CObject *obj = (const dk2::CObject *) th;
+                    int bx = (int) (obj->f16_pos.x >> 12);
+                    int by = (int) (obj->f16_pos.y >> 12);
+                    if (std::max(std::abs(bx - targetX), std::abs(by - targetY)) <= 6
+                        && bx >= 1 && by >= 1 && cp->world->v_testCoordsInBounds_509090((uint32_t) bx, (uint32_t) by)
+                        && isGridCellVisible(visGrid, visW, visH, bx, by)
+                        && isMagicSpecialObject(obj) && (obj->flags & 2u) == 0u) {
+                        ++sawSpecials;
+                        dk2::MyMapElement *bme = cp->world->v_getMapElem(bx, by);
+                        if (bme && (bme->_playerIdFFF & 0x0FFFu) == myTag) {
+                            tactics.hasOwnedSpecialBox = true;
+                        } else {
+                            int slotIdx = -1;
+                            int lruIdx = 0;
+                            uint32_t lruTick = UINT32_MAX;
+                            for (int si = 0; si < 16; ++si) {
+                                if (tactics.discoveredSpecials[si].used && tactics.discoveredSpecials[si].tag == obj->f0_tagId) {
+                                    slotIdx = si;
+                                    break;
+                                }
+                                if (slotIdx < 0 && !tactics.discoveredSpecials[si].used) {
+                                    slotIdx = si;
+                                }
+                                if (tactics.discoveredSpecials[si].used && tactics.discoveredSpecials[si].seenTick < lruTick) {
+                                    lruTick = tactics.discoveredSpecials[si].seenTick;
+                                    lruIdx = si;
+                                }
+                            }
+                            if (slotIdx < 0) slotIdx = lruIdx;
+                            auto &ss = tactics.discoveredSpecials[slotIdx];
+                            if (!ss.used || ss.tag != obj->f0_tagId) {
+                                ss.attempts = 0;
+                                ss.lastDispatchTick = 0;
+                                ss.bestApproachDist = 9999;
+                            }
+                            ss.tag = obj->f0_tagId;
+                            ss.x = (uint16_t) bx;
+                            ss.y = (uint16_t) by;
+                            ss.typeId = obj->typeId;
+                            ss.guarded = (sawEnemies > 0);
+                            ss.guardPower = enemyPower;
+                            ss.seenTick = tick;
+                            ss.used = true;
+                        }
+                    }
+                }
+                if (nextObj == objTag) break;
+                objTag = nextObj;
+            }
+        }
+
+        const char *actionStr = "clear";
+        uint8_t actionCode = 0u;
+
+        // 2) PreDigSafety -> update StaticPoi & ActiveObjective verifiedHeroPwr/Cnt
+        bool isPreDig = (kindName && std::strcmp(kindName, "PreDigSafety") == 0);
+        if (isPreDig || goodHeroCnt > 0) {
+            for (auto &poi : tactics.briefingPois) {
+                if (poi.kind == PlayerTactics::StaticPoi::kHeroPocket
+                    && std::max(std::abs((int) poi.x - targetX), std::abs((int) poi.y - targetY)) <= 8) {
+                    poi.verifiedHeroCnt = (uint8_t) std::min(goodHeroCnt, 255);
+                    poi.verifiedHeroPwr = goodHeroPwr;
+                }
+            }
+            if (tactics.activeObjective.kind == PlayerTactics::StaticPoi::kHeroPocket
+                && std::max(std::abs((int) tactics.activeObjective.x - targetX),
+                            std::abs((int) tactics.activeObjective.y - targetY)) <= 8) {
+                tactics.activeObjective.verifiedHeroCnt = (uint8_t) std::min(goodHeroCnt, 255);
+                tactics.activeObjective.verifiedHeroPwr = goodHeroPwr;
+            }
+            if (goodHeroCnt > 0) {
+                tactics.goodHeroesSeen = true;
+                tactics.goodHeroX = (uint16_t) goodHeroX;
+                tactics.goodHeroY = (uint16_t) goodHeroY;
+                tactics.goodHeroCount = goodHeroCnt;
+                tactics.goodHeroPower = goodHeroPwr;
+                tactics.goodHeroLastSeenTick = tick;
+                actionStr = "hero-intel";
+                actionCode = 1u;
+            }
+        }
+
+        // 3) PreBridgeRecon / RouteRecon -> replan 2D Dijkstra route immediately on Rock / Lava(!canStone) / Turrets!
+        bool isBridgeRecon = (kindName && (std::strcmp(kindName, "PreBridgeRecon") == 0
+                                           || std::strcmp(kindName, "RouteRecon") == 0));
+        if (isBridgeRecon && tactics.routeOrder.active) {
+            tactics.routeOrder.reconDone = true;
+            bool canStoneNow = (cp->cplayer->fun_4BAB20(CRoom_typeId__StoneBridge) == 3)
+                               && !patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId__StoneBridge);
+            if (sawRock >= 8 || (sawLava > 0 && !canStoneNow) || sawTurrets >= 2) {
+                tactics.lastNavGridTick = 0u;
+                actionStr = "replan-route";
+                actionCode = 2u;
+            }
+        }
+
+        // 4) PreAssault / ActiveCtaBeam / CombatRear -> mark sightDanger if enemy force >= 1.6x our army or heavy turrets!
+        bool isAssaultSight = (kindName && (std::strcmp(kindName, "PreAssault") == 0
+                                            || std::strcmp(kindName, "ActiveCtaBeam") == 0
+                                            || std::strcmp(kindName, "CombatRear") == 0));
+        if (isAssaultSight && (enemyPower > 0 || sawTurrets >= 2)) {
+            int ownArmyPwr = 0;
+            for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
+                if (!isLivingCombatCreature(oc) || oc->f3C_health <= 0) continue;
+                ownArmyPwr += std::max(50, defenceFor(oc));
+            }
+            if (enemyPower * 100 >= std::max(400, ownArmyPwr) * 160
+                || (sawTurrets >= 2 && enemyPower * 100 >= std::max(400, ownArmyPwr) * 100)) {
+                tactics.sightDangerX = (uint16_t) targetX;
+                tactics.sightDangerY = (uint16_t) targetY;
+                tactics.sightDangerPower = enemyPower;
+                tactics.sightDangerUntilTick = tick + 600u;
+                actionStr = "danger-mark";
+                actionCode = 3u;
+            }
+        }
+
+        // 5) Wave N4-2: Empty-contact exponential backoff (1200 -> 2400 -> 4800t) on QuietContact / StaleContact!
+        bool isContactSight = (kindName && (std::strcmp(kindName, "QuietContact") == 0
+                                            || std::strcmp(kindName, "StaleContact") == 0));
+        if (isContactSight || (contactIdx >= 0 && contactIdx < 16)) {
+            int cIdx = contactIdx;
+            if (cIdx < 0 || cIdx >= 16) {
+                for (int ci = 0; ci < 16; ++ci) {
+                    const auto &cm = tactics.enemyMemory[ci];
+                    if (cm.seen && std::max(std::abs((int) cm.lastContactX - targetX),
+                                            std::abs((int) cm.lastContactY - targetY)) <= 6) {
+                        cIdx = ci;
+                        break;
+                    }
+                }
+            }
+            if (cIdx >= 0 && cIdx < 16) {
+                auto &cm = tactics.enemyMemory[cIdx];
+                cm.lastSightScoutTick = tick;
+                cm.lastSightCheckedTick = tick;
+                if (sawEnemies == 0 && sawHostileRoom == 0) {
+                    if (cm.emptySightStreak < 4u) ++cm.emptySightStreak;
+                    uint32_t nextCd = computeEmptyContactSightBackoff(cm.emptySightStreak);
+                    // Clear stale contact coords if no permanent room/heart sits there (NEVER touch E9-3 lastContactTick!)
+                    if (!cm.hasDiscoveredRoom && !cm.hasDiscoveredHeart) {
+                        cm.lastContactX = 0u;
+                        cm.lastContactY = 0u;
+                    }
+                    actionStr = "empty-backoff";
+                    actionCode = 4u;
+                    aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u empty-contact idx=%d pos=(%d,%d) streak=%u backoff=%ut [N4-empty-backoff]",
+                          (int) myTag, tick, cIdx, targetX, targetY, (unsigned) cm.emptySightStreak, nextCd);
+                } else {
+                    cm.emptySightStreak = 0u;
+                }
+            }
+        }
+
+        if (actionCode == 0u) {
+            if (sawSpecials > 0) { actionStr = "special-found"; actionCode = 5u; }
+            else if (sawNeutrals > 0) { actionStr = "neutral-found"; actionCode = 6u; }
+            else if (sawEnemies > 0) { actionStr = "enemy-spotted"; actionCode = 7u; }
+        }
+
+        // 6) Record into strict LRU SightIntelSlot[16] (evict matching <=3t, else empty, else oldest castTick!)
+        int sIdx = -1;
+        int lruIdx = 0;
+        uint32_t lruTick = UINT32_MAX;
+        for (int si = 0; si < 16; ++si) {
+            const auto &sl = tactics.sightIntel[si];
+            if (sl.used && std::max(std::abs((int) sl.x - targetX), std::abs((int) sl.y - targetY)) <= 3) {
+                sIdx = si;
+                break;
+            }
+            if (sIdx < 0 && !sl.used) {
+                sIdx = si;
+            }
+            if (sl.used && sl.castTick < lruTick) {
+                lruTick = sl.castTick;
+                lruIdx = si;
+            }
+        }
+        if (sIdx < 0) sIdx = lruIdx;
+        auto &slot = tactics.sightIntel[sIdx];
+        slot.x = (uint16_t) targetX;
+        slot.y = (uint16_t) targetY;
+        slot.castTick = tick;
+        slot.kind = classifySightKindCode(kindName);
+        slot.sawEnemies = (uint8_t) std::min(sawEnemies, 255);
+        slot.enemyPower = enemyPower;
+        slot.sawNeutrals = (uint8_t) std::min(sawNeutrals, 255);
+        slot.sawSpecials = (uint8_t) std::min(sawSpecials, 255);
+        slot.sawLiquid = (uint8_t) std::min(sawLiquid, 255);
+        slot.sawRock = (uint8_t) std::min(sawRock, 255);
+        slot.actionTaken = actionCode;
+        slot.used = true;
+
+        // Wave N4-4: Compact closed-loop outcome telemetry
+        aiLog("[smart_ai] sight-intel: player=%d tick=%u kind=%s pos=(%d,%d) en=%d pwr=%d neut=%d spec=%d liq=%d rock=%d action=%s",
+              (int) myTag, tick, kindName ? kindName : "Unknown", targetX, targetY,
+              sawEnemies, enemyPower, sawNeutrals, sawSpecials, sawLiquid, sawRock, actionStr);
+    }
+
+    // v31.0 Wave N4-1: Unified Sight of Evil Cast Gate (ALL 3 casters route here!).
+    // Enforces revealMapSpecialActive, hornyBank, computeArbitratedManaReserve(SightOfEvil),
+    // spatial anti-dup (r<=6: 1200t empty / 360t active-combat / 180t DoorSniper), and dt=0t harvestPostSightIntel!
+    bool tryCastFairSightOfEvil(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                int targetX, int targetY, const char *kindName,
+                                uint32_t tick, int contactIdx,
+                                bool isUrgentCombat, bool bypassHornyBank) {
+        if (!cp || !cp->cplayer || !cp->world) return false;
+        if ((cp->flags2 & MCPF2_UseSightOfEvil) == 0) return false;
+        if (cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) != 3) return false;
+        if (tactics.revealMapSpecialActive) return false;
+        int w = cp->world->v_getCMapWidth_508FA0();
+        int h = cp->world->v_getCMapHeight_508FB0();
+        if (targetX < 2 || targetY < 2 || targetX >= w - 2 || targetY >= h - 2) return false;
+
+        int mana = cp->cplayer->mana;
+        if (!bypassHornyBank && isHornyManaBankingActive(cp, &tactics, tick) && mana < 120000) {
+            return false;
+        }
+        const char *sightArbReason = nullptr;
+        int minMana = isUrgentCombat ? 15000
+                      : (smartManaArbitrage()
+                         ? std::max(15000, computeArbitratedManaReserve(cp, &tactics, ManaConsumer::SightOfEvil, &sightArbReason))
+                         : 15000);
+        if (mana < minMana) {
+            if (!isUrgentCombat && smartManaArbitrage() && mana >= 10000
+                && shouldLogThrottled(tactics.manaArbitrageLogSet, tactics.lastManaArbitrageLogTick, tick, 600u)) {
+                aiLog("[smart_ai] mana-arbitrage: player=%d tick=%u consumer=%s held reserve=%d mana=%d cost=0 reason=%s",
+                      (int) cp->cplayer->f0_tagId, tick, manaConsumerName(ManaConsumer::SightOfEvil),
+                      minMana, mana, sightArbReason ? sightArbReason : "reserve");
+            }
+            return false;
+        }
+
+        // Spatial anti-duplicate check against LRU SightIntelSlot[16] (r <= 6):
+        // DoorSniper=180t, active combat (ActiveCtaBeam/CombatRear)=360t, ALL non-combat recon=1260t!
+        bool isDoorSniper = (kindName && std::strcmp(kindName, "DoorSniper") == 0);
+        for (int si = 0; si < 16; ++si) {
+            const auto &sl = tactics.sightIntel[si];
+            if (!sl.used || tick < sl.castTick) continue;
+            if (std::max(std::abs((int) sl.x - targetX), std::abs((int) sl.y - targetY)) <= 6) {
+                uint32_t dedupCd = isDoorSniper ? 180u
+                                   : (isUrgentCombat ? 360u : 1260u);
+                if ((tick - sl.castTick) < dedupCd) {
+                    if (tactics.lastSightDedupLogTick == 0u || tick < tactics.lastSightDedupLogTick
+                        || (tick - tactics.lastSightDedupLogTick) >= 300u) {
+                        tactics.lastSightDedupLogTick = tick;
+                        aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u skipped dup (%d,%d) kind=%s prev=(%u,%u dt=%ut cd=%ut) [N4-sight-dedup]",
+                              (int) cp->cplayer->f0_tagId, tick, targetX, targetY,
+                              kindName ? kindName : "Unknown", (unsigned) sl.x, (unsigned) sl.y,
+                              (tick - sl.castTick), dedupCd);
+                    }
+                    return false;
+                }
+            }
+        }
+
+        dk2::Vec3i svec = {(targetX << 12) + 2048, (targetY << 12) + 2048, 0};
+        if (!cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
+            return false;
+        }
+        invalidateTickCaches(cp);
+        tactics.fairSightAttempted = true;
+        tactics.lastFairSightTick = tick;
+        recordSightOfEvilReveal(tactics, targetX, targetY, tick);
+        updateFairVisibilityAndMemory(cp);
+        harvestPostSightIntel(cp, tactics, targetX, targetY, kindName, contactIdx, tick);
+        return true;
+    }
+
+}  // namespace patch::smart_ai::detail
+
 char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (tendancySpeedLeft <= 0 || !cp || !cp->cplayer || !cp->world) return tendancySpeedLeft;
 
@@ -5297,11 +5712,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         }
     }
     if (fastTacticalSightNow && fastSightX > 2 && fastSightY > 2) {
-        dk2::Vec3i svec = {(fastSightX << 12) + 2048, (fastSightY << 12) + 2048, 0};
-        if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
-            invalidateTickCaches(cp);
-            tactics->fairSightAttempted = true;
-            tactics->lastFairSightTick = tick;
+        bool fastIsUrgent = (fastSightKind && std::strcmp(fastSightKind, "ActiveCtaBeam") == 0);
+        if (tryCastFairSightOfEvil(cp, *tactics, fastSightX, fastSightY, fastSightKind, tick, -1, fastIsUrgent, false)) {
             tactics->lastCombatSightTick = tick;
             if (tactics->routeOrder.active && fastSightKind) {
                 if (std::strcmp(fastSightKind, "RouteRecon") == 0) {
@@ -5310,8 +5722,6 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                     tactics->routeOrder.reconDone = true;
                 }
             }
-            recordSightOfEvilReveal(*tactics, fastSightX, fastSightY, tick);
-            updateFairVisibilityAndMemory(cp);
             aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u scouted (%d,%d) kind=%s val=950",
                   (int) cp->cplayer->f0_tagId, tick, fastSightX, fastSightY, fastSightKind);
             return (char) std::max(0, (int) tendancySpeedLeft - 1);
@@ -5382,17 +5792,26 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                             && !isHornyManaBankingActive(cp, tactics, tick));
     if (canProReconBase) {
         dk2::Pos2us *sHeart = cp->cplayer->getDungeonHeartPosition();
-        // v29.0 A9-2 (Hunter-Killer Endgame Sweep): When stalled >= 2400t at t>=15000 with >=14 army & >=60k mana
-        // (respecting Horny warchest!), scan a coarse 12x12 grid for unexplored corners and Sight + probe-dig them!
+        // v29.0 A9-2 + v31.0 Wave N4-2 (Hunter-Killer Endgame Sweep): Strictly when 0 recent contacts >= 2400t,
+        // manaPct >= 75%, 1800t CD (was 300t!), prioritizing briefingEnemyStarts (kills 0-3% ROI sweep spam!).
         int hFloorHK = 105000;
         bool hHeldHK = isHornyWarchestHeld(cp, tactics, tick, &hFloorHK);
-        if (targetX < 0 && tick >= 15000u && countLivingCombatCreatures(cp) >= 14
+        bool hasFreshContact2400 = false;
+        for (int ciH = 0; ciH < 16; ++ciH) {
+            const auto &cmH = tactics->enemyMemory[ciH];
+            if (cmH.seen && tick >= cmH.lastContactTick && (tick - cmH.lastContactTick) < 2400u) {
+                hasFreshContact2400 = true;
+                break;
+            }
+        }
+        if (targetX < 0 && !hasFreshContact2400 && preManaPct >= 75
+            && tick >= 15000u && countLivingCombatCreatures(cp) >= 14
             && cp->cplayer->mana >= 60000
             && (!hHeldHK || cp->cplayer->mana >= hFloorHK + 8000)
             && tactics->lastKillProgressTick > 0u && tick >= tactics->lastKillProgressTick
             && (tick - tactics->lastKillProgressTick) >= 2400u
             && (tactics->lastHunterSightTick == 0u || tick < tactics->lastHunterSightTick
-                || (tick - tactics->lastHunterSightTick) >= 300u)) {
+                || (tick - tactics->lastHunterSightTick) >= 1800u)) {
             int stepX = std::max(4, (w - 6) / 12);
             int stepY = std::max(4, (h - 6) / 12);
             int bestHKX = -1, bestHKY = -1, bestHKSc = INT32_MIN;
@@ -5442,15 +5861,12 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 proSightUsedKind = 1;
             }
         }
-        // C2.2 + v29.0 A16-27: Pre-Assault Scan — CD 1500t, real attack readiness (army>=12 & PressAdvantage/routeOrder),
-        // and skip enemies already spotted within 600t (eliminates 55x repetitive scans of the exact same tile!).
+        // C2.2 + v29.0 A16-27 + v31.0 Wave N4-2: Pre-Assault Scan — strictly when routeOrder.active && !reconDone && mana >= 45%!
         if (targetX < 0 && preManaPct >= 45 && fairStaticMapBriefing() && !tactics->briefingEnemyStarts.empty() && sHeart
             && tick >= 3000u && countLivingCombatCreatures(cp) >= 12
             && (tactics->lastPreAssaultScanTick == 0u || tick < tactics->lastPreAssaultScanTick
                 || (tick - tactics->lastPreAssaultScanTick) >= 1500u)
-            && (tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage
-                || tactics->routeOrder.active
-                || tactics->activeGambitPhase == PlayerTactics::GambitPhase::Execute)) {
+            && tactics->routeOrder.active && !tactics->routeOrder.reconDone) {
             size_t cnt = tactics->briefingEnemyStarts.size();
             for (size_t k = 0; k < cnt; ++k) {
                 size_t idx = (tactics->preAssaultEnemyIdx + k) % cnt;
@@ -5575,6 +5991,12 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
     for (int i = 0; i < 16 && targetX < 0; ++i) {
         const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
         if (!mem.seen) continue;
+        // v31.0 Wave N4-2: Exponential empty-contact backoff (1200 -> 2400 -> 4800t) kills 70-76% StaleContact dupes!
+        uint32_t emptyCdS = computeEmptyContactSightBackoff(mem.emptySightStreak);
+        if (emptyCdS > 0u && mem.lastSightCheckedTick != 0u && tick >= mem.lastSightCheckedTick
+            && (tick - mem.lastSightCheckedTick) < emptyCdS) {
+            continue;
+        }
         if (mem.lastSightScoutTick != 0u && tick >= mem.lastSightScoutTick
             && (tick - mem.lastSightScoutTick) < 1200u) {
             continue;
@@ -5666,8 +6088,10 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         // (0 enemy contacts seen, OR seeking 2nd Portal early <3600t) AND with mana >= 60% (40% early 2nd Portal)!
         // Removes || !hasRealCombatImpl(cp) that sprayed rock corners (3,9)/(90,3) at 25-40% mana until t=28000!
         int seenContactsNow = countSeenEnemyContacts(*tactics);
-        bool needSecondPortalScout = (ownedPortals < 2 && tick >= 900u && tick < 3600u && preManaPct >= 40);
-        bool blindNoContacts = (seenContactsNow == 0 && tick >= 2400u && preManaPct >= 60);
+        bool deepCdReady = (tactics->lastDeepSectorSightTick == 0u || tick < tactics->lastDeepSectorSightTick
+                            || (tick - tactics->lastDeepSectorSightTick) >= 1800u);
+        bool needSecondPortalScout = (ownedPortals < 2 && tick >= 900u && tick < 3600u && preManaPct >= 45 && deepCdReady);
+        bool blindNoContacts = (seenContactsNow == 0 && tick >= 2400u && preManaPct >= 75 && deepCdReady);
         if (!needSecondPortalScout && !blindNoContacts) {
             return tendancySpeedLeft;
         }
@@ -5741,18 +6165,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         return tendancySpeedLeft;
     }
 
-    dk2::Vec3i vec = {
-        (targetX << 12) + 2048,
-        (targetY << 12) + 2048,
-        0
-    };
-    tactics->fairSightAttempted = true;
-    tactics->lastFairSightTick = tick;
-
-    if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &vec, nullptr)) {
-        invalidateTickCaches(cp);
-        recordSightOfEvilReveal(*tactics, targetX, targetY, tick);
-        updateFairVisibilityAndMemory(cp);
+    if (tryCastFairSightOfEvil(cp, *tactics, targetX, targetY, sightTargetKind, tick,
+                               scoutedContactIdx, usedCombatAssaultSight, false)) {
         if (usedCombatAssaultSight) {
             tactics->lastCombatSightTick = tick;
         }
@@ -5770,6 +6184,9 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
         }
         if (sightTargetKind && std::strcmp(sightTargetKind, "HunterKillerSweep") == 0) {
             tactics->lastHunterSightTick = tick;
+        }
+        if (sightTargetKind && std::strncmp(sightTargetKind, "DeepSector", 10) == 0) {
+            tactics->lastDeepSectorSightTick = tick;
         }
         if (scoutedContactIdx >= 0 && scoutedContactIdx < 16) {
             tactics->enemyMemory[scoutedContactIdx].lastSightScoutTick = tick;
@@ -6253,6 +6670,19 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 }
                 blockedTarget = false;
             }
+        }
+        // v31.0 Wave N4-3: SightDanger avoidance — strictly for offensive CTA (NEVER blocks Defense, heartInDanger,
+        // backstab-defense, or enemy Heart finisher!). If PreAssault/Beam Sight revealed >=1.6x enemy force or heavy
+        // turrets at target, divert via flank/skip instead of marching blindly into a slaughter!
+        bool isBackstabSource = (source && std::strcmp(source, "backstab-defense") == 0);
+        if (!isDefense && !tactics->situation.heartInDanger && !isTargetNearEnemyHeart && !isBackstabSource
+            && isPointInSightDanger(*tactics, (int) targetX, (int) targetY, tickNow)) {
+            if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u held offensive CTA (%u,%u) due to sightDanger(pwr=%d) [N4-danger-hold]",
+                      (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY,
+                      tactics->sightDangerPower);
+            }
+            return tendancySpeedLeft;
         }
         bool directlyReachable = !blockedTarget && openGridOk && !isTileInCombatPitRoom(cp->world, (int) targetX, (int) targetY);
         // v29.0 A6-14 (W3): Killzone Flank Switch — if the direct target/corridor intersects an active
@@ -8194,6 +8624,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             && !heartFinisherHold && activeDuration >= 60
             && visibleEnemiesNear >= 2) {
             bool outnumberedFeed = (ownNear <= 2 && visibleEnemiesNear >= 6);
+            bool sightDangerAbort = (!enemyHeartNearCta && !tactics->situation.heartInDanger
+                                     && isPointInSightDanger(*tactics, ctaX, ctaY, tick)
+                                     && ownNear < visibleEnemiesNear && localRatioPct < 75);
             // v29.0 A16-88c (Closed Feedback Loop calibration): NEVER bail out of a healthy 17v18 decisive clash
             // at 79% HP! Require activeDuration>=100 (wave arrived), real EHP deficit (<55%), AND real HP attrition (<58%)!
             bool ehpOutgunned = (activeDuration >= 100 && visibleEnemiesNear >= 3 && effectiveEnemyEhp > 0
@@ -8201,7 +8634,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             bool batteredDryMana = (localHpCnt >= 3 && ctaLocalAvgHp < 45
                                     && cp->cplayer->mana < 10000 && localRatioPct < 115);
             bool batteredCollapse = (localHpCnt >= 3 && ctaLocalAvgHp < 38 && localRatioPct < 105);
-            bool batteredPush = (ehpOutgunned || batteredDryMana || batteredCollapse);
+            bool batteredPush = (ehpOutgunned || batteredDryMana || batteredCollapse || sightDangerAbort);
             // v29.0 A16-79 (Early Choke-Meatgrinder Step-Back): Don't feed 3 elite deaths into a 1-tile door/choke
             // facing >=4 enemy ranged casters! Exit early at avgHp < 65% with 0 kills & trigger Killzone flank/Tremor!
             bool chokeMeatgrinderExit = false;

@@ -3441,6 +3441,16 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
             const PlayerTactics::EnemyContactMemory &mem = tactics->enemyMemory[i];
             if (!mem.seen) continue;
             hasSeenContact = true;
+            // v31.0 Wave N4-2: Honor empty-contact Sight backoff (1200 -> 2400 -> 4800t) to kill 97-100% QuietContact dupes!
+            uint32_t emptyCd = computeEmptyContactSightBackoff(mem.emptySightStreak);
+            if (emptyCd > 0u && mem.lastSightCheckedTick != 0u && tick >= mem.lastSightCheckedTick
+                && (tick - mem.lastSightCheckedTick) < emptyCd) {
+                continue;
+            }
+            if (mem.lastSightScoutTick != 0u && tick >= mem.lastSightScoutTick
+                && (tick - mem.lastSightScoutTick) < 1200u) {
+                continue;
+            }
             uint32_t age = (tick >= mem.lastContactTick) ? (tick - mem.lastContactTick) : 0u;
             if (age >= 300u && age > bestAge && (mem.lastContactX || mem.lastContactY)) {
                 bestAge = age;
@@ -3519,8 +3529,8 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
     // v29.0 Stage 2 (#36): Guard against candCount == 0 so SightOfEvil never casts at uninitialized (0,0)!
     if (candCount <= 0) return tendancySpeedLeft;
 
-    // Option A: Honest Sight of Evil (v15.5b: skip after RevealMap, skip already-visible tiles,
-    // and require genuine dark fog >= 14 tiles for exploration targets so zero mana is wasted!).
+    // Option A: Honest Sight of Evil — routed through unified N4-1 tryCastFairSightOfEvil gate
+    // (LRU SightIntelSlot[16] dedup + hornyBank + arbitrated reserve + synchronous harvestPostSightIntel!).
     int sightCd = scoutingSightCooldownTicks();
     if (!tactics->revealMapSpecialActive
         && cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
@@ -3534,33 +3544,27 @@ char patch::smart_ai::tickSmartScouting(dk2::MyComputerPlayer *cp, char tendancy
         int mana = cp->cplayer->mana;
         int maxMana = std::max(1, cp->cplayer->maxMana);
         int scManaPct = std::clamp((int) ((int64_t) mana * 100 / maxMana), 0, 100);
-        // v29.0 A16-28: Align smart-scouting SightOfEvil with fair-sight-of-evil (15k floor & SectorR* >= 60% blind only!)
+        // v29.0 A16-28 + v31.0 N4-2: Align smart-scouting SightOfEvil with fair-sight-of-evil (15k floor & Sector >= 75% blind only!)
         bool isSectorScout = (candidates[0].kindName && std::strncmp(candidates[0].kindName, "Sector", 6) == 0);
-        if (isSectorScout && (scManaPct < 60 || countSeenEnemyContacts(*tactics) > 0)) {
+        if (isSectorScout && (scManaPct < 75 || countSeenEnemyContacts(*tactics) > 0)) {
             sightWorthwhile = false;
         }
-        const char *sightArbReason = nullptr;
-        int minSightMana = smartManaArbitrage()
-                           ? std::max(15000, computeArbitratedManaReserve(cp, tactics, ManaConsumer::SightOfEvil, &sightArbReason))
-                           : 15000;
-        if (sightWorthwhile && mana >= minSightMana && scManaPct >= 25) {
-            dk2::Vec3i svec = {(sx << 12) + 2048, (sy << 12) + 2048, 0};
-            if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &svec, nullptr)) {
-                invalidateTickCaches(cp);
-                tactics->fairSightAttempted = true;
-                tactics->lastFairSightTick = tick;
-                recordSightOfEvilReveal(*tactics, sx, sy, tick);
-                updateFairVisibilityAndMemory(cp);
-                recordFocusAction(*tactics, PlayerTactics::FocusKind::Scout, tick);
-                aiLog("[smart_ai] smart-scouting: player=%d tick=%u sight-of-evil (%d,%d) target=%s",
-                      (int) cp->cplayer->f0_tagId, tick, sx, sy, candidates[0].kindName);
-                return (char) (tendancySpeedLeft - 1);
+        int scContactIdx = -1;
+        if (isQuietContact) {
+            for (int ci = 0; ci < 16; ++ci) {
+                const auto &cm = tactics->enemyMemory[ci];
+                if (cm.seen && (int) cm.lastContactX == sx && (int) cm.lastContactY == sy) {
+                    scContactIdx = ci;
+                    break;
+                }
             }
-        } else if (smartManaArbitrage() && mana >= 10000
-                   && shouldLogThrottled(tactics->manaArbitrageLogSet, tactics->lastManaArbitrageLogTick, tick, 600u)) {
-            aiLog("[smart_ai] mana-arbitrage: player=%d tick=%u consumer=%s held reserve=%d mana=%d cost=0 reason=%s",
-                  (int) cp->cplayer->f0_tagId, tick, manaConsumerName(ManaConsumer::SightOfEvil),
-                  minSightMana, mana, sightArbReason ? sightArbReason : "reserve");
+        }
+        if (sightWorthwhile && scManaPct >= 25
+            && tryCastFairSightOfEvil(cp, *tactics, sx, sy, candidates[0].kindName, tick, scContactIdx, false, false)) {
+            recordFocusAction(*tactics, PlayerTactics::FocusKind::Scout, tick);
+            aiLog("[smart_ai] smart-scouting: player=%d tick=%u sight-of-evil (%d,%d) target=%s",
+                  (int) cp->cplayer->f0_tagId, tick, sx, sy, candidates[0].kindName);
+            return (char) (tendancySpeedLeft - 1);
         }
     }
 
@@ -4027,22 +4031,13 @@ char patch::smart_ai::tickFortificationAlerts(dk2::MyComputerPlayer *cp, char te
                     int visEnAtDoor = countFairEnemyCombatNearTile(cp, visS, visWS, visHS, (int) alertDoorX, (int) alertDoorY, 6);
                     if (visEnAtDoor == 0) {
                         bool castSight = false;
-                        if (fairSightOfEvil() && (cp->flags2 & MCPF2_UseSightOfEvil) != 0
-                            && cp->cplayer->fun_4BAFA0(kSpellSightOfEvil) == 3
-                            && !isHornyManaBankingActive(cp, tactics, tick)
-                            && cp->cplayer->mana >= 20000 && tendancySpeedLeft > 0) {
-                            dk2::Vec3i sPos = {((int) alertDoorX << 12) + 2048, ((int) alertDoorY << 12) + 2048, 0};
-                            if (cp->cplayer->fun_4BBD30(kSpellSightOfEvil, &sPos, nullptr)) {
-                                invalidateTickCaches(cp);
-                                tactics->fairSightAttempted = true;
-                                tactics->lastFairSightTick = tick;
-                                recordSightOfEvilReveal(*tactics, (int) alertDoorX, (int) alertDoorY, tick);
-                                updateFairVisibilityAndMemory(cp);
-                                --tendancySpeedLeft;
-                                castSight = true;
-                                aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u scouted (%u,%u) kind=DoorSniper val=165",
-                                      (int) myTag, tick, (unsigned) alertDoorX, (unsigned) alertDoorY);
-                            }
+                        if (fairSightOfEvil() && cp->cplayer->mana >= 20000 && tendancySpeedLeft > 0
+                            && tryCastFairSightOfEvil(cp, *tactics, (int) alertDoorX, (int) alertDoorY,
+                                                      "DoorSniper", tick, -1, true, false)) {
+                            --tendancySpeedLeft;
+                            castSight = true;
+                            aiLog("[smart_ai] fair-sight-of-evil: player=%d tick=%u scouted (%u,%u) kind=DoorSniper val=165",
+                                  (int) myTag, tick, (unsigned) alertDoorX, (unsigned) alertDoorY);
                         }
                         if (!castSight && countOwnCombatNearTile(cp, (int) alertDoorX, (int) alertDoorY, 5) >= 2
                             && !wasTagOnCooldown(tactics->tacticalDoorCooldowns, 16, alertDoor->f0_tagId, tick, 80u)) {
