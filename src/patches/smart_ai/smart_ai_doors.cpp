@@ -2540,6 +2540,18 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
     uint16_t myTag = cp->cplayer->f0_tagId;
     int visW = 0, visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+    int ownedPortalsBr = 0;
+    {
+        uint16_t rtBr = cp->cplayer->roomList;
+        for (int gb = 0; gb < 128 && isValidRoomTag(rtBr); ++gb) {
+            const dk2::CRoom *rmB = (const dk2::CRoom *) dk2::sceneObjects[rtBr];
+            if (!rmB) break;
+            if (!rmB->destroyed && !rmB->beingDeleted && rmB->typeId == CRoom_typeId_Entrance) ++ownedPortalsBr;
+            if (rmB->playerRoomListNodeY == rtBr) break;
+            rtBr = rmB->playerRoomListNodeY;
+        }
+    }
+    bool spoilsPortalBridgeOk = (ownedPortalsBr < 3 && (ownedPortalsBr < 2 || !tactics->paydayTight));
 
     static const int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     int bestStartX = -1, bestStartY = -1;
@@ -2858,7 +2870,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         if (fwd >= 1 && fwd <= 10 && lat <= 4) {
                             if (poi.kind == PlayerTactics::StaticPoi::kPortal) {
                                 briefingPortalAhead = true;
-                                if (findFallenSpoilsSlotNear(*tactics, (int) poi.x, (int) poi.y, tick) >= 0) {
+                                if (spoilsPortalBridgeOk
+                                    && findFallenSpoilsSlotNear(*tactics, (int) poi.x, (int) poi.y, tick) >= 0) {
                                     fallenSpoilsPortalAhead = true;
                                 }
                             } else {

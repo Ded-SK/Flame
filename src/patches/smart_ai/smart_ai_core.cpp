@@ -1538,7 +1538,7 @@ namespace patch::smart_ai::detail {
                 }
             }
         }
-        bool ffaStalemateHorny = (isFfaModeH && tick >= 12000u && !anyRecentElim3600 && netMana >= 150);
+        bool ffaStalemateHorny = (isFfaModeH && calmWindow && tick >= 12000u && !anyRecentElim3600 && netMana >= 150);
         int bankLow = ffaStalemateHorny
                       ? 40000
                       : ((calmWindow && multiFrontDom) ? 45000
