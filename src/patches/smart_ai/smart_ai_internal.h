@@ -2636,6 +2636,8 @@ namespace patch::smart_ai::detail {
     const char *friendlyRoomName(int roomType);
     bool isRecoveryRoomType(int roomType);
     int effectiveRoomCapacity(const dk2::CRoom *room);
+    int countCombatPitInteriorSlabs(dk2::CWorld *world, const dk2::CRoom *pit);
+    int effectiveCombatPitFighterCap(dk2::CWorld *world, const dk2::CRoom *pit);
     bool roomHasFreeSpot(const dk2::CRoom *room);
     void invalidateTickCaches(dk2::MyComputerPlayer *cp);
     int computePaydayCushion(int totalWage, int ticksToPayday, int paydayProtectedBuffer,

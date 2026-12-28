@@ -92,6 +92,19 @@ namespace {
         int16_t rawPath[kMaxExpansions + 2] = {};
         int16_t compPath[kMaxOutWaypoints + 2] = {};
 
+        // v30.0 Wave E16c-4: Zero-alloc 16-slot Stuck-Repath Bailout ring (reset in reset())
+        struct RecentHaulReq {
+            uint16_t impTag = 0u;
+            int16_t sx = 0;
+            int16_t sy = 0;
+            int16_t ex = 0;
+            int16_t ey = 0;
+            uint32_t tick = 0u;
+            bool used = false;
+        };
+        RecentHaulReq recentReqs[16] = {};
+        uint32_t recentReqNext = 0u;
+
         // Per-match telemetry (reset cleanly in patch::smart_imp_haul_pathing::reset())
         uint32_t lastLogTickByPlayer[16] = {};
         uint32_t callsByPlayer[16] = {};
@@ -335,6 +348,8 @@ void patch::smart_imp_haul_pathing::reset() {
     g_haul.visCachedPlayer = 0u;
     g_haul.visCachedW = 0;
     g_haul.visCachedH = 0;
+    std::memset(g_haul.recentReqs, 0, sizeof(g_haul.recentReqs));
+    g_haul.recentReqNext = 0u;
     std::memset(g_haul.lastLogTickByPlayer, 0, sizeof(g_haul.lastLogTickByPlayer));
     std::memset(g_haul.callsByPlayer, 0, sizeof(g_haul.callsByPlayer));
     g_haul.totalSuccess = 0u;
@@ -370,6 +385,9 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
     int ex = endX256 >> 8;
     int ey = endY256 >> 8;
     if (sx == ex && sy == ey) return 0;
+    // v30.0 Wave E16c-4: Never intercept short final room/Prison entries (<= 5 tiles) — native sub-tile
+    // 0x004D0E10 navigates Prison bars & room pillars cleanly in 256-unit geometry!
+    if (std::max(std::abs(ex - sx), std::abs(ey - sy)) <= 5) return 0;
 
     dk2::CWorld *world = c->cstate.world;
     if (!world) return 0;
@@ -419,6 +437,19 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
     dk2::CPlayer *owner = c->f26_pPlayer_owner;
     uint16_t myTag = owner->f0_tagId;
     uint32_t tick = world->getGameTick();
+
+    // v30.0 Wave E16c-4: Stuck-Repath Bailout — if the same Imp repeats an identical (sx,sy)->(ex,ey) haul
+    // request within <= 240t, the tile path hit a sub-tile obstacle (bars/pillar/jam) -> yield to native 0x004D0E10!
+    const uint16_t impTag = c->f0_tagId;
+    for (int ri = 0; ri < 16; ++ri) {
+        const auto &r = g_haul.recentReqs[ri];
+        if (r.used && r.impTag == impTag && tick >= r.tick && (tick - r.tick) <= 240u
+            && std::max(std::abs(static_cast<int>(r.sx) - sx), static_cast<int>(std::abs(static_cast<int>(r.sy) - sy))) <= 1
+            && static_cast<int>(r.ex) == ex && static_cast<int>(r.ey) == ey) {
+            ++g_haul.totalFallback;
+            return 0;
+        }
+    }
 
     // Native navigation globals filled by 0x004D0F60 / 0x004D5A40 right before 0x004D5150
     const int myPlayerNum = *reinterpret_cast<const int *>(0x006EC9D0u);
@@ -478,6 +509,15 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
             if (!bridge && (!td || (td->_flags & 0x01u) != 0u)) {
                 g_haul.tileBlocked[idx] = 1u;
                 return;
+            }
+            // v30.0 Wave E16c-4: Never cut transit haul paths through Prison (typeId == 11) sub-tile bars!
+            uint16_t rTagP = static_cast<uint16_t>(me->_roomIdFFF & 0x0FFFu);
+            if (isValidSceneTag(rTagP)) {
+                const auto *rmP = reinterpret_cast<const dk2::CRoom *>(dk2::sceneObjects[rTagP]);
+                if (rmP && !rmP->destroyed && !rmP->beingDeleted && rmP->typeId == 11u /*CRoom_typeId_Prison*/) {
+                    g_haul.tileBlocked[idx] = 1u;
+                    return;
+                }
             }
             if (terr == kTerrainLava && !bridge && canWalkLava == 0) {
                 g_haul.tileBlocked[idx] = 1u;
@@ -701,6 +741,22 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
             outBuf[5 + i * 2 + 1] = (cy << 8) + 128;
         }
     }
+
+    // v30.0 Wave E16c-4: Record successful haul path in Stuck-Repath Bailout ring (update impTag slot or ring next)
+    int recSlot = -1;
+    for (int ri = 0; ri < 16; ++ri) {
+        if (g_haul.recentReqs[ri].used && g_haul.recentReqs[ri].impTag == impTag) {
+            recSlot = ri;
+            break;
+        }
+    }
+    if (recSlot < 0) {
+        recSlot = static_cast<int>(g_haul.recentReqNext++ & 15u);
+    }
+    g_haul.recentReqs[recSlot] = {
+        impTag, static_cast<int16_t>(sx), static_cast<int16_t>(sy),
+        static_cast<int16_t>(ex), static_cast<int16_t>(ey), tick, true
+    };
 
     ++g_haul.totalSuccess;
     uint32_t pSlot = static_cast<uint32_t>(owner->playerNumber) & 15u;

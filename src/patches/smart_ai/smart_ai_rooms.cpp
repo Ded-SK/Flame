@@ -257,9 +257,10 @@ namespace patch::smart_ai::detail {
 
         const bool avoidTemplePool = (room->typeId == CRoom_typeId_Temple);
         const bool preferInterior = (room->typeId == CRoom_typeId_CombatPit);
-        // v28.0 Phase F4: For CombatPit, NEVER exit early on room->centrePos (on even 4x4 or L-shaped pits
-        // centrePos can land on the rim or pile everyone onto 1 tile!) — always search strictly interior pit slabs first!
-        if (!preferInterior && (room->centrePos.x || room->centrePos.y)
+        const bool spreadTreasury = (room->typeId == CRoom_typeId_Treasury);
+        // v28.0 Phase F4 + v30.0 Wave E16c-2: For CombatPit & Treasury, NEVER exit early on room->centrePos
+        // (CombatPit must land strictly in the inner bowl; Treasury spreads Payday drops across distinct slabs!).
+        if (!preferInterior && !spreadTreasury && (room->centrePos.x || room->centrePos.y)
             && world->v_testCoordsInBounds_509090((uint32_t) room->centrePos.x,
                                                   (uint32_t) room->centrePos.y)) {
             dk2::MyMapElement *elem = world->v_getMapElem((int) room->centrePos.x,
@@ -276,11 +277,15 @@ namespace patch::smart_ai::detail {
         }
 
         dk2::Pos2ub loc = room->firstSlab;
-        uint16_t fallbackX = 0, fallbackY = 0;
-        bool hasFallback = false;
         uint16_t interiorX[32] = {};
         uint16_t interiorY[32] = {};
         int interiorCount = 0;
+        uint16_t treasX[32] = {};
+        uint16_t treasY[32] = {};
+        int treasCount = 0;
+        uint16_t treasGoldX[32] = {};
+        uint16_t treasGoldY[32] = {};
+        int treasGoldCount = 0;
         for (int steps = 0; steps < 256 && (loc.x || loc.y); ++steps) {
             if (!world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
             dk2::MyMapElement *elem = world->v_getMapElem((int) loc.x, (int) loc.y);
@@ -291,9 +296,8 @@ namespace patch::smart_ai::detail {
                 && dk2::checkPlayerAllowToDrop(world, playerTagId, (dk2::CThing *) creature,
                                                (int) loc.x, (int) loc.y)) {
                 if (preferInterior) {
-                    // v27.0 + v28.0 Phase F4: Collect ALL strictly interior CombatPit arena tiles (all 4 cardinal
-                    // neighbors inside the CombatPit) and spread drops across them by creature tag so fighters
-                    // ALWAYS drop directly into the pit bowl, never onto the outer spectator rim!
+                    // v27.0 + v28.0 Phase F4 + v30.0 Wave E16c-1: Collect ONLY strictly interior CombatPit
+                    // arena bowl tiles (all 4 cardinal neighbors inside the CombatPit) — NEVER fall back to outer rim!
                     bool isInterior = true;
                     static const int kD4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
                     for (int d = 0; d < 4; ++d) {
@@ -302,16 +306,21 @@ namespace patch::smart_ai::detail {
                         dk2::MyMapElement *nme = world->v_getMapElem(nx, ny);
                         if (!nme || (nme->_roomIdFFF & 0x0FFF) != room->f0_tagId) { isInterior = false; break; }
                     }
-                    if (isInterior) {
-                        if (interiorCount < 32) {
-                            interiorX[interiorCount] = loc.x;
-                            interiorY[interiorCount] = loc.y;
-                            ++interiorCount;
-                        }
-                    } else if (!hasFallback) {
-                        fallbackX = loc.x;
-                        fallbackY = loc.y;
-                        hasFallback = true;
+                    if (isInterior && interiorCount < 32) {
+                        interiorX[interiorCount] = loc.x;
+                        interiorY[interiorCount] = loc.y;
+                        ++interiorCount;
+                    }
+                } else if (spreadTreasury) {
+                    if (treasCount < 32) {
+                        treasX[treasCount] = loc.x;
+                        treasY[treasCount] = loc.y;
+                        ++treasCount;
+                    }
+                    if (elem->sub_454110() != 0 && treasGoldCount < 32) {
+                        treasGoldX[treasGoldCount] = loc.x;
+                        treasGoldY[treasGoldCount] = loc.y;
+                        ++treasGoldCount;
                     }
                 } else {
                     outX = loc.x;
@@ -321,6 +330,21 @@ namespace patch::smart_ai::detail {
             }
             if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
             loc = nextLoc;
+        }
+        if (spreadTreasury) {
+            if (treasGoldCount > 0) {
+                int pick = (int) ((uint32_t) creature->f0_tagId % (uint32_t) treasGoldCount);
+                outX = treasGoldX[pick];
+                outY = treasGoldY[pick];
+                return true;
+            }
+            if (treasCount > 0) {
+                int pick = (int) ((uint32_t) creature->f0_tagId % (uint32_t) treasCount);
+                outX = treasX[pick];
+                outY = treasY[pick];
+                return true;
+            }
+            return false;
         }
         if (interiorCount > 0) {
             // v29.0 A16-8: Sort interior CombatPit bowl tiles by diagonal (x + y) so Melee fighters drop into
@@ -350,11 +374,6 @@ namespace patch::smart_ai::detail {
             }
             outX = interiorX[0];
             outY = interiorY[0];
-            return true;
-        }
-        if (hasFallback) {
-            outX = fallbackX;
-            outY = fallbackY;
             return true;
         }
         return false;
@@ -4069,6 +4088,12 @@ namespace patch::smart_ai::detail {
         if (inv.combatPit.rooms != 1) return false;
         if (inv.combatPit.functionalRooms == 0 && tactics && tactics->pitExpandBlocked) {
             return true;  // allowDupPit replacement for blocked non-functional 1st Pit
+        }
+        // v30.0 Wave E16c-1: If our sole 4x4 CombatPit (<25 slabs) is physically boxed in (pitExpandBlocked),
+        // allow a 2nd 5x5 CombatPit on open ground once army >= 10, !paydayTight & money >= 15000!
+        if (inv.combatPit.slabs < 25 && tactics && tactics->pitExpandBlocked
+            && !tactics->paydayTight && countLivingCombatCreatures(cp) >= 10 && money >= 15000) {
+            return true;
         }
         // v31.0 Wave E11-3: Strictly forbid 2nd CombatPit until 1st Pit is full 5x5 (>=25 slabs), army >= 14,
         // and gold >= 28000 (kills JuggernautTide/BloodWarlord two-half-empty-Pit self-sabotage & Temple delay!).

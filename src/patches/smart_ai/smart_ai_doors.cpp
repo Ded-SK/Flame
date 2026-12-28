@@ -2857,11 +2857,13 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 bool shoreKnown = isGridCellVisible(visGrid, visW, visH, landX, landY)
                                   || isTileExplored(*tactics, landX, landY);
                 // Check if a fairly discovered Dungeon Special sits on this island (r<=6 from landX,landY)
+                // v30.0 Wave E16c-6: Skip specials ALREADY connected to our Dungeon Heart (no 2nd bridge to same island!)
                 bool hasIslandSpecial = false;
                 if (shoreKnown && span <= 6) {
                     for (int si = 0; si < 16; ++si) {
                         const auto &ds = tactics->discoveredSpecials[si];
-                        if (ds.used && std::max(std::abs((int) ds.x - landX), std::abs((int) ds.y - landY)) <= 6) {
+                        if (ds.used && std::max(std::abs((int) ds.x - landX), std::abs((int) ds.y - landY)) <= 6
+                            && !isTileHeartConnectedBr((int) ds.x, (int) ds.y)) {
                             hasIslandSpecial = true;
                             break;
                         }
@@ -2903,6 +2905,15 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         }
                     }
                 }
+                auto isOwnBridgeTileBr = [&](int ax, int ay) -> bool {
+                    if (ax < 2 || ay < 2 || ax >= mapW - 2 || ay >= mapH - 2) return false;
+                    dk2::MyMapElement *ame = cp->world->v_getMapElem(ax, ay);
+                    if (!ame || (ame->_playerIdFFF & 0x0FFFu) != myTag) return false;
+                    uint16_t arTag = (uint16_t) (ame->_roomIdFFF & 0x0FFFu);
+                    if (!isValidRoomTag(arTag)) return false;
+                    const dk2::CRoom *ar = (const dk2::CRoom *) dk2::sceneObjects[arTag];
+                    return ar && (ar->typeId == CRoom_typeId_WoodenBridge || ar->typeId == CRoom_typeId__StoneBridge);
+                };
                 bool earlyPortalSafe = ((allowPortalBridge || fallenSpoilsPortalAhead) && portalBridgeMediumOk && span <= 7
                                         && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, landX, landY, 6) == 0);
                 if (!shoreKnown) {
@@ -3035,15 +3046,24 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         isIslandObjective = (span <= 6);
                     } else if (ltd && ((ltd->_flags & 0x08) != 0 || isTerrainWalkableFloor(ltd))) {
                         if (!allowExpansionBridges) continue;
-                        // v29.0 A13-2: NEVER build an open-land bridge to ground (or a wall touching ground)
-                        // that is ALREADY reachable on foot from our Dungeon Heart (kills shore-loop bridge spam,
-                        // while preserving 100% of isolated island bridges on Islands/Hopping!).
+                        // v29.0 A13-2 + v30.0 Wave E16c-6: NEVER build an open-land bridge along an already-connected
+                        // shoreline (moat-paving!) OR to ground/earth within r<=3 of already heart-connected land!
                         if (isTileHeartConnectedBr(landX, landY)) continue;
+                        if ((isTileHeartConnectedBr(sx - dy, sy + dx) && !isOwnBridgeTileBr(sx - dy, sy + dx))
+                            || (isTileHeartConnectedBr(sx + dy, sy - dx) && !isOwnBridgeTileBr(sx + dy, sy - dx))) {
+                            continue;
+                        }
                         if (!isTerrainWalkableFloor(ltd)) {
-                            if (isTileHeartConnectedBr(landX + 1, landY) || isTileHeartConnectedBr(landX - 1, landY)
-                                || isTileHeartConnectedBr(landX, landY + 1) || isTileHeartConnectedBr(landX, landY - 1)) {
-                                continue;
+                            bool earthNearConnected = false;
+                            for (int oy = -3; oy <= 3 && !earthNearConnected; ++oy) {
+                                for (int ox = -3; ox <= 3; ++ox) {
+                                    if (isTileHeartConnectedBr(landX + ox, landY + oy)) {
+                                        earthNearConnected = true;
+                                        break;
+                                    }
+                                }
                             }
+                            if (earthNearConnected) continue;
                         }
                         shoreValue = 320;
                         reason = "open-land";
@@ -3065,15 +3085,6 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                 //  - Immediate +-1 neighbor: blocks 3-wide blobs AND sideways open-land branches off existing bridges;
                 //  - Corridor +-1..3 for fresh non-assault bridge starts: prevents side-by-side duplicate bridges
                 //    spanning the same lava/water pool (preserves linear forward extensions & route-assault bridges!).
-                auto isOwnBridgeTileBr = [&](int ax, int ay) -> bool {
-                    if (ax < 2 || ay < 2 || ax >= mapW - 2 || ay >= mapH - 2) return false;
-                    dk2::MyMapElement *ame = cp->world->v_getMapElem(ax, ay);
-                    if (!ame || (ame->_playerIdFFF & 0x0FFFu) != myTag) return false;
-                    uint16_t arTag = (uint16_t) (ame->_roomIdFFF & 0x0FFFu);
-                    if (!isValidRoomTag(arTag)) return false;
-                    const dk2::CRoom *ar = (const dk2::CRoom *) dk2::sceneObjects[arTag];
-                    return ar && (ar->typeId == CRoom_typeId_WoodenBridge || ar->typeId == CRoom_typeId__StoneBridge);
-                };
                 bool parallelBridgeAdj = isOwnBridgeTileBr(sx - dy, sy + dx) || isOwnBridgeTileBr(sx + dy, sy - dx);
                 bool parallelBridgeNear = parallelBridgeAdj;
                 if (!parallelBridgeNear && !fromExistingBridge && !isRouteAssaultCand) {

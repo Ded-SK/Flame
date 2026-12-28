@@ -1480,7 +1480,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 dk2::CRoom *pit = combatPits[pi];
                 int meleeCnt = 0, rangedCnt = 0, pitMinLvl = 99, pitMaxLvl = 0;
                 inspectRoomRoles(cp, pit, meleeCnt, rangedCnt, &pitMinLvl, &pitMaxLvl);
-                if ((meleeCnt + rangedCnt) >= std::max(2, effectiveRoomCapacity(pit))) continue;
+                if ((meleeCnt + rangedCnt) >= effectiveCombatPitFighterCap(cp->world, pit)) continue;
                 if (meleeCnt + rangedCnt == 0) {
                     hasEmptyPit = true;
                 } else {
@@ -1615,9 +1615,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     if (sameTickDrops[stdi].level < pitMinLvl) pitMinLvl = sameTickDrops[stdi].level;
                     if (sameTickDrops[stdi].level > pitMaxLvl) pitMaxLvl = sameTickDrops[stdi].level;
                 }
-                // v29.0 A15++: Count ONLY real active/fresh pit fighters against capacity (NEVER let walking rim
-                // spectators falsely mark an empty/half-full CombatPit as full via usedCreatureCapacity!)
-                int pitFighterCap = std::max(2, effectiveRoomCapacity(pit));
+                // v29.0 A15++ + Wave E16c-1: Use real CombatPit bowl capacity SSOT (4x4 -> 6, 5x5 -> 11, 6x6 -> 12)!
+                int pitFighterCap = effectiveCombatPitFighterCap(cp->world, pit);
                 if ((meleeCnt + rangedCnt) >= pitFighterCap) continue;
                 if (!anyFreePit) anyFreePit = pit;
                 // v28.0 Phase F1 (#10) + v29.0 A16-119 Combat Pit Buddy System SSOT:
@@ -1830,7 +1829,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             // v29.0 A6-8 + v30.0 Wave E7-3: Immediately drop the paired buddy into the empty CombatPit in the same tick
             // using real active fighter capacity chosenPitCap (never blocked by rim spectators in roomHasFreeSpot!)
             const int chosenPitCap = (chosenRoom->typeId == kRoomCombatPit)
-                                     ? std::max(2, effectiveRoomCapacity(chosenRoom)) : 0;
+                                     ? effectiveCombatPitFighterCap(cp->world, chosenRoom) : 0;
             if (cand.preferPit && chosenRoom->typeId == kRoomCombatPit && atomicPairPeer != nullptr
                 && atomicPairPeer->creature && tendancySpeedLeft > 0 && movesDone < movesLimit
                 && (preOccM + preOccR + 1) < chosenPitCap) {

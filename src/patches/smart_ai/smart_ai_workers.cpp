@@ -2004,6 +2004,10 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
     uint16_t bestVaultX = 0;
     uint16_t bestVaultY = 0;
     int bestHeartDistSq = INT32_MAX;
+    uint16_t isoVaultX = 0;
+    uint16_t isoVaultY = 0;
+    int bestIsoDistSq = INT32_MAX;
+    uint16_t myTagV = cp->cplayer->f0_tagId;
 
     bool strictVaultFog = fairVisionGold() && !fairStaticMapBriefing();
     for (int y = minY; y <= maxY; ++y) {
@@ -2015,9 +2019,8 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
             if (hotCount > 0 && isTileNearAnyHotPoint((uint16_t) x, (uint16_t) y, hotPoints, hotCount, 6)) {
                 continue;
             }
-            // v30.0 Wave E16b-6: During Peace Truce, never drop Imps to steal Mana Vaults on enemy half of map!
-            if (isPeaceTruceActive(tick)) {
-                bool enemyHalfVault = false;
+            bool enemyHalfVault = false;
+            {
                 bool matchedPoi = false;
                 for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
                     if (poi.kind == PlayerTactics::StaticPoi::kManaVault
@@ -2037,7 +2040,40 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
                     int dMirSqM = (x - mirrorX) * (x - mirrorX) + (y - mirrorY) * (y - mirrorY);
                     if (dMySqM > dMirSqM + 80) enemyHalfVault = true;
                 }
-                if (enemyHalfVault) continue;
+            }
+            // v30.0 Wave E16b-6: During Peace Truce, never drop Imps to steal Mana Vaults on enemy half of map!
+            if (isPeaceTruceActive(tick) && enemyHalfVault) {
+                continue;
+            }
+
+            // v30.0 Wave E16c-7: Never drop an Imp into an isolated 1-tile Earth pit around a neutral ManaVault!
+            // DK2 only lets an Imp claim ManaVault when >=1 orthogonal tile is already claimed (or connected to Heart).
+            bool ownAdjV = false;
+            static const int kD4V[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (int d = 0; d < 4; ++d) {
+                int nx = x + kD4V[d][0], ny = y + kD4V[d][1];
+                if (!cp->world->v_testCoordsInBounds_509090((uint32_t) nx, (uint32_t) ny)) continue;
+                dk2::MyMapElement *nme = cp->world->v_getMapElem(nx, ny);
+                if (nme && (uint16_t) (nme->_playerIdFFF & 0x0FFFu) == myTagV) {
+                    ownAdjV = true;
+                    break;
+                }
+            }
+            bool connectedV = ownAdjV || isTileConnectedToHeart(cp, (uint16_t) x, (uint16_t) y);
+            if (!connectedV) {
+                int dChebV = std::max(std::abs(x - (int) heart->x), std::abs(y - (int) heart->y));
+                if (dChebV <= 18 && !enemyHalfVault
+                    && !isTileInDigDangerZone(*tactics, x, y, tick, 4)
+                    && (isTileExplored(*tactics, x, y) || fairStaticMapBriefing())) {
+                    int dSqIso = (x - (int) heart->x) * (x - (int) heart->x)
+                                 + (y - (int) heart->y) * (y - (int) heart->y);
+                    if (dSqIso < bestIsoDistSq) {
+                        bestIsoDistSq = dSqIso;
+                        isoVaultX = (uint16_t) x;
+                        isoVaultY = (uint16_t) y;
+                    }
+                }
+                continue;
             }
 
             bool impNearby = false;
@@ -2071,6 +2107,23 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
     }
 
     if (!bestVaultX && !bestVaultY) {
+        // v30.0 Wave E16c-7: Dig a corridor to the nearest isolated ownHalf ManaVault instead of dropping into a pit!
+        if ((isoVaultX || isoVaultY)
+            && cp->cplayer->taskStack
+            && cp->cplayer->taskStack->numberInTaskList[1] < 12u
+            && (tactics->lastManaExpandDigTick == 0u || tick < tactics->lastManaExpandDigTick
+                || (tick - tactics->lastManaExpandDigTick) >= 180u)) {
+            int vStartX = -1, vStartY = -1, vBestDistSq = INT32_MAX;
+            int vDug = dispatchDigCorridorToward(cp, (int) isoVaultX, (int) isoVaultY, 6,
+                                                 vStartX, vStartY, vBestDistSq);
+            if (vDug > 0) {
+                tactics->lastManaExpandDigTick = tick;
+                aiLog("[smart_ai] mana-tile-focus: player=%d tick=%u dug %d tile(s) from (%d,%d) -> isolated ManaVault(%u,%u) [e16c-vault-dig]",
+                      (int) myTagV, tick, vDug, vStartX, vStartY,
+                      (unsigned) isoVaultX, (unsigned) isoVaultY);
+                return (char) std::max(0, (int) tendancySpeedLeft - 1);
+            }
+        }
         // v13.5 mana-expansion-focus: each claimed tile adds +1 mana/sec up to
         // CPlayer::maxManaGainPerSecond (500 on Skirmish maps, verified at 004C1770 / 004559D0).
         // When netMana is still below cap and base is calm, steadily expand contiguous

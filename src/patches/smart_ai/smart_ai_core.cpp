@@ -772,6 +772,49 @@ namespace patch::smart_ai::detail {
         return (int) room->totalCapacity;
     }
 
+    // v30.0 Wave E16c-1: Real CombatPit inner bowl capacity SSOT (4x4 -> inner=4 -> cap=6, 5x5 -> 11, 6x6 -> 12).
+    // Prevents overfilling 4x4 bowl (which forced 95x rim drops & Mentor "Expand CombatPit!" spam!).
+    int countCombatPitInteriorSlabs(dk2::CWorld *world, const dk2::CRoom *pit) {
+        if (!world || !pit || pit->destroyed || pit->beingDeleted) return 0;
+        int inner = 0;
+        dk2::Pos2ub loc = pit->firstSlab;
+        static const int kD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int steps = 0; steps < 256 && (loc.x || loc.y); ++steps) {
+            if (!world->v_testCoordsInBounds_509090((uint32_t) loc.x, (uint32_t) loc.y)) break;
+            dk2::MyMapElement *elem = world->v_getMapElem((int) loc.x, (int) loc.y);
+            if (!elem) break;
+            dk2::Pos2ub nextLoc = elem->nextSlab;
+            if ((elem->_roomIdFFF & 0x0FFFu) == pit->f0_tagId) {
+                bool all4Inside = true;
+                for (int d = 0; d < 4; ++d) {
+                    int nx = (int) loc.x + kD4[d][0], ny = (int) loc.y + kD4[d][1];
+                    if (!world->v_testCoordsInBounds_509090((uint32_t) nx, (uint32_t) ny)) {
+                        all4Inside = false;
+                        break;
+                    }
+                    dk2::MyMapElement *nme = world->v_getMapElem(nx, ny);
+                    if (!nme || (nme->_roomIdFFF & 0x0FFFu) != pit->f0_tagId) {
+                        all4Inside = false;
+                        break;
+                    }
+                }
+                if (all4Inside) ++inner;
+            }
+            if (nextLoc.x == loc.x && nextLoc.y == loc.y) break;
+            loc = nextLoc;
+        }
+        return inner;
+    }
+
+    int effectiveCombatPitFighterCap(dk2::CWorld *world, const dk2::CRoom *pit) {
+        if (!world || !pit || pit->destroyed || pit->beingDeleted) return 0;
+        int inner = countCombatPitInteriorSlabs(world, pit);
+        if (inner <= 0) return 0;
+        int capLim = std::min(12, effectiveRoomCapacity(pit));
+        if (capLim < 2) return 0;
+        return std::clamp(inner + 2, 2, capLim);
+    }
+
     bool roomHasFreeSpot(const dk2::CRoom *room) {
         if (!room) return false;
         if (room->beingDeleted || room->destroyed) return false;
@@ -2657,6 +2700,7 @@ namespace patch::smart_ai::detail {
         dk2::MyTaskStack *ts = cp->cplayer->taskStack;
         int rSq = radius * radius;
         std::vector<uint32_t> toUntag;
+        uint16_t myTag = cp->cplayer->f0_tagId;
         dk2::Pos2us *uHeart = cp->cplayer->getDungeonHeartPosition();
         int uVisW = 0, uVisH = 0;
         const std::vector<uint8_t> *uVisPtr = nullptr;
@@ -2671,10 +2715,13 @@ namespace patch::smart_ai::detail {
                         // v29.0 A10-11 + A7-6: Never untag safe rear Gems within r<=12 of our Heart when
                         // enemies(r=5) == 0 AND not inside any active firingZone!
                         bool protectRearGem = false;
-                        if (listIdx == 2u && uHeart
-                            && cp->world->v_testCoordsInBounds_509090((uint32_t) task.positionX, (uint32_t) task.positionY)) {
-                            dk2::MyMapElement *gme = cp->world->v_getMapElem((int) task.positionX, (int) task.positionY);
-                            if (gme && gme->arr6DA4A8_idx == kTerrainGems
+                        bool inBoundsT = cp->world->v_testCoordsInBounds_509090((uint32_t) task.positionX,
+                                                                                (uint32_t) task.positionY) != 0;
+                        dk2::MyMapElement *gme = inBoundsT
+                                                 ? cp->world->v_getMapElem((int) task.positionX, (int) task.positionY)
+                                                 : nullptr;
+                        if (listIdx == 2u && uHeart && gme) {
+                            if (gme->arr6DA4A8_idx == kTerrainGems
                                 && std::max(std::abs((int) task.positionX - (int) uHeart->x),
                                             std::abs((int) task.positionY - (int) uHeart->y)) <= 12
                                 && !isTileOrWorkPosInFiringZone(tactics, (int) task.positionX, (int) task.positionY, tick)) {
@@ -2685,7 +2732,23 @@ namespace patch::smart_ai::detail {
                                 }
                             }
                         }
-                        if (!protectRearGem) {
+                        // v30.0 Wave E16c-5: Protect intentional assault breach digs (taskList[1] ONLY, never gold!)
+                        // on enemy ReinforcedWall or during offensive CTA when covered by >=4 allies & 0 enemies in r<=2!
+                        bool protectAssaultBreach = false;
+                        if (listIdx == 1u && inBoundsT) {
+                            bool isEnemyWallDig = (gme && gme->arr6DA4A8_idx == kTerrainReinforcedWall
+                                                   && (uint16_t) (gme->_playerIdFFF & 0x0FFFu) != myTag);
+                            bool isOffCtaDig = (tactics.fairCtaActive && !tactics.fairCtaIsDefense);
+                            if ((isEnemyWallDig || isOffCtaDig)
+                                && countOwnCombatNearTile(cp, (int) task.positionX, (int) task.positionY, 8) >= 4) {
+                                if (!uVisPtr) uVisPtr = &getFairVisibilityGrid(cp, tactics, 3, 5, uVisW, uVisH);
+                                if (countFairEnemyCombatNearTile(cp, *uVisPtr, uVisW, uVisH,
+                                                                 (int) task.positionX, (int) task.positionY, 2) == 0) {
+                                    protectAssaultBreach = true;
+                                }
+                            }
+                        }
+                        if (!protectRearGem && !protectAssaultBreach) {
                             uint32_t packed = ((uint32_t) task.positionY << 16) | (uint32_t) task.positionX;
                             toUntag.push_back(packed);
                         }
@@ -2695,7 +2758,6 @@ namespace patch::smart_ai::detail {
             }
         }
         int cleared = 0;
-        uint16_t myTag = cp->cplayer->f0_tagId;
         for (uint32_t packed : toUntag) {
             dk2::GameAction act{};
             act.data1 = packed;
