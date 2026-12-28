@@ -301,6 +301,14 @@ namespace dk2 {
                         }
                         continue;
                     }
+                    // v30.0 Wave E14-6 + E15-P1-1 (BUG-S1-01): Protect fragile Lv1-3 Dark Mistress (typeId == 4)
+                    // STRICTLY BEFORE fallbackCreature so rejected 67-79% Lv1 Mistresses never overwrite fallback!
+                    if (hasPrimaryTanksDef && i_creature->typeId == 4u && i_creature->level <= 3
+                        && (!heartUnderAttack || heartHpPctDef >= 35)
+                        && patch::smart_ai::creatureHealthPercent(i_creature) < 80) {
+                        patch::smart_ai::noteE14MistressGuard(cp, i_creature, "defender-hp80");
+                        continue;
+                    }
                     // the distance fallback still respects the garrison reserve
                     if (distanceSq < fallbackDistanceSq) {
                         fallbackDistanceSq = distanceSq;
@@ -308,14 +316,6 @@ namespace dk2 {
                     }
                     if (!heartUnderAttack && threatMaxDistance > 0 && distanceSq > threatMaxDistance * threatMaxDistance) {
                         ++scan.tooFar;
-                        continue;
-                    }
-                    // v30.0 Wave E14-6: Protect fragile Lv1-3 Dark Mistress (typeId == 4) — require HP >= 80%
-                    // whenever living healthy primary melee tanks exist (Lv4+ Mistress unaffected!).
-                    if (hasPrimaryTanksDef && i_creature->typeId == 4u && i_creature->level <= 3
-                        && (!heartUnderAttack || heartHpPctDef >= 35)
-                        && patch::smart_ai::creatureHealthPercent(i_creature) < 80) {
-                        patch::smart_ai::noteE14MistressGuard(cp, i_creature, "defender-hp80");
                         continue;
                     }
                     int quality = patch::smart_ai::creatureCombatScore(i_creature);

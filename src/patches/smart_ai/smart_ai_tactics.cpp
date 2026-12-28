@@ -1552,6 +1552,12 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
                     if (rCnt >= maxRaiders) break;
                     if (!isLivingCombatCreature(c) || isWorker(c) || isCreatureHornedReaper(cp->world, c)) continue;
                     if (c->level < 4 || creatureHealthPercent(c) < 85 || c->isInBattleFlag != 0) continue;
+                    // v30.0 Wave E15-P1-10 (BUG-S8-02): Full state/drop-stun/recovery guards in split-push-raid!
+                    if (isUnconsciousBody(c) || isHeldCaptiveByEnemy(cp->cplayer, c)
+                        || (c->stateFlags & 0x00200001u) != 0 || c->cstate.currentStateId == 0x4C
+                        || c->lastDroppedCounter < 50u
+                        || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 45u)
+                        || isWoundedRecoveryActive(cp, c)) continue;
                     if (!c->_belongsTo((int16_t) myTag) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                     if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) continue;
                     // Correct DK2 creature typeIds: Mistress=4, DarkElf=6, Vampire=8, Salamander=11, BlackKnight=22, Rogue=24!
@@ -1701,6 +1707,12 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
         if (!isLivingCombatCreature(c) || isWorker(c) || isCreatureHornedReaper(cp->world, c)) continue;
         if (creatureDropRole(c) != DropRole::Melee) continue;
         if (creatureHealthPercent(c) < 82) continue;
+        // v30.0 Wave E15-P1-10 (BUG-S8-02): Full state/drop-stun/recovery guards in feint-front-decoy!
+        if (c->isInBattleFlag != 0 || isUnconsciousBody(c) || isHeldCaptiveByEnemy(cp->cplayer, c)
+            || (c->stateFlags & 0x00200001u) != 0 || c->cstate.currentStateId == 0x4C
+            || c->lastDroppedCounter < 50u
+            || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 45u)
+            || isWoundedRecoveryActive(cp, c)) continue;
         if (!c->_belongsTo((int16_t) myTag) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
         if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) continue;
         uint16_t dx = 0, dy = 0;
@@ -1732,6 +1744,8 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
         if (safeMoveCreatureToTile(cp, decoys[di], decoyX[di], decoyY[di], "feint-front-decoy")) {
             recordTagCooldown(tactics->combatMicroCooldowns, 64,
                               tactics->combatMicroCooldownNext, decoys[di]->f0_tagId, tick, true);
+            recordTagCooldown(tactics->sniperDropImmunity,
+                              tactics->sniperDropImmunityNext, decoys[di]->f0_tagId, tick, true);
             dropX = decoyX[di];
             dropY = decoyY[di];
             ++dropped;

@@ -377,8 +377,9 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             int chp = creatureHealthPercent(c);
             int clv = (int) c->level;
             // (1) Idle Lv8+ Arena Graduates -> Temple prayer when creaturePrayerMana > 0 & mana < 85%!
+            // v30.0 Wave E15-P2-7 (BUG-S6-02): Use SSOT creatureIsInRoom (handles roomId == 0 cleanly!).
             if (!distantSkirmish && clv >= 8 && chp >= 75 && safeTemplePre && manaPctPre < 85
-                && creaturePrayerMana(c) > 0 && c->roomId != safeTemplePre->f0_tagId
+                && creaturePrayerMana(c) > 0 && !creatureIsInRoom(cp, c, safeTemplePre)
                 && !wasTagOnCooldown(tactics->roleMicroCooldowns, c->f0_tagId, tick, 240u)) {
                 uint16_t tx = 0, ty = 0;
                 if (findValidRoomDropTile(cp->world, myTagPre, c, safeTemplePre, tx, ty)

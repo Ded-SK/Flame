@@ -755,6 +755,19 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
+    // v30.0 Wave E15-P0-5 (BUG-S7-01): Count totalOwnedLibs before loop & commit blocked flags on EVERY return
+    // (fixes stuck libExpandBlocked=false when an earlier room triggers early return -> ZERO-OFFENSE-LIMIT!).
+    int totalOwnedLibs = 0;
+    for (int rIdxC = 0; rIdxC < orderedCount; ++rIdxC) {
+        uint16_t rtC = orderedTags[rIdxC];
+        if (!isValidRoomTag(rtC)) continue;
+        const dk2::CRoom *rmC = (const dk2::CRoom *) dk2::sceneObjects[rtC];
+        if (rmC && !rmC->destroyed && !rmC->beingDeleted && rmC->playerId == myTag
+            && rmC->typeId == CRoom_typeId_Library) {
+            ++totalOwnedLibs;
+        }
+    }
+    int seenOwnedLibs = 0;
     bool sawLibExpandCheck = false;
     bool anyLibExpandable = false;
     bool sawTortureCheck = false;
@@ -763,11 +776,32 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
     bool sawPrisonCheck = false;
     bool anyPrisonExpandable = false;
     bool anyPrisonSafe16 = false;
+    auto commitBlockedFlags = [&]() {
+        if (anyLibExpandable) {
+            tactics->libExpandBlocked = false;
+        } else if (sawLibExpandCheck && seenOwnedLibs >= totalOwnedLibs) {
+            tactics->libExpandBlocked = true;
+        }
+        if (anyTortureSafe16 || anyTortureExpandable) {
+            tactics->tortureExpandBlocked = false;
+        } else if (sawTortureCheck) {
+            tactics->tortureExpandBlocked = true;
+        }
+        if (anyPrisonSafe16 || anyPrisonExpandable) {
+            tactics->prisonExpandBlocked = false;
+        } else if (sawPrisonCheck) {
+            tactics->prisonExpandBlocked = true;
+        }
+    };
     for (int rIdx = 0; rIdx < orderedCount; ++rIdx) {
         uint16_t roomTag = orderedTags[rIdx];
         if (!isValidRoomTag(roomTag)) continue;
         dk2::CRoom *room = (dk2::CRoom *) dk2::sceneObjects[roomTag];
         uint16_t nextRoomTag = room->playerRoomListNodeY;
+        if (!room->destroyed && !room->beingDeleted && room->playerId == myTag
+            && room->typeId == CRoom_typeId_Library) {
+            ++seenOwnedLibs;
+        }
 
         // v26.0 Wave 4B (#19) + v29.0 A14-13: Anti-isolation check — skip rooms separated by Lava/Water
         // (verified via bounded earth-only BFS!) and escalate per-room cooldown (360t -> 900t -> 2400t)!
@@ -858,6 +892,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                   (int) myTag, tick, (unsigned) room->f0_tagId, (int) room->typeId,
                                   friendlyRoomName((int) room->typeId), (unsigned) room->centrePos.x,
                                   (unsigned) room->centrePos.y, dug, sx, sy);
+                            commitBlockedFlags();
                             return tendancySpeedLeft;
                         }
                     }
@@ -1586,10 +1621,11 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     } else if (room->typeId == CRoom_typeId_Hatchery && slabCount >= 25) {
                         tactics->hatchExpandBlocked = false;
                     }
+                    // v30.0 Wave E15-P0-5 (BUG-S7-01): Require safeRearRoomForGeo && !trulyBlocked (matching Torture/Prison!)
                     if (undersizedLibrary && libBookcaseFull) {
                         sawLibExpandCheck = true;
-                        if (!trulyBlocked) anyLibExpandable = true;
-                    } else if (room->typeId == CRoom_typeId_Library && !trulyBlocked && slabCount < 25) {
+                        if (safeRearRoomForGeo && !trulyBlocked) anyLibExpandable = true;
+                    } else if (room->typeId == CRoom_typeId_Library && safeRearRoomForGeo && !trulyBlocked && slabCount < 25) {
                         anyLibExpandable = true;
                     }
                     if (undersizedPit) {
@@ -1653,6 +1689,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                   friendlyRoomName((int) rType), (unsigned) rCx, (unsigned) rCy,
                                   bbW, bbH, slabCount, rFunc, (unsigned) rCap,
                                   upgradeTag, built);
+                            commitBlockedFlags();
                             return tendancySpeedLeft;
                         }
                     }
@@ -1735,6 +1772,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                   friendlyRoomName((int) rType), (unsigned) rCx, (unsigned) rCy,
                                   bbW, bbH, slabCount, rFunc, (unsigned) rCap,
                                   upgradeTag, dug, libDigImpTag);
+                            commitBlockedFlags();
                             return tendancySpeedLeft;
                         }
                     }
@@ -1849,6 +1887,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                                               : (emptyDeadLib ? "sold-dead-empty-lib"
                                                  : (stalledBrokenSecondary ? "sold-stalled-broken" : "sold-useless-strip")),
                                   sold, goldBefore, cp->cplayer->money);
+                            commitBlockedFlags();
                             return tendancySpeedLeft;
                         }
                     }
@@ -1858,21 +1897,7 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
 
         (void) nextRoomTag;
     }
-    if (anyLibExpandable) {
-        tactics->libExpandBlocked = false;
-    } else if (sawLibExpandCheck) {
-        tactics->libExpandBlocked = true;
-    }
-    if (anyTortureSafe16 || anyTortureExpandable) {
-        tactics->tortureExpandBlocked = false;
-    } else if (sawTortureCheck) {
-        tactics->tortureExpandBlocked = true;
-    }
-    if (anyPrisonSafe16 || anyPrisonExpandable) {
-        tactics->prisonExpandBlocked = false;
-    } else if (sawPrisonCheck) {
-        tactics->prisonExpandBlocked = true;
-    }
+    commitBlockedFlags();
 
     return tendancySpeedLeft;
 }

@@ -5874,8 +5874,10 @@ char patch::smart_ai::tickParallelRoomBuilder(dk2::MyComputerPlayer *cp, char te
             int dcx = (int) exR->centrePos.x, dcy = (int) exR->centrePos.y;
             bool insideOurBox = (dcx >= x0 - 1 && dcx <= x0 + side && dcy >= y0 - 1 && dcy <= y0 + side);
             if (insideOurBox) return;
+            // v30.0 Wave E15-P1-8 (BUG-S7-02): Exact 1-to-1 sync of Phase 1 `isF` with Phase 2 (L6262: CombatPit>=12, Temple>=4)!
             bool isF = isRoomRequiring3x3Core((int) rty)
-                       ? (exR->functional != 0 && exR->size >= 9u)
+                       ? ((exR->functional != 0 && exR->size >= (rty == CRoom_typeId_CombatPit ? 12u : 9u))
+                          || (rty == CRoom_typeId_Temple && exR->size >= 4u))
                        : (exR->size >= (rty == CRoom_typeId_Treasury ? 1u : 4u) || exR->totalCapacity > 0u);
             if (isF) hasExternalDup = true;
         });

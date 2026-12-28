@@ -2817,6 +2817,10 @@ namespace patch::smart_ai::detail {
         tactics.fairCtaStartTick = -1;
         tactics.fairCtaTotalOriginTick = -1;
         tactics.fairCtaStartLosses = 0;
+        tactics.fairCtaStartKills = 0;
+        tactics.ctaOriginLosses = 0;
+        tactics.ctaOriginKills = 0;
+        tactics.fairCtaTargetEnemyIdx = -1;
         tactics.rollingCtaAdvances = 0;
         tactics.lastCtaDoorTag = 0;
         tactics.lastCtaDoorHp = 0;
@@ -5551,13 +5555,14 @@ namespace patch::smart_ai::detail {
             else if (sawEnemies > 0) { actionStr = "enemy-spotted"; actionCode = 7u; }
         }
 
-        // 6) Record into strict LRU SightIntelSlot[16] (evict matching <=3t, else empty, else oldest castTick!)
+        // 6) Record into strict LRU SightIntelSlot[16] (evict exact tile match, else empty, else oldest castTick!)
+        // v30.0 Wave E15-P1-4 (BUG-S5-03): Exact tile match avoids overwriting neighboring Sight slot & causing stale_sight_dup!
         int sIdx = -1;
         int lruIdx = 0;
         uint32_t lruTick = UINT32_MAX;
         for (int si = 0; si < 16; ++si) {
             const auto &sl = tactics.sightIntel[si];
-            if (sl.used && std::max(std::abs((int) sl.x - targetX), std::abs((int) sl.y - targetY)) <= 3) {
+            if (sl.used && sl.x == (uint16_t) targetX && sl.y == (uint16_t) targetY) {
                 sIdx = si;
                 break;
             }
@@ -5922,6 +5927,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 if (dug > 0) {
                     neutralDigSucceeded = true;
                     tactics->lastPortalDigTick = tick;
+                    tactics->lastNeutralInProgStreak = 0u;
+                    tactics->lastNeutralInProgTick = 0u;
                     if (bestFallenSlot >= 0) {
                         tactics->lastMkSpoilsLogTick = tick;
                         aiLog("[smart_ai] dead-keeper-spoils: player=%d tick=%u fallenSlot=%d portal=(%d,%d) dug=%d [mk-spoils]",
@@ -6017,6 +6024,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                                     portalImpClaimed = true;
                                     neutralDigSucceeded = true;
                                     tactics->lastPortalDigTick = tick;
+                                    tactics->lastNeutralInProgStreak = 0u;
+                                    tactics->lastNeutralInProgTick = 0u;
                                     rememberImpMove(*tactics, claimImp->f0_tagId, tick, true, 120);
                                     recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                                                       tactics->selfPreserveCooldownNext, claimImp->f0_tagId, tick, true);
@@ -6043,6 +6052,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                             portalImpClaimed = true;
                             neutralDigSucceeded = true;
                             tactics->lastPortalDigTick = tick;
+                            tactics->lastNeutralInProgStreak = 0u;
+                            tactics->lastNeutralInProgTick = 0u;
                         }
                     }
                     if (!portalImpClaimed) {
@@ -6101,6 +6112,8 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                             tactics->lastNeutralInProgTick = tick;
                             if (tactics->lastNeutralInProgStreak >= 3u) {
                                 repeatInProgStall = true;
+                                tactics->lastNeutralInProgStreak = 0u;
+                                tactics->lastNeutralInProgTick = 0u;
                             }
                         }
                         if (activePortalDigTasks > 0 && !repeatInProgStall) {
@@ -7614,7 +7627,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (isCreatureInCombatPit(c)) {
                     if (!allowPitRally || hp < 80 || c->isInBattleFlag != 0 || c->lastDroppedCounter < 40u) continue;
                 }
-                if (isProtectedResearcher(cp, c)) continue;
+                // v30.0 Wave E15-P0-1: Drop-stun guard, Workshop crafter guard & binary-exact Slap-Drop shield!
+                if (c->lastDroppedCounter < 40u) continue;
+                if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) continue;
+                if (isSlapDropProtected(cp, c, 100)) continue;
                 if (warlockHoldHeal && (c->typeId == 5 || c->typeId == 34 || isHeroWizard(c))) continue;
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
@@ -8523,9 +8539,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         }
                         if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 240u)) continue;
                         if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick)) continue;
-                        if (fc->speedChangeTimer != 0
-                            || (fc->lastSlapTick > 0 && tick >= (uint32_t) fc->lastSlapTick
-                                && (tick - (uint32_t) fc->lastSlapTick) < 80u)) continue;
+                        // v30.0 Wave E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slowed fighters!)
+                        if (isSlapDropProtected(cp, fc, 100)) continue;
                         int fcx = (int) (fc->f16_pos.x >> 12), fcy = (int) (fc->f16_pos.y >> 12);
                         dk2::MyMapElement *fcme = cp->world->v_getMapElem(fcx, fcy);
                         if (!fcme || (fcme->_playerIdFFF & 0x0FFFu) != myTagF) continue;

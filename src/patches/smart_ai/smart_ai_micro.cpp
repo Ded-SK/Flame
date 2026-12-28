@@ -1089,11 +1089,13 @@ namespace patch::smart_ai::detail {
         if ((ic->stateFlags & 0x00200001u) != 0) return true;
         uint32_t st = ic->cstate.currentStateId;
         if (st == 0xD8 || st == 0xD9 || st == 51 || st == 52 || st == 193) return true;
+        // v30.0 Wave E15-P1-3: Sync 210u haul shield window in isImpOnProtectedTask when dragging or hp >= 75%!
+        uint32_t haulProtWin = (ic->draggingId != 0 || creatureHealthPercent(ic) >= 75) ? 210u : 135u;
         for (const RecentImpMove &rm : tactics.rescueImpCooldowns) {
-            if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 135u) return true;
+            if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulProtWin) return true;
         }
         for (const RecentImpMove &rm : tactics.prisonerImpCooldowns) {
-            if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 135u) return true;
+            if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulProtWin) return true;
         }
         return false;
     }
@@ -1415,8 +1417,8 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
             bool ecValidFlags = ecIsUnconscious
                                 ? ((ec->stateFlags & 0x00000001u) == 0 && !other->hasThingInHand(ec->f0_tagId))
                                 : ((ec->stateFlags & 0x00200001u) == 0);
-            bool ecInOwnCaptiveRoom = (ec->cstate.currentStateId == 0x4C)
-                                      || (ec->turncoatTimer != 0)
+            // v30.0 Wave E15-P1-3 (BUG-S3-03): Never skip drop-stunned (0x4C) enemies in ecInOwnCaptiveRoom!
+            bool ecInOwnCaptiveRoom = (ec->turncoatTimer != 0)
                                       || (ec->chickenTimer != 0)
                                       || isEnemyHiddenOrCaptive(ec);
             if (ec->creatureData && ec->f3C_health > 0 && ecValidFlags && !ecInOwnCaptiveRoom
@@ -1506,6 +1508,8 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
                                   bestCapture->creature->f0_tagId, tick, moved);
                 recordImpOnRecentArray(tactics->stragglerImpCooldowns, 8, bestImp->f0_tagId, tick, moved);
                 if (moved) {
+                    // v30.0 Wave E15-P1-3: Protect capture-imp from immediate evacuateImps/emerg-save!
+                    recordImpOnRecentArray(tactics->prisonerImpCooldowns, 16, bestImp->f0_tagId, tick, true);
                     --tendancySpeedLeft;
                     aiLog("[smart_ai] straggler-punish: player=%d tick=%u capture-imp tag=%d -> "
                           "unconscious enemy tag=%d(lvl=%d) at (%u,%u) drop=%u,%u",
@@ -2338,10 +2342,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     EnemyInfo enemies[32];
     int enemyCount = 0;
 
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardM1 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardM1 < 32; ++plGuardM1) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextPTag = other->nextIdx;
+        if (nextPTag == pTag) break;
+        pTag = nextPTag;
         if (other == cp->cplayer || other->status != 0) continue;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         bool keeperOwner = (other->f0_tagId != dk2::g_goodPlayerId && other->f0_tagId != dk2::g_neutralPlayerId);
@@ -3315,11 +3322,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int tid = a.c->typeId;
             // v29.0 A10-2: Require hp >= 58% for kite-back so 28t drop-stun doesn't cascade into pull-out (510x)!
             if (a.hpPct < 58) continue;
-            // v28.0 Phase F11 (#59) + v29.0 A15+-4 + A16-38: Never re-drop freshly dropped or slap-speed-buffed casters!
+            // v28.0 Phase F11 (#59) + v29.0 A15+-4 + v30.0 Wave E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slow!)
             if (a.c->lastDroppedCounter < 45u) continue;
-            if (a.c->speedChangeTimer != 0
-                || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
-                    && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
+            if (isSlapDropProtected(cp, a.c, 100)) continue;
             // v29.0 A16-36 (Anti-Self-Stun Kite Math): ONLY kite when enemy melee is genuinely adjacent (dEn <= 2)!
             // Previously kited casters with dEn=8..9 and avg step=3.9 (< 4.4t enemy walk during 40t drop-stun!).
             int adjMelee = countEnemiesWithin(a.x, a.y, 1, true, true);
@@ -3500,9 +3505,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (a.role != DropRole::Melee || a.hpPct < 75 || a.level < 3 || a.c->isInBattleFlag != 0) continue;
                 uint8_t bgTid = a.c->typeId;
                 if (bgTid == 7u || bgTid == 12u || bgTid == 4u) continue;  // No Goblin/Firefly/fragile Mistress as bodyguard!
-                if (a.c->speedChangeTimer != 0
-                    || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
-                        && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
+                if (isSlapDropProtected(cp, a.c, 100)) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
                 if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 240u)) continue;
@@ -3655,6 +3658,16 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     tactics->fairCtaOriginY = (uint16_t) rallyY;
                     tactics->fairCtaStartTick = (int) tick;
                     tactics->fairCtaTotalOriginTick = (int) tick;
+                    // v30.0 Wave E15-P1-5 (BUG-S5-04): Initialize full CTA baselines on last-stand-cta!
+                    tactics->fairCtaStartLosses = tactics->totalArmyLosses;
+                    tactics->fairCtaStartKills = tactics->situation.killsTotal;
+                    tactics->ctaOriginLosses = tactics->totalArmyLosses;
+                    tactics->ctaOriginKills = tactics->situation.killsTotal;
+                    tactics->fairCtaTargetEnemyIdx = -1;
+                    tactics->fairCtaSawCombat = false;
+                    tactics->rollingCtaAdvances = 0u;
+                    tactics->fairCtaNoEnemySinceTick = -1;
+                    tactics->ctaPeakEnemyEhp = 0;
                     tactics->lastLastStandCtaTick = tick;
                     tactics->feintActive = false;
                     ctaActive = true;
@@ -3663,15 +3676,17 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 }
             }
         }
-        if (heartHpPct >= 55) {
+        // v30.0 Wave E15-P0-2 (BUG-S3-02): Outer gate heartHpPct > 0 so <=40% desperation unlocks in
+        // heart-corner-cannon & heart-tank-drop are 100% reachable; Phase A hold-back stays >= 55%!
+        if (heartHpPct > 0) {
             bool outnumberedByPush = (visKeeperEnemyCnt >= 4 && ownHealthyPwr > 0
                                       && visKeeperEnemyPwr * 100 >= ownHealthyPwr * 125);
             // P1 #6: Don't spam heart-corner-cannon when our own army dominates >=1.8x (breaks 4P defensive stalemates!)
             bool dominantOverPush = (ownHealthyPwr > 0 && ownHealthyPwr * 10 >= std::max(1, visKeeperEnemyPwr) * 18);
-            if (outnumberedByPush && minEnHeartDist > 10 && minEnHeartDist <= 26) {
+            if (heartHpPct >= 55 && outnumberedByPush && minEnHeartDist > 10 && minEnHeartDist <= 26) {
                 heartTankHoldBack = true;  // Phase A: stop bleeding into outer halls — gather fist!
             } else if (!dominantOverPush && visKeeperEnemyCnt >= 3 && minEnHeartDist <= 10 && tendancySpeedLeft > 0
-                       && (outnumberedByPush || visKeeperEnemyPwr * 100 >= std::max(1, ownHealthyPwr) * 110)) {
+                       && (heartHpPct <= 55 || outnumberedByPush || visKeeperEnemyPwr * 100 >= std::max(1, ownHealthyPwr) * 110)) {
                 // Phase B: Enemy is AT our Heart!
                 // v27.0 GRANDMASTER "CORNER CANNON" ("Стрелковая пушка из угла в угол"):
                 // Stack ALL ranged/magic casters onto ONE exact safe back-corner tile behind the Heart so they
@@ -3883,9 +3898,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         }
                     }
                 }
+                // v30.0 Wave E15-P0-2 (BUG-S3-02): Narrow Anti-Trickle strictly to true trickle into empty hall
+                // (minEnHeartDist > 5, ownNearHeartPwrH < 8000, readyHeartTanksH in 1..2 -> kills ready=0 fake logs & ASLEEP-IN-SIEGE!).
                 bool antiTrickleBlockH = (heartHpPct >= 40 && totalHealthyOwnH > 2
+                                          && minEnHeartDist > 5 && ownNearHeartPwrH < 8000
                                           && visKeeperEnemyPwr >= std::max(1, ownNearHeartPwrH) * 3
-                                          && readyHeartTanksH < 3);
+                                          && readyHeartTanksH > 0 && readyHeartTanksH < 3);
                 if (antiTrickleBlockH) {
                     if (tactics->lastE14AntiTrickleLogTick == 0u || tick < tactics->lastE14AntiTrickleLogTick
                         || (tick - tactics->lastE14AntiTrickleLogTick) >= 240u) {
@@ -4030,7 +4048,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             }
                             continue;
                         }
-                        if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0
+                        if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u
                             || a.c->f0_tagId == slappedMistressTagThisTick
                             || isSlapDropProtected(cp, a.c, 100)) continue;
                         if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
@@ -4872,10 +4890,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         int raidDropX = -1, raidDropY = -1;
         uint8_t raidRoomType = 0;
         int bestRaidScore = INT32_MIN;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardM2 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardM2 < 32; ++plGuardM2) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextPTag = other->nextIdx;
+            if (nextPTag == pTag) break;
+            pTag = nextPTag;
             if (other == cp->cplayer || other->status != 0) continue;
             if (other->f0_tagId == dk2::g_goodPlayerId || other->f0_tagId == dk2::g_neutralPlayerId) continue;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
@@ -4997,10 +5018,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         tactics->lastAntiImpHarassScanTick = tick;
         int harassX = -1, harassY = -1;
         int bestHarassSc = 0;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardM3 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardM3 < 32; ++plGuardM3) {
             auto *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextPTag = other->nextIdx;
+            if (nextPTag == pTag) break;
+            pTag = nextPTag;
             if (other == cp->cplayer || other->status != 0) continue;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             forEachOwnedCreatureSafe(other, [&](dk2::CCreature *ec) -> bool {
@@ -5041,8 +5065,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int chaserSc = INT32_MIN;
             for (const AllyInfo &a : allies) {
                 if (!a.pickable || a.isScout || a.inRecovery || a.busyEco || a.hpPct < 75) continue;
-                // v30.0 E3-2 (BUG-S3-01): Never rip active frontline defenders/fresh drops off combat to chase Imps!
-                if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0) continue;
+                // v30.0 E3-2 + E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slowed units!)
+                if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u
+                    || isSlapDropProtected(cp, a.c, 100)) continue;
                 if (countEnemiesWithin(a.x, a.y, 4, false, false) > 0) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick) || isWoundedRecoveryActive(cp, a.c)) continue;
                 if (a.c->typeId == 7u || a.c->typeId == 12u || a.c->typeId == 10u) continue;

@@ -2869,8 +2869,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                             continue;
                         }
                         if (isTileHeartConnectedBr((int) poi.x, (int) poi.y)) continue;
-                        if (isGridCellVisible(visGrid, visW, visH, (int) poi.x, (int) poi.y)
-                            || isTileExplored(*tactics, (int) poi.x, (int) poi.y)) {
+                        // v30.0 Wave E15-P0-4 (BUG-S5-02): Live tile ownership STRICTLY under visGrid (0 fog maphack!)
+                        if (isGridCellVisible(visGrid, visW, visH, (int) poi.x, (int) poi.y)) {
                             dk2::MyMapElement *pmeB = cp->world->v_getMapElem((int) poi.x, (int) poi.y);
                             if (pmeB) {
                                 uint16_t pOwnB = (uint16_t) (pmeB->_playerIdFFF & 0x0FFFu);
@@ -2910,8 +2910,11 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                     dk2::MyMapElement *lme = cp->world->v_getMapElem(landX, landY);
                     if (!lme) continue;
                     uint8_t lTerr = lme->arr6DA4A8_idx;
-                    uint16_t lOwner = (uint16_t) (lme->_playerIdFFF & 0x0FFFu);
-                    uint16_t lRoom = (uint16_t) (lme->_roomIdFFF & 0x0FFFu);
+                    // v30.0 Wave E15-P0-4 (BUG-S5-02): Read live ownership/roomId STRICTLY when land tile is currently
+                    // visible in visGrid (static terrain water/lava/gems remains on shoreKnown; 0 dark-fog maphack!).
+                    bool landVisNow = isGridCellVisible(visGrid, visW, visH, landX, landY);
+                    uint16_t lOwner = landVisNow ? (uint16_t) (lme->_playerIdFFF & 0x0FFFu) : 0u;
+                    uint16_t lRoom = landVisNow ? (uint16_t) (lme->_roomIdFFF & 0x0FFFu) : 0u;
                     dk2::MyTerrainDataObj *ltd = cp->world->v_f70_508DD0_getTerrainDataObj(lTerr);
 
                     // Reject impenetrable / non-diggable solid rock (allow diggable Earth/Gold/Gems with 0x08!)
@@ -2919,26 +2922,26 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                          && (lTerr == kTerrainWater || lTerr == kTerrainLava));
                     if (!openSeaProbe && (!ltd || lTerr == kTerrainImpenetrableRock
                         || ((ltd->_flags & 0x01) != 0 && (ltd->_flags & 0x08) == 0))) continue;
-                    if (!openSeaProbe && lOwner == myTag) continue;
+                    if (!openSeaProbe && landVisNow && lOwner == myTag) continue;
 
-                    bool isEnemy = (!openSeaProbe && lOwner != 0 && lOwner != dk2::g_neutralPlayerId
+                    bool isEnemy = (!openSeaProbe && landVisNow && lOwner != 0 && lOwner != dk2::g_neutralPlayerId
                                     && lOwner != dk2::g_goodPlayerId
                                     && lOwner < 4096u && dk2::sceneObjectsPresent[lOwner]
                                     && cp->cplayer->fun_4BF390(lOwner) != 0);
-                    bool isReadyHeroShore = (!openSeaProbe && lOwner == dk2::g_goodPlayerId
+                    bool isReadyHeroShore = (!openSeaProbe && landVisNow && lOwner == dk2::g_goodPlayerId
                                              && bridgeInv.prison.rooms > 0
                                              && bridgeArmy >= 6);
                     bool nearGemShore = (lTerr == kTerrainGems);
                     bool visNeutralPortal = false;
                     bool visNeutralManaVault = (lTerr == kTerrainNeutralManaVault);
-                    // v29.0 A16-90c: Scan r<=5 around shore (landX,landY) strictly on explored/visible tiles for a
-                    // neutral Portal (Entrance) or ManaVault so a 1-2 tile dirt rim in front of the Portal never
-                    // hides it from bridge selection (fixes AI_MireDelta 4-tile river screenshot)!
+                    // v29.0 A16-90c + v30.0 E15-P0-4: Static terrain (Gems/ManaVault) on explored/visible;
+                    // live Portal ownership (grm->playerId) STRICTLY under isGridCellVisible!
                     if (span <= 7) {
                         int scR = 5;
                         for (int gy = std::max(1, landY - scR); gy <= std::min(mapH - 2, landY + scR); ++gy) {
                             for (int gx = std::max(1, landX - scR); gx <= std::min(mapW - 2, landX + scR); ++gx) {
-                                if (!isTileExplored(*tactics, gx, gy) && !isGridCellVisible(visGrid, visW, visH, gx, gy)) continue;
+                                bool gVisNow = isGridCellVisible(visGrid, visW, visH, gx, gy);
+                                if (!gVisNow && !isTileExplored(*tactics, gx, gy)) continue;
                                 dk2::MyMapElement *gme = cp->world->v_getMapElem(gx, gy);
                                 if (!gme) continue;
                                 if (!nearGemShore && std::max(std::abs(gx - landX), std::abs(gy - landY)) <= 3
@@ -2948,7 +2951,7 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                                 if (!visNeutralManaVault && gme->arr6DA4A8_idx == kTerrainNeutralManaVault) {
                                     visNeutralManaVault = true;
                                 }
-                                if (!visNeutralPortal) {
+                                if (!visNeutralPortal && gVisNow) {
                                     uint16_t grTag = (uint16_t) (gme->_roomIdFFF & 0x0FFFu);
                                     if (grTag != 0u && isValidRoomTag(grTag)) {
                                         const dk2::CRoom *grm = (const dk2::CRoom *) dk2::sceneObjects[grTag];

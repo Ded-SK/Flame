@@ -4802,15 +4802,17 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                         }
                     }
                     bool e12KillboxSlot = false;
+                    // v30.0 Wave E15-P2-7 (BUG-S8-03): Check Lightning(6) availability on map for Freeze(7) fallback!
+                    bool lightningAvailHeart = (cp->cplayer->fun_4BAE30(6u) == 3);
                     if (!enableDoors() && nearHeartSpot) {
-                        // v31.0 Wave E12-3: Deterministic 5-slot Heart Killbox order:
+                        // v30.0 Wave E12-3: Deterministic 5-slot Heart Killbox order:
                         //   Slot 1-2: 2x Sentry(3) -> Slot 3: 1x Fear(8) -> Slot 4: 1x Lightning(6) -> Slot 5: 1x Freeze(7)
                         if (ownedHeartSentries < 2) {
                             if (tt == 3) { score += 520; e12KillboxSlot = true; }
                             else if (tt == 6 || tt == 7) score -= 180;
                         } else if (ownedHeartFears == 0 && allowHeartFear) {
                             if (tt == 8) { score += 680; e12KillboxSlot = true; }
-                        } else if (ownedHeartLightnings == 0 && manaTurretAllowed) {
+                        } else if (ownedHeartLightnings == 0 && manaTurretAllowed && lightningAvailHeart) {
                             if (tt == 6) { score += 540; e12KillboxSlot = true; }
                         } else if (ownedHeartFreezes == 0 && manaTurretAllowed) {
                             if (tt == 7) { score += 520; e12KillboxSlot = true; }
@@ -4819,7 +4821,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                     bool wantFreezeCombo = (tt == 7 && !hasFreezeNear4 && (hasSentryNear4 || hasLightningNear4)
                                             && ((!enableDoors() && nearHeartSpot)
                                                 ? (ownedHeartSentries >= 2 && ownedHeartFears >= 1
-                                                   && (ownedHeartLightnings >= 1 || !manaTurretAllowed))
+                                                   && (ownedHeartLightnings >= 1 || !manaTurretAllowed || !lightningAvailHeart))
                                                 : (ownedSentries + ownedLightnings >= 2)));
                     if (wantFreezeCombo) {
                         score += (tactics->archetype == PlayerTactics::KeeperArchetype::Trapmaster) ? 210 : 145;
@@ -5886,13 +5888,24 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         add(urgentHeartPocket ? 790 : 710, &tickSmartForwardTreasury);
     }
 
-    // 9. OffensiveCloser: flanking breach toward fortified enemy base (700)
-    if (smartOffensiveCloser() && !isPeaceTruceActive(tick) && tick >= 3600u
-        && (tactics->lastFlankDigTick == 0u || tick < tactics->lastFlankDigTick
-            || (tick - tactics->lastFlankDigTick) >= 360u)) {
-        int u = (tactics->stalemateBreakActive
-                 || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 745 : 700;
-        add(u, &tickSmartOffensiveCloser);
+    // 9. OffensiveCloser: Tremor wall-breach dig (840), flanking breach & proactive closer CTA (700/745)
+    // v30.0 Wave E15-P1-9 (BUG-S8-01): Unblock UtilityBus on pendingTremorDig, flankDigDue (240u) OR proCtaDue (150u)!
+    if (smartOffensiveCloser() && !isPeaceTruceActive(tick)) {
+        bool pendingTremorDig = (tactics->pendingBreachDigX >= 0 && tactics->pendingBreachDigTick > 0u
+                                 && tick >= tactics->pendingBreachDigTick);
+        bool flankDigDue = (tick >= 3600u
+                            && (tactics->lastFlankDigTick == 0u || tick < tactics->lastFlankDigTick
+                                || (tick - tactics->lastFlankDigTick) >= 240u));
+        bool proCtaDue = (tick >= 2400u && (cp->flags & MCPF_CallToArmsInUse) == 0
+                          && (tactics->lastProactiveCtaTick == 0u || tick < tactics->lastProactiveCtaTick
+                              || (tick - tactics->lastProactiveCtaTick) >= 150u));
+        if (pendingTremorDig || flankDigDue || proCtaDue) {
+            int u = pendingTremorDig
+                    ? 840
+                    : ((tactics->stalemateBreakActive
+                        || tactics->activeOpPlan == PlayerTactics::OpPlan::PressAdvantage) ? 745 : 700);
+            add(u, &tickSmartOffensiveCloser);
+        }
     }
 
     // 9b. v27.0 Wave 2 Breach Orchestrator (Feint & Pincer + Horny Spearhead!)

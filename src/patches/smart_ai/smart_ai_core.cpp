@@ -552,15 +552,27 @@ namespace patch::smart_ai::detail {
 
     void rememberEvacAttempt(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success) {
         if (!tag) return;
-        for (RecentEvacAttempt &attempt : tactics.evacAttempts) {
-            if (!attempt.used || attempt.tag != tag) continue;
-            attempt.tick = tick;
-            attempt.success = success;
-            return;
-        }
         constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.evacAttempts) / sizeof(tactics.evacAttempts[0]));
-        RecentEvacAttempt &slot = tactics.evacAttempts[tactics.evacAttemptNext % kCap];
-        tactics.evacAttemptNext = (tactics.evacAttemptNext + 1u) % kCap;
+        int targetIdx = -1;
+        int oldestIdx = 0;
+        uint32_t oldestTick = UINT32_MAX;
+        for (uint32_t i = 0; i < kCap; ++i) {
+            RecentEvacAttempt &attempt = tactics.evacAttempts[i];
+            if (attempt.used && attempt.tag == tag) {
+                attempt.tick = tick;
+                attempt.success = success;
+                return;
+            }
+            if (!attempt.used && targetIdx < 0) {
+                targetIdx = (int) i;
+            } else if (attempt.used && attempt.tick <= oldestTick) {
+                oldestTick = attempt.tick;
+                oldestIdx = (int) i;
+            }
+        }
+        int dst = (targetIdx >= 0) ? targetIdx : oldestIdx;
+        RecentEvacAttempt &slot = tactics.evacAttempts[dst];
+        tactics.evacAttemptNext = (uint32_t) ((dst + 1) % (int) kCap);
         slot.tag = tag;
         slot.tick = tick;
         slot.success = success;
@@ -588,16 +600,29 @@ namespace patch::smart_ai::detail {
     void rememberWoundedRecovery(PlayerTactics &tactics, uint16_t tag, uint32_t tick,
                                  int graceTicks) {
         if (!tag || graceTicks <= 0) return;
-        for (WoundedRecovery &recovery : tactics.recoveries) {
-            if (!recovery.used || recovery.tag != tag) continue;
-            recovery.startTick = tick;
-            recovery.endTick = tick + (uint32_t) graceTicks;
-            recovery.used = true;
-            return;
-        }
         constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.recoveries) / sizeof(tactics.recoveries[0]));
-        WoundedRecovery &slot = tactics.recoveries[tactics.recoveryNext % kCap];
-        tactics.recoveryNext = (tactics.recoveryNext + 1u) % kCap;
+        int targetIdx = -1;
+        int oldestIdx = 0;
+        uint32_t oldestEnd = UINT32_MAX;
+        for (uint32_t i = 0; i < kCap; ++i) {
+            WoundedRecovery &recovery = tactics.recoveries[i];
+            if (recovery.used && recovery.tag == tag) {
+                recovery.startTick = tick;
+                recovery.endTick = tick + (uint32_t) graceTicks;
+                recovery.used = true;
+                return;
+            }
+            bool expired = (!recovery.used || tick < recovery.startTick || tick >= recovery.endTick);
+            if (expired && targetIdx < 0) {
+                targetIdx = (int) i;
+            } else if (!expired && recovery.endTick <= oldestEnd) {
+                oldestEnd = recovery.endTick;
+                oldestIdx = (int) i;
+            }
+        }
+        int dst = (targetIdx >= 0) ? targetIdx : oldestIdx;
+        WoundedRecovery &slot = tactics.recoveries[dst];
+        tactics.recoveryNext = (uint32_t) ((dst + 1) % (int) kCap);
         slot.tag = tag;
         slot.startTick = tick;
         slot.endTick = tick + (uint32_t) graceTicks;
@@ -638,15 +663,28 @@ namespace patch::smart_ai::detail {
 
     void rememberImpMove(PlayerTactics &tactics, uint16_t tag, uint32_t tick, bool success, int cooldown) {
         if (!tag || cooldown <= 0) return;
-        for (RecentImpMove &move : tactics.impMoves) {
-            if (!move.used || move.tag != tag) continue;
-            move.tick = tick;
-            move.success = success;
-            return;
-        }
         constexpr uint32_t kCap = (uint32_t) (sizeof(tactics.impMoves) / sizeof(tactics.impMoves[0]));
-        RecentImpMove &slot = tactics.impMoves[tactics.impMoveNext % kCap];
-        tactics.impMoveNext = (tactics.impMoveNext + 1u) % kCap;
+        int targetIdx = -1;
+        int oldestIdx = 0;
+        uint32_t oldestTick = UINT32_MAX;
+        for (uint32_t i = 0; i < kCap; ++i) {
+            RecentImpMove &move = tactics.impMoves[i];
+            if (move.used && move.tag == tag) {
+                move.tick = tick;
+                move.success = success;
+                return;
+            }
+            bool expired = (!move.used || tick < move.tick || (tick - move.tick) >= (uint32_t) cooldown);
+            if (expired && targetIdx < 0) {
+                targetIdx = (int) i;
+            } else if (!expired && move.tick <= oldestTick) {
+                oldestTick = move.tick;
+                oldestIdx = (int) i;
+            }
+        }
+        int dst = (targetIdx >= 0) ? targetIdx : oldestIdx;
+        RecentImpMove &slot = tactics.impMoves[dst];
+        tactics.impMoveNext = (uint32_t) ((dst + 1) % (int) kCap);
         slot.tag = tag;
         slot.tick = tick;
         slot.success = success;
@@ -708,6 +746,7 @@ namespace patch::smart_ai::detail {
     const char *recoveryRoomName(int roomType) {
         switch (roomType) {
         case kRoomLair: return "Lair";
+        case kRoomHatchery: return "Hatchery";
         case kRoomTemple: return "Temple";
         default: return "room";
         }
@@ -3054,8 +3093,8 @@ void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const 
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
     beginMatchLogFile(currentMap, isLoadedSave, savePath);
     int playMode = (int) dk2::MyResources_instance.gameCfg.useFe_playMode;
-    // v29.0 A16-112: Embed active launcher/config profile directly in match-start: (+0 extra lines!)
-    aiLog("[smart_ai] match-start: version=Ded_AI_v29.0 (%s %s) map=%ls playMode=%d loadedSave=%d save=%s tick=%u entropy=%u (worldSeed=%u) "
+    // v29.0 A16-112 + v30.0 Wave E15-P2-4: Unified Ded_AI_v30.0 version banner!
+    aiLog("[smart_ai] match-start: version=Ded_AI_v30.0 (%s %s) map=%ls playMode=%d loadedSave=%d save=%s tick=%u entropy=%u (worldSeed=%u) "
           "cfg=(doors=%d traps=%d heroes=%d brief=%d arenaSep=%d compat=%d truce=%d spec=%d)",
           __DATE__, __TIME__, currentMap.c_str(), playMode, (int) isLoadedSave,
           (savePath && savePath[0]) ? savePath : "-",
@@ -3092,7 +3131,7 @@ void patch::smart_ai::onLoadGame(dk2::CWorld *world, const char *savePath) {
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
     beginMatchLogFile(currentMap, true, savePath);
-    aiLog("[smart_ai] === GAME LOADED (in-game): version=Ded_AI_v29.0 (%s %s) save=%s map=%ls tick=%u ===",
+    aiLog("[smart_ai] === GAME LOADED (in-game): version=Ded_AI_v30.0 (%s %s) save=%s map=%ls tick=%u ===",
           __DATE__, __TIME__,
           (savePath && savePath[0]) ? savePath : "-",
           currentMap.c_str(),
@@ -3619,11 +3658,16 @@ bool patch::smart_ai::isSlapDropProtected(dk2::MyComputerPlayer *cp,
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return false;
     uint32_t tick = cp->world->getGameTick();
+    // v30.0 Wave E15-P0-1 (BUG-S2-01+S3-01, DKII-DX.EXE 0x0048BC48 vs 0x004B01FB):
+    // Distinguish genuine Slap speed buff (writes workFasterTimer != 0 & stateFlags2 0x10000 == 0)
+    // from enemy Slow/Freeze/Speed spells (workFasterTimer == 0, Slow sets stateFlags2 |= 0x00010000u)!
     bool onRing = wasTagOnCooldown(tactics->slapProtectCooldowns, 16, creature->f0_tagId, tick, 80u);
-    bool speedBuffed = (creature->speedChangeTimer != 0)
-                       || (creature->lastSlapTick > 0 && tick >= (uint32_t) creature->lastSlapTick
-                           && (tick - (uint32_t) creature->lastSlapTick) < 80u);
-    if (onRing || speedBuffed) {
+    bool slapSpeedActive = (creature->speedChangeTimer != 0
+                            && creature->workFasterTimer != 0
+                            && (creature->stateFlags2 & 0x00010000u) == 0u);
+    bool recentSlap = (creature->lastSlapTick > 0 && tick >= (uint32_t) creature->lastSlapTick
+                       && (tick - (uint32_t) creature->lastSlapTick) < 80u);
+    if (onRing || slapSpeedActive || recentSlap) {
         if (tactics->lastE14SlapShieldLogTick == 0u || tick < tactics->lastE14SlapShieldLogTick
             || (tick - tactics->lastE14SlapShieldLogTick) >= 240u) {
             tactics->lastE14SlapShieldLogTick = tick;
@@ -4819,8 +4863,8 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
             int distFromThreat = std::max(std::abs(tx - threatX), std::abs(ty - threatY));
 
             int score = (wd <= (uint8_t) maxDropWalk) ? (-(int) wd * 20) : 0;
-            // v28.0 Phase F11 (#55): Strongly penalize tiles near a visible invulnerable Horned Reaper!
-            int reaperAvoidR = (role == DropRole::RangedOrMagic) ? 4 : 3;
+            // v28.0 Phase F11 (#55) + v30.0 Wave E15-P2-3: Unified Reaper avoidance radius r = 4!
+            int reaperAvoidR = 4;
             for (int ri = 0; ri < enemyCount; ++ri) {
                 if (enemies[ri].isReaper
                     && std::max(std::abs(enemies[ri].x - tx), std::abs(enemies[ri].y - ty)) <= reaperAvoidR) {
@@ -5315,8 +5359,14 @@ bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCre
     HotPoint hotPoints[16];
     int hotCount = collectHotPoints(cp, hotPoints, (int) (sizeof(hotPoints) / sizeof(hotPoints[0])));
     uint16_t recDropX = 0, recDropY = 0;
-    const int roomTypes[] = {kRoomLair, kRoomTemple};
+    // v30.0 Wave E15-P2-2 (BUG-S2-03): Evacuate wounded fighters strictly to real healing rooms {Lair, Hatchery}
+    // (skipping Lair/Hatchery for Skeletons & Hatchery for Vampires; NEVER dropping wounded into non-healing Temple!).
+    bool isSkelRec = isSkeletonCreature(creature);
+    bool isVampRec = isVampireCreature(creature);
+    const int roomTypes[] = {kRoomLair, kRoomHatchery};
     for (int roomType : roomTypes) {
+        if (isSkelRec) continue;
+        if (isVampRec && roomType == kRoomHatchery) continue;
         bool allowFull = (roomType == kRoomLair);
         dk2::CRoom *room = findBestSafeOwnRoom(cp, roomType, true, allowFull, hotPoints, hotCount, tick,
                                                creature->roomId);
@@ -5373,16 +5423,18 @@ bool patch::smart_ai::moveWoundedToRecovery(dk2::MyComputerPlayer *cp, dk2::CCre
     }
 
     if (!result.moved && heart) {
-        result.tileX = heart->x;
-        result.tileY = heart->y;
-        result.moved = dropCreatureAt(cp, creature, heart->x, heart->y);
+        uint16_t safeHX = heart->x, safeHY = heart->y;
+        findNearestSafeOwnDropTile(cp, creature, heart->x, heart->y, 4, safeHX, safeHY);
+        result.tileX = safeHX;
+        result.tileY = safeHY;
+        result.moved = dropCreatureAt(cp, creature, safeHX, safeHY);
         result.usedHeart = result.moved;
         if (recoveryRoom && result.moved) {
             // handled below
         } else if (!recoveryRoom && result.moved) {
-            aiLog("[smart_ai] wounded evacuation: tick=%u no free Lair/Temple, creature tag %d "
+            aiLog("[smart_ai] wounded evacuation: tick=%u no free Lair/Hatchery, creature tag %d "
                   "hp=%d%% moved to the dungeon heart %d,%d",
-                  tick, creature->f0_tagId, healthPercent, (int) heart->x, (int) heart->y);
+                  tick, creature->f0_tagId, healthPercent, (int) safeHX, (int) safeHY);
         }
     }
 

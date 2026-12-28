@@ -477,10 +477,13 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
     bool emergencySpellMode = siegeAlarm || tactics->situation.heartInDanger || hasActiveThreat(cp);
     dk2::CCreature *possessedIntruders[4] = {};
     int possessedIntruderCount = 0;
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && possessedIntruderCount < 4; ) {
+    int plGuardS1 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && possessedIntruderCount < 4 && plGuardS1 < 32; ++plGuardS1) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextPTag = other->nextIdx;
+        if (nextPTag == pTag) break;
+        pTag = nextPTag;
         if (other == cp->cplayer || other->status != 0) continue;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         uint16_t pCreTag = other->creaturePossessed;
@@ -596,14 +599,21 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         }
     }
 
+    // v30.0 Wave E15-P1-2 (BUG-S4-01): Hoist getFairVisibilityGrid ABOVE anchorCount==0 & validate all
+    // siege/respondToAttack/heart anchors via visGrid enemy presence (prevents stale ghost emergencySpellMode!).
+    int visW = 0;
+    int visH = 0;
+    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
+
     uint16_t siegeAnchorsX[8] = {};
     uint16_t siegeAnchorsY[8] = {};
     int siegeAnchorCount = 0;
     if (anchorCount == 0) {
         if (!emergencySpellMode && possessedIntruderCount == 0) return tendancySpeedLeft;
         if (emergencySpellMode) {
-            auto pushSiegeAnchor = [&](uint16_t ax, uint16_t ay) {
+            auto pushSiegeAnchor = [&](uint16_t ax, uint16_t ay, int visRad) {
                 if ((ax == 0 && ay == 0) || siegeAnchorCount >= 8) return;
+                if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, (int) ax, (int) ay, visRad) <= 0) return;
                 for (int si = 0; si < siegeAnchorCount; ++si) {
                     if (siegeAnchorsX[si] == ax && siegeAnchorsY[si] == ay) return;
                 }
@@ -611,20 +621,27 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 siegeAnchorsY[siegeAnchorCount] = ay;
                 ++siegeAnchorCount;
             };
-            pushSiegeAnchor(tactics->siegeAlarmX, tactics->siegeAlarmY);
+            if (siegeAlarm) {
+                pushSiegeAnchor(tactics->siegeAlarmX, tactics->siegeAlarmY, 10);
+            }
             for (int ti = 0; ti < 3; ++ti) {
                 if (cp->respondToAttack[ti]._threatLevel > 0) {
-                    pushSiegeAnchor(cp->respondToAttack[ti].x, cp->respondToAttack[ti].y);
+                    pushSiegeAnchor(cp->respondToAttack[ti].x, cp->respondToAttack[ti].y, 8);
                 }
             }
-            dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
-            if (heart) pushSiegeAnchor(heart->x, heart->y);
+            if (siegeAlarm || tactics->situation.heartInDanger) {
+                dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+                if (heart) pushSiegeAnchor(heart->x, heart->y, 10);
+            }
             if (siegeAnchorCount == 0 && possessedIntruderCount == 0) return tendancySpeedLeft;
 
-            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            int plGuardS2 = 0;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardS2 < 32; ++plGuardS2) {
                 dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!other) break;
-                pTag = other->nextIdx;
+                uint16_t nextPTag = other->nextIdx;
+                if (nextPTag == pTag) break;
+                pTag = nextPTag;
                 if (other == cp->cplayer || other->status != 0) continue;
                 if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
                 if (enemyPlayerCount < (int) (sizeof(enemyPlayers) / sizeof(enemyPlayers[0]))) {
@@ -633,10 +650,6 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             }
         }
     }
-
-    int visW = 0;
-    int visH = 0;
-    const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
     // 10 tiles in Q12 squared units matches def_503060 (0x19000 at 005033C4).
     constexpr int kCombatSpellRadiusSqQ12 = 0x19000;
@@ -820,21 +833,23 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                 cand.nearbyEnemies = nearEnH;
                 cand.allyCluster = nearAlH;
             }
-            // v30.0 Wave E6-1 (Model M1): Never burn 5,000 mana healing a creature already safely
-            // regenerating in own Lair/Hatchery OR walking to its own bed/chicken under woundedRecovery
-            // with 0 visible enemies in r<=4 and !inBattle (if it re-enters combat, nearbyEnemies>0 or
-            // isInBattleFlag!=0 immediately unlocks Heal!); exempt Skeletons and overcap dump (>=90%).
+            // v30.0 Wave E6-1 + E15-P1-2 (BUG-S4-01): Never burn 5,000 mana healing a creature already safely
+            // regenerating in own Lair/Hatchery OR freshly dropped (<45t stale isInBattleFlag!) under woundedRecovery
+            // with 0 visible enemies in r<=4; exempt Skeletons and overcap dump (>=90%).
             int healManaPct = (cp->cplayer->maxMana > 0)
                               ? (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) : 100;
-            if (cand.nearbyEnemies == 0 && ally->isInBattleFlag == 0 && healManaPct < 90
+            bool safeAtHomeFromBattle = (ally->isInBattleFlag == 0 || ally->lastDroppedCounter < 45u);
+            if (cand.nearbyEnemies == 0 && safeAtHomeFromBattle && healManaPct < 90
                 && (isCreatureInOwnHealingRoom(cp->world, cp->cplayer->f0_tagId, ally)
                     || (!isSkeletonCreature(ally) && isWoundedRecoveryActive(cp, ally)))) {
                 continue;
             }
-            // v29.0 A16-30: Cut quiet-Heal & high-HP heal-stall waste!
-            // Skip >35% HP units outside battle & melee, >45% ranged with nearby==0, and >48% regular (>55% VIP)
-            // below 100k mana (or >38% regular below 35k mana) so battles resolve decisively via Turncoat/Inferno/Bolt/Horny!
+            // v29.0 A16-30 + v30.0 Wave E15-P2-5 (BUG-S4-02): Hoist E12-5 low-mana non-VIP Heal filter into
+            // healCandidates collection BEFORE emergencyHealOnly so non-VIP >35%/40% units never block offensive spells!
             if (!tactics->situation.heartInDanger) {
+                if (healManaPct < 50 && !isVipHeal && hp > (((int) ally->level <= 2) ? 35 : 40)) {
+                    continue;
+                }
                 if (cand.nearbyEnemies == 0 && ally->isInBattleFlag == 0
                     && hp > 35 && cp->cplayer->mana < 130000) {
                     continue;
@@ -1468,10 +1483,13 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             int enemyCtaX[4] = {}, enemyCtaY[4] = {};
             int enemyCtaCount = 0;
             if (infernoUnlocked) {
-                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && enemyCtaCount < 4; ) {
+                int plGuardS3 = 0;
+                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && enemyCtaCount < 4 && plGuardS3 < 32; ++plGuardS3) {
                     dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                     if (!other) break;
-                    pTag = other->nextIdx;
+                    uint16_t nextPTag = other->nextIdx;
+                    if (nextPTag == pTag) break;
+                    pTag = nextPTag;
                     if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
                     uint16_t fTag = other->callToArmsTag;
                     if (fTag > 0u && fTag < 4096u && dk2::sceneObjectsPresent[fTag]) {
@@ -2092,8 +2110,9 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
     }
 
     const char *dismissReason = nullptr;
+    // v30.0 Wave E15-P2-6 (BUG-S4-03): Fallback to 500u (not 0u) when loaded from save so pre-existing Horny isn't locked!
     uint32_t reaperAge = (tactics->hornyAttempted && tick >= tactics->lastHornyTick)
-                         ? (tick - tactics->lastHornyTick) : 0u;
+                         ? (tick - tactics->lastHornyTick) : 500u;
     bool offCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0 && !tactics->situation.heartInDanger);
     if (noTargets && tactics->reaperIdleSinceTick > 0u && (tick - tactics->reaperIdleSinceTick) >= 50u) {
         dismissReason = "no-targets-idle";
@@ -2429,10 +2448,13 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
         auto scanEnemiesAround = [&](int sx, int sy, int rad, int &outCnt, int &outPwr) {
             outCnt = 0;
             outPwr = 0;
-            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            int plGuardS4 = 0;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardS4 < 32; ++plGuardS4) {
                 dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!other) break;
-                pTag = other->nextIdx;
+                uint16_t nextPTag = other->nextIdx;
+                if (nextPTag == pTag) break;
+                pTag = nextPTag;
                 if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
                 for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                     if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || isEnemyHiddenOrCaptive(ec)) continue;
@@ -2450,10 +2472,13 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
         // v26.0 Wave 4F (#44) + v29.0 A6-12: Count strictly openly-reachable visible enemies & rawPower1v1
         // near anchor (r<=8), excluding unconscious bodies!
         scanEnemiesAround((int) chkX, (int) chkY, 8, visEnemiesAtAnchor, visEnemyPowerAtAnchor);
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardS5 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardS5 < 32; ++plGuardS5) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextPTag = other->nextIdx;
+            if (nextPTag == pTag) break;
+            pTag = nextPTag;
             if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
             if (!hasReachableEnemyHeartNear || !hasReachableEnemyRoomNear) {
                 uint16_t rTagH = other->roomList;
@@ -2623,10 +2648,13 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                     bool adjLockedDoor = false;
                     static const int kH4[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
                     auto isRealDoorAt = [&](int qx, int qy) -> bool {
-                        for (uint16_t pT = cp->world->playerList.allocatedList; pT != 0; ) {
+                        int plGuardS6 = 0;
+                        for (uint16_t pT = cp->world->playerList.allocatedList; pT != 0 && plGuardS6 < 32; ++plGuardS6) {
                             auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pT);
                             if (!pl) break;
-                            pT = pl->nextIdx;
+                            uint16_t nextPT = pl->nextIdx;
+                            if (nextPT == pT) break;
+                            pT = nextPT;
                             uint16_t dT = (uint16_t) pl->ownedDoor_first;
                             for (int dg = 0; dg < 64 && dT > 0 && dT < 4096u; ++dg) {
                                 auto *dr = (dk2::CDoor *) getSceneObjectSafe(dT);
@@ -2748,6 +2776,10 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                 tactics->fairCtaNoEnemySinceTick = -1;
                 tactics->fairCtaSawCombat = true;
                 tactics->fairCtaStartLosses = tactics->totalArmyLosses;
+                tactics->fairCtaStartKills = tactics->situation.killsTotal;
+                tactics->ctaOriginLosses = tactics->totalArmyLosses;
+                tactics->ctaOriginKills = tactics->situation.killsTotal;
+                tactics->fairCtaTargetEnemyIdx = -1;
                 tactics->rollingCtaAdvances = 0;
                 tactics->fairCtaTargetX = (uint16_t) (summonPos.x >> 12);
                 tactics->fairCtaTargetY = (uint16_t) (summonPos.y >> 12);

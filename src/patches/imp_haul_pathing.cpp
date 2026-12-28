@@ -192,8 +192,10 @@ namespace {
         if (isSmartAiPlayer) {
             return patch::smart_ai::isTileFairlyKnownForPlayer(owner, tx, ty);
         }
-        // Human player (computerPlayerOn == 0): native DK2 explored bit 0x2000 on _playerIdFFF + own sight!
-        if (owner->computerPlayerOn == 0u && me && (me->_playerIdFFF & 0x2000) != 0) {
+        // Human player (computerPlayerOn == 0): native DK2 explored bit 0x2000 strictly in non-MP (useFe_playMode != 3)!
+        // v30.0 Wave E15-P0-3 (BUG-S5-01): Client-local 0x2000 bit differs per peer in MP -> Lockstep desync guard!
+        if (owner->computerPlayerOn == 0u && dk2::MyResources_instance.gameCfg.useFe_playMode != 3
+            && me && (me->_playerIdFFF & 0x2000) != 0) {
             return true;
         }
         return g_haul.visStamp[ty * mapW + tx] == g_haul.visGen;
@@ -350,7 +352,16 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
     auto *c = reinterpret_cast<dk2::CCreature *>(reinterpret_cast<uint8_t *>(nav) - 0x124);
     if (!c || c->fE_type != 0u || c->typeId != 1u || !c->f26_pPlayer_owner) return 0;
 
-    int st = (g_pendingGotoNextState >= 0) ? g_pendingGotoNextState : c->cstate.utilityNewState;
+    // v30.0 Wave E15-P1-6 (BUG-S5-05): When falling back to stale cstate.utilityNewState (g_pendingGotoNextState < 0),
+    // strictly require curSt in [6..9] AND active cargo (draggingId for 0x2D/0x2B, carryingId for 0x21)!
+    int st = g_pendingGotoNextState;
+    if (st < 0) {
+        uint32_t curSt = c->cstate.currentStateId;
+        if (curSt < 6u || curSt > 9u) return 0;
+        st = c->cstate.utilityNewState;
+        if ((st == 0x2D || st == 0x2B) && c->draggingId == 0u) return 0;
+        if (st == 0x21 && c->carryingId == 0u) return 0;
+    }
     if (st != 0x2A && st != 0x2D && st != 0x2B && st != 0x21 && st != 0x1E) return 0;
 
     // Binary-verified (0x004D59A8 shl 4 + 0x004D5138 sar 8): 0x006ECB18 coordinates are 256 sub-units/tile (tile << 8)!

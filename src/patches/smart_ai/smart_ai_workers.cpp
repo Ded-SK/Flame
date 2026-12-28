@@ -358,6 +358,13 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                                        && (tactics->activeDoctrine != PlayerTactics::Doctrine::EarlyPressure
                                            || (int) c->level >= 3));
                 if (isCreatureInOwnLibrary(cp->world, cp->cplayer->f0_tagId, c)) continue;
+                // v30.0 Wave E15-P1-7 (BUG-S6-01): Never rip Lv2-3 Warlocks/Wizards mid-CombatPit-rush back into Library
+                // (kills WARLOCK-PAIR-BROKEN while leaving Lv1 novices & Lv4+ graduates 100% free for Library!).
+                if ((isWarlockCreature(c) || isHeroWizard(c)) && (int) c->level >= 2 && (int) c->level <= 3
+                    && (wasTagOnCooldown(tactics->arenaCreatureCooldowns, c->f0_tagId, tick, 600u)
+                        || isCreatureOnOwnCombatPitTile(cp->world, cp->cplayer->f0_tagId, c))) {
+                    continue;
+                }
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *curRoom = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
                     if (curRoom && curRoom->typeId == CRoom_typeId_Library) continue;
