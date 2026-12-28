@@ -1885,13 +1885,18 @@ namespace patch::smart_ai::detail {
 
     LocalThreatReport assessLocalThreatTier(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics,
                                             const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                            int centerX, int centerY, int radiusTiles) {
+                                            int centerX, int centerY, int radiusTiles,
+                                            const PlayerTactics::CachedWalkField *wf) {
         LocalThreatReport rep;
         if (!cp || !cp->world || !cp->cplayer) return rep;
         int effRad = std::max(1, radiusTiles);
         int possRad = std::max(effRad, 10);
         int vanguardRad = std::max(effRad, 16);
         int vanguardEnemyCount = 0;
+        const bool useWf = (wf && wf->valid && wf->sample(centerX, centerY) < PlayerTactics::CachedWalkField::kInf);
+        const uint8_t maxOwnWd = useWf ? (uint8_t) std::clamp(11, 8, wf->maxSteps) : 255u;
+        const uint8_t maxEffWd = useWf ? (uint8_t) std::clamp(effRad + 4, 8, wf->maxSteps) : 255u;
+        const uint8_t maxVanWd = useWf ? (uint8_t) std::clamp(vanguardRad + 4, 12, wf->maxSteps) : 255u;
         dk2::Pos2us *ownHeart = cp->cplayer->getDungeonHeartPosition();
         if (ownHeart) {
             rep.distFromHeart = std::max(std::abs(centerX - (int) ownHeart->x),
@@ -1907,7 +1912,8 @@ namespace patch::smart_ai::detail {
                 && ac->cstate.currentStateId != 0x4C) {
                 int ax = (int) (ac->f16_pos.x >> 12);
                 int ay = (int) (ac->f16_pos.y >> 12);
-                if (std::max(std::abs(ax - centerX), std::abs(ay - centerY)) <= 7) {
+                if (std::max(std::abs(ax - centerX), std::abs(ay - centerY)) <= 7
+                    && (!useWf || wf->sample(ax, ay) <= maxOwnWd)) {
                     ++rep.ownHealthyNear;
                 }
             }
@@ -1935,14 +1941,15 @@ namespace patch::smart_ai::detail {
                         return true;
                     }
                     int cheb = std::max(std::abs(ex - centerX), std::abs(ey - centerY));
-                    if (cheb <= vanguardRad) {
+                    uint8_t eWd = useWf ? wf->sample(ex, ey) : 0u;
+                    if (cheb <= vanguardRad && (!useWf || eWd <= maxVanWd)) {
                         ++vanguardEnemyCount;
                     }
-                    if (cheb <= possRad) {
+                    if (cheb <= possRad && (!useWf || eWd <= maxEffWd)) {
                         if (possTag != 0u && ec->f0_tagId == possTag) rep.hasPossessed = true;
                         if (isCreatureHornedReaper(cp->world, ec)) rep.hasReaper = true;
                     }
-                    if (cheb <= effRad) {
+                    if (cheb <= effRad && (!useWf || eWd <= maxEffWd)) {
                         ++rep.enemyCount;
                         rep.enemyPower += std::max(50, defenceFor(ec));
                         rep.maxEnemyLevel = std::max(rep.maxEnemyLevel, (int) ec->level);
@@ -1976,11 +1983,13 @@ namespace patch::smart_ai::detail {
 
     int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                     int centerX, int centerY, int radius) {
+                                     int centerX, int centerY, int radius,
+                                     const PlayerTactics::CachedWalkField *wf) {
         if (!cp || !cp->world || !cp->cplayer) return 0;
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
+        const bool useWf = (wf && wf->valid && wf->sample(centerX, centerY) < PlayerTactics::CachedWalkField::kInf);
+        const uint8_t maxWd = useWf ? (uint8_t) std::clamp(radius + 4, 8, wf->maxSteps) : 255u;
         int visibleEnemies = 0;
-        uint16_t myTag = cp->cplayer->f0_tagId;
         int plGuardN1 = 0;
         for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN1 < 32; ++plGuardN1) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
@@ -2004,6 +2013,7 @@ namespace patch::smart_ai::detail {
                 int64_t dx = (int64_t) ex - centerX;
                 int64_t dy = (int64_t) ey - centerY;
                 if (dx * dx + dy * dy <= maxDistSq) {
+                    if (useWf && wf->sample(ex, ey) > maxWd) return true;
                     ++visibleEnemies;
                 }
                 return true;
@@ -2014,10 +2024,12 @@ namespace patch::smart_ai::detail {
 
     int countFairEnemyRangedNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                     int centerX, int centerY, int radius) {
+                                     int centerX, int centerY, int radius,
+                                     const PlayerTactics::CachedWalkField *wf) {
         if (!cp || !cp->world || !cp->cplayer || visGrid.empty() || radius < 0) return 0;
-        uint16_t myTag = cp->cplayer->f0_tagId;
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
+        const bool useWf = (wf && wf->valid && wf->sample(centerX, centerY) < PlayerTactics::CachedWalkField::kInf);
+        const uint8_t maxWd = useWf ? (uint8_t) std::clamp(radius + 4, 8, wf->maxSteps) : 255u;
         int visibleRanged = 0;
         uint16_t pTag = cp->world->playerList.allocatedList;
         for (int guard = 0; guard < 32 && pTag > 0 && pTag < 4096u; ++guard) {
@@ -2037,6 +2049,7 @@ namespace patch::smart_ai::detail {
                 int64_t dx = (int64_t) ex - centerX;
                 int64_t dy = (int64_t) ey - centerY;
                 if (dx * dx + dy * dy <= maxDistSq) {
+                    if (useWf && wf->sample(ex, ey) > maxWd) return true;
                     ++visibleRanged;
                 }
                 return true;
@@ -2045,9 +2058,12 @@ namespace patch::smart_ai::detail {
         return visibleRanged;
     }
 
-    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius) {
+    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius,
+                               const PlayerTactics::CachedWalkField *wf) {
         if (!cp || !cp->cplayer) return 0;
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
+        const bool useWf = (wf && wf->valid && wf->sample(centerX, centerY) < PlayerTactics::CachedWalkField::kInf);
+        const uint8_t maxWd = useWf ? (uint8_t) std::clamp(radius + 4, 8, wf->maxSteps) : 255u;
         int count = 0;
         forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
             if (!isLivingCombatCreature(c)) return true;
@@ -2056,6 +2072,7 @@ namespace patch::smart_ai::detail {
             int64_t dx = (int64_t) cx - centerX;
             int64_t dy = (int64_t) cy - centerY;
             if (dx * dx + dy * dy <= maxDistSq) {
+                if (useWf && wf->sample(cx, cy) > maxWd) return true;
                 ++count;
             }
             return true;
@@ -7868,17 +7885,52 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 }
                 bool openHeartRetry = (isTargetNearEnemyHeart && routeComputedOk
                                        && tactics->routeOrder.active && tactics->routeOrder.obstacleKind == 0u);
-                recordCtaTargetBlocked(*tactics, targetX, targetY, tickNow,
-                                       isDefense ? 300u : (openHeartRetry ? 120u : 0u));
-                if (!openHeartRetry) {
-                    clearBlockedAttackTarget(cp, *tactics);
+                // v30.0 Wave E18-2: When enemy Heart is openly reachable via routeOrder (obs=0, act=1) but > 12 tiles
+                // past frontier, step onto the closest Reverse-BFS open tile toward the Heart instead of idling 120t!
+                if (openHeartRetry) {
+                    const PlayerTactics::CachedWalkField *heartApproachWf = ensureCtaWalkField(
+                        cp, *tactics, visGrid, visW, visH, (int) targetX, (int) targetY);
+                    if (heartApproachWf) {
+                        int bestAX = -1, bestAY = -1;
+                        uint8_t bestAWd = PlayerTactics::CachedWalkField::kInf;
+                        int aMinX = std::max(2, heartApproachWf->minX), aMaxX = std::min(mapW - 3, heartApproachWf->minX + heartApproachWf->spanW - 1);
+                        int aMinY = std::max(2, heartApproachWf->minY), aMaxY = std::min(mapH - 3, heartApproachWf->minY + heartApproachWf->spanH - 1);
+                        for (int ay = aMinY; ay <= aMaxY; ay += 2) {
+                            for (int ax = aMinX; ax <= aMaxX; ax += 2) {
+                                uint8_t awd = heartApproachWf->sample(ax, ay);
+                                if (awd >= bestAWd || awd == 0u) continue;
+                                if (!isGridCellVisible(visGrid, visW, visH, ax, ay) && !isTileExplored(*tactics, ax, ay)) continue;
+                                if (isEnemyLavaBridgeTile(ax, ay) || isTileInCombatPitRoom(cp->world, ax, ay)) continue;
+                                if (isCtaTargetBlocked(*tactics, (uint16_t) ax, (uint16_t) ay, tickNow)) continue;
+                                if (isSolidOrBlockedTile(cp->world, ax, ay)) continue;
+                                if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) ax, (uint16_t) ay)) continue;
+                                bestAWd = awd;
+                                bestAX = ax;
+                                bestAY = ay;
+                            }
+                        }
+                        if (bestAX >= 0 && bestAWd < PlayerTactics::CachedWalkField::kInf) {
+                            targetX = (uint16_t) bestAX;
+                            targetY = (uint16_t) bestAY;
+                            source = "bfs-heart-approach";
+                            aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u heart-approach (%u,%u) bfsWd=%u [e18-cta-bfs-step]",
+                                  (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, (unsigned) bestAWd);
+                        }
+                    }
                 }
-                if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
-                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u skipped unreachable/blocked target (%u,%u) source=%s routeObs=%u routeAct=%d",
-                          (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, source,
-                          (unsigned) tactics->routeOrder.obstacleKind, (int) (routeComputedOk && tactics->routeOrder.active));
+                if (std::strcmp(source, "bfs-heart-approach") != 0) {
+                    recordCtaTargetBlocked(*tactics, targetX, targetY, tickNow,
+                                           isDefense ? 300u : (openHeartRetry ? 120u : 0u));
+                    if (!openHeartRetry) {
+                        clearBlockedAttackTarget(cp, *tactics);
+                    }
+                    if (shouldLogThrottled(tactics->fairCtaLogSet, tactics->lastFairCtaLogTick, tickNow, 180u)) {
+                        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u skipped unreachable/blocked target (%u,%u) source=%s routeObs=%u routeAct=%d",
+                              (int) cp->cplayer->f0_tagId, tickNow, (unsigned) targetX, (unsigned) targetY, source,
+                              (unsigned) tactics->routeOrder.obstacleKind, (int) (routeComputedOk && tactics->routeOrder.active));
+                    }
+                    return tendancySpeedLeft;
                 }
-                return tendancySpeedLeft;
             }
         }
     }
@@ -8058,9 +8110,11 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         int visW = 0, visH = 0;
         const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
 
-        // v22.8 + v31.0 Wave E10a-3 ([V30-06c]): Tight <= 16-tile local staging first, with deep-frontier
-        // SSOT fallback (up to 72 corridor steps!) when offensive CTA is placed > 16 tiles past our border!
-        int stageX = -1, stageY = -1, bestStageDist = 17;
+        // v22.8 + v31.0 Wave E10a-3 + v30.0 Wave E18-3: Validate Fist-Rally staging tile via ctaWalkField
+        // (<= 18 corridor steps!) so we NEVER stage behind a solid rock wall separated from the CTA target!
+        const PlayerTactics::CachedWalkField *fistWf = ensureCtaWalkField(
+            cp, *tactics, visGrid, visW, visH, (int) targetX, (int) targetY);
+        int stageX = -1, stageY = -1, bestStageDist = 19;
         bool usedDeepFrontierFist = false;
         int deepFistStageDist = 0;
         int sMinX = std::max(2, (int) targetX - 16), sMaxX = std::min(mapW - 3, (int) targetX + 16);
@@ -8068,7 +8122,11 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         for (int y = sMinY; y <= sMaxY; ++y) {
             for (int x = sMinX; x <= sMaxX; ++x) {
                 int d = std::abs(x - (int) targetX) + std::abs(y - (int) targetY);
-                if (d < 2 || d >= bestStageDist) continue;
+                if (d < 2) continue;
+                uint8_t wd = fistWf ? fistWf->sample(x, y) : PlayerTactics::CachedWalkField::kInf;
+                int effD = (fistWf && wd < PlayerTactics::CachedWalkField::kInf) ? (int) wd : d;
+                if (fistWf && wd > 18u) continue;
+                if (effD >= bestStageDist) continue;
                 dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
                 if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
                 dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
@@ -8078,8 +8136,8 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 if (!isTileConnectedToHeart(cp, (uint16_t) x, (uint16_t) y)) continue;
                 // v26.0 Wave 4F (#41): Never stage Fist-Rally on or next to an enemy lava bridge or visible enemy trap!
                 if (tileHazardScore(x, y) > 0) continue;
-                if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, x, y, 3) > 0) continue;
-                bestStageDist = d;
+                if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, x, y, 3, fistWf) > 0) continue;
+                bestStageDist = effD;
                 stageX = x;
                 stageY = y;
             }
@@ -8185,6 +8243,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             int maxRally = std::clamp(livingArmyRally / 3, 4, 8);
             int stagedX[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
             int stagedY[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            const uint8_t stageFistWd = fistWf ? fistWf->sample(stageX, stageY) : PlayerTactics::CachedWalkField::kInf;
+            const uint8_t maxDropFistWd = (stageFistWd < PlayerTactics::CachedWalkField::kInf)
+                                          ? (uint8_t) std::min<int>(64, (int) stageFistWd + 6)
+                                          : (usedDeepFrontierFist ? 64u : 22u);
             for (const RallyPick &pk : picks) {
                 if (staged >= maxRally) break;
                 uint16_t dropX = 0, dropY = 0;
@@ -8203,7 +8265,9 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                             if (usedAlready) continue;
                             if (isTileInCombatPitRoom(cp->world, cx, cy)) continue;
                             if (tileHazardScore(cx, cy) > 0 || isEnemyLavaBridgeTile(cx, cy)) continue;
-                            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, cx, cy, 3) > 0) continue;
+                            if (fistWf && stageFistWd < PlayerTactics::CachedWalkField::kInf
+                                && fistWf->sample(cx, cy) > maxDropFistWd) continue;
+                            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, cx, cy, 3, fistWf) > 0) continue;
                             dk2::MyMapElement *dme = cp->world->v_getMapElem(cx, cy);
                             if (!dme || (dme->_playerIdFFF & 0x0FFFu) != myTag || dme->sub_454110()) continue;
                             if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) pk.c, cx, cy)) continue;
@@ -8214,11 +8278,13 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                         }
                     }
                 }
-                if (!foundDistinct && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, stageX, stageY, 3) == 0) {
+                if (!foundDistinct && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, stageX, stageY, 3, fistWf) == 0) {
                     uint16_t fbX = 0, fbY = 0;
                     if (findValidDropTileAroundPoint(cp->world, myTag, pk.c,
                                                      (uint16_t) stageX, (uint16_t) stageY, 2, fbX, fbY)
-                        && !isTileInCombatPitRoom(cp->world, (int) fbX, (int) fbY)) {
+                        && !isTileInCombatPitRoom(cp->world, (int) fbX, (int) fbY)
+                        && (!fistWf || stageFistWd >= PlayerTactics::CachedWalkField::kInf
+                            || fistWf->sample((int) fbX, (int) fbY) <= maxDropFistWd)) {
                         dropX = fbX;
                         dropY = fbY;
                         foundDistinct = true;
@@ -8236,7 +8302,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             }
             if (staged > 0) {
                 invalidateTickCaches(cp);
-                aiLog("[smart_ai] fist-rally-assault: player=%d tick=%u staged %d fighters at (%d,%d) for CTA (%u,%u) source=%s%s",
+                aiLog("[smart_ai] fist-rally-assault: player=%d tick=%u staged %d fighters at (%d,%d) for CTA (%u,%u) source=%s%s [e18-wall-guard]",
                       (int) myTag, tick, staged, stageX, stageY,
                       (unsigned) targetX, (unsigned) targetY, source,
                       usedDeepFrontierFist ? " [fist-deep-frontier]" : "");
@@ -8350,7 +8416,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     int ctaY = cp->callToArmsPos.y >> 12;
     int range = std::max(4, (int) cp->removeCallToArmsWithinRange);
 
-    int ownNear = countOwnCombatNearTile(cp, ctaX, ctaY, range);
+    const PlayerTactics::CachedWalkField *ctaMonitorWf = nullptr;
+    int ownNear = 0;
     int visibleEnemiesNear = 0;
     // v28.0 Phase F9 (#43): Wide-ring enemy check (max(range+4, 9)) + live fighting count near CTA so we NEVER
     // cancel & blacklist an active battle sitting 5-8 tiles from the flag as stalled-no-contact!
@@ -8372,7 +8439,11 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         int visW = 0;
         int visH = 0;
         const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
-        visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range);
+        // v30.0 Wave E18-5: Wall-aware CachedWalkField around CTA so fighters/enemies behind impenetrable rock
+        // never distort ownNear, visibleEnemiesNear, or localRatioPct!
+        ctaMonitorWf = ensureThreatWalkField(cp, *tactics, visGrid, visW, visH, ctaX, ctaY);
+        ownNear = countOwnCombatNearTile(cp, ctaX, ctaY, range, ctaMonitorWf);
+        visibleEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, ctaX, ctaY, range, ctaMonitorWf);
         if (visibleEnemiesNear == 0) {
             int bestWideDSq = INT32_MAX;
             int bestWideReachDSq = INT32_MAX;
@@ -8568,8 +8639,6 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         && cp->cplayer->taskStack->numberInTaskList[1] < 24) {
         bool skipShadowFlankE17 = false;
         if (ownNear * 2 >= std::max(1, visibleEnemiesNear) * 3) {
-            int visWFl = 0, visHFl = 0;
-            const std::vector<uint8_t> &visFl = getFairVisibilityGrid(cp, *tactics, 3, 5, visWFl, visHFl);
             int frontOwnX = -1, frontOwnY = -1, bestFrontD = INT32_MAX;
             for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isLivingCombatCreature(oc) || isUnconsciousBody(oc) || oc->f3C_health <= 0) continue;
@@ -8578,17 +8647,16 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 if (d < bestFrontD) { bestFrontD = d; frontOwnX = ox; frontOwnY = oy; }
             }
             if (frontOwnX >= 0) {
-                int bfsFlW = 0, bfsFlH = 0;
-                computeFairLocalWalkBfs(cp, *tactics, visFl, visWFl, visHFl, &frontOwnX, &frontOwnY, 1, 16, bfsFlW, bfsFlH);
-                if (bfsFlW > 0 && ctaX >= 0 && ctaY >= 0 && ctaX < bfsFlW && ctaY < bfsFlH
-                    && tactics->navCostScratch[ctaY * bfsFlW + ctaX] <= 16u) {
+                uint8_t frontWd = ctaMonitorWf ? ctaMonitorWf->sample(frontOwnX, frontOwnY)
+                                               : PlayerTactics::CachedWalkField::kInf;
+                if (frontWd <= 16u) {
                     skipShadowFlankE17 = true;
                     if (tactics->lastE17FlankSkipLogTick == 0u || tick < tactics->lastE17FlankSkipLogTick
                         || (tick - tactics->lastE17FlankSkipLogTick) >= 360u) {
                         tactics->lastE17FlankSkipLogTick = tick;
                         aiLog("[smart_ai] shadow-flank-dig: skip player=%d tick=%u openBfs=%u own=%d visEn=%d [e17-flank-skip]",
                               (int) cp->cplayer->f0_tagId, tick,
-                              (unsigned) tactics->navCostScratch[ctaY * bfsFlW + ctaX], ownNear, visibleEnemiesNear);
+                              (unsigned) frontWd, ownNear, visibleEnemiesNear);
                     }
                 }
             }
@@ -8605,15 +8673,43 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             double py =  dx / len;
             if ((tactics->flankDigSideToggle & 1u) != 0) { px = -px; py = -py; }
             tactics->flankDigSideToggle ^= 1u;
+            // v30.0 Wave E18-6: Never assign shadow-flank-dig into solid Impenetrable Rock (or liquid)!
+            auto isFlankRayBlockedByRock = [&](int txF, int tyF) -> bool {
+                int rockHits = 0;
+                for (int st = 1; st <= 6; ++st) {
+                    int rx = ctaX + (txF - ctaX) * st / 6;
+                    int ry = ctaY + (tyF - ctaY) * st / 6;
+                    if (rx < 2 || ry < 2 || rx >= mapW - 2 || ry >= mapH - 2) { ++rockHits; continue; }
+                    dk2::MyMapElement *rme = cp->world->v_getMapElem(rx, ry);
+                    if (!rme) { ++rockHits; continue; }
+                    uint32_t tid = rme->arr6DA4A8_idx;
+                    if (tid == kTerrainImpenetrableRock || tid == kTerrainLava || tid == kTerrainWater) {
+                        ++rockHits;
+                    }
+                }
+                return rockHits >= 2;
+            };
             int flankX = std::clamp(ctaX + (int) std::lround(px * 8.0 + (dx / len) * 3.0), 3, mapW - 4);
             int flankY = std::clamp(ctaY + (int) std::lround(py * 8.0 + (dy / len) * 3.0), 3, mapH - 4);
-            int startX = -1, startY = -1, fDistSq = INT32_MAX;
-            int tagged = dispatchDigCorridorToward(cp, flankX, flankY, 6, startX, startY, fDistSq);
-            if (tagged > 0) {
-                tactics->lastShadowFlankTick = tick;
-                ++tactics->shadowFlankDigs;
-                aiLog("[smart_ai] shadow-flank-dig: player=%d tick=%u grinding front (%d,%d) -> flanking tunnel (%d,%d)->(%d,%d) dug=%d",
-                      (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, startX, startY, flankX, flankY, tagged);
+            bool flankValid = !isFlankRayBlockedByRock(flankX, flankY);
+            if (!flankValid) {
+                int altX = std::clamp(ctaX + (int) std::lround(-px * 8.0 + (dx / len) * 3.0), 3, mapW - 4);
+                int altY = std::clamp(ctaY + (int) std::lround(-py * 8.0 + (dy / len) * 3.0), 3, mapH - 4);
+                if (!isFlankRayBlockedByRock(altX, altY)) {
+                    flankX = altX;
+                    flankY = altY;
+                    flankValid = true;
+                }
+            }
+            if (flankValid) {
+                int startX = -1, startY = -1, fDistSq = INT32_MAX;
+                int tagged = dispatchDigCorridorToward(cp, flankX, flankY, 6, startX, startY, fDistSq);
+                if (tagged > 0) {
+                    tactics->lastShadowFlankTick = tick;
+                    ++tactics->shadowFlankDigs;
+                    aiLog("[smart_ai] shadow-flank-dig: player=%d tick=%u grinding front (%d,%d) -> flanking tunnel (%d,%d)->(%d,%d) dug=%d",
+                          (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, startX, startY, flankX, flankY, tagged);
+                }
             }
         }
     }
@@ -8633,10 +8729,13 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         const std::vector<uint8_t> &visD = getFairVisibilityGrid(cp, *tactics, 3, 5, visWD, visHD);
         uint16_t myTagD = cp->cplayer->f0_tagId;
         int ehpRad = range + 2;
+        const uint8_t maxEhpWd = (ctaMonitorWf && ctaMonitorWf->valid)
+                                 ? (uint8_t) std::clamp(ehpRad + 4, 10, ctaMonitorWf->maxSteps) : 255u;
         for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(oc) || isUnconsciousBody(oc) || oc->f3C_health <= 0) continue;
             int ox = (int) (oc->f16_pos.x >> 12), oy = (int) (oc->f16_pos.y >> 12);
-            if (std::max(std::abs(ox - ctaX), std::abs(oy - ctaY)) <= ehpRad) {
+            if (std::max(std::abs(ox - ctaX), std::abs(oy - ctaY)) <= ehpRad
+                && (!ctaMonitorWf || ctaMonitorWf->sample(ox, oy) <= maxEhpWd)) {
                 int hpP = creatureHealthPercent(oc);
                 localHpSum += hpP;
                 ++localHpCnt;
@@ -8674,6 +8773,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
                     if (std::max(std::abs(ex - ctaX), std::abs(ey - ctaY)) > ehpRad) continue;
                     if (!isGridCellVisible(visD, visWD, visHD, ex, ey)) continue;
+                    if (ctaMonitorWf && ctaMonitorWf->sample(ex, ey) > maxEhpWd) continue;
                     int eHpP = creatureHealthPercent(ec);
                     enemyLocalEhp += (int64_t) effectiveUnitValue(ec->typeId, (int) ec->level) * eHpP / 100;
                 }
@@ -8939,32 +9039,66 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             }
         }
 
-        // Clamp physical step to 4..6 tiles (inside ownNear radius <=7 so ownNear NEVER collapses to 0!)
+        // v30.0 Wave E18-2: Reverse-BFS gradient descent step (4..6 tiles along corridor via ctaWalkField,
+        // NEVER linear Euclidean ray-clipping into rock walls!)
         int rcX = -1, rcY = -1;
+        bool usedRecenterBfsGrad = false;
         if (goalRX > 2 && goalRY > 2 && rcSrc != nullptr) {
             int gCheb = std::max(std::abs(goalRX - ctaX), std::abs(goalRY - ctaY));
-            if (gCheb <= 6) {
+            const PlayerTactics::CachedWalkField *rcGoalWf = ensureCtaWalkField(
+                cp, *tactics, visR, visWR, visHR, goalRX, goalRY);
+            uint8_t curGoalWd = rcGoalWf ? rcGoalWf->sample(ctaX, ctaY) : PlayerTactics::CachedWalkField::kInf;
+            if (gCheb <= 6 && (!ctaMonitorWf || ctaMonitorWf->sample(goalRX, goalRY) <= 10u)) {
                 rcX = goalRX;
                 rcY = goalRY;
+                usedRecenterBfsGrad = (rcGoalWf != nullptr && curGoalWd < PlayerTactics::CachedWalkField::kInf);
             } else {
                 int mapWR = cp->world->v_getCMapWidth_508FA0();
                 int mapHR = cp->world->v_getCMapHeight_508FB0();
-                int stepX = ctaX + (goalRX - ctaX) * 5 / gCheb;
-                int stepY = ctaY + (goalRY - ctaY) * 5 / gCheb;
-                int bestStepD = INT32_MAX;
-                for (int oy = -2; oy <= 2; ++oy) {
-                    for (int ox = -2; ox <= 2; ++ox) {
-                        int tx = std::clamp(stepX + ox, 2, mapWR - 3);
-                        int ty = std::clamp(stepY + oy, 2, mapHR - 3);
-                        int ch = std::max(std::abs(tx - ctaX), std::abs(ty - ctaY));
-                        if (ch < 4 || ch > 6) continue;
-                        if (isTileInCombatPitRoom(cp->world, tx, ty)) continue;
-                        if (!isTileReachableByOpenGrid(cp, visR, visWR, visHR, (uint16_t) tx, (uint16_t) ty)) continue;
-                        int dg = std::abs(tx - goalRX) + std::abs(ty - goalRY);
-                        if (dg < bestStepD) {
-                            bestStepD = dg;
-                            rcX = tx;
-                            rcY = ty;
+                if (rcGoalWf && curGoalWd < PlayerTactics::CachedWalkField::kInf) {
+                    uint8_t bestGoalWd = curGoalWd;
+                    int bestStepPen = INT32_MAX;
+                    for (int oy = -6; oy <= 6; ++oy) {
+                        for (int ox = -6; ox <= 6; ++ox) {
+                            int ch = std::max(std::abs(ox), std::abs(oy));
+                            if (ch < 4 || ch > 6) continue;
+                            int tx = ctaX + ox, ty = ctaY + oy;
+                            if (tx < 2 || ty < 2 || tx >= mapWR - 2 || ty >= mapHR - 2) continue;
+                            if (ctaMonitorWf && ctaMonitorWf->sample(tx, ty) > 10u) continue;
+                            uint8_t gWd = rcGoalWf->sample(tx, ty);
+                            if (gWd >= curGoalWd) continue;
+                            if (isTileInCombatPitRoom(cp->world, tx, ty)) continue;
+                            if (!isTileReachableByOpenGrid(cp, visR, visWR, visHR, (uint16_t) tx, (uint16_t) ty)) continue;
+                            int pen = std::abs(ch - 5);
+                            if (gWd < bestGoalWd || (gWd == bestGoalWd && pen < bestStepPen)) {
+                                bestGoalWd = gWd;
+                                bestStepPen = pen;
+                                rcX = tx;
+                                rcY = ty;
+                                usedRecenterBfsGrad = true;
+                            }
+                        }
+                    }
+                }
+                if (rcX < 0) {
+                    int stepX = ctaX + (goalRX - ctaX) * 5 / std::max(1, gCheb);
+                    int stepY = ctaY + (goalRY - ctaY) * 5 / std::max(1, gCheb);
+                    int bestStepD = INT32_MAX;
+                    for (int oy = -2; oy <= 2; ++oy) {
+                        for (int ox = -2; ox <= 2; ++ox) {
+                            int tx = std::clamp(stepX + ox, 2, mapWR - 3);
+                            int ty = std::clamp(stepY + oy, 2, mapHR - 3);
+                            int ch = std::max(std::abs(tx - ctaX), std::abs(ty - ctaY));
+                            if (ch < 4 || ch > 6) continue;
+                            if (ctaMonitorWf && ctaMonitorWf->sample(tx, ty) > 10u) continue;
+                            if (isTileInCombatPitRoom(cp->world, tx, ty)) continue;
+                            if (!isTileReachableByOpenGrid(cp, visR, visWR, visHR, (uint16_t) tx, (uint16_t) ty)) continue;
+                            int dg = std::abs(tx - goalRX) + std::abs(ty - goalRY);
+                            if (dg < bestStepD) {
+                                bestStepD = dg;
+                                rcX = tx;
+                                rcY = ty;
+                            }
                         }
                     }
                 }
@@ -8984,8 +9118,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     tactics->ctaPeakEnemyEhp = 0;
                     tactics->ctaPeakEnemyEhpTick = 0u;
                 }
-                aiLog("[smart_ai] cta-recenter: player=%d tick=%u shifted (%d,%d) -> (%d,%d) src=%s own=%d fight=%d",
-                      (int) myTagR, tick, ctaX, ctaY, rcX, rcY, rcSrc, ownNear, ownFightingNear);
+                aiLog("[smart_ai] cta-recenter: player=%d tick=%u shifted (%d,%d) -> (%d,%d) src=%s own=%d fight=%d%s",
+                      (int) myTagR, tick, ctaX, ctaY, rcX, rcY, rcSrc, ownNear, ownFightingNear,
+                      usedRecenterBfsGrad ? " [e18-cta-bfs-step]" : "");
                 return 1;
             }
         }
@@ -9088,17 +9223,13 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     cp, *tactics, visF, visWF, visHF, ctaX, ctaY, 72,
                     stageFX, stageFY, stageWalkDist);
                 if (foundFrontier && stageFX >= 0) {
-                    // v30.0 Wave E17-4: Build real walkDist field from CTA (warm heart-connected grid first so
-                    // isTileConnectedToHeart uses cache and NEVER clobbers navCostScratch!) -> zero pocket drops!
-                    (void) getHeartConnectedGrid(cp);
-                    int bfsWF = 0, bfsHF = 0;
-                    computeFairLocalWalkBfs(cp, *tactics, visF, visWF, visHF, &ctaX, &ctaY, 1, 72, bfsWF, bfsHF);
-                    const bool haveWalkBfsF = (bfsWF == mapWF && bfsHF == mapHF
-                                               && (int) tactics->navCostScratch.size() >= mapWF * mapHF);
+                    // v30.0 Wave E18-1: O(1) CachedWalkField from CTA (R=64, TTL=25t, 0 navCostScratch clobber!)
+                    const PlayerTactics::CachedWalkField *ferryCtaWf = ensureCtaWalkField(
+                        cp, *tactics, visF, visWF, visHF, ctaX, ctaY);
                     auto walkToCtaF = [&](int qx, int qy) -> int {
-                        if (!haveWalkBfsF || qx < 0 || qy < 0 || qx >= mapWF || qy >= mapHF) return 0xFFFF;
-                        uint16_t d = tactics->navCostScratch[qy * mapWF + qx];
-                        return (d == 0xFFFFu) ? 0xFFFF : (int) d;
+                        if (!ferryCtaWf) return 0xFFFF;
+                        uint8_t d = ferryCtaWf->sample(qx, qy);
+                        return (d == PlayerTactics::CachedWalkField::kInf) ? 0xFFFF : (int) d;
                     };
 
                     struct FerryPick { dk2::CCreature *c = nullptr; int sc = 0; int curWalk = 0; bool slow = false; };
@@ -9265,46 +9396,6 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         : 0;
                     int visW = 0, visH = 0;
                     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
-                    // v28.0 Phase F8 (#24): Pre-collect visible hostile/locked doors ONCE on stack for rolling-cta BFS!
-                    uint16_t rollDoorX[32] = {}, rollDoorY[32] = {};
-                    int rollDoorN = 0;
-                    {
-                        uint16_t myTagRD = cp->cplayer->f0_tagId;
-                        int plGuardN14 = 0;
-                        for (uint16_t pTagRD = cp->world->playerList.allocatedList; pTagRD != 0 && rollDoorN < 32 && plGuardN14 < 32; ++plGuardN14) {
-                            auto *plRD = (dk2::CPlayer *) getSceneObjectSafe(pTagRD);
-                            if (!plRD) break;
-                            uint16_t nextP = plRD->nextIdx;
-                            pTagRD = (nextP == pTagRD) ? 0u : nextP;
-                            uint16_t dTagRD = plRD->ownedDoor_first;
-                            for (int g = 0; g < 128 && dTagRD > 0 && rollDoorN < 32; ++g) {
-                                auto *drRD = (dk2::CDoor *) getSceneObjectSafe(dTagRD);
-                                if (!drRD) break;
-                                uint16_t nextD = drRD->fC_playerNodeY;
-                                if (drRD->blueprint == 0 && drRD->f3C_health > 0) {
-                                    int drX = (int) (drRD->f16_pos.x >> 12);
-                                    int drY = (int) (drRD->f16_pos.y >> 12);
-                                    bool hostileD = (drRD->f24_playerId != myTagRD
-                                                     && drRD->f24_playerId != dk2::g_neutralPlayerId);
-                                    if (std::max(std::abs(drX - ctaX), std::abs(drY - ctaY)) <= 16
-                                        && (hostileD ? isGridCellVisible(visGrid, visW, visH, drX, drY)
-                                                     : (drRD->doorLock != 0))) {
-                                        rollDoorX[rollDoorN] = (uint16_t) drX;
-                                        rollDoorY[rollDoorN] = (uint16_t) drY;
-                                        ++rollDoorN;
-                                    }
-                                }
-                                if (nextD == dTagRD) break;
-                                dTagRD = nextD;
-                            }
-                        }
-                    }
-                    auto isRollDoorBlocked = [&](int tx, int ty) -> bool {
-                        for (int di = 0; di < rollDoorN; ++di) {
-                            if ((int) rollDoorX[di] == tx && (int) rollDoorY[di] == ty) return true;
-                        }
-                        return false;
-                    };
 
                     int goalX = -1, goalY = -1;
                     const char *goalSrc = "memory";
@@ -9431,97 +9522,42 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         }
                     }
 
-                    // Tier 3 (v25.0b #3): Bounded open-grid BFS corridor-turn push (naturally bends around 90-deg
-                    // corners instead of projecting a blind ray into solid map rock!).
+                    // Tier 3 (v25.0b #3 + v30.0 Wave E18-2): O(1) CachedWalkField corridor-turn push (0 std::deque!)
                     if (goalX < 0 && ownHeart && ownNear >= 5 && tactics->situation.avgHpPct >= 72
-                        && ctaHeartDistSq >= 10 * 10 && mapW > 6 && mapH > 6) {
-                        uint16_t myTag = cp->cplayer->f0_tagId;
+                        && ctaHeartDistSq >= 10 * 10 && mapW > 6 && mapH > 6 && ctaMonitorWf) {
                         const int kRad = 10;
-                        const int kSpan = kRad * 2 + 1;
-                        uint8_t localVis[21 * 21] = {};
-                        struct BfsNode { int x, y, dist; };
-                        std::deque<BfsNode> bq;
-                        localVis[kRad * kSpan + kRad] = 1u;
-                        bq.push_back({ctaX, ctaY, 0});
                         int bestCorridorScore = INT32_MIN;
-                        static const int kBfsD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-                        int bExp = 0;
-                        while (!bq.empty() && bExp < 320) {
-                            BfsNode cur = bq.front();
-                            bq.pop_front();
-                            ++bExp;
-                            if (cur.dist >= 5 && cur.dist <= kRad) {
-                                int dHeartSq = (cur.x - (int) ownHeart->x) * (cur.x - (int) ownHeart->x)
-                                               + (cur.y - (int) ownHeart->y) * (cur.y - (int) ownHeart->y);
+                        for (int dy = -kRad; dy <= kRad; ++dy) {
+                            for (int dx = -kRad; dx <= kRad; ++dx) {
+                                int tx = ctaX + dx, ty = ctaY + dy;
+                                if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+                                uint8_t wd = ctaMonitorWf->sample(tx, ty);
+                                if (wd < 5u || wd > (uint8_t) kRad) continue;
+                                int dHeartSq = (tx - (int) ownHeart->x) * (tx - (int) ownHeart->x)
+                                               + (ty - (int) ownHeart->y) * (ty - (int) ownHeart->y);
                                 if (dHeartSq > ctaHeartDistSq + 9
-                                    && !isCtaTargetBlocked(*tactics, (uint16_t) cur.x, (uint16_t) cur.y, tick)) {
+                                    && !isCtaTargetBlocked(*tactics, (uint16_t) tx, (uint16_t) ty, tick)) {
                                     int lateralTie = (tactics->gambitInitialized
                                                       && tactics->activeGambit == PlayerTactics::GambitKind::FlankVectorShift)
-                                                     ? ((cur.x - cur.y) & 3) * 4 : 0;
-                                    int sc = dHeartSq + cur.dist * 12 + lateralTie;
+                                                     ? ((tx - ty) & 3) * 4 : 0;
+                                    int sc = dHeartSq + (int) wd * 12 + lateralTie;
                                     if (sc > bestCorridorScore) {
                                         bestCorridorScore = sc;
-                                        goalX = cur.x;
-                                        goalY = cur.y;
+                                        goalX = tx;
+                                        goalY = ty;
                                         goalSrc = "corridor-bfs-turn";
                                     }
                                 }
-                            }
-                            if (cur.dist >= kRad) continue;
-                            for (int d = 0; d < 4; ++d) {
-                                int nx = cur.x + kBfsD4[d][0];
-                                int ny = cur.y + kBfsD4[d][1];
-                                if (nx < 2 || ny < 2 || nx >= mapW - 2 || ny >= mapH - 2) continue;
-                                int lx = nx - ctaX + kRad;
-                                int ly = ny - ctaY + kRad;
-                                if (lx < 0 || ly < 0 || lx >= kSpan || ly >= kSpan) continue;
-                                if (localVis[ly * kSpan + lx]) continue;
-                                dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
-                                if (!me) continue;
-                                dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-                                bool isBridgeTile = false;
-                                uint16_t bRTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
-                                if (bRTag != 0u && isValidRoomTag(bRTag)) {
-                                    const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[bRTag];
-                                    if (br && !br->destroyed && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
-                                        isBridgeTile = true;
-                                    }
-                                }
-                                if (!isTerrainWalkableFloor(td) && !isBridgeTile) continue;
-                                uint16_t own = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
-                                if (own != myTag && !isGridCellVisible(visGrid, visW, visH, nx, ny)
-                                    && !isTileExplored(*tactics, nx, ny)) {
-                                    continue;
-                                }
-                                // Block visible locked hostile doors in corridor-bfs-turn
-                                if (isRollDoorBlocked(nx, ny)) continue;
-                                localVis[ly * kSpan + lx] = 1u;
-                                bq.push_back({nx, ny, cur.dist + 1});
                             }
                         }
                     }
 
                     if (goalX > 2 && goalY > 2) {
-                        int ddx = goalX - ctaX;
-                        int ddy = goalY - ctaY;
-                        double dist = std::sqrt((double) (ddx * ddx + ddy * ddy));
-                        // v28.0 Phase F5: Faster stride toward discovered Enemy Heart (and snap directly onto Heart
-                        // when within <= 12 tiles instead of stalling 1 tile short behind a side wall!).
+                        // v28.0 Phase F5 + v30.0 Wave E18-2: Reverse-BFS gradient descent along ensureCtaWalkField(goalX, goalY)
+                        // (R=64, TTL=25t, 0 std::deque!) — naturally bends around U-corridors, lava pits & pillars!
                         int rollStride = (haveHeartGoal && ownNear >= 8) ? 12
                                          : ((ownNear >= 10 && tactics->situation.avgHpPct >= 65) ? 10 : 8);
-                        int step = (dist > (double) (rollStride + 1)) ? rollStride : (int) std::lround(dist);
-                        int baseNextX = (haveHeartGoal && dist <= 12.5)
-                                        ? goalX
-                                        : std::clamp(ctaX + (int) std::lround((double) ddx * step / std::max(1.0, dist)), 2, std::max(2, mapW - 3));
-                        int baseNextY = (haveHeartGoal && dist <= 12.5)
-                                        ? goalY
-                                        : std::clamp(ctaY + (int) std::lround((double) ddy * step / std::max(1.0, dist)), 2, std::max(2, mapH - 3));
-                        static const int kProbeOff[9][2] = {
-                            {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1},
-                            {2, 0}, {-2, 0}, {0, 2}, {0, -2}
-                        };
                         // v28.0 Phase F9 (#43): 6-step anti-orbit history + 2-step goal-progress tracking
-                        // (resets cleanly if rolling goal shifted > 8 tiles, preserves U-corridor / bridge detours!).
                         int curDistToGoal = std::abs(ctaX - goalX) + std::abs(ctaY - goalY);
                         if ((tactics->rollingGoalX == 0 && tactics->rollingGoalY == 0)
                             || std::max(std::abs(goalX - (int) tactics->rollingGoalX),
@@ -9548,79 +9584,80 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         };
                         bool orbitStalled = (tactics->rollingCtaAdvances >= 2u && tactics->rollingNoProgressSteps >= 2u);
                         int nextX = -1, nextY = -1;
-                        if (!orbitStalled) {
-                            for (int pi = 0; pi < 9; ++pi) {
-                                int px = std::clamp(baseNextX + kProbeOff[pi][0], 2, std::max(2, mapW - 3));
-                                int py = std::clamp(baseNextY + kProbeOff[pi][1], 2, std::max(2, mapH - 3));
-                                int moveSq = (px - ctaX) * (px - ctaX) + (py - ctaY) * (py - ctaY);
-                                if (moveSq < 3 * 3) continue;
-                                if (isRecentlyRolledTile(px, py)) continue;
-                                if (isTileInCombatPitRoom(cp->world, px, py)) continue;
-                                if (!isCtaTargetBlocked(*tactics, (uint16_t) px, (uint16_t) py, tick)
-                                    && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) px, (uint16_t) py)) {
-                                    nextX = px;
-                                    nextY = py;
-                                    break;
+                        bool usedBfsGradRoll = false;
+                        if (!orbitStalled && mapW > 6 && mapH > 6) {
+                            const PlayerTactics::CachedWalkField *goalWf = ensureCtaWalkField(
+                                cp, *tactics, visGrid, visW, visH, goalX, goalY);
+                            uint8_t curGoalWd = goalWf ? goalWf->sample(ctaX, ctaY)
+                                                       : PlayerTactics::CachedWalkField::kInf;
+                            // 1) Direct Heart snap if Reverse-BFS confirms open path <= 12 steps!
+                            if (haveHeartGoal && curGoalWd <= 12u
+                                && !isRecentlyRolledTile(goalX, goalY)
+                                && !isTileInCombatPitRoom(cp->world, goalX, goalY)
+                                && !isCtaTargetBlocked(*tactics, (uint16_t) goalX, (uint16_t) goalY, tick)
+                                && isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) goalX, (uint16_t) goalY)) {
+                                nextX = goalX;
+                                nextY = goalY;
+                                usedBfsGradRoll = true;
+                            }
+                            // 2) Reverse-BFS gradient descent in reachable corridor window around (ctaX, ctaY)!
+                            if (nextX < 0 && goalWf && curGoalWd < PlayerTactics::CachedWalkField::kInf) {
+                                int scanW = std::min(16, rollStride + 4);
+                                uint8_t bestGoalWd = curGoalWd;
+                                int bestStepPen = INT32_MAX;
+                                for (int dy = -scanW; dy <= scanW; ++dy) {
+                                    for (int dx = -scanW; dx <= scanW; ++dx) {
+                                        int px = ctaX + dx, py = ctaY + dy;
+                                        if (px < 2 || py < 2 || px >= mapW - 2 || py >= mapH - 2) continue;
+                                        uint8_t wdFromCta = ctaMonitorWf ? ctaMonitorWf->sample(px, py)
+                                                                         : PlayerTactics::CachedWalkField::kInf;
+                                        if (wdFromCta < 4u || wdFromCta > (uint8_t) scanW) continue;
+                                        uint8_t wdToGoal = goalWf->sample(px, py);
+                                        if (wdToGoal >= curGoalWd) continue;
+                                        if (isRecentlyRolledTile(px, py)) continue;
+                                        if (isTileInCombatPitRoom(cp->world, px, py)) continue;
+                                        if (isCtaTargetBlocked(*tactics, (uint16_t) px, (uint16_t) py, tick)) continue;
+                                        if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) px, (uint16_t) py)) continue;
+                                        int stepPen = std::abs((int) wdFromCta - rollStride);
+                                        if (wdToGoal < bestGoalWd || (wdToGoal == bestGoalWd && stepPen < bestStepPen)) {
+                                            bestGoalWd = wdToGoal;
+                                            bestStepPen = stepPen;
+                                            nextX = px;
+                                            nextY = py;
+                                            usedBfsGradRoll = true;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        // v28.0 Phase F6 + F9 (#43): Open-corridor walkable BFS fallback with 6-step anti-orbit history!
-                        if (!orbitStalled && nextX < 0 && mapW > 6 && mapH > 6) {
-                            constexpr int kR = 16;
-                            constexpr int kS = kR * 2 + 1;
-                            uint8_t seenBfs[kS * kS] = {};
-                            struct BNode { int x, y, d; };
-                            std::deque<BNode> q;
-                            seenBfs[kR * kS + kR] = 1u;
-                            q.push_back({ctaX, ctaY, 0});
-                            int bestScoreB = INT32_MAX;
-                            static const int kD4B[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
-                            while (!q.empty()) {
-                                BNode cur = q.front();
-                                q.pop_front();
-                                if (cur.d >= 4 && cur.d <= kR) {
-                                    if (!isRecentlyRolledTile(cur.x, cur.y)
-                                        && !isTileInCombatPitRoom(cp->world, cur.x, cur.y)
-                                        && !isCtaTargetBlocked(*tactics, (uint16_t) cur.x, (uint16_t) cur.y, tick)) {
-                                        int dGoal = std::abs(cur.x - goalX) + std::abs(cur.y - goalY);
-                                        // v30.0 Wave E9-1: Never march backwards toward own Heart while moving
-                                        // farther from goalX/Y (kills BottleneckPlusUltra (46,17)->(59,16) reverse crawl!).
+                            // 3) Fallback when goal is beyond 76 corridor steps or still behind fog/door:
+                            //    walk along ctaMonitorWf (R=16, 0 std::deque!) strictly REDUCING distance to goal
+                            //    (prevents backwards/sideways wander into dead-end pockets like SK_CivilWar (36,53)->(34,55)!)
+                            if (nextX < 0 && ctaMonitorWf) {
+                                constexpr int kR = 16;
+                                int bestScoreB = curDistToGoal - 2;  // MUST make >= 2 tiles progress toward goal!
+                                for (int dy = -kR; dy <= kR; ++dy) {
+                                    for (int dx = -kR; dx <= kR; ++dx) {
+                                        int px = ctaX + dx, py = ctaY + dy;
+                                        if (px < 2 || py < 2 || px >= mapW - 2 || py >= mapH - 2) continue;
+                                        uint8_t wdFromCta = ctaMonitorWf->sample(px, py);
+                                        if (wdFromCta < 4u || wdFromCta > (uint8_t) kR) continue;
+                                        if (isRecentlyRolledTile(px, py)) continue;
+                                        if (isTileInCombatPitRoom(cp->world, px, py)) continue;
+                                        if (isCtaTargetBlocked(*tactics, (uint16_t) px, (uint16_t) py, tick)) continue;
+                                        if (!isTileReachableByOpenGrid(cp, visGrid, visW, visH, (uint16_t) px, (uint16_t) py)) continue;
+                                        int dGoal = std::abs(px - goalX) + std::abs(py - goalY);
+                                        if (dGoal > bestScoreB) continue;
                                         int newHeartDistSq = ownHeart
-                                            ? ((cur.x - (int) ownHeart->x) * (cur.x - (int) ownHeart->x)
-                                               + (cur.y - (int) ownHeart->y) * (cur.y - (int) ownHeart->y))
+                                            ? ((px - (int) ownHeart->x) * (px - (int) ownHeart->x)
+                                               + (py - (int) ownHeart->y) * (py - (int) ownHeart->y))
                                             : ctaHeartDistSq;
                                         if (dGoal > curDistToGoal + 2 && ownHeart && newHeartDistSq + 9 < ctaHeartDistSq) {
                                             continue;
                                         }
-                                        if (dGoal < bestScoreB) {
-                                            bestScoreB = dGoal;
-                                            nextX = cur.x;
-                                            nextY = cur.y;
-                                        }
+                                        bestScoreB = dGoal - 1;
+                                        nextX = px;
+                                        nextY = py;
                                     }
-                                }
-                                if (cur.d >= kR) continue;
-                                for (int d = 0; d < 4; ++d) {
-                                    int nx = cur.x + kD4B[d][0], ny = cur.y + kD4B[d][1];
-                                    if (nx < 2 || ny < 2 || nx >= mapW - 2 || ny >= mapH - 2) continue;
-                                    int lx = nx - ctaX + kR, ly = ny - ctaY + kR;
-                                    if (lx < 0 || ly < 0 || lx >= kS || ly >= kS || seenBfs[ly * kS + lx]) continue;
-                                    if (!isGridCellVisible(visGrid, visW, visH, nx, ny) && !isTileExplored(*tactics, nx, ny)) continue;
-                                    dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
-                                    if (!me) continue;
-                                    dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
-                                    bool isBridgeTile = false;
-                                    uint16_t bRTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
-                                    if (bRTag != 0u && isValidRoomTag(bRTag)) {
-                                        const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[bRTag];
-                                        if (br && !br->destroyed && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
-                                            isBridgeTile = true;
-                                        }
-                                    }
-                                    if (!isTerrainWalkableFloor(td) && !isBridgeTile) continue;
-                                    if (isRollDoorBlocked(nx, ny)) continue;
-                                    seenBfs[ly * kS + lx] = 1u;
-                                    q.push_back({nx, ny, cur.d + 1});
                                 }
                             }
                         }
@@ -9655,9 +9692,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                 tactics->fairCtaStartLosses = tactics->totalArmyLosses;
                                 ++tactics->rollingCtaAdvances;
                                 rolledForward = true;
-                                aiLog("[smart_ai] rolling-cta: player=%d tick=%u advanced (%d,%d) -> (%d,%d) goal=(%d,%d %s) ownNear=%d step=%u",
+                                aiLog("[smart_ai] rolling-cta: player=%d tick=%u advanced (%d,%d) -> (%d,%d) goal=(%d,%d %s) ownNear=%d step=%u%s",
                                       (int) cp->cplayer->f0_tagId, tick, ctaX, ctaY, nextX, nextY,
-                                      goalX, goalY, goalSrc, ownNear, (unsigned) tactics->rollingCtaAdvances);
+                                      goalX, goalY, goalSrc, ownNear, (unsigned) tactics->rollingCtaAdvances,
+                                      usedBfsGradRoll ? " [e18-cta-bfs-step]" : "");
                             }
                         }
                     }

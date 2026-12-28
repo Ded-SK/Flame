@@ -809,10 +809,14 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
             cand.combatScore = creatureCombatScore(ally);
             cand.role = creatureDropRole(ally);
             cand.priority = (100 - hp) * 10 + cand.combatScore;
-            // v29.0 A15-17 (P2 #15): Populate real nearbyEnemies & allyCluster for Heal telemetry!
+            // v29.0 A15-17 + v30.0 Wave E18-5: Populate wall-aware nearbyEnemies & allyCluster for Heal telemetry
+            // using O(1) fightWalkField + O(4) straight-line wall check (0 per-pair BFS overhead in 4P!).
             {
                 int axH = (int) (ally->f16_pos.x >> 12);
                 int ayH = (int) (ally->f16_pos.y >> 12);
+                const PlayerTactics::CachedWalkField *healWf =
+                    (tactics->fightWalkField.valid && tactics->fightWalkField.sample(axH, ayH) < PlayerTactics::CachedWalkField::kInf)
+                    ? &tactics->fightWalkField : nullptr;
                 int nearEnH = 0, nearAlH = 0;
                 for (int pe = 0; pe < enemyPlayerCount; ++pe) {
                     if (!enemyPlayers[pe]) continue;
@@ -821,14 +825,18 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                         int exH = (int) (ec->f16_pos.x >> 12), eyH = (int) (ec->f16_pos.y >> 12);
                         if (std::max(std::abs(exH - axH), std::abs(eyH - ayH)) <= 4
                             && isGridCellVisible(visGrid, visW, visH, exH, eyH)) {
-                            ++nearEnH;
+                            bool sameSide = healWf ? (healWf->sample(exH, eyH) < PlayerTactics::CachedWalkField::kInf)
+                                                   : (!isSolidOrBlockedTile(cp->world, (axH + exH) / 2, (ayH + eyH) / 2));
+                            if (sameSide) ++nearEnH;
                         }
                     }
                 }
                 for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
                     if (ac == ally || !isLivingCombatCreature(ac) || ac->f3C_health <= 0) continue;
                     int ocx = (int) (ac->f16_pos.x >> 12), ocy = (int) (ac->f16_pos.y >> 12);
-                    if (std::max(std::abs(ocx - axH), std::abs(ocy - ayH)) <= 4) ++nearAlH;
+                    if (std::max(std::abs(ocx - axH), std::abs(ocy - ayH)) <= 4) {
+                        if (!healWf || healWf->sample(ocx, ocy) < PlayerTactics::CachedWalkField::kInf) ++nearAlH;
+                    }
                 }
                 cand.nearbyEnemies = nearEnH;
                 cand.allyCluster = nearAlH;
@@ -1037,22 +1045,28 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
         enemyCandidates[i].nearbyCombatEnemies = combatCluster;
         if (valueMode) {
             int allyClust = 0;
+            int exC = (int) (enemyCandidates[i].creature->f16_pos.x >> 12);
+            int eyC = (int) (enemyCandidates[i].creature->f16_pos.y >> 12);
+            const PlayerTactics::CachedWalkField *enWf =
+                (tactics->fightWalkField.valid && tactics->fightWalkField.sample(exC, eyC) < PlayerTactics::CachedWalkField::kInf)
+                ? &tactics->fightWalkField : nullptr;
             if (anchorCount > 0) {
                 for (int a = 0; a < anchorCount; ++a) {
                     if (combatDistSqQ12(enemyCandidates[i].creature, anchors[a]) < kClusterRadiusSqQ12) {
-                        ++allyClust;
+                        int axA = (int) (anchors[a]->f16_pos.x >> 12);
+                        int ayA = (int) (anchors[a]->f16_pos.y >> 12);
+                        bool sameSide = enWf ? (enWf->sample(axA, ayA) < PlayerTactics::CachedWalkField::kInf)
+                                             : (!isSolidOrBlockedTile(cp->world, (exC + axA) / 2, (eyC + ayA) / 2));
+                        if (sameSide) {
+                            ++allyClust;
+                        }
                     }
                     if (anchors[a]->fight.attacking == enemyCandidates[i].creature->f0_tagId) {
                         ++enemyCandidates[i].attackersOnTarget;
                     }
                 }
             } else {
-                for (dk2::CCreature *ally : safeOwnedCreatures(cp->cplayer)) {
-                    if (ally->f3C_health <= 0 || !isLivingCombatCreature(ally)) continue;
-                    if (combatDistSqQ12(enemyCandidates[i].creature, ally) < kClusterRadiusSqQ12) {
-                        ++allyClust;
-                    }
-                }
+                allyClust = countOwnCombatNearTile(cp, exC, eyC, 5, enWf);
             }
             enemyCandidates[i].allyCluster = allyClust;
         }
@@ -2072,7 +2086,13 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
 
     int visW = 0, visH = 0;
     const std::vector<uint8_t> &visGrid = getFairVisibilityGrid(cp, *tactics, 3, 5, visW, visH);
-    int visEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, rx, ry, 10);
+    // v30.0 Wave E18-4: Validate visEnemiesNear(10) & visEnemyRoomNear(8) via CachedWalkField (walkDist <= 12)
+    // so Horny is immediately dismissed (0xF2) if all visible targets are separated by impenetrable rock!
+    const PlayerTactics::CachedWalkField *reaperWf = ensureFightWalkField(cp, *tactics, visGrid, visW, visH, rx, ry);
+    int visEnemiesRaw = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, rx, ry, 10, nullptr);
+    int visEnemiesNear = countFairEnemyCombatNearTile(cp, visGrid, visW, visH, rx, ry, 10, reaperWf);
+    int wallBlockedEn = std::max(0, visEnemiesRaw - visEnemiesNear);
+    int wallBlockedRm = 0;
     bool visEnemyDoorNear = hasVisibleEnemyDoorOrTrapInBox(cp, visGrid, visW, visH, rx, ry, 8, false);
     bool visEnemyRoomNear = false;
     bool visEnemyHeartNear = false;
@@ -2091,6 +2111,10 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
             if (!rm || rm->destroyed || rm->beingDeleted) continue;
             if (rm->playerId == myTag || !isHostileKeeperId(cp, rm->playerId)) continue;
             if (rm->typeId == CRoom_typeId_WoodenBridge || rm->typeId == CRoom_typeId__StoneBridge) continue;
+            if (reaperWf && reaperWf->sample(qx, qy) > 12u) {
+                ++wallBlockedRm;
+                continue;
+            }
             if (rm->typeId == CRoom_typeId_DungeonHeart) {
                 visEnemyHeartNear = true;
             } else {
@@ -2110,11 +2134,18 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
     }
 
     const char *dismissReason = nullptr;
+    bool wallBlockedDismiss = false;
     // v30.0 Wave E15-P2-6 (BUG-S4-03): Fallback to 500u (not 0u) when loaded from save so pre-existing Horny isn't locked!
     uint32_t reaperAge = (tactics->hornyAttempted && tick >= tactics->lastHornyTick)
                          ? (tick - tactics->lastHornyTick) : 500u;
     bool offCtaActive = ((cp->flags & MCPF_CallToArmsInUse) != 0 && !tactics->situation.heartInDanger);
-    if (noTargets && tactics->reaperIdleSinceTick > 0u && (tick - tactics->reaperIdleSinceTick) >= 50u) {
+    if (noTargets && (wallBlockedEn > 0 || wallBlockedRm > 0)
+        && tactics->reaperIdleSinceTick > 0u && tick >= tactics->reaperIdleSinceTick
+        && (tick - tactics->reaperIdleSinceTick) >= 20u) {
+        dismissReason = "wall-separated";
+        wallBlockedDismiss = true;
+    } else if (noTargets && tactics->reaperIdleSinceTick > 0u && tick >= tactics->reaperIdleSinceTick
+               && (tick - tactics->reaperIdleSinceTick) >= 50u) {
         dismissReason = "no-targets-idle";
     } else if (cp->cplayer->mana < 12000 && !visEnemyHeartNear && !visEnemyRoomNear && visEnemiesNear < 2
                && !tactics->situation.heartInDanger) {
@@ -2143,11 +2174,20 @@ static char tickSmartReaperDismiss(dk2::MyComputerPlayer *cp, PlayerTactics *tac
     if (cp->world->callActionHandler(&act) != 0) {
         tactics->lastReaperDismissTick = tick;
         tactics->reaperIdleSinceTick = 0u;
-        aiLog("[smart_ai] horny-dismiss: player=%d tick=%u slapped reaper tag=%d at (%d,%d) "
-              "reason=%s mana=%d visEn=%d room=%d heart=%d age=%ut",
-              (int) myTag, tick, (int) reaper->f0_tagId, rx, ry, dismissReason,
-              cp->cplayer->mana, visEnemiesNear, (int) visEnemyRoomNear, (int) visEnemyHeartNear,
-              (tick >= tactics->lastHornyTick) ? (tick - tactics->lastHornyTick) : 0u);
+        if (wallBlockedDismiss) {
+            aiLog("[smart_ai] horny-dismiss: player=%d tick=%u slapped reaper tag=%d at (%d,%d) "
+                  "reason=%s mana=%d visEn=%d room=%d heart=%d wallEn=%d wallRm=%d age=%ut [e18-horny-wall-dismiss]",
+                  (int) myTag, tick, (int) reaper->f0_tagId, rx, ry, dismissReason,
+                  cp->cplayer->mana, visEnemiesNear, (int) visEnemyRoomNear, (int) visEnemyHeartNear,
+                  wallBlockedEn, wallBlockedRm,
+                  (tick >= tactics->lastHornyTick) ? (tick - tactics->lastHornyTick) : 0u);
+        } else {
+            aiLog("[smart_ai] horny-dismiss: player=%d tick=%u slapped reaper tag=%d at (%d,%d) "
+                  "reason=%s mana=%d visEn=%d room=%d heart=%d age=%ut",
+                  (int) myTag, tick, (int) reaper->f0_tagId, rx, ry, dismissReason,
+                  cp->cplayer->mana, visEnemiesNear, (int) visEnemyRoomNear, (int) visEnemyHeartNear,
+                  (tick >= tactics->lastHornyTick) ? (tick - tactics->lastHornyTick) : 0u);
+        }
         return (char) std::max(0, (int) tendancySpeedLeft - 1);
     }
     return tendancySpeedLeft;

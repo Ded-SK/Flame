@@ -892,7 +892,203 @@ namespace patch::smart_ai::detail {
         t->cachedResPitTick = 0xFFFFFFFFu;
         t->cachedReserveActiveTick = 0xFFFFFFFFu;
         for (int wi = 0; wi < 4; ++wi) t->localWalkCache[wi].valid = false;
+        // v30.0 Wave E18-1: Do NOT invalidate walk fields on every unit drop! Map topology changes at dig/door
+        // timescales (>= 20t), so TTL=20t/30t refreshes automatically without thrashing 4P TPS!
         t->blackboard.markDirty(true, true, false);
+    }
+
+    // v30.0 Wave E18-1: Unified flat uint8_t CachedWalkField builder (0 heap allocs after init, 0 static, 100% Fair!)
+    const PlayerTactics::CachedWalkField *ensureCachedWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        PlayerTactics::CachedWalkField &field,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        int originX, int originY, int maxSteps, uint32_t ttlTicks, int maxOriginShift) {
+        if (!cp || !cp->world || !cp->cplayer) return nullptr;
+        int mapW = cp->world->v_getCMapWidth_508FA0();
+        int mapH = cp->world->v_getCMapHeight_508FB0();
+        if (mapW <= 4 || mapH <= 4 || mapW > 256 || mapH > 256) return nullptr;
+        if (originX < 1 || originY < 1 || originX >= mapW - 1 || originY >= mapH - 1) return nullptr;
+
+        uint32_t tick = cp->world->getGameTick();
+        if (field.isFresh(originX, originY, tick, maxOriginShift) && field.maxSteps >= maxSteps) {
+            return &field;
+        }
+
+        const int clampedSteps = std::clamp(maxSteps, 1, 96);
+        const int minX = std::max(1, originX - clampedSteps);
+        const int minY = std::max(1, originY - clampedSteps);
+        const int maxX = std::min(mapW - 2, originX + clampedSteps);
+        const int maxY = std::min(mapH - 2, originY + clampedSteps);
+        const int spanW = maxX - minX + 1;
+        const int spanH = maxY - minY + 1;
+        if (spanW <= 0 || spanH <= 0) return nullptr;
+
+        const size_t nCells = (size_t) spanW * (size_t) spanH;
+        field.dist.assign(nCells, PlayerTactics::CachedWalkField::kInf);
+        field.originX = originX;
+        field.originY = originY;
+        field.minX = minX;
+        field.minY = minY;
+        field.spanW = spanW;
+        field.spanH = spanH;
+        field.maxSteps = clampedSteps;
+        field.builtTick = tick;
+        field.ttlTicks = std::max<uint32_t>(1u, ttlTicks);
+        field.valid = true;
+
+        const uint16_t myTag = cp->cplayer->f0_tagId;
+        // Pre-collect blocking doors ONCE per walk-field build (own locked doors + strictly visible hostile doors!)
+        int16_t doorX[64] = {};
+        int16_t doorY[64] = {};
+        int doorCnt = 0;
+        int plGuardD = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList;
+             pTag != 0 && pTag < 4096u && dk2::sceneObjectsPresent[pTag] && plGuardD < 32;
+             ++plGuardD) {
+            auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
+            if (!pl) break;
+            uint16_t nextP = pl->nextIdx;
+            bool isOwnPl = (pl->f0_tagId == myTag);
+            bool isHostilePl = (!isOwnPl && cp->cplayer->fun_4BF390(pl->f0_tagId) != 0);
+            if (isOwnPl || isHostilePl) {
+                // FOW-OK: hostile doors are strictly gated by isGridCellVisible(visGrid, visW, visH, dx, dy) below!
+                uint16_t dTag = (uint16_t) pl->ownedDoor_first;
+                for (int dg = 0; dg < 64 && dTag > 0u && dTag < 4096u && doorCnt < 64; ++dg) {
+                    auto *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);
+                    if (!dr) break;
+                    uint16_t nextD = dr->fC_playerNodeY;
+                    if (dr->blueprint == 0 && !dr->v_f28_hasNoHealth()) {
+                        int dx = (int) (dr->f16_pos.x >> 12);
+                        int dy = (int) (dr->f16_pos.y >> 12);
+                        if (dx >= minX && dx <= maxX && dy >= minY && dy <= maxY) {
+                            bool blocks = isOwnPl ? (dr->doorLock != 0)
+                                                  : isGridCellVisible(visGrid, visW, visH, dx, dy);
+                            if (blocks) {
+                                doorX[doorCnt] = (int16_t) dx;
+                                doorY[doorCnt] = (int16_t) dy;
+                                ++doorCnt;
+                            }
+                        }
+                    }
+                    if (nextD == dTag) break;
+                    dTag = nextD;
+                }
+            }
+            if (nextP == pTag) break;
+            pTag = nextP;
+        }
+
+        auto isDoorBlocked = [&](int x, int y) -> bool {
+            for (int di = 0; di < doorCnt; ++di) {
+                if ((int) doorX[di] == x && (int) doorY[di] == y) return true;
+            }
+            return false;
+        };
+
+        const bool allowExplored = (clampedSteps > 24);
+        auto isPassable = [&](int x, int y) -> bool {
+            if (x < minX || y < minY || x > maxX || y > maxY) return false;
+            if (doorCnt > 0 && isDoorBlocked(x, y)) return false;
+            dk2::MyMapElement *me = cp->world->v_getMapElem(x, y);
+            if (!me) return false;
+            uint32_t tIdx = me->arr6DA4A8_idx;
+            // Fast O(1) wall/rock reject BEFORE visGrid & virtual terrain lookup!
+            if (tIdx == kTerrainImpenetrableRock || tIdx == kTerrainGold
+                || tIdx == kTerrainGems || tIdx == kTerrainReinforcedWall) {
+                return false;
+            }
+            uint16_t own = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
+            if (own != myTag && !isGridCellVisible(visGrid, visW, visH, x, y)
+                && !(allowExplored && isTileExplored(tactics, x, y))) {
+                return false;
+            }
+            if (me->sub_454110() && (me->_roomIdFFF & 0x0FFFu) == 0u) return false;
+            dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(tIdx);
+            if (isTerrainWalkableFloor(td)) return true;
+            uint16_t rt = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
+            if (rt != 0u && isValidRoomTag(rt)) {
+                const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rt];
+                if (br && !br->destroyed && !br->beingDeleted
+                    && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<int> &q = tactics.walkFieldQueueScratch;
+        q.clear();
+        if (q.capacity() < std::min<size_t>(nCells, 4096u)) {
+            q.reserve(std::min<size_t>(nCells, 4096u));
+        }
+
+        constexpr int kD4[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        if (isPassable(originX, originY)) {
+            int lIdx = (originY - minY) * spanW + (originX - minX);
+            field.dist[(size_t) lIdx] = 0u;
+            q.push_back(lIdx);
+        } else {
+            for (int d = 0; d < 4; ++d) {
+                int nx = originX + kD4[d][0];
+                int ny = originY + kD4[d][1];
+                if (isPassable(nx, ny)) {
+                    int nIdx = (ny - minY) * spanW + (nx - minX);
+                    if (field.dist[(size_t) nIdx] > 1u) {
+                        field.dist[(size_t) nIdx] = 1u;
+                        q.push_back(nIdx);
+                    }
+                }
+            }
+        }
+
+        size_t head = 0;
+        while (head < q.size()) {
+            int curIdx = q[head++];
+            uint8_t cd = field.dist[(size_t) curIdx];
+            if ((int) cd >= clampedSteps) continue;
+            int cx = minX + (curIdx % spanW);
+            int cy = minY + (curIdx / spanW);
+            uint8_t nd = (uint8_t) (cd + 1u);
+            for (int d = 0; d < 4; ++d) {
+                int nx = cx + kD4[d][0];
+                int ny = cy + kD4[d][1];
+                if (nx < minX || ny < minY || nx > maxX || ny > maxY) continue;
+                int nIdx = (ny - minY) * spanW + (nx - minX);
+                if (field.dist[(size_t) nIdx] <= nd) continue;
+                if (!isPassable(nx, ny)) continue;
+                field.dist[(size_t) nIdx] = nd;
+                q.push_back(nIdx);
+            }
+        }
+        return &field;
+    }
+
+    const PlayerTactics::CachedWalkField *ensureFightWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int fx, int fy) {
+        return ensureCachedWalkField(cp, tactics, tactics.fightWalkField, visGrid, visW, visH, fx, fy, 14, 25u, 3);
+    }
+
+    const PlayerTactics::CachedWalkField *ensureThreatWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int tx, int ty) {
+        return ensureCachedWalkField(cp, tactics, tactics.threatWalkField, visGrid, visW, visH, tx, ty, 14, 25u, 2);
+    }
+
+    const PlayerTactics::CachedWalkField *ensureCtaWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int gx, int gy) {
+        return ensureCachedWalkField(cp, tactics, tactics.ctaWalkField, visGrid, visW, visH, gx, gy, 76, 35u, 4);
+    }
+
+    const PlayerTactics::CachedWalkField *ensureHeartWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH) {
+        if (!cp || !cp->cplayer) return nullptr;
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart) return nullptr;
+        return ensureCachedWalkField(cp, tactics, tactics.heartWalkField, visGrid, visW, visH,
+                                     (int) heart->x, (int) heart->y, 14, 35u, 1);
     }
 
     const PlayerTactics::BeliefBlackboard &refreshBeliefBlackboard(dk2::MyComputerPlayer *cp,
@@ -2223,7 +2419,6 @@ namespace patch::smart_ai::detail {
                               uint32_t &sampleTick, int &netPer300Ticks);
     void runStaticMapBriefing(dk2::MyComputerPlayer *cp, PlayerTactics &tactics);
     bool tryDispatchProspectDig(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick);
-    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
     int countSeenEnemyContacts(const PlayerTactics &tactics);
     bool tryCarveRoomPocketNearBase(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                      int roomType, uint32_t tick);
@@ -2288,9 +2483,6 @@ namespace patch::smart_ai::detail {
                                  std::vector<uint8_t> &grid, int &outW, int &outH);
     bool isGridCellVisible(const std::vector<uint8_t> &grid, int w, int h, int x, int y);
     bool isTileExplored(const PlayerTactics &tactics, int x, int y);
-    int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
-                                     const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                     int centerX, int centerY, int radius);
     const char *opponentProfileName(PlayerTactics::OpponentProfile p);
     const char *countermeasureName(PlayerTactics::OpponentProfile p);
     void updateOutcomeReflection(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
@@ -4940,27 +5132,20 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
             }
         }
     }
-    // v28.0 Phase A (A1) + F11 (#59): Reject drop tiles in adjacent parallel tunnels separated by walls,
-    // allowing up to 12 walk steps for RangedOrMagic on scanR=5 (around room corners) so casters don't fallback!
+    // v28.0 Phase A (A1) + F11 (#59) + v30.0 Wave E18-3: STRICTLY reject drop tiles separated by solid walls!
+    // Deleted the old !anyWalkReachable bypass that disabled the BFS filter when an enemy was behind rock/wall.
     int maxDropWalk = (role == DropRole::RangedOrMagic) ? 12 : 10;
-    // v29.0 Stage 2 (#35): Check that at least one REAL drop-legal own tile (not just origin dist==0!) is walkable!
-    const uint8_t *tactWalkGrid = tactics ? computeLocalWalkDist(cp, *tactics, threatX, threatY, maxDropWalk) : nullptr;
-    bool anyWalkReachable = false;
-    if (tactWalkGrid) {
-        for (int dy = -scanR; dy <= scanR && !anyWalkReachable; ++dy) {
-            for (int dx = -scanR; dx <= scanR; ++dx) {
-                int tx = (int) baseX + dx;
-                int ty = (int) baseY + dy;
-                if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
-                uint8_t wd = sampleLocalWalkDist(tactWalkGrid, threatX, threatY, tx, ty);
-                if (wd > (uint8_t) maxDropWalk) continue;
-                dk2::MyMapElement *de = cp->world->v_getMapElem(tx, ty);
-                if (!de || (de->_playerIdFFF & 0x0FFFu) != myTag || de->sub_454110()) continue;
-                if (dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) creature, tx, ty)) {
-                    anyWalkReachable = true;
-                    break;
-                }
-            }
+    const PlayerTactics::CachedWalkField *tactWf = nullptr;
+    const PlayerTactics::CachedWalkField *tactHeartWf = nullptr;
+    bool threatNearOwnHeart = false;
+    if (tactics) {
+        int tVisW = 0, tVisH = 0;
+        const std::vector<uint8_t> &tVis = getFairVisibilityGrid(cp, *tactics, 3, 5, tVisW, tVisH);
+        tactWf = ensureThreatWalkField(cp, *tactics, tVis, tVisW, tVisH, threatX, threatY);
+        dk2::Pos2us *ownH = cp->cplayer->getDungeonHeartPosition();
+        if (ownH && std::max(std::abs(threatX - (int) ownH->x), std::abs(threatY - (int) ownH->y)) <= 8) {
+            threatNearOwnHeart = true;
+            tactHeartWf = ensureHeartWalkField(cp, *tactics, tVis, tVisW, tVisH);
         }
     }
 
@@ -4981,8 +5166,9 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
                         ty * cp->world->cmap.pNavigationSystem->map.width + tx] & 8) != 0) {
                 continue;
             }
-            uint8_t wd = sampleLocalWalkDist(tactWalkGrid, threatX, threatY, tx, ty);
-            if (anyWalkReachable && wd > (uint8_t) maxDropWalk) continue;
+            uint8_t wd = tactWf ? tactWf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
+            bool heartHallOk = (threatNearOwnHeart && tactHeartWf && tactHeartWf->sample(tx, ty) <= 12u);
+            if (tactWf && wd > (uint8_t) maxDropWalk && !heartHallOk) continue;
 
             int onEnemy = enemyCountAtDist(tx, ty, 0);
             int adjEnemy = enemyCountAtDist(tx, ty, 1);
@@ -5239,10 +5425,14 @@ bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
     int mapW = cp->world->v_getCMapWidth_508FA0();
     int mapH = cp->world->v_getCMapHeight_508FB0();
     PlayerTactics *tactics = findOrCreateTactics(cp);
-    const uint8_t *walkGrid = tactics
-                              ? computeLocalWalkDist(cp, *tactics, (int) threatX, (int) threatY,
-                                                     std::min(12, maxRadius + 4))
-                              : nullptr;
+    const PlayerTactics::CachedWalkField *threatWf = nullptr;
+    const PlayerTactics::CachedWalkField *heartWf = nullptr;
+    if (tactics) {
+        int nVisW = 0, nVisH = 0;
+        const std::vector<uint8_t> &nVis = getFairVisibilityGrid(cp, *tactics, 3, 5, nVisW, nVisH);
+        threatWf = ensureThreatWalkField(cp, *tactics, nVis, nVisW, nVisH, (int) threatX, (int) threatY);
+        heartWf = ensureHeartWalkField(cp, *tactics, nVis, nVisW, nVisH);
+    }
 
     uint8_t bestWalk = 255u;
     int bestWalkDistSq = INT32_MAX;
@@ -5270,7 +5460,7 @@ bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
                 }
                 if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) creature, tx, ty)) continue;
                 int dSq = dx * dx + dy * dy;
-                uint8_t wd = sampleLocalWalkDist(walkGrid, (int) threatX, (int) threatY, tx, ty);
+                uint8_t wd = threatWf ? threatWf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
                 if (wd <= 12u) {
                     if (wd < bestWalk || (wd == bestWalk && dSq < bestWalkDistSq)) {
                         bestWalk = wd;
@@ -5279,7 +5469,8 @@ bool patch::smart_ai::findNearestSafeOwnDropTile(dk2::MyComputerPlayer *cp,
                         walkY = (uint16_t) ty;
                     }
                 }
-                if (dSq < bestFallbackDistSq) {
+                // v30.0 Wave E18-6: Reject wall-piercing fallback candidates (require heartWalkField R=16 reachability!)
+                if (heartWf && heartWf->sample(tx, ty) <= 16u && dSq < bestFallbackDistSq) {
                     bestFallbackDistSq = dSq;
                     fbX = (uint16_t) tx;
                     fbY = (uint16_t) ty;
@@ -5387,21 +5578,23 @@ int patch::smart_ai::distanceToThreatSq(const dk2::CCreature *creature, uint16_t
     return (int) std::min<int64_t>(distanceSq, INT32_MAX);
 }
 
-// v29.0 A15-1 (P0 #20): Never pick up our own frontline fighters already right at the threat and slam
-// them into a 2-second drop-stun! Checks real walkDist <= 6 for 4 < distanceSq <= 16 so fighters behind
-// solid walls can still be mobilized cleanly.
+// v29.0 A15-1 + v30.0 Wave E18-6: Keep HARD ZERO #1 (`dist_le4_threat == 0`) strictly intact (`distanceSq <= 4`),
+// and use O(1) cached threatWalkField (walkDist <= 6) for 4 < distanceSq <= 16 so fighters behind walls mobilize cleanly!
 bool patch::smart_ai::isAlreadyOnThreatFrontline(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
                                                 uint16_t threatX, uint16_t threatY, int distanceSq) {
     if (!creature) return false;
-    if (distanceSq <= 4) return true;  // Already <= 2 tiles from threat!
+    if (distanceSq <= 4) return true;  // Already <= 2 tiles from threat (HARD ZERO #1 guard!)
     if (creature->isInBattleFlag != 0 && distanceSq <= 49) return true;  // Actively fighting within 7 tiles!
     if (distanceSq <= 16 && cp && cp->world) {
         PlayerTactics *tactics = findOrCreateTactics(cp);
         if (tactics) {
-            const uint8_t *wGrid = computeLocalWalkDist(cp, *tactics, (int) threatX, (int) threatY, 6);
+            int fVisW = 0, fVisH = 0;
+            const std::vector<uint8_t> &fVis = getFairVisibilityGrid(cp, *tactics, 3, 5, fVisW, fVisH);
+            const PlayerTactics::CachedWalkField *wf = ensureThreatWalkField(
+                cp, *tactics, fVis, fVisW, fVisH, (int) threatX, (int) threatY);
             int cx = (int) (creature->f16_pos.x >> 12);
             int cy = (int) (creature->f16_pos.y >> 12);
-            if (sampleLocalWalkDist(wGrid, (int) threatX, (int) threatY, cx, cy) <= 6u) {
+            if (wf && wf->sample(cx, cy) <= 6u) {
                 return true;
             }
         }

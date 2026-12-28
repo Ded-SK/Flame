@@ -1830,13 +1830,23 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
                     bool inFriendlyCta = isInsideFriendlyCallToArms(cp, *tactics, tx, ty);
 
                     int allies = 0;
+                    int enemies = 0;
+                    // v30.0 Wave E18-5: Wall-aware anti-bait counts (O(1) fightWalkField + fast midpoint check, 0 per-pair BFS!)
+                    const PlayerTactics::CachedWalkField *spWf =
+                        (tactics->fightWalkField.valid && tactics->fightWalkField.sample(tx, ty) < PlayerTactics::CachedWalkField::kInf)
+                        ? &tactics->fightWalkField : nullptr;
+                    for (const UnitPos &ep : visibleHostiles) {
+                        if (std::max(std::abs(ep.x - tx), std::abs(ep.y - ty)) <= 6) {
+                            bool sameSide = spWf ? (spWf->sample(ep.x, ep.y) < PlayerTactics::CachedWalkField::kInf)
+                                                 : (!isSolidOrBlockedTile(cp->world, (tx + ep.x) / 2, (ty + ep.y) / 2));
+                            if (sameSide) ++enemies;
+                        }
+                    }
                     for (const UnitPos &up : ownCombat) {
                         if (up.tag == c->f0_tagId) continue;
-                        if (std::max(std::abs(up.x - tx), std::abs(up.y - ty)) <= 5) ++allies;
-                    }
-                    int enemies = 0;
-                    for (const UnitPos &ep : visibleHostiles) {
-                        if (std::max(std::abs(ep.x - tx), std::abs(ep.y - ty)) <= 6) ++enemies;
+                        if (std::max(std::abs(up.x - tx), std::abs(up.y - ty)) <= 5) {
+                            if (!spWf || spWf->sample(up.x, up.y) < PlayerTactics::CachedWalkField::kInf) ++allies;
+                        }
                     }
 
                     int hpPct = creatureHealthPercent(c);
@@ -2496,11 +2506,28 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         return false;
     };
 
-    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false, bool openOnly = false) -> int {
+    // v30.0 Wave E18-1/E18-5: Build O(1)-sampled cached fightWalkField; build heartWalkField lazily ONLY when
+    // Heart is threatened or we need Heart safety (0 wasted Heart BFS on distant 4P skirmishes!).
+    const PlayerTactics::CachedWalkField *fightWf = ensureFightWalkField(
+        cp, *tactics, visGrid, visW, visH, fightX, fightY);
+    const PlayerTactics::CachedWalkField *heartWf =
+        (tactics->situation.heartInDanger
+         || std::max(std::abs(fightX - heartX), std::abs(fightY - heartY)) <= 18)
+        ? ensureHeartWalkField(cp, *tactics, visGrid, visW, visH)
+        : (tactics->heartWalkField.valid ? &tactics->heartWalkField : nullptr);
+
+    auto countEnemiesWithin = [&](int tx, int ty, int chebR, bool meleeOnly = false, bool openOnly = false,
+                                  const PlayerTactics::CachedWalkField *wf = nullptr) -> int {
         int cnt = 0;
+        uint8_t txW = (wf && wf->valid) ? wf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
+        bool useWf = (wf && wf->valid && txW < PlayerTactics::CachedWalkField::kInf);
         for (int i = 0; i < enemyCount; ++i) {
             if (meleeOnly && enemies[i].role != DropRole::Melee) continue;
             if (std::max(std::abs(enemies[i].x - tx), std::abs(enemies[i].y - ty)) <= chebR) {
+                if (useWf) {
+                    uint8_t enW = wf->sample(enemies[i].x, enemies[i].y);
+                    if (enW == PlayerTactics::CachedWalkField::kInf) continue;
+                }
                 if (openOnly && !hasDirectOpenPath(tx, ty, enemies[i].x, enemies[i].y)) continue;
                 ++cnt;
             }
@@ -2671,7 +2698,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         ++localAllies;
                     }
                 }
-                int localEnemies = countEnemiesWithin(a.x, a.y, 6, false, false);
+                int localEnemies = countEnemiesWithin(a.x, a.y, 6, false, false, fightWf);
                 // v27.0 Anti-1-Unit-Bait & Anti-Hand-Drop Ambush Protection:
                 // localAllies <= 2 already protects any 3+ fighter stack within r <= 5 from anti-bait-pull!
                 bool soloChaseOnEnemyDropFloor = (allyOnEnemyTile && !ctaActive && !tactics->situation.heartInDanger
@@ -3067,15 +3094,15 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         return true;
                     }
                     if (ic->level < 4) {
-                        int enR1 = countEnemiesWithin(ix, iy, 1, false, false);
-                        int enR2 = countEnemiesWithin(ix, iy, 2, false, false);
+                        int enR1 = countEnemiesWithin(ix, iy, 1, false, false, fightWf);
+                        int enR2 = countEnemiesWithin(ix, iy, 2, false, false, fightWf);
                         if ((ihp >= 70 && enR1 == 0) || (ihp >= 85 && enR2 <= 1)) return true;
                     }
                 }
                 if (ic->isInBattleFlag == 0 && ihp > 65) return true;
                 // P0 #2: 73.1% of imp-emergency-save spam was pulling 100% HP Imps safely covered by >=2 friendly fighters!
-                if (ihp >= 98 && countOwnCombatNearTile(cp, ix, iy, 3) >= 2) return true;
-                int enNear = countEnemiesWithin(ix, iy, 4, false, false);
+                if (ihp >= 98 && countOwnCombatNearTile(cp, ix, iy, 3, fightWf) >= 2) return true;
+                int enNear = countEnemiesWithin(ix, iy, 4, false, false, fightWf);
                 if (enNear <= 0) return true;
                 int sc = (100 - ihp) * 6 + (ic->level >= 4 ? 220 : (int) ic->level * 30) + enNear * 40;
                 if (sc > worstImpScore) {
@@ -3088,8 +3115,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (endangeredImp) {
                 uint16_t safeIX = 0, safeIY = 0;
                 const char *impDestName = nullptr;
-                // v29.0 A15-10 (P0 #7): NEVER drop endangered Imps onto the Heart while enemies are right at the Heart (r<=5)!
-                bool heartSafeForImp = (countEnemiesWithin(heartX, heartY, 5, false, false) == 0);
+                // v29.0 A15-10 (P0 #7) + v30.0 Wave E18-5: Wall-aware Heart safety check via heartWf!
+                bool heartSafeForImp = (countEnemiesWithin(heartX, heartY, 5, false, false, heartWf) == 0);
                 if (heartSafeForImp
                     && findValidDropTileAroundPoint(cp->world, myTag, endangeredImp,
                                                     (uint16_t) heartX, (uint16_t) heartY, 3, safeIX, safeIY)) {
@@ -3349,14 +3376,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int bestX = -1, bestY = -1, bestTileScore = INT32_MIN, bestKiteBfs = 0;
             int toHeartX = heartX - fightX;
             int toHeartY = heartY - fightY;
-            // v29.0 A16-36 + v30.0 Wave E17-4: Precompute 1 bounded BFS (maxDist=14) from (fightX, fightY) in
-            // navCostScratch (warm heart-connected grid first!) -> O(1) lookup per tile, plus stack BFS only on
-            // surviving candidates -> 0 cross-rock dead-end pockets at full 600+ TPS!
-            (void) getHeartConnectedGrid(cp);
-            int kBfsW = 0, kBfsH = 0;
-            computeFairLocalWalkBfs(cp, *tactics, visGrid, visW, visH, &fightX, &fightY, 1, 14, kBfsW, kBfsH);
-            const bool haveKBfs = (kBfsW == mapW && kBfsH == mapH
-                                   && (int) tactics->navCostScratch.size() >= mapW * mapH);
+            // v29.0 A16-36 + v30.0 Wave E18-1: Pure O(1) CachedWalkField lookup (fightWf R=24, TTL=20t) —
+            // eliminates 722x per-tick mini-BFS while preserving 0 cross-rock dead-end pockets!
+            uint8_t unitFightWd = fightWf ? fightWf->sample(pinnedRanged->x, pinnedRanged->y) : PlayerTactics::CachedWalkField::kInf;
+            bool unitConnectedFight = (unitFightWd <= 18u);
             for (int dy = -9; dy <= 9; ++dy) {
                 for (int dx = -9; dx <= 9; ++dx) {
                     int step = std::max(std::abs(dx), std::abs(dy));
@@ -3364,12 +3387,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     int tx = pinnedRanged->x + dx;
                     int ty = pinnedRanged->y + dy;
                     if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
-                    int bfsToFight = haveKBfs ? (int) tactics->navCostScratch[ty * mapW + tx] : 0xFFFF;
-                    if (bfsToFight > 14) continue;
+                    uint8_t wdFight = fightWf ? fightWf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
+                    if (wdFight > 14u) continue;
                     if (!isValidOwnDropTile(pinnedRanged->c, tx, ty)) continue;
                     int dEn = minDistToEnemy(tx, ty, false);
                     if (dEn < 4 || dEn > 9) continue;
-                    if (countEnemiesWithin(tx, ty, 3, false, false) > 0) continue;
+                    if (countEnemiesWithin(tx, ty, 3, false, false, fightWf) > 0) continue;
                     if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
                     int nearTanks = countFriendlyTanksNear(tx, ty, 4, pinnedRanged->c);
                     int sc = (dEn >= 5 && dEn <= 7 ? 260 : 180) + step * 18;
@@ -3380,13 +3403,15 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (forts > 0) sc += std::min(forts, 2) * 115;
                     }
                     if (sc <= bestTileScore) continue;
-                    int bfsFromUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
-                                                               pinnedRanged->x, pinnedRanged->y, tx, ty, 14);
-                    if (bfsFromUnit > 14) continue;
+                    if (!unitConnectedFight
+                        && fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                    pinnedRanged->x, pinnedRanged->y, tx, ty, 14) > 14) {
+                        continue;
+                    }
                     bestTileScore = sc;
                     bestX = tx;
                     bestY = ty;
-                    bestKiteBfs = bfsToFight;
+                    bestKiteBfs = (int) wdFight;
                 }
             }
             if (bestX >= 0 && safeMoveCreatureToTile(cp, pinnedRanged->c,
@@ -3541,21 +3566,19 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (bodyguard) {
                 uint16_t peelX = 0, peelY = 0;
-                int peelBfsFight = 0xFFFF;
-                int peelBfsUnit = 0xFFFF;
+                uint8_t peelBfsFight = PlayerTactics::CachedWalkField::kInf;
                 if (findValidDropTileAroundPoint(cp->world, myTag, bodyguard->c,
                                                  (uint16_t) threatenedMage->x, (uint16_t) threatenedMage->y,
                                                  2, peelX, peelY)
                     && isValidOwnDropTile(bodyguard->c, (int) peelX, (int) peelY)
                     && isTileConnectedToHeart(cp, peelX, peelY)
                     && hasDirectOpenPath((int) peelX, (int) peelY, threatenedMage->x, threatenedMage->y)
-                    && (peelBfsUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
-                                                               bodyguard->x, bodyguard->y,
-                                                               (int) peelX, (int) peelY, 14)) <= 14
-                    && (peelBfsFight = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
-                                                                (int) peelX, (int) peelY,
-                                                                fightX, fightY, 14)) <= 14
-                    && countEnemiesWithin((int) peelX, (int) peelY, 3, false, false)
+                    && fightWf && (peelBfsFight = fightWf->sample((int) peelX, (int) peelY)) <= 14u
+                    && (fightWf->sample(bodyguard->x, bodyguard->y) <= 18u
+                        || fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                    bodyguard->x, bodyguard->y,
+                                                    (int) peelX, (int) peelY, 14) <= 14)
+                    && countEnemiesWithin((int) peelX, (int) peelY, 3, false, false, fightWf)
                        < countFriendlyTanksNear((int) peelX, (int) peelY, 3, bodyguard->c) + 3
                     && safeMoveCreatureToTile(cp, bodyguard->c, peelX, peelY, "pro-micro-peel")) {
                     tactics->lastCombatMicroTick = tick;
@@ -3570,7 +3593,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                           (int) myTag, tick, (int) bodyguard->c->f0_tagId, (int) bodyguard->c->typeId,
                           bodyguard->level, bodyguard->hpPct, (unsigned) peelX, (unsigned) peelY,
                           (int) threatenedMage->c->f0_tagId, (unsigned) assassinOnMage->c->typeId,
-                          assassinOnMage->level, peelBfsFight);
+                          assassinOnMage->level, (int) peelBfsFight);
                     --tendancySpeedLeft;
                     if (tendancySpeedLeft <= 0) return 0;
                 }
@@ -3661,9 +3684,29 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             && cp->cplayer->mana >= 3000) {
             int enCxD = enSumX / std::max(1, visKeeperEnemyCnt);
             int enCyD = enSumY / std::max(1, visKeeperEnemyCnt);
-            int rallyX = heartX + std::clamp(enCxD - heartX, -4, 4);
-            int rallyY = heartY + std::clamp(enCyD - heartY, -4, 4);
-            if (cp->world->v_testCoordsInBounds_509090((uint32_t) rallyX, (uint32_t) rallyY)) {
+            int rawRallyX = heartX + std::clamp(enCxD - heartX, -4, 4);
+            int rawRallyY = heartY + std::clamp(enCyD - heartY, -4, 4);
+            // v30.0 Wave E18-3: Validate last-stand-cta rally tile via heartWalkField (walkable floor only, 0 flags in wall/lava!)
+            int rallyX = -1, rallyY = -1;
+            int bestRallyD = INT32_MAX;
+            for (int ry = -3; ry <= 3; ++ry) {
+                for (int rx = -3; rx <= 3; ++rx) {
+                    int qx = rawRallyX + rx;
+                    int qy = rawRallyY + ry;
+                    if (qx < 2 || qy < 2 || qx >= mapW - 2 || qy >= mapH - 2) continue;
+                    if (heartWf && heartWf->sample(qx, qy) > 12u) continue;
+                    if (isSolidOrBlockedTile(cp->world, qx, qy)) continue;
+                    if (isTileInCombatPitRoom(cp->world, qx, qy)) continue;
+                    int d = std::abs(rx) + std::abs(ry);
+                    if (d < bestRallyD) {
+                        bestRallyD = d;
+                        rallyX = qx;
+                        rallyY = qy;
+                    }
+                }
+            }
+            if (rallyX > 0 && rallyY > 0
+                && cp->world->v_testCoordsInBounds_509090((uint32_t) rallyX, (uint32_t) rallyY)) {
                 dk2::Vec3i ctaPos = {(rallyX << 12) + 2048, (rallyY << 12) + 2048, 0};
                 if (cp->cplayer->fun_4BBD30(kSpellCallToArms, &ctaPos, nullptr)) {
                     cp->flags |= MCPF_CallToArmsInUse;
@@ -3690,7 +3733,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     tactics->lastLastStandCtaTick = tick;
                     tactics->feintActive = false;
                     ctaActive = true;
-                    aiLog("[smart_ai] last-stand-cta: player=%d tick=%u placed Heart counter-fist at (%d,%d) vs enemies=%d(pwr=%d/own=%d deathball=%d hp=%d%%)",
+                    aiLog("[smart_ai] last-stand-cta: player=%d tick=%u placed Heart counter-fist at (%d,%d) vs enemies=%d(pwr=%d/own=%d deathball=%d hp=%d%%) [e18-wall-guard]",
                           (int) myTag, tick, rallyX, rallyY, visKeeperEnemyCnt, visKeeperEnemyPwr, ownHealthyPwr, (int) deathballNow, heartHpPct);
                 }
             }
@@ -3767,12 +3810,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                            && hasHeartLineOfSight(curCX, curCY, heartX, heartY)
                                            && hasHeartLineOfSight(curCX, curCY, enCx, enCy));
                     int enOnCurCorner = curCornerValid
-                                        ? countEnemiesWithin(curCX, curCY, 2, false, false)
+                                        ? countEnemiesWithin(curCX, curCY, 2, false, false, heartWf)
                                         : 99;
                     bool wantFlipCorner = (!curCornerValid || enOnCurCorner > 0
                                            || (tactics->lastHeartCannonFlipTick > 0u && tick >= tactics->lastHeartCannonFlipTick
                                                && (tick - tactics->lastHeartCannonFlipTick) >= 160u
-                                               && countEnemiesWithin(curCX, curCY, 3, false, false) > 0));
+                                               && countEnemiesWithin(curCX, curCY, 3, false, false, heartWf) > 0));
                     if (wantFlipCorner) {
                         int bestCX = -1, bestCY = -1, bestCSc = INT32_MIN;
                         for (int dy = -4; dy <= 4; ++dy) {
@@ -3781,12 +3824,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                 if (cheb < 2 || cheb > 4) continue;
                                 int tx = heartX + dx, ty = heartY + dy;
                                 if (!isValidOwnDropTile(sampleBack, tx, ty)) continue;
-                                if (countEnemiesWithin(tx, ty, 2, false, false) > 0) continue;
+                                if (heartWf && heartWf->sample(tx, ty) > 12u) continue;
+                                if (countEnemiesWithin(tx, ty, 2, false, false, heartWf) > 0) continue;
                                 if (!hasHeartLineOfSight(tx, ty, heartX, heartY)) continue;
                                 if (!hasHeartLineOfSight(tx, ty, enCx, enCy)) continue;
                                 int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
                                 if (dToEn < 2 || dToEn > 8) continue;
-                                int enR3 = countEnemiesWithin(tx, ty, 3, false, false);
+                                int enR3 = countEnemiesWithin(tx, ty, 3, false, false, heartWf);
                                 dk2::MyMapElement *cme = cp->world->v_getMapElem(tx, ty);
                                 bool inHeartRoom = (cme && heartRoomTag != 0u
                                                     && (uint16_t) (cme->_roomIdFFF & 0x0FFFu) == heartRoomTag);
@@ -3853,8 +3897,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         // v30.0 Wave E14-1: Unified Slap-Drop shield
                         if (a.c->f0_tagId == slappedMistressTagThisTick
                             || isSlapDropProtected(cp, a.c, heartHpPct)) continue;
-                        // v30.0 Wave E14-7: Verify corner tile has 0 visible enemies within r <= 2 before EVERY drop!
-                        if (countEnemiesWithin(cx, cy, 2, false, false) > 0) {
+                        // v30.0 Wave E14-7 + E18-5: Verify corner tile has 0 same-corridor visible enemies within r <= 2!
+                        if (countEnemiesWithin(cx, cy, 2, false, false, heartWf) > 0) {
                             if (tactics->lastE14CannonSafeLogTick == 0u || tick < tactics->lastE14CannonSafeLogTick
                                 || (tick - tactics->lastE14CannonSafeLogTick) >= 240u) {
                                 tactics->lastE14CannonSafeLogTick = tick;
@@ -3867,7 +3911,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (dToCorner <= 1) continue;  // Already stacked in active cannon corner!
                         // v28.0 Phase D (D7): Do NOT yank a caster who is ALREADY standing safely in the Heart hall
                         // (cheb <= 4, no enemies in r <= 2) with clean LOS & firing range (<= 7) onto the enemy!
-                        bool enemyOnCaster = (countEnemiesWithin(a.x, a.y, 2, false, false) > 0);
+                        bool enemyOnCaster = (countEnemiesWithin(a.x, a.y, 2, false, false, heartWf) > 0);
                         int aChebH = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
                         int aDEn = std::abs(a.x - enCx) + std::abs(a.y - enCy);
                         if (!enemyOnCaster && aChebH >= 2 && aChebH <= 4 && aDEn >= 2 && aDEn <= 7
@@ -3906,7 +3950,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 for (const AllyInfo &a : allies) {
                     if (!a.isScout && !a.inRecovery && !isWoundedRecoveryActive(cp, a.c) && a.hpPct >= 60) {
                         ++totalHealthyOwnH;
-                        if (std::max(std::abs(a.x - heartX), std::abs(a.y - heartY)) <= 10) {
+                        if (std::max(std::abs(a.x - heartX), std::abs(a.y - heartY)) <= 10
+                            && (!heartWf || heartWf->sample(a.x, a.y) <= 14u)) {
                             ownNearHeartPwrH += effectiveTeamCombatPower(a.c, ownMeleeScreen >= 3);
                         }
                         if (a.pickable && !a.isBackliner && a.c->isInBattleFlag == 0
@@ -3976,8 +4021,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                 if (cheb < 2 || cheb > 4) continue;
                                 int tx = heartX + dx, ty = heartY + dy;
                                 if (!isValidOwnDropTile(a.c, tx, ty)) continue;
-                                if (countEnemiesWithin(tx, ty, 0) > 0) continue;
-                                int enR2H = countEnemiesWithin(tx, ty, 2, false, false);
+                                // v30.0 Wave E18-3: Require heartWalkField <= 12 -> 0 drops behind Heart wall!
+                                // (Do NOT gate on fightWf: in 4P multi-front fights fightX/Y can be 40 tiles away!)
+                                if (heartWf && heartWf->sample(tx, ty) > 12u) continue;
+                                if (countEnemiesWithin(tx, ty, 0, false, false, heartWf) > 0) continue;
+                                int enR2H = countEnemiesWithin(tx, ty, 2, false, false, heartWf);
                                 if (overwhelmingHeartEnemy && enR2H >= 3) continue;
                                 int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
                                 int sc = 120 - std::abs(dToEn - (overwhelmingHeartEnemy ? 4 : 3)) * 18 - cheb * 6
@@ -3999,7 +4047,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             invalidateTickCaches(cp);
                             ++dropsDone;
                             --tendancySpeedLeft;
-                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-tank-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) heartHp=%d%% enPwr=%d/own=%d",
+                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-tank-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) heartHp=%d%% enPwr=%d/own=%d [e18-wall-guard]",
                                   (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
                                   a.level, a.hpPct, bestHX, bestHY, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
                         }
@@ -4171,7 +4219,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
                         dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
                         if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || isSolidOrBlockedTile(cp->world, tx, ty)) continue;
-                        if (countEnemiesWithin(tx, ty, 3, false, false) > 0) continue;
+                        if (fightWf && fightWf->sample(tx, ty) > 14u) continue;
+                        if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
+                        if (countEnemiesWithin(tx, ty, 3, false, false, fightWf) > 0) continue;
                         if (!hasDirectOpenPath(tx, ty, bestClusterX, bestClusterY)) continue;
                         int dH = std::abs(tx - heartX) + std::abs(ty - heartY);
                         if (dH > dClustHeart + 1) continue;
@@ -4356,14 +4406,15 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (!isValidOwnDropTile(bestTank->c, tx, ty)) continue;
                         // CRITICAL: verify direct open path from drop tile to target (no wall between them!)
                         if (!hasDirectOpenPath(tx, ty, tgt.x, tgt.y)) continue;
-                        // v30.0 Wave E17-4: Fair bounded BFS guard against cross-rock dead-end pockets!
+                        // v30.0 Wave E18-1: O(1) CachedWalkField guard against cross-rock dead-end pockets!
                         if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
-                        int snipeBfsUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
-                                                                    bestTank->x, bestTank->y, tx, ty, 14);
-                        if (snipeBfsUnit > 14) continue;
-                        int snipeBfsFight = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
-                                                                     tx, ty, fightX, fightY, 14);
-                        if (snipeBfsFight > 14) continue;
+                        uint8_t snipeBfsFight = fightWf ? fightWf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
+                        if (snipeBfsFight > 14u) continue;
+                        if (fightWf && fightWf->sample(bestTank->x, bestTank->y) > 18u
+                            && fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                        bestTank->x, bestTank->y, tx, ty, 14) > 14) {
+                            continue;
+                        }
                         if (countEnemiesWithin(tx, ty, 0) > 0) continue;
                         // v29.0 A4-1 (#46/#55): Never sniper-drop a lone tank into a dense Deathball (>=6 enemies)!
                         int localEn4 = countEnemiesWithin(tx, ty, 4, false, false);
@@ -4654,12 +4705,12 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int droppedX[3] = {-1, -1, -1};
             int droppedY[3] = {-1, -1, -1};
             int bestPX = -1, bestPY = -1;
-            // v28.0 Phase A (A1): Same-corridor walkable-distance BFS for ALL proxy-drop tiles (closes d=7..9 wall-skip!)
-            const uint8_t *fightWalkGrid = computeLocalWalkDist(cp, *tactics, fightX, fightY, 12);
-            // v31.0 Wave E10a-3 ([V30-06c]): Lazy deep-frontier relay fallback when battle is > 9 tiles inside enemy turf!
+            // v28.0 Phase A (A1) + v30.0 Wave E18-1: Use O(1) cached fightWf (R=24) & ctaWf (R=64) hoisted
+            // OUTSIDE stragCands loop — 0 per-unit BFS rebuilds!
             bool frontierRelayChecked = false;
             bool frontierRelayAvail = false;
             int frRelayX = -1, frRelayY = -1, frRelayWd = 0;
+            const PlayerTactics::CachedWalkField *relayCtaWf = nullptr;
 
             for (size_t ci = 0; ci < stragCands.size() && droppedInWave < waveCap && tendancySpeedLeft > 0; ++ci) {
                 const AllyInfo *straggler = stragCands[ci].ally;
@@ -4677,11 +4728,13 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         int tx = fightX + dx;
                         int ty = fightY + dy;
                         if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
+                        uint8_t wd = fightWf ? fightWf->sample(tx, ty) : PlayerTactics::CachedWalkField::kInf;
+                        if (wd > 12u) continue;
                         if (!isValidOwnDropTile(straggler->c, tx, ty)) continue;
-                        if (countEnemiesWithin(tx, ty, 0) > 0) continue;
-                        if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1, false, false) > 0) continue;
+                        if (countEnemiesWithin(tx, ty, 0, false, false, fightWf) > 0) continue;
+                        if (straggler->role == DropRole::RangedOrMagic && countEnemiesWithin(tx, ty, 1, false, false, fightWf) > 0) continue;
                         // v17.2 Self-Play Audit Fix + v29.0 A11-8: openOnly=false so enemies around corner walls count!
-                        int localEn3 = countEnemiesWithin(tx, ty, 3, false, false);
+                        int localEn3 = countEnemiesWithin(tx, ty, 3, false, false, fightWf);
                         int localWaveNear3 = 0;
                         for (int wi = 0; wi < droppedInWave; ++wi) {
                             if (std::max(std::abs(droppedX[wi] - tx), std::abs(droppedY[wi] - ty)) <= 3) {
@@ -4692,13 +4745,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (localEn3 >= localAl3 + 3) continue;
                         // v28.0 Phase F9 (#49c) + v29.0 A12-8: Never proxy-drop Lv1 (even Mistress!) into >=3 enemies,
                         // and keep Lv2 non-elite outnumbered guard!
-                        int localEn2 = countEnemiesWithin(tx, ty, 2, false, false);
+                        int localEn2 = countEnemiesWithin(tx, ty, 2, false, false, fightWf);
                         if (straggler->level == 1 && localEn2 >= 3 && localAl3 <= localEn2) continue;
                         if (straggler->level <= 2 && !straggler->isElite && localEn3 >= 2 && localAl3 < localEn3) continue;
                         // O(1) cached Heart-connectivity check (exact tol=0, bridges passable, never drops into isolated pocket!)
                         if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
-                        uint8_t wd = sampleLocalWalkDist(fightWalkGrid, fightX, fightY, tx, ty);
-                        if (wd > 12u) continue;
 
                         // v18.3 + Stage 1 #6: Spread wave drops cleanly — forbid exact duplicate tile & include prior wave units!
                         bool exactWaveDup = false;
@@ -4712,7 +4763,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             if (std::max(std::abs(o.x - tx), std::abs(o.y - ty)) <= 1) ++crowdAllies;
                         }
                         if (crowdAllies >= 4) continue;
-                        int sc = (20 - (int) wd) * 40 - countEnemiesWithin(tx, ty, 1, false, true) * 65 - crowdAllies * 35;
+                        int sc = (20 - (int) wd) * 40 - countEnemiesWithin(tx, ty, 1, false, true, fightWf) * 65 - crowdAllies * 35;
                         // v19.0 Trap-Killbox Anchor & Control-Spell Punish Drop synergy
                         if (syn.trapKillboxWeight >= 45 && ownFortCount > 0) {
                             int forts = countOwnFortsBehindLine(tx, ty, 3);
@@ -4731,26 +4782,22 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     }
                 }
 
-                // v31.0 Wave E10a-3 ([V30-06c]): Deep-frontier relay fallback when battle is deep in enemy territory!
+                // v31.0 Wave E10a-3 + v30.0 Wave E18-1: Deep-frontier relay using O(1) cached ensureCtaWalkField!
                 if (candPX < 0 && curDist >= 22) {
                     if (!frontierRelayChecked) {
                         frontierRelayChecked = true;
                         frontierRelayAvail = findFurthestSafeOwnFrontierTileToward(
                             cp, *tactics, visGrid, visW, visH, fightX, fightY, 72,
                             frRelayX, frRelayY, frRelayWd);
+                        if (frontierRelayAvail && frRelayX >= 0) {
+                            relayCtaWf = ensureCtaWalkField(cp, *tactics, visGrid, visW, visH, fightX, fightY);
+                        }
                     }
                     if (frontierRelayAvail && frRelayX >= 0) {
-                        // v30.0 Wave E17-4: Warm heart-connected grid & compute real BFS walkDist from (fightX, fightY)
-                        // so secondary r=0..3 spread NEVER picks a dead-end pocket across Impenetrable Rock!
-                        (void) getHeartConnectedGrid(cp);
-                        int bfsWR = 0, bfsHR = 0;
-                        computeFairLocalWalkBfs(cp, *tactics, visGrid, visW, visH, &fightX, &fightY, 1, 72, bfsWR, bfsHR);
-                        const bool haveRelayBfs = (bfsWR == mapW && bfsHR == mapH
-                                                   && (int) tactics->navCostScratch.size() >= mapW * mapH);
                         auto relayWalkDist = [&](int qx, int qy) -> int {
-                            if (!haveRelayBfs || qx < 0 || qy < 0 || qx >= mapW || qy >= mapH) return 0xFFFF;
-                            uint16_t d = tactics->navCostScratch[qy * mapW + qx];
-                            return (d == 0xFFFFu) ? 0xFFFF : (int) d;
+                            if (!relayCtaWf) return 0xFFFF;
+                            uint8_t d = relayCtaWf->sample(qx, qy);
+                            return (d == PlayerTactics::CachedWalkField::kInf) ? 0xFFFF : (int) d;
                         };
                         bool slowRelay = isBileDemonCreature(straggler->c) || (straggler->c->typeId == 15u /*Giant*/);
                         int minRelaySave = slowRelay ? 12 : 16;
@@ -5213,12 +5260,15 @@ char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tend
     }
 
     // Find an own walkable border tile near anchor that touches unclaimed/enemy walkable floor!
+    const PlayerTactics::CachedWalkField *claimWf = ensureThreatWalkField(
+        cp, *tactics, visGrid, visW, visH, anchorX, anchorY);
     int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
     static const int kDir4[4][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}};
     for (int dy = -6; dy <= 6; ++dy) {
         for (int dx = -6; dx <= 6; ++dx) {
             int tx = anchorX + dx, ty = anchorY + dy;
             if (tx < 2 || ty < 2 || tx >= mapW - 2 || ty >= mapH - 2) continue;
+            if (claimWf && claimWf->sample(tx, ty) > 12u) continue;
             dk2::MyMapElement *me = cp->world->v_getMapElem(tx, ty);
             if (!me || (me->_playerIdFFF & 0x0FFFu) != myTag || me->sub_454110()) continue;
             dk2::MyTerrainDataObj *td = cp->world->v_f70_508DD0_getTerrainDataObj(me->arr6DA4A8_idx);
@@ -5226,8 +5276,8 @@ char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tend
             // Audit Fix (#5): Re-verify digDangerZone & local enemy/ally cover at the ACTUAL drop tile (tx,ty),
             // not just anchorX/Y up to 6 tiles away!
             if (isTileInDigDangerZone(*tactics, tx, ty, tick, 3)) continue;
-            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, tx, ty, 4) > 0
-                && (!claimCreepMode || countOwnCombatNearTile(cp, tx, ty, 3) < 2)) {
+            if (countFairEnemyCombatNearTile(cp, visGrid, visW, visH, tx, ty, 4, claimWf) > 0
+                && (!claimCreepMode || countOwnCombatNearTile(cp, tx, ty, 3, claimWf) < 2)) {
                 continue;
             }
             int adjClaimable = 0;

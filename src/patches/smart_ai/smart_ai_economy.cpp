@@ -1617,6 +1617,25 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             dk2::CRoom *emptyPit = nullptr;
             dk2::CRoom *sameRolePit = nullptr;
             dk2::CRoom *looseRolePit = nullptr;
+            auto isNoviceRangedOrFragile = [](const dk2::CCreature *c, DropRole r, int lv) -> bool {
+                if (!c || lv > 3) return false;
+                return r == DropRole::RangedOrMagic || isFragileNoviceCaster(c->typeId, lv);
+            };
+            auto countNoviceRangedInPit = [&](dk2::CRoom *pit) -> int {
+                int nrCnt = 0;
+                for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                    if (!isActiveOrFreshPitOccupant(cp, pc, pit)) continue;
+                    if (isNoviceRangedOrFragile(pc, creatureDropRole(pc), (int) pc->level)) ++nrCnt;
+                }
+                for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
+                    if (sameTickDrops[stdi].pitTag != pit->f0_tagId) continue;
+                    if (sameTickDrops[stdi].creature && isActiveOrFreshPitOccupant(cp, sameTickDrops[stdi].creature, pit)) continue;
+                    if (isNoviceRangedOrFragile(sameTickDrops[stdi].creature, sameTickDrops[stdi].role, sameTickDrops[stdi].level)) {
+                        ++nrCnt;
+                    }
+                }
+                return nrCnt;
+            };
             dk2::CRoom *anyFreePit = nullptr;
             for (int i = 0; i < pitCount; ++i) {
                 dk2::CRoom *pit = combatPits[i];
@@ -1638,6 +1657,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 int pitFighterCap = effectiveCombatPitFighterCap(cp->world, pit);
                 if ((meleeCnt + rangedCnt) >= pitFighterCap) continue;
                 if (!anyFreePit) anyFreePit = pit;
+                // v30.0 Wave E18-0: Hard novice-caster role lock — NEVER drop melee into a Pit containing Lv1-3
+                // ranged/fragile casters (noviceRangedCnt > 0) OR into a ranged-only Pit (0M/1+R), and NEVER drop
+                // Lv1-3 casters into melee (occM > 0)! Mixed Pit (1+M/1+R) with Lv4+ Mistress remains open to melee!
+                int noviceRangedCnt = (rangedCnt > 0) ? countNoviceRangedInPit(pit) : 0;
+                if ((cand.role == DropRole::Melee && (noviceRangedCnt > 0 || (meleeCnt == 0 && rangedCnt > 0)))
+                    || (isNoviceRangedOrFragile(cand.creature, cand.role, cand.level) && meleeCnt > 0)) {
+                    continue;
+                }
                 // v28.0 Phase F1 (#10) + v29.0 A16-119 Combat Pit Buddy System SSOT:
                 // Use unified isActiveOrFreshPitOccupant (creatureIsInRoom + 0x4C/<75u) AND sameTickDrops so
                 // neither dt=0t, dt=1..75t drop-stun, nor roomId==0 can ever bypass areCombatPitBuddiesCompatible!
@@ -1717,6 +1744,12 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     if (peer.creature == cand.creature) { passedSelf = true; continue; }
                     if (!passedSelf || !peer.preferPit) continue;
                     if ((separateRoles || twoPitSplitNow) && peer.role != cand.role) continue;
+                    // v30.0 Wave E18-0: Never pair Lv1-3 Ranged/Fragile Caster with Melee in atomicPairPeer!
+                    if (cand.role != peer.role
+                        && ((cand.role == DropRole::Melee && isNoviceRangedOrFragile(peer.creature, peer.role, peer.level))
+                            || (peer.role == DropRole::Melee && isNoviceRangedOrFragile(cand.creature, cand.role, cand.level)))) {
+                        continue;
+                    }
                     bool peerPaired = false;
                     for (int psi = 0; psi < pairedSkipCount; ++psi) {
                         if (pairedSkipTags[psi] == peer.creature->f0_tagId) { peerPaired = true; break; }
@@ -1789,17 +1822,22 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             continue;
         }
 
-        int preOccM = 0, preOccR = 0;
+        int preOccM = 0, preOccR = 0, preOccNoviceR = 0;
         bool e7CompatPrimary = false;
         if (chosenRoom->typeId == kRoomCombatPit) {
             inspectRoomRoles(cp, chosenRoom, preOccM, preOccR);
             int candHpMax = std::max(100, maxHealthFor(cand.creature));
             for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
                 if (!isActiveOrFreshPitOccupant(cp, pc, chosenRoom)) continue;
-                int pcHpMax = std::max(100, maxHealthFor(pc));
-                if (std::max(candHpMax, pcHpMax) * 10 > std::min(candHpMax, pcHpMax) * 32) {
-                    e7CompatPrimary = true;
-                    break;
+                if ((int) pc->level <= 3
+                    && (creatureDropRole(pc) == DropRole::RangedOrMagic || isFragileNoviceCaster(pc->typeId, (int) pc->level))) {
+                    ++preOccNoviceR;
+                }
+                if (!e7CompatPrimary) {
+                    int pcHpMax = std::max(100, maxHealthFor(pc));
+                    if (std::max(candHpMax, pcHpMax) * 10 > std::min(candHpMax, pcHpMax) * 32) {
+                        e7CompatPrimary = true;
+                    }
                 }
             }
             for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
@@ -1807,6 +1845,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 if (sameTickDrops[stdi].creature && isActiveOrFreshPitOccupant(cp, sameTickDrops[stdi].creature, chosenRoom)) continue;
                 if (sameTickDrops[stdi].role == DropRole::RangedOrMagic) ++preOccR;
                 else ++preOccM;
+                if (sameTickDrops[stdi].level <= 3
+                    && (sameTickDrops[stdi].role == DropRole::RangedOrMagic
+                        || (sameTickDrops[stdi].creature && isFragileNoviceCaster(sameTickDrops[stdi].creature->typeId, sameTickDrops[stdi].level)))) {
+                    ++preOccNoviceR;
+                }
                 if (!e7CompatPrimary && sameTickDrops[stdi].creature) {
                     int sHpMax = std::max(100, maxHealthFor(sameTickDrops[stdi].creature));
                     if (std::max(candHpMax, sHpMax) * 10 > std::min(candHpMax, sHpMax) * 32) {
@@ -1815,12 +1858,29 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 }
             }
         }
+        if (chosenRoom->typeId == kRoomCombatPit) {
+            if ((cand.role == DropRole::Melee && (preOccNoviceR > 0 || (preOccM == 0 && preOccR > 0)))
+                || (cand.level <= 3
+                    && (cand.role == DropRole::RangedOrMagic || isFragileNoviceCaster(cand.creature->typeId, cand.level))
+                    && preOccM > 0)) {
+                continue;
+            }
+        }
         bool moved = safeMoveCreatureToTile(cp, cand.creature, dropX, dropY, "arena-dispatch");
         recordTagCooldown(tactics->arenaCreatureCooldowns,
                           (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                           tactics->arenaCreatureCooldownNext,
                           cand.creature->f0_tagId, tick, moved);
         if (moved) {
+            int curOccM = preOccM;
+            int curOccR = preOccR;
+            int curOccNoviceR = preOccNoviceR;
+            if (cand.role == DropRole::RangedOrMagic) ++curOccR;
+            else ++curOccM;
+            if (cand.level <= 3
+                && (cand.role == DropRole::RangedOrMagic || isFragileNoviceCaster(cand.creature->typeId, cand.level))) {
+                ++curOccNoviceR;
+            }
             if (chosenRoom->typeId == kRoomCombatPit && sameTickDropCount < 8) {
                 sameTickDrops[sameTickDropCount++] = {
                     chosenRoom->f0_tagId, cand.creature, cand.creature->typeId, cand.level, cand.role
@@ -1856,9 +1916,16 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             // using real active fighter capacity chosenPitCap (never blocked by rim spectators in roomHasFreeSpot!)
             const int chosenPitCap = (chosenRoom->typeId == kRoomCombatPit)
                                      ? effectiveCombatPitFighterCap(cp->world, chosenRoom) : 0;
-            if (cand.preferPit && chosenRoom->typeId == kRoomCombatPit && atomicPairPeer != nullptr
-                && atomicPairPeer->creature && tendancySpeedLeft > 0 && movesDone < movesLimit
-                && (preOccM + preOccR + 1) < chosenPitCap) {
+            bool pairRoleOk = atomicPairPeer && atomicPairPeer->creature
+                              && !((atomicPairPeer->role == DropRole::Melee
+                                    && (curOccNoviceR > 0 || (curOccM == 0 && curOccR > 0)))
+                                   || (atomicPairPeer->level <= 3
+                                       && (atomicPairPeer->role == DropRole::RangedOrMagic
+                                           || isFragileNoviceCaster(atomicPairPeer->creature->typeId, atomicPairPeer->level))
+                                       && curOccM > 0));
+            if (cand.preferPit && chosenRoom->typeId == kRoomCombatPit && pairRoleOk
+                && tendancySpeedLeft > 0 && movesDone < movesLimit
+                && (curOccM + curOccR) < chosenPitCap) {
                 uint16_t pDropX = 0, pDropY = 0;
                 if (findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, atomicPairPeer->creature, chosenRoom,
                                           pDropX, pDropY)) {
@@ -1888,20 +1955,28 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         int hp2 = std::max(100, maxHealthFor(atomicPairPeer->creature));
                         bool e7CompatPair = (std::max(hp1, hp2) * 10 > std::min(hp1, hp2) * 32);
                         aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                              "-> CombatPit(roomTag=%u) at %u,%u [%s%s]%s%s",
+                              "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) [%s%s]%s%s",
                               cp->cplayer->f0_tagId, tick, atomicPairPeer->creature->f0_tagId,
                               (unsigned) atomicPairPeer->creature->typeId, atomicPairPeer->level,
                               atomicPairPeer->hpPercent, dropRoleName(atomicPairPeer->role),
                               (unsigned) chosenRoom->f0_tagId, (unsigned) pDropX, (unsigned) pDropY,
+                              curOccM, curOccR,
                               softReserveOneSlot ? "atomic-pair-e7" : "atomic-pair",
                               atomicPairPeer->inTrainingNow ? ",from-Training" : "",
                               e7CompatPair ? " [e7-compat]" : "",
                               atomicPairPeer->corePrioApplied ? " [e7-core-prio]" : "");
+                        if (atomicPairPeer->role == DropRole::RangedOrMagic) ++curOccR;
+                        else ++curOccM;
+                        if (atomicPairPeer->level <= 3
+                            && (atomicPairPeer->role == DropRole::RangedOrMagic
+                                || isFragileNoviceCaster(atomicPairPeer->creature->typeId, atomicPairPeer->level))) {
+                            ++curOccNoviceR;
+                        }
 
-                        // v30.0 Wave E17-3: After launching the 1st compatible pair in the bowl, top up compatible
-                        // same-role buddies up to min(6, chosenPitCap) in the same pass while tendancySpeedLeft > 0!
+                        // v30.0 Wave E17-3 + E18-0: After launching the 1st compatible pair in the bowl, top up compatible
+                        // same-role buddies up to min(6, chosenPitCap) with strict live curOccM/curOccR & occupant checks!
                         int pitFillTarget = std::min(6, chosenPitCap);
-                        int pitCurFill = preOccM + preOccR + 2;
+                        int pitCurFill = curOccM + curOccR;
                         bool hasPitHeal45Fill = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
                                                  && cp->cplayer->maxMana > 0
                                                  && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 45);
@@ -1910,6 +1985,14 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                             if (!extra.preferPit || !extra.creature || extra.creature == cand.creature
                                 || extra.creature == atomicPairPeer->creature) continue;
                             if (extra.role != cand.role) continue;
+                            if ((extra.role == DropRole::Melee
+                                 && (curOccNoviceR > 0 || (curOccM == 0 && curOccR > 0)))
+                                || (extra.level <= 3
+                                    && (extra.role == DropRole::RangedOrMagic
+                                        || isFragileNoviceCaster(extra.creature->typeId, extra.level))
+                                    && curOccM > 0)) {
+                                continue;
+                            }
                             bool extraUsed = false;
                             for (int psi = 0; psi < pairedSkipCount; ++psi) {
                                 if (pairedSkipTags[psi] == extra.creature->f0_tagId) { extraUsed = true; break; }
@@ -1922,6 +2005,15 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                 continue;
                             }
                             bool extraCompatAll = true;
+                            for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                                if (!isActiveOrFreshPitOccupant(cp, pc, chosenRoom)) continue;
+                                bool a28 = (std::max(extra.level, (int) pc->level) <= 4) || hasPitHeal45Fill;
+                                if (!areCombatPitBuddiesCompatible(extra.creature, pc, a28)) {
+                                    extraCompatAll = false;
+                                    break;
+                                }
+                            }
+                            if (!extraCompatAll) continue;
                             for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
                                 if (sameTickDrops[stdi].pitTag != chosenRoom->f0_tagId || !sameTickDrops[stdi].creature) continue;
                                 bool a28 = (std::max(extra.level, sameTickDrops[stdi].level) <= 4) || hasPitHeal45Fill;
@@ -1942,6 +2034,15 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                               tactics->arenaCreatureCooldownNext,
                                               extra.creature->f0_tagId, tick, eMoved);
                             if (eMoved) {
+                                int logOccM = curOccM;
+                                int logOccR = curOccR;
+                                if (extra.role == DropRole::RangedOrMagic) ++curOccR;
+                                else ++curOccM;
+                                if (extra.level <= 3
+                                    && (extra.role == DropRole::RangedOrMagic
+                                        || isFragileNoviceCaster(extra.creature->typeId, extra.level))) {
+                                    ++curOccNoviceR;
+                                }
                                 if (sameTickDropCount < 8) {
                                     sameTickDrops[sameTickDropCount++] = {
                                         chosenRoom->f0_tagId, extra.creature, extra.creature->typeId,
@@ -1954,13 +2055,13 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                 if (pairedSkipCount < 8) pairedSkipTags[pairedSkipCount++] = extra.creature->f0_tagId;
                                 ++movesDone;
                                 --tendancySpeedLeft;
-                                ++pitCurFill;
+                                pitCurFill = curOccM + curOccR;
                                 aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                                      "-> CombatPit(roomTag=%u) at %u,%u occ=%d/%d [e17-pit-fill]",
+                                      "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) fill=%d/%d [e17-pit-fill]",
                                       cp->cplayer->f0_tagId, tick, extra.creature->f0_tagId,
                                       (unsigned) extra.creature->typeId, extra.level, extra.hpPercent,
                                       dropRoleName(extra.role), (unsigned) chosenRoom->f0_tagId,
-                                      (unsigned) eDropX, (unsigned) eDropY, pitCurFill, pitFillTarget);
+                                      (unsigned) eDropX, (unsigned) eDropY, logOccM, logOccR, pitCurFill, pitFillTarget);
                             }
                         }
                     }

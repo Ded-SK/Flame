@@ -2072,6 +2072,42 @@ namespace patch::smart_ai::detail {
         std::vector<uint8_t> bfsMarkScratch2;
         std::vector<int> bfsQueueScratch;
         std::vector<int> heartConnQueueScratch;
+        // v30.0 Wave E18-1: Unified flat uint8_t CachedWalkField SSOT (0 heap allocs per tick after init, 0 static)
+        struct CachedWalkField {
+            static constexpr uint8_t kInf = 255u;
+            std::vector<uint8_t> dist;
+            int originX = -1;
+            int originY = -1;
+            int minX = 0;
+            int minY = 0;
+            int spanW = 0;
+            int spanH = 0;
+            int maxSteps = 24;
+            uint32_t builtTick = 0u;
+            uint32_t ttlTicks = 20u;
+            bool valid = false;
+
+            inline void invalidate() {
+                valid = false;
+            }
+            inline bool isFresh(int ox, int oy, uint32_t tick, int maxOriginShift = 2) const {
+                if (!valid || dist.empty() || spanW <= 0 || spanH <= 0) return false;
+                if (tick < builtTick || (tick - builtTick) >= ttlTicks) return false;
+                return std::max(std::abs(ox - originX), std::abs(oy - originY)) <= maxOriginShift;
+            }
+            inline uint8_t sample(int tx, int ty) const {
+                if (!valid) return kInf;
+                int lx = tx - minX;
+                int ly = ty - minY;
+                if (lx < 0 || ly < 0 || lx >= spanW || ly >= spanH) return kInf;
+                return dist[(size_t) ly * (size_t) spanW + (size_t) lx];
+            }
+        };
+        CachedWalkField fightWalkField;
+        CachedWalkField threatWalkField;
+        CachedWalkField ctaWalkField;
+        CachedWalkField heartWalkField;
+        std::vector<int> walkFieldQueueScratch;
         uint32_t cachedLibStatusTick = 0;
         bool cachedLibStatusValid = false;
         bool cachedHasFreeBookSlot = false;
@@ -2961,14 +2997,18 @@ namespace patch::smart_ai::detail {
     };
     LocalThreatReport assessLocalThreatTier(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics,
                                             const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                            int centerX, int centerY, int radiusTiles = 9);
+                                            int centerX, int centerY, int radiusTiles = 9,
+                                            const PlayerTactics::CachedWalkField *wf = nullptr);
     int countFairEnemyCombatNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                     int centerX, int centerY, int radius);
+                                     int centerX, int centerY, int radius,
+                                     const PlayerTactics::CachedWalkField *wf = nullptr);
     int countFairEnemyRangedNearTile(dk2::MyComputerPlayer *cp,
                                      const std::vector<uint8_t> &visGrid, int visW, int visH,
-                                     int centerX, int centerY, int radius);
-    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius);
+                                     int centerX, int centerY, int radius,
+                                     const PlayerTactics::CachedWalkField *wf = nullptr);
+    int countOwnCombatNearTile(dk2::MyComputerPlayer *cp, int centerX, int centerY, int radius,
+                               const PlayerTactics::CachedWalkField *wf = nullptr);
     void cancelCallToArmsClean(dk2::MyComputerPlayer *cp);
     bool isCtaTargetBlocked(const PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick);
     uint32_t recordCtaTargetBlocked(PlayerTactics &tactics, uint16_t x, uint16_t y, uint32_t tick, uint32_t overrideDur = 0u);
@@ -2985,6 +3025,24 @@ namespace patch::smart_ai::detail {
         if (lx < 0 || ly < 0 || lx >= 25 || ly >= 25) return 255u;
         return grid[ly * 25 + lx];
     }
+    // v30.0 Wave E18-1: Shared CachedWalkField builders (100% Fair visGrid/exploredGrid + 1x door pre-collect)
+    const PlayerTactics::CachedWalkField *ensureCachedWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        PlayerTactics::CachedWalkField &field,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        int originX, int originY, int maxSteps, uint32_t ttlTicks, int maxOriginShift = 2);
+    const PlayerTactics::CachedWalkField *ensureFightWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int fx, int fy);
+    const PlayerTactics::CachedWalkField *ensureThreatWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int tx, int ty);
+    const PlayerTactics::CachedWalkField *ensureCtaWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH, int gx, int gy);
+    const PlayerTactics::CachedWalkField *ensureHeartWalkField(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH);
     int findPriorityAttackerTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
                                    uint16_t &outEnemyTag, uint16_t &outX, uint16_t &outY);
     void resetFairCtaState(PlayerTactics &tactics);
@@ -3352,7 +3410,8 @@ namespace patch::smart_ai::detail {
     inline bool isFragileNoviceCaster(uint8_t tid, int lv) {
         if (lv > 3) return false;
         return tid == 5u /*Warlock*/ || tid == 6u /*DarkElf*/ || tid == 16u /*Wizard*/
-               || tid == 20u /*Fairy*/ || tid == 34u /*Almeric*/ || tid == 36u /*Zenobia*/;
+               || tid == 17u /*Elf*/ || tid == 20u /*Fairy*/ || tid == 34u /*Almeric*/
+               || tid == 36u /*Zenobia*/;
     }
 
     // Hard Buddy System safety invariant: maxPower <= 2.2x minPower (or <= 2.8x when allow28x for Lv<=4 / Heal ready,
