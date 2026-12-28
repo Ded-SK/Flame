@@ -388,8 +388,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 bool allowDroppedRes = (needUrgentHealRes || libraryFullyIdle) && creatureHasJob(c, kJobResearch);
                 if (!isCommonEligible(c, libRoleCd, needLibraryBoost || needUrgentHealRes, allowDroppedRes, true)) continue;
                 if (!creatureHasJob(c, kJobResearch)) continue;
-                // v30.0 Wave E20b-1: Keep DarkAngel Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
-                if (isDarkAngelCreature(c) && (int) c->level < 8 && hasWorkingPitForLib && hasWarlockForLib) continue;
+                // v30.0 Wave E20b-1 + E20c-1: Keep DarkAngel/Maiden/Vampire/Monk Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
+                if ((isDarkAngelCreature(c) || c->typeId == 45u /*Maiden*/ || isVampireCreature(c) || isHeroMonk(c))
+                    && (int) c->level < 8 && hasWorkingPitForLib && hasWarlockForLib) continue;
                 int hp = creatureHealthPercent(c);
                 // v23.3: Break pre-Heal low-HP Warlock deadlock (e.g. 43% HP Warlock with 100% mana & fight=0!).
                 int minLibHp = (needUrgentHealRes && !hasRealCombatImpl(cp)) ? 30 : 50;
@@ -651,8 +652,10 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 int prayMana = creaturePrayerMana(c);
                 bool isAngry = (c->cstate.anger.state > 0);
                 if (!(wantTempleMana && prayMana > 0) && !(wantTempleCalm && isAngry)) return true;
-                // v30.0 Wave E20b-1: DarkAngel Lv1..7 trains in CombatPit first (never sent to pray when happy & Pit exists!)
-                if (!isAngry && hasWorkingPitPray && isDarkAngelCreature(c) && (int) c->level < 8) return true;
+                // v30.0 Wave E20b-1 + E20c-1: DarkAngel/Vampire/Monk Lv1..7 train in CombatPit first (never sent to pray when happy & Pit exists!)
+                if (!isAngry && hasWorkingPitPray
+                    && (isDarkAngelCreature(c) || isVampireCreature(c) || isHeroMonk(c))
+                    && (int) c->level < 8) return true;
                 if (!isAngry && !isCreatureAllowedToPrayNow(cp, tactics, c, false, hasFreePitForPray)) return true;
                 int hp = creatureHealthPercent(c);
                 if (hp <= 40) return true;
@@ -668,16 +671,18 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
 
                 int score = (isIdle ? 500 : 0) + (isAngry ? 600 : 0) + prayMana * 10 + (int) c->level * 20;
-                if ((int) c->level >= pitMaxLvlPray || isHeroMonk(c)
-                    || (isDarkAngelCreature(c) && (!hasWorkingPitPray || (int) c->level >= 8))) {
-                    score += 360;  // v29.0 A14-5 + v30.0 Wave E20b-1: Graduates (Lv8+), Monks & Lv8+ Dark Angels pray first!
+                if ((int) c->level >= pitMaxLvlPray
+                    || ((isHeroMonk(c) || isDarkAngelCreature(c) || isVampireCreature(c))
+                        && (!hasWorkingPitPray || (int) c->level >= 8))) {
+                    score += 360;  // v29.0 A14-5 + v30.0 Wave E20b-1/E20c-1: Graduates (Lv8+) pray first; Lv1..7 hybrids train in Pit!
                 }
-                if (isHeroMonk(c)) {
-                    score += 320;  // v22.6: Converted Monks generate huge mana & stay Happy in Temple!
+                if (isHeroMonk(c) && (!hasWorkingPitPray || (int) c->level >= 8)) {
+                    score += 320;  // v22.6 + E20c-1: Lv8+ Converted Monks generate huge mana & stay Happy in Temple!
                 }
                 if (isDarkTemplarPray && prayMana > 0
-                    && (c->level >= 8 || (isDarkAngelCreature(c) && (!hasWorkingPitPray || (int) c->level >= 8)))) {
-                    score += 240;  // v29.0 A8-2 + v30.0 Wave E20b-1: DarkTemplar Lv8+ graduates & Lv8+ Dark Angels fuel Prayer!
+                    && (c->level >= 8 || ((isDarkAngelCreature(c) || isVampireCreature(c) || isHeroMonk(c))
+                                          && (!hasWorkingPitPray || (int) c->level >= 8)))) {
+                    score += 240;  // v29.0 A8-2 + v30.0 Wave E20b-1/E20c-1: DarkTemplar Lv8+ graduates fuel Prayer!
                 }
                 if (!bestPrayer || score > bestScore) {
                     bestPrayer = c;
@@ -989,8 +994,10 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
                 int lvI = (int) c->level;
                 bool isMaxedVet = (lvI >= pitMaxLvlIdle) || !hasWorkingPitIdle;
-                // v30.0 Wave E20b-1: Keep DarkAngel Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
-                bool skipDarkAngelLibIdle = (isDarkAngelCreature(c) && lvI < 8 && hasWorkingPitIdle && hasWarlockForLib);
+                // v30.0 Wave E20b-1 + E20c-1: Keep DarkAngel/Maiden/Vampire/Monk Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
+                bool skipDarkAngelLibIdle = ((isDarkAngelCreature(c) || c->typeId == 45u /*Maiden*/
+                                              || isVampireCreature(c) || isHeroMonk(c))
+                                             && lvI < 8 && hasWorkingPitIdle && hasWarlockForLib);
                 // v29.0 A16-51: When Library is completely empty (activeResearchers == 0) with pending research,
                 // allow ANY free kJobResearch unit (incl. Lv8+ DarkAngel & Vampire at 2.5x-4.5x speed!) to staff it!
                 bool emptyLibUrgent = (!skipDarkAngelLibIdle && idleLib != nullptr && activeResearchers == 0

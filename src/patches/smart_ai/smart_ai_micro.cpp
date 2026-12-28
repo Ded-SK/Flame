@@ -934,6 +934,8 @@ char patch::smart_ai::tickSellContestedRooms(dk2::MyComputerPlayer *cp, char ten
         }
     }
 
+    uint32_t capAtTickSell = bestCaptured ? getRoomCapturedAtTick((uint16_t) soldRoomTag, cp->cplayer->f0_tagId) : 0u;
+    uint32_t capAgeSell = (bestCaptured && capAtTickSell > 0u && tick >= capAtTickSell) ? (tick - capAtTickSell) : 0u;
     int soldSlabs = 0;
     for (const dk2::Pos2ub &slab : slabs) {
         int sx = (int) slab.x;
@@ -951,11 +953,15 @@ char patch::smart_ai::tickSellContestedRooms(dk2::MyComputerPlayer *cp, char ten
         invalidateTickCaches(cp);
         tactics->lastAiRoomSaleTick = tick;
         --tendancySpeedLeft;
+        char capAgeBuf[32] = "";
+        if (bestCaptured) {
+            snprintf(capAgeBuf, sizeof(capAgeBuf), " capAge=%ut", capAgeSell);
+        }
         aiLog("[smart_ai] sell-room: player=%d tick=%u roomTag=%d type=%u(%s) centre=%u,%u "
-              "slabs=%d/%d captured=%d threat=%d distSq=%d gold=%d->%d soldCount=%d/%d",
+              "slabs=%d/%d captured=%d%s threat=%d distSq=%d gold=%d->%d soldCount=%d/%d",
               cp->cplayer->f0_tagId, tick, soldRoomTag, (unsigned) soldRoomType,
               friendlyRoomName(soldRoomType), (unsigned) centreX, (unsigned) centreY,
-              soldSlabs, (int) slabs.size(), (int) bestCaptured, (int) bestThreat, bestDistSq,
+              soldSlabs, (int) slabs.size(), (int) bestCaptured, capAgeBuf, (int) bestThreat, bestDistSq,
               goldBefore, cp->cplayer->money, shownSoldCnt, maxPerMatch);
     } else if (shouldLogThrottled(tactics->sellRoomSkipLogged,
                                   tactics->lastSellRoomSkipLogTick, tick, 600u)) {

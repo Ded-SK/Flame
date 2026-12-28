@@ -2875,6 +2875,199 @@ namespace patch::smart_ai::detail {
         tactics.cachedFrontierX = -1;
         tactics.cachedFrontierY = -1;
         tactics.cachedFrontierWalkDist = 0xFFFFu;
+        for (int mi = 0; mi < 16; ++mi) {
+            tactics.ctaMarchTag[mi] = 0u;
+            tactics.ctaMarchStartTick[mi] = 0u;
+            tactics.ctaMarchOwnTicks[mi] = 0u;
+            tactics.ctaMarchLastTick[mi] = 0u;
+        }
+        tactics.ctaRallyArrived = 0u;
+        tactics.ctaRallySumTicks = 0u;
+        tactics.ctaRallyMaxTicks = 0u;
+        tactics.ctaRallySlow240 = 0u;
+        tactics.ctaRallyOwnWasteSum = 0u;
+    }
+
+    // v30.0 Wave E20c-3: Track CTA rally march time (ownWaste counts strictly own-floor tiles >8 from stageF!)
+    // and post-CTA return-transit time without any static state.
+    static void updateCtaRallyTelemetry(dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+                                        uint32_t tick, int ctaX, int ctaY, int range) {
+        if (!cp || !cp->cplayer || !cp->world) return;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int stageX = (tactics.cachedFrontierX >= 0) ? tactics.cachedFrontierX : ctaX;
+        int stageY = (tactics.cachedFrontierY >= 0) ? tactics.cachedFrontierY : ctaY;
+        int arriveRad = range + 2;
+        bool seenSlot[16] = {};
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+            if (isUnconsciousBody(c)) continue;
+            uint16_t cTag = c->f0_tagId;
+            int si = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (tactics.ctaMarchTag[k] == cTag) { si = k; seenSlot[k] = true; break; }
+            }
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            int dCta = std::max(std::abs(cx - ctaX), std::abs(cy - ctaY));
+            if (dCta <= arriveRad || c->isInBattleFlag != 0) {
+                if (si >= 0) {
+                    uint32_t dt = (tick >= tactics.ctaMarchStartTick[si]) ? (tick - tactics.ctaMarchStartTick[si]) : 0u;
+                    ++tactics.ctaRallyArrived;
+                    tactics.ctaRallySumTicks += dt;
+                    if (dt > tactics.ctaRallyMaxTicks) tactics.ctaRallyMaxTicks = dt;
+                    if (dt >= 240u) ++tactics.ctaRallySlow240;
+                    tactics.ctaRallyOwnWasteSum += tactics.ctaMarchOwnTicks[si];
+                    tactics.ctaMarchTag[si] = 0u;
+                    tactics.ctaMarchStartTick[si] = 0u;
+                    tactics.ctaMarchOwnTicks[si] = 0u;
+                    tactics.ctaMarchLastTick[si] = 0u;
+                }
+                continue;
+            }
+            if (cp->cplayer->hasThingInHand(cTag) || (c->stateFlags & 0x00200001u) != 0u) continue;
+            if (isProtectedResearcher(cp, c) || isProtectedWorkshopCrafter(cp, c)) continue;
+            if (creatureHealthPercent(c) < 60 || isWoundedRecoveryActive(cp, c)) continue;
+            if (si < 0 && dCta >= 10) {
+                for (int k = 0; k < 16; ++k) {
+                    if (tactics.ctaMarchTag[k] == 0u) {
+                        tactics.ctaMarchTag[k] = cTag;
+                        tactics.ctaMarchStartTick[k] = tick;
+                        tactics.ctaMarchOwnTicks[k] = 0u;
+                        tactics.ctaMarchLastTick[k] = tick;
+                        seenSlot[k] = true;
+                        break;
+                    }
+                }
+            } else if (si >= 0) {
+                uint32_t stepDt = (tick >= tactics.ctaMarchLastTick[si])
+                                  ? std::min<uint32_t>(tick - tactics.ctaMarchLastTick[si], 30u) : 0u;
+                tactics.ctaMarchLastTick[si] = tick;
+                int dStage = std::max(std::abs(cx - stageX), std::abs(cy - stageY));
+                if (dStage > 8 && cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) {
+                    dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+                    if (me && (me->_playerIdFFF & 0x0FFFu) == myTag) {
+                        tactics.ctaMarchOwnTicks[si] += stepDt;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < 16; ++k) {
+            if (tactics.ctaMarchTag[k] != 0u && !seenSlot[k]) {
+                tactics.ctaMarchTag[k] = 0u;
+                tactics.ctaMarchStartTick[k] = 0u;
+                tactics.ctaMarchOwnTicks[k] = 0u;
+                tactics.ctaMarchLastTick[k] = 0u;
+            }
+        }
+    }
+
+    static void flushCtaRallyAndSeedReturn(dk2::MyComputerPlayer *cp, PlayerTactics &tactics, uint32_t tick) {
+        if (!cp || !cp->cplayer || !cp->world) return;
+        if (tactics.ctaRallyArrived > 0u) {
+            uint32_t avgT = tactics.ctaRallySumTicks / tactics.ctaRallyArrived;
+            uint32_t ownWasteAvg = tactics.ctaRallyOwnWasteSum / tactics.ctaRallyArrived;
+            aiLog("[smart_ai] cta-rally-time: player=%d tick=%u arrived=%u avg=%ut max=%ut slow240=%u ownWaste=%ut",
+                  (int) cp->cplayer->f0_tagId, tick, tactics.ctaRallyArrived, avgT,
+                  tactics.ctaRallyMaxTicks, tactics.ctaRallySlow240, ownWasteAvg);
+            tactics.ctaRallyArrived = 0u;
+            tactics.ctaRallySumTicks = 0u;
+            tactics.ctaRallyMaxTicks = 0u;
+            tactics.ctaRallySlow240 = 0u;
+            tactics.ctaRallyOwnWasteSum = 0u;
+        }
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        if (!heart || heart->x == 0 || heart->y == 0) return;
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+            if (isUnconsciousBody(c) || c->isInBattleFlag != 0) continue;
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            int dHeart = std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y));
+            if (dHeart < 14) continue;
+            if (cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+                if (me && (me->_playerIdFFF & 0x0FFFu) == myTag && (me->_roomIdFFF & 0x0FFFu) != 0u) continue;
+            }
+            bool dup = false;
+            int freeSlot = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (tactics.retMarchTag[k] == c->f0_tagId) { dup = true; break; }
+                if (freeSlot < 0 && tactics.retMarchTag[k] == 0u) freeSlot = k;
+            }
+            if (!dup && freeSlot >= 0) {
+                tactics.retMarchTag[freeSlot] = c->f0_tagId;
+                tactics.retMarchStartTick[freeSlot] = tick;
+            }
+        }
+    }
+
+    static void tickReturnTransitTelemetry(dk2::MyComputerPlayer *cp) {
+        if (!cp || !cp->cplayer || !cp->world) return;
+        PlayerTactics *tactics = findTactics(cp);
+        if (!tactics) return;
+        bool anyRet = false;
+        for (int k = 0; k < 16; ++k) {
+            if (tactics->retMarchTag[k] != 0u) { anyRet = true; break; }
+        }
+        if (!anyRet && tactics->retTransitArrived == 0u) return;
+        uint32_t tick = cp->world->getGameTick();
+        if (tactics->retTransitLastPollTick != 0u && tick >= tactics->retTransitLastPollTick
+            && (tick - tactics->retTransitLastPollTick) < 15u) {
+            return;
+        }
+        tactics->retTransitLastPollTick = tick;
+        dk2::Pos2us *heart = cp->cplayer->getDungeonHeartPosition();
+        uint16_t myTag = cp->cplayer->f0_tagId;
+        int remaining = 0;
+        for (int k = 0; k < 16; ++k) {
+            uint16_t rTag = tactics->retMarchTag[k];
+            if (rTag == 0u) continue;
+            uint32_t stT = tactics->retMarchStartTick[k];
+            if (rTag >= 4096u || !dk2::sceneObjectsPresent[rTag] || tick < stT || (tick - stT) > 900u) {
+                tactics->retMarchTag[k] = 0u;
+                tactics->retMarchStartTick[k] = 0u;
+                continue;
+            }
+            dk2::CCreature *c = (dk2::CCreature *) dk2::sceneObjects[rTag];
+            if (!c || !isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)
+                || isUnconsciousBody(c) || c->isInBattleFlag != 0) {
+                tactics->retMarchTag[k] = 0u;
+                tactics->retMarchStartTick[k] = 0u;
+                continue;
+            }
+            int cx = (int) (c->f16_pos.x >> 12);
+            int cy = (int) (c->f16_pos.y >> 12);
+            bool homeNow = (heart && heart->x > 0 && heart->y > 0
+                            && std::max(std::abs(cx - (int) heart->x), std::abs(cy - (int) heart->y)) <= 10);
+            if (!homeNow && cp->world->v_testCoordsInBounds_509090((uint32_t) cx, (uint32_t) cy)) {
+                dk2::MyMapElement *me = cp->world->v_getMapElem(cx, cy);
+                if (me && (me->_playerIdFFF & 0x0FFFu) == myTag && (me->_roomIdFFF & 0x0FFFu) != 0u) {
+                    homeNow = true;
+                }
+            }
+            if (homeNow) {
+                uint32_t dt = tick - stT;
+                ++tactics->retTransitArrived;
+                tactics->retTransitSumTicks += dt;
+                if (dt > tactics->retTransitMaxTicks) tactics->retTransitMaxTicks = dt;
+                if (dt >= 180u) ++tactics->retTransitSlow180;
+                tactics->retMarchTag[k] = 0u;
+                tactics->retMarchStartTick[k] = 0u;
+            } else {
+                ++remaining;
+            }
+        }
+        if (tactics->retTransitArrived >= 8u || (remaining == 0 && tactics->retTransitArrived >= 3u)) {
+            uint32_t avgR = tactics->retTransitSumTicks / tactics->retTransitArrived;
+            aiLog("[smart_ai] return-transit-time: player=%d tick=%u arrived=%u avg=%ut max=%ut slow180=%u",
+                  (int) myTag, tick, tactics->retTransitArrived, avgR,
+                  tactics->retTransitMaxTicks, tactics->retTransitSlow180);
+            tactics->retTransitArrived = 0u;
+            tactics->retTransitSumTicks = 0u;
+            tactics->retTransitMaxTicks = 0u;
+            tactics->retTransitSlow180 = 0u;
+        }
     }
 
     // v31.0 Wave E10a-1 ([V30-06a]): Unified Frontier-Ferry SSOT!
@@ -7244,6 +7437,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         tickFairCallToArmsMonitor(cp);
         return tendancySpeedLeft;
     }
+    tickReturnTransitTelemetry(cp);
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;
     uint32_t tickNow = cp->world->getGameTick();
@@ -8315,7 +8509,10 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
 
 int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     if (!cp || !cp->cplayer || !cp->world) return 0;
-    if ((cp->flags & MCPF_CallToArmsInUse) == 0) return 0;
+    if ((cp->flags & MCPF_CallToArmsInUse) == 0) {
+        tickReturnTransitTelemetry(cp);
+        return 0;
+    }
 
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
@@ -8405,6 +8602,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
             int dKillsCta = tactics->situation.killsTotal - tactics->ctaOriginKills;
             int dLossCta = tactics->totalArmyLosses - tactics->ctaOriginLosses;
             int durCta = std::max(0, totalActiveCtaTicks);
+            flushCtaRallyAndSeedReturn(cp, *tactics, tick);
             resetFairCtaState(*tactics);
             aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u removed (reason=flag-gone-in-world) dur=%dt dKills=%d dLoss=%d",
                   (int) cp->cplayer->f0_tagId, tick, durCta, dKillsCta, dLossCta);
@@ -8415,6 +8613,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
     int ctaX = cp->callToArmsPos.x >> 12;
     int ctaY = cp->callToArmsPos.y >> 12;
     int range = std::max(4, (int) cp->removeCallToArmsWithinRange);
+    if (tactics && liveCtaExists) {
+        updateCtaRallyTelemetry(cp, *tactics, tick, ctaX, ctaY, range);
+    }
 
     const PlayerTactics::CachedWalkField *ctaMonitorWf = nullptr;
     int ownNear = 0;
@@ -9159,6 +9360,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         cancelCallToArmsClean(cp);
         bool wasDefense = tactics ? tactics->fairCtaIsDefense : false;
         if (tactics) {
+            flushCtaRallyAndSeedReturn(cp, *tactics, tick);
             resetFairCtaState(*tactics);
             // v16.1/v25.0 + F8 (#24) + v29.0 A10-12/A11-16: Blacklist unreachable/empty target (full backoff) OR
             // apply short 240t anti-repeat on timer-expired away from Hearts/doors BEFORE returning!
@@ -10096,6 +10298,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     }
                 }
             }
+            flushCtaRallyAndSeedReturn(cp, *tactics, tick);
             resetFairCtaState(*tactics);
             bool winningAreaClear = (!wasDefense && smartRollingCta() && sawCombatThisCta
                                      && prevRollingAdvances > 0u

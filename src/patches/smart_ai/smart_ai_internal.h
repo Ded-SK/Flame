@@ -1554,6 +1554,23 @@ namespace patch::smart_ai::detail {
         // v29.0 A16-113: Immutable CTA origin kills/losses for honest CTA Combat Black-Box (not reset on rolling-cta)
         int ctaOriginLosses = 0;
         int ctaOriginKills = 0;
+        // v30.0 Wave E20c-3: CTA Rally & Return-Transit tempo telemetry (0 static, reset in resetFairCtaState/syncMapState)
+        uint16_t ctaMarchTag[16] = {};
+        uint32_t ctaMarchStartTick[16] = {};
+        uint32_t ctaMarchOwnTicks[16] = {};
+        uint32_t ctaMarchLastTick[16] = {};
+        uint32_t ctaRallyArrived = 0u;
+        uint32_t ctaRallySumTicks = 0u;
+        uint32_t ctaRallyMaxTicks = 0u;
+        uint32_t ctaRallySlow240 = 0u;
+        uint32_t ctaRallyOwnWasteSum = 0u;
+        uint16_t retMarchTag[16] = {};
+        uint32_t retMarchStartTick[16] = {};
+        uint32_t retTransitLastPollTick = 0u;
+        uint32_t retTransitArrived = 0u;
+        uint32_t retTransitSumTicks = 0u;
+        uint32_t retTransitMaxTicks = 0u;
+        uint32_t retTransitSlow180 = 0u;
         // v29.0 A16-114 & A16-116: One-shot Heart HP milestones (75/50/25/10/0%) & safe match-end summary snapshot
         uint8_t heartMilestoneMask = 0;
         uint16_t summaryPlayerTag = 0;

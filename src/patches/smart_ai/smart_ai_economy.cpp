@@ -469,14 +469,21 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         bool e20RimPull = false;
         bool e20bGuardPull = false;
         bool e20bDarkAngelPit = false;
+        bool e20cHybridPit = false;
         bool isRimRangedNovice = false;
         int score = 0;
     };
     std::vector<TraineeCandidate> candidates;
 
-    // v30.0 Wave E20b-1: DarkAngel (23u/44u) Lv1..7 spars with Melee in CombatPit (NOT fragile novice caster!)
+    // v30.0 Wave E20b-1 + E20c-1: Hybrid elites/bruisers (DarkAngel 23/44, Maiden 45, Vampire 8/42, Monk 19)
+    // Lv1..7 spar with Melee in CombatPit (NOT fragile novice casters!)
+    auto isHybridArenaMelee = [](const dk2::CCreature *ac) -> bool {
+        if (!ac || (int) ac->level >= 8) return false;
+        return isDarkAngelCreature(ac) || ac->typeId == 45u /*Maiden*/
+               || isVampireCreature(ac) || isHeroMonk(ac);
+    };
     auto arenaRoleFor = [&](const dk2::CCreature *ac) -> DropRole {
-        if (ac && pitCount > 0 && isDarkAngelCreature(ac) && (int) ac->level < 8) {
+        if (ac && pitCount > 0 && isHybridArenaMelee(ac)) {
             return DropRole::Melee;
         }
         return creatureDropRole(ac);
@@ -590,7 +597,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             && c->paymentNeeded == 0 && c->paymentAttempts == 0) {
             int hpPre = creatureHealthPercent(c);
             uint16_t myTagE20 = cp->cplayer->f0_tagId;
-            bool isDarkAngelLv1to7 = (isDarkAngelCreature(c) && (int) c->level < 8);
+            bool isHybridPitLv1to7 = isHybridArenaMelee(c)
+                                     && !(isVampireCreature(c) && (int) c->level < 4);
             bool inLibE20 = isCreatureInOwnLibrary(cp->world, myTagE20, c);
             bool inWkspE20 = isCreatureInOwnWorkshop(cp->world, myTagE20, c);
             bool inTempleE20 = false;
@@ -611,8 +619,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     }
                 }
             }
-            // v30.0 Wave E20b-1: Exclude DarkAngel Lv1..7 from Library/Temple production lock when CombatPit exists!
-            bool inProdRoomE20 = inWkspE20 || (!isDarkAngelLv1to7 && (inLibE20 || inTempleE20));
+            // v30.0 Wave E20b-1 + E20c-1: Exclude hybrid Lv1..7 (DarkAngel/Maiden/Vampire4+/Monk) from Library/Temple lock!
+            bool inProdRoomE20 = inWkspE20 || (!isHybridPitLv1to7 && (inLibE20 || inTempleE20));
             if (isPitRimSpectator && hpPre >= 72 && c->lastDroppedCounter >= 40u) {
                 e20RimPullCand = true;
             }
@@ -620,8 +628,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 && hpPre >= 72 && c->lastDroppedCounter >= 40u) {
                 e20bGuardPullCand = true;
             }
-            // v30.0 Wave E20b-1: Pull healthy happy DarkAngel Lv1..7 straight from Library/Temple into CombatPit!
-            if (!eligibleStd && isDarkAngelLv1to7 && (inLibE20 || inTempleE20)
+            // v30.0 Wave E20b-1 + E20c-1: Pull healthy happy DarkAngel/Maiden/Vampire4+/Monk Lv1..7 from Library/Temple to Pit!
+            if (!eligibleStd && isHybridPitLv1to7 && (inLibE20 || inTempleE20)
                 && (!inLibE20 || hasWarlockOwnedPit)
                 && !isCreatureSatisfyingBasicNeed(cp, c) && hpPre >= 72 && c->lastDroppedCounter >= 40u) {
                 e20bDarkAngelPull = true;
@@ -733,12 +741,13 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         bool isWarlock = isWarlockCreature(c);
         bool isBilePre = isBileDemonCreature(c);
         bool isDarkAngelPre = isDarkAngelCreature(c);
+        bool isHybridMeleePre = isHybridArenaMelee(c);
         int totalCraftersNow = (int) cp->cplayer->GetNumberOfCreaturesOfType(10u)
                                + (int) cp->cplayer->GetNumberOfCreaturesOfType(35u)
                                + (int) cp->cplayer->GetNumberOfCreaturesOfType(3u)
                                + (int) cp->cplayer->GetNumberOfCreaturesOfType(41u);
         bool allowBileLv4Train = (isBilePre && lvl < 4 && totalCraftersNow >= 2);
-        bool skipLibReserveForDA = (isDarkAngelPre && lvl < 8 && pitCount > 0 && hasWarlockOwnedPit);
+        bool skipLibReserveForDA = ((isDarkAngelPre || isHybridMeleePre) && lvl < 8 && pitCount > 0 && hasWarlockOwnedPit);
         // v29.0 A16-118 + v30.0 Wave E20b-1: Obey SSOT unifiedLibQuotaArena strictly, while freeing
         // DarkAngel Lv1..7 to level in CombatPit whenever Warlocks/Wizards are available for Library!
         if (isProtectedResearcher(cp, c)
@@ -1045,6 +1054,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         cand.e20RimPull = (forPit && (e20RimFastPull || e20RimRangedNovice));
         cand.e20bGuardPull = (forPit && (e20bGuardFastPull || e20bGuardRangedNovice));
         cand.e20bDarkAngelPit = (forPit && isDarkAngel && lvl < 8);
+        cand.e20cHybridPit = (forPit && isHybridArenaMelee(c));
         cand.isRimRangedNovice = (forPit && (e20RimRangedNovice || e20bGuardRangedNovice));
         cand.score = score;
         candidates.push_back(cand);
@@ -2096,7 +2106,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                    && (preOccM + preOccR) >= 2
                                    && (preOccM + preOccR) < std::min(6, effectiveCombatPitFighterCap(cp->world, chosenRoom)));
             aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s%s%s%s%s%s%s%s%s",
+                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s%s%s%s%s%s%s%s%s%s",
                   cp->cplayer->f0_tagId, tick, cand.creature->f0_tagId, (unsigned) cand.creature->typeId,
                   cand.level, cand.hpPercent, dropRoleName(cand.role),
                   (chosenRoom->typeId == kRoomCombatPit) ? "CombatPit" : "TrainingRoom",
@@ -2110,7 +2120,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                   cand.e20Overdrive ? " [e20-overdrive]" : "",
                   cand.e20RimPull ? " [e20-rim-pull]" : "",
                   (chosenRoom->typeId == kRoomCombatPit && cand.e20bGuardPull) ? " [e20b-guard-pit]" : "",
-                  (chosenRoom->typeId == kRoomCombatPit && cand.e20bDarkAngelPit) ? " [e20b-da-pit]" : "");
+                  (chosenRoom->typeId == kRoomCombatPit && cand.e20bDarkAngelPit) ? " [e20b-da-pit]" : "",
+                  (chosenRoom->typeId == kRoomCombatPit && cand.e20cHybridPit) ? " [e20c-hybrid-pit]" : "");
             // v29.0 A6-8 + v30.0 Wave E7-3: Immediately drop the paired buddy into the empty CombatPit in the same tick
             // using real active fighter capacity chosenPitCap (never blocked by rim spectators in roomHasFreeSpot!)
             const int chosenPitCap = (chosenRoom->typeId == kRoomCombatPit)
@@ -2154,7 +2165,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         int hp2 = std::max(100, maxHealthFor(atomicPairPeer->creature));
                         bool e7CompatPair = (std::max(hp1, hp2) * 10 > std::min(hp1, hp2) * 32);
                         aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                              "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) [%s%s]%s%s%s%s%s%s",
+                              "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) [%s%s]%s%s%s%s%s%s%s",
                               cp->cplayer->f0_tagId, tick, atomicPairPeer->creature->f0_tagId,
                               (unsigned) atomicPairPeer->creature->typeId, atomicPairPeer->level,
                               atomicPairPeer->hpPercent, dropRoleName(atomicPairPeer->role),
@@ -2167,7 +2178,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                               atomicPairPeer->e20Overdrive ? " [e20-overdrive]" : "",
                               atomicPairPeer->e20RimPull ? " [e20-rim-pull]" : "",
                               atomicPairPeer->e20bGuardPull ? " [e20b-guard-pit]" : "",
-                              atomicPairPeer->e20bDarkAngelPit ? " [e20b-da-pit]" : "");
+                              atomicPairPeer->e20bDarkAngelPit ? " [e20b-da-pit]" : "",
+                              atomicPairPeer->e20cHybridPit ? " [e20c-hybrid-pit]" : "");
                         if (atomicPairPeer->role == DropRole::RangedOrMagic) ++curOccR;
                         else ++curOccM;
                         if (atomicPairPeer->level <= 3
@@ -2260,7 +2272,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                 --tendancySpeedLeft;
                                 pitCurFill = curOccM + curOccR;
                                 aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                                      "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) fill=%d/%d [e17-pit-fill]%s%s%s%s",
+                                      "-> CombatPit(roomTag=%u) at %u,%u occ=(%dM/%dR) fill=%d/%d [e17-pit-fill]%s%s%s%s%s",
                                       cp->cplayer->f0_tagId, tick, extra.creature->f0_tagId,
                                       (unsigned) extra.creature->typeId, extra.level, extra.hpPercent,
                                       dropRoleName(extra.role), (unsigned) chosenRoom->f0_tagId,
@@ -2268,7 +2280,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                       extra.e20Overdrive ? " [e20-overdrive]" : "",
                                       extra.e20RimPull ? " [e20-rim-pull]" : "",
                                       extra.e20bGuardPull ? " [e20b-guard-pit]" : "",
-                                      extra.e20bDarkAngelPit ? " [e20b-da-pit]" : "");
+                                      extra.e20bDarkAngelPit ? " [e20b-da-pit]" : "",
+                                      extra.e20cHybridPit ? " [e20c-hybrid-pit]" : "");
                             }
                         }
                     }

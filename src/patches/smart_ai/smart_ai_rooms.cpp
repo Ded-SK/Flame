@@ -4941,9 +4941,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                   && preInv.prison.capacity > 0
                                   && preInv.prison.used + 2 >= preInv.prison.capacity
                                   && tactics && tactics->prisonExpandBlocked);
-        // v30.0 Wave E17-2: Strictly capped 2nd 5x5 Temple fallback when 1st Temple (<25 slabs) is boxed in
-        // (templeExpandBlocked), core rooms exist, and gold >= 45k!
+        // v30.0 Wave E17-2 + E20c-2: Strictly capped 2nd Temple fallback when 1st Temple (<25 slabs) is boxed in
+        // (templeExpandBlocked), core rooms exist, gold >= 45k, AND a rear 5x5 expandable dirt/floor footprint exists!
         int maxTempleSlabsSel = 0;
+        bool hasRear5x5TempleSpace = false;
         if (hasExisting && roomTy == CRoom_typeId_Temple) {
             forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *tr) {
                 if (tr && !tr->destroyed && !tr->beingDeleted && tr->typeId == CRoom_typeId_Temple
@@ -4951,11 +4952,45 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                     maxTempleSlabsSel = (int) tr->size;
                 }
             });
+            if (maxTempleSlabsSel < 25 && tactics && tactics->templeExpandBlocked && money >= 45000) {
+                dk2::Pos2us *hPosT = cp->cplayer->getDungeonHeartPosition();
+                int mapWT = cp->world->v_getCMapWidth_508FA0();
+                int mapHT = cp->world->v_getCMapHeight_508FB0();
+                uint16_t myTagT = cp->cplayer->f0_tagId;
+                if (hPosT && hPosT->x > 0 && hPosT->y > 0) {
+                    int xLo = std::max(2, (int) hPosT->x - 18);
+                    int xHi = std::min(mapWT - 7, (int) hPosT->x + 14);
+                    int yLo = std::max(2, (int) hPosT->y - 18);
+                    int yHi = std::min(mapHT - 7, (int) hPosT->y + 14);
+                    for (int by = yLo; by <= yHi && !hasRear5x5TempleSpace; by += 2) {
+                        for (int bx = xLo; bx <= xHi && !hasRear5x5TempleSpace; bx += 2) {
+                            bool fit5 = true;
+                            for (int dy = 0; dy < 5 && fit5; ++dy) {
+                                for (int dx = 0; dx < 5; ++dx) {
+                                    dk2::MyMapElement *meT = cp->world->v_getMapElem(bx + dx, by + dy);
+                                    if (!meT || (meT->_roomIdFFF & 0x0FFFu) != 0u) { fit5 = false; break; }
+                                    uint8_t ttT = meT->arr6DA4A8_idx;
+                                    if (ttT == kTerrainImpenetrableRock || ttT == kTerrainWater
+                                        || ttT == kTerrainLava || ttT == kTerrainGems
+                                        || ttT == kTerrainNeutralManaVault || ttT == 32u) {
+                                        fit5 = false; break;
+                                    }
+                                    uint16_t ownT = (uint16_t) (meT->_playerIdFFF & 0x0FFFu);
+                                    if (ttT == kTerrainReinforcedWall && ownT != myTagT) { fit5 = false; break; }
+                                    if (ownT != 0u && ownT != myTagT && ownT != 1u) { fit5 = false; break; }
+                                }
+                            }
+                            if (fit5) hasRear5x5TempleSpace = true;
+                        }
+                    }
+                }
+            }
         }
         bool allowSecondTemple = (hasExisting && roomTy == CRoom_typeId_Temple
                                   && preInv.temple.rooms == 1 && maxTempleSlabsSel < 25
                                   && (!tactics || tactics->roomBuildFailCount[CRoom_typeId_Temple] < 3u)
                                   && !paydayTight && money >= 45000
+                                  && hasRear5x5TempleSpace
                                   && preInv.lair.rooms > 0 && preInv.hatchery.rooms > 0
                                   && hasLibraryOrUnavailable(cp, preInv)
                                   && (preInv.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && preInv.training.rooms > 0))
@@ -5170,12 +5205,11 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             er.targetSlabs = std::max(16, er.targetSlabs);
             minSlabs = 16;
         }
-        // v28.0 Phase E (E2): Eliminate wasteful 4x4 (16-slab = 48k) Temples — 3x3 (27k) already unlocks
-        // sacrifices, prayer & Maiden of the Nest, while Dark Angel strictly requires 5x5 (25 slabs = 75k)!
-        // Build starter Temple at 3x3 (9 slabs), then expand directly to 5x5 when rich (>= 78k)!
+        // v28.0 Phase E (E2) + v30.0 Wave E20c-2: Start 2nd Temple fallback at 3x3 (9 slabs = 27,000g) on a
+        // verified 5x5 expandable site so AI never stalls at 74,200/75,000g; room-geometry-fix grows 9->25!
         if (roomTy == CRoom_typeId_Temple && allowSecondTemple) {
-            er.targetSlabs = 25;
-            minSlabs = 25;
+            er.targetSlabs = 9;
+            minSlabs = 9;
         } else if (roomTy == CRoom_typeId_Temple && er.targetSlabs > 9 && money < slabCost * 25 + 3000) {
             er.targetSlabs = 9;
             minSlabs = 9;
@@ -5749,8 +5783,8 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
               friendlyRoomName((int) chosen->typeId), chosenPass,
               money, chosen->minCost, chosen->targetSlabs);
         if (chosen->typeId == CRoom_typeId_Temple && preInv.temple.rooms >= 1) {
-            aiLog("[smart_ai] smart-room-planning: player=%d tick=%u 2nd 5x5 Temple fallback selected (gold=%d) [e17-temple-fallback]",
-                  cp->cplayer->f0_tagId, tick, money);
+            aiLog("[smart_ai] smart-room-planning: player=%d tick=%u 2nd 3x3->5x5 Temple fallback selected (gold=%d minCost=%d) [e17-temple-fallback] [e20c-temple-3x3]",
+                  cp->cplayer->f0_tagId, tick, money, chosen->minCost);
         }
     }
     if (tactics && aiTelemetrySnapshots()) {
