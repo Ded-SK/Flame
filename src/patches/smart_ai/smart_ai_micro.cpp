@@ -3325,8 +3325,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             int tid = a.c->typeId;
             // v29.0 A10-2: Require hp >= 58% for kite-back so 28t drop-stun doesn't cascade into pull-out (510x)!
             if (a.hpPct < 58) continue;
-            // v28.0 Phase F11 (#59) + v29.0 A15+-4 + v30.0 Wave E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slow!)
+            // v28.0 Phase F11 (#59) + v29.0 A15+-4 + v30.0 Wave E15-P0-1 + E16d-2:
             if (a.c->lastDroppedCounter < 45u) continue;
+            if (wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 45u)) continue;
             if (isSlapDropProtected(cp, a.c, 100)) continue;
             // v29.0 A16-36 (Anti-Self-Stun Kite Math): ONLY kite when enemy melee is genuinely adjacent (dEn <= 2)!
             // Previously kited casters with dEn=8..9 and avg step=3.9 (< 4.4t enemy walk during 40t drop-stun!).
@@ -3508,6 +3509,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (a.role != DropRole::Melee || a.hpPct < 75 || a.level < 3 || a.c->isInBattleFlag != 0) continue;
                 uint8_t bgTid = a.c->typeId;
                 if (bgTid == 7u || bgTid == 12u || bgTid == 4u) continue;  // No Goblin/Firefly/fragile Mistress as bodyguard!
+                if (a.c->lastDroppedCounter < 45u) continue;
+                if (wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 45u)) continue;
                 if (isSlapDropProtected(cp, a.c, 100)) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
                 if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, a.c->f0_tagId, tick, 180u)) continue;

@@ -205,10 +205,11 @@ namespace dk2 {
                              && i_creature->_belongsTo(cp->cplayer->f0_tagId);
                 char v25 = g_stateEntries[i_creature->cstate.currentStateId].f16;
                 if (!inPit && (v25 == 7 || v25 == 3)) continue;
-                // v30.0 Wave E14-2c: Raise defender HP floor from 50% -> 65% while !heartUnderAttack || heartHp >= 35%
-                // (prevents dropping battered 50-64% fighters straight into 40t drop-stun -> pull-out ping-pong!).
+                // v30.0 Wave E14-2c + E16d-2: Calibrated defender HP floor (13% at Heart<35%, 50% on critical/Heart defense,
+                // 55% normal) — keeps 15-20% margin above pull-out <=35% while eliminating defender starvation!
                 if (patch::smart_ai::enabled()) {
-                    int minDefHpPct = (!heartUnderAttack || heartHpPctDef >= 35) ? 65 : 13;
+                    int minDefHpPct = (heartUnderAttack && heartHpPctDef < 35) ? 13
+                                      : ((criticalDefense || heartUnderAttack) ? 50 : 55);
                     if ((int64_t) i_creature->f3C_health * 100 <= (int64_t) getMaxHealth(i_creature) * minDefHpPct) continue;
                 } else {
                     int hpFloorDiv = heartUnderAttack ? 8 : (criticalDefense ? 3 : 2);

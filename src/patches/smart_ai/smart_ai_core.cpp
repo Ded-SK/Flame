@@ -3733,7 +3733,8 @@ bool patch::smart_ai::isFreshCombatMicroDropLock(dk2::MyComputerPlayer *cp,
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return false;
     uint32_t tick = cp->world->getGameTick();
-    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, lockTicks)) {
+    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, creature->f0_tagId, tick, lockTicks)
+        || wasTagOnCooldown(tactics->sniperDropImmunity, creature->f0_tagId, tick, lockTicks)) {
         return true;
     }
     return false;
@@ -3822,18 +3823,17 @@ void patch::smart_ai::noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return;
     uint32_t tick = cp->world->getGameTick();
-    // v28.0 Phase F8 (#30) + v29.0 A15+-4 + v30.0 Wave E14-3a (SSOT defender <-> Micro lock sync):
-    // Also record into combatMicroCooldowns via LRU so micro maneuvers immediately respect fresh defender drops!
+    // v28.0 Phase F8 (#30) + v29.0 A15+-4 + v30.0 Wave E14-3a + E16d-2:
+    // Record into selfPreserveCooldowns + sniperDropImmunity (checked by isFreshCombatMicroDropLock, kite-back & peel-drop)
+    // WITHOUT polluting combatMicroCooldowns (which locked proxy-drop for 420t and sniper/heart-tank for 180t!).
     recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                       tactics->selfPreserveCooldownNext, creature->f0_tagId, tick, true);
     recordTagCooldown(tactics->sniperDropImmunity,
                       tactics->sniperDropImmunityNext, creature->f0_tagId, tick, true);
-    recordTagCooldown(tactics->combatMicroCooldowns, 64,
-                      tactics->combatMicroCooldownNext, creature->f0_tagId, tick, true);
     if (tactics->lastE14LockSyncLogTick == 0u || tick < tactics->lastE14LockSyncLogTick
         || (tick - tactics->lastE14LockSyncLogTick) >= 300u) {
         tactics->lastE14LockSyncLogTick = tick;
-        aiLog("[smart_ai] e14-lock-sync: player=%d tick=%u src=defender-drop tag=%d [e14-lock-sync]",
+        aiLog("[smart_ai] e14-lock-sync: player=%d tick=%u src=defender-drop tag=%d [e14-lock-sync] [e16d-def-unlock]",
               cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, (int) creature->f0_tagId);
     }
     for (int sri = 0; sri < 3; ++sri) {
@@ -3979,6 +3979,7 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
 
         uint16_t myTag = cp->cplayer->f0_tagId;
         int curHeartHp = 0;
+        int heartMaxHp = std::max(4000, tactics.initialHeartHealth);
         uint64_t curRoomHealthSum = 0;
         int curRooms = 0;
         uint16_t fightRoomX = 0;
@@ -4029,6 +4030,7 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
                         int hMax = 4000;
                         rHp = readDungeonHeartCrystalHealth(rm, hMax);
                         if (hMax > tactics.initialHeartHealth) tactics.initialHeartHealth = hMax;
+                        if (hMax > heartMaxHp) heartMaxHp = hMax;
                     } else {
                         rHp = std::max(0, rm->health);
                     }
@@ -4082,7 +4084,21 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
         uint16_t ax = heartX;
         uint16_t ay = heartY;
 
-        if (tactics.prevHeartHealth > 0 && curHeartHp < tactics.prevHeartHealth) {
+        // v30.0 Wave E16d-1: Require genuine Heart damage (>=500 drop, <98% HP, or visible enemy near Heart r<=10)
+        // so minor 99.85% scratches never latch UnderSiege/heart-damaged alarm!
+        int heartDropE16d = (tactics.prevHeartHealth > 0 && curHeartHp < tactics.prevHeartHealth)
+                            ? (tactics.prevHeartHealth - curHeartHp) : 0;
+        int visEnNearHeart10 = 0;
+        if (heartDropE16d > 0 && (heartX != 0 || heartY != 0)) {
+            if (!visSPtr) visSPtr = &getFairVisibilityGrid(cp, tactics, 3, 5, visWS, visHS);
+            visEnNearHeart10 = countFairEnemyCombatNearTile(cp, *visSPtr, visWS, visHS,
+                                                            (int) heartX, (int) heartY, 10);
+        }
+        bool realHeartDamage = (heartDropE16d >= 500)
+                               || (curHeartHp > 0
+                                   && (int64_t) curHeartHp * 100 < (int64_t) std::max(1, heartMaxHp) * 98)
+                               || (heartDropE16d > 0 && visEnNearHeart10 > 0);
+        if (heartDropE16d > 0 && realHeartDamage) {
             triggeredReason = "heart-damaged";
         } else if (recentRoomFight) {
             triggeredReason = "room-under-attack";
@@ -4167,36 +4183,42 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
                       (int) myTag, tick, triggeredReason, (unsigned) ax, (unsigned) ay, curHeartHp, curRooms);
             }
         } else if (tactics.siegeAlarmActive) {
-            // v26.0 Wave 4D (#28): NEVER extend home siegeAlarmActive indefinitely on distant 40-tile border
-            // skirmishes (hasRealCombatImpl)! Extend ONLY on genuine Heart danger (with respondToAttack r<=14
-            // fallback because updateSiegeDamageAlarm runs before computeSituationAssessment!).
-            bool activeHeartThreat = (tactics.situation.valid && tactics.situation.heartInDanger);
-            if (!activeHeartThreat && (heartX != 0 || heartY != 0)) {
-                // P0 fix: MyComputerPlayer::respondToAttack has strictly 3 elements ([0..2], MyComputerPlayer.h:44),
-                // and stale coordinates remain non-zero after _threatLevel drops to 0!
+            // v26.0 Wave 4D (#28) + v30.0 Wave E16d-1: Break circular self-latch with strategy.cpp
+            // (heartInDanger <- siegeAlarmActive)! NEVER read tactics.situation.heartInDanger here; extend ONLY
+            // on live visible enemies near Heart (r <= 10) OR visGrid-validated respondToAttack[] within r <= 14.
+            bool activeHeartThreat = false;
+            if (heartX != 0 || heartY != 0) {
                 int sVisW = 0, sVisH = 0;
                 const std::vector<uint8_t> &sVis = getFairVisibilityGrid(cp, tactics, 3, 5, sVisW, sVisH);
-                for (int ri = 0; ri < 3; ++ri) {
-                    if (cp->respondToAttack[ri]._threatLevel <= 0) continue;
-                    if (cp->respondToAttack[ri].x == 0 && cp->respondToAttack[ri].y == 0) continue;
-                    int rdx = (int) cp->respondToAttack[ri].x - (int) heartX;
-                    int rdy = (int) cp->respondToAttack[ri].y - (int) heartY;
-                    // v30.0 Wave E5-4 (BUG-S2-04): Validate respondToAttack against live fair visGrid enemies (A16-129b)!
-                    if (rdx * rdx + rdy * rdy <= 14 * 14
-                        && !sVis.empty()
-                        && countFairEnemyCombatNearTile(cp, sVis, sVisW, sVisH,
-                                                        (int) cp->respondToAttack[ri].x,
-                                                        (int) cp->respondToAttack[ri].y, 8) > 0) {
+                if (!sVis.empty()) {
+                    if (countFairEnemyCombatNearTile(cp, sVis, sVisW, sVisH,
+                                                     (int) heartX, (int) heartY, 10) > 0) {
                         activeHeartThreat = true;
-                        break;
+                    } else {
+                        for (int ri = 0; ri < 3; ++ri) {
+                            if (cp->respondToAttack[ri]._threatLevel <= 0) continue;
+                            if (cp->respondToAttack[ri].x == 0 && cp->respondToAttack[ri].y == 0) continue;
+                            int rdx = (int) cp->respondToAttack[ri].x - (int) heartX;
+                            int rdy = (int) cp->respondToAttack[ri].y - (int) heartY;
+                            if (rdx * rdx + rdy * rdy <= 14 * 14
+                                && countFairEnemyCombatNearTile(cp, sVis, sVisW, sVisH,
+                                                                (int) cp->respondToAttack[ri].x,
+                                                                (int) cp->respondToAttack[ri].y, 8) > 0) {
+                                activeHeartThreat = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
             if (activeHeartThreat) {
                 tactics.siegeAlarmUntilTick = std::max(tactics.siegeAlarmUntilTick, tick + 60u);
             } else if (tick > tactics.siegeAlarmUntilTick) {
+                const char *prevReason = tactics.siegeAlarmReason ? tactics.siegeAlarmReason : "none";
                 tactics.siegeAlarmActive = false;
                 tactics.siegeAlarmReason = "none";
+                aiLog("[smart_ai] smart-siege-defense: clear player=%d tick=%u prev=%s heartHp=%d [e16d-siege-clear]",
+                      (int) myTag, tick, prevReason, curHeartHp);
             }
         }
     }

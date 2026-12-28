@@ -3046,17 +3046,28 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
                         isIslandObjective = (span <= 6);
                     } else if (ltd && ((ltd->_flags & 0x08) != 0 || isTerrainWalkableFloor(ltd))) {
                         if (!allowExpansionBridges) continue;
-                        // v29.0 A13-2 + v30.0 Wave E16c-6: NEVER build an open-land bridge along an already-connected
-                        // shoreline (moat-paving!) OR to ground/earth within r<=3 of already heart-connected land!
+                        // v29.0 A13-2 + v30.0 Wave E16c-6 + E16d-3: NEVER build an open-land bridge along an already-connected
+                        // shoreline (moat-paving: BOTH start-side and target-side on the SAME flank are connected non-bridge!)
+                        // OR to Earth within forward/side r<=3 of already heart-connected land (never look backward onto start shore!).
                         if (isTileHeartConnectedBr(landX, landY)) continue;
-                        if ((isTileHeartConnectedBr(sx - dy, sy + dx) && !isOwnBridgeTileBr(sx - dy, sy + dx))
-                            || (isTileHeartConnectedBr(sx + dy, sy - dx) && !isOwnBridgeTileBr(sx + dy, sy - dx))) {
-                            continue;
+                        bool moatPaving = false;
+                        for (int side = -1; side <= 1; side += 2) {
+                            int sNx = sx + side * (-dy);
+                            int sNy = sy + side * dx;
+                            int lNx = landX + side * (-dy);
+                            int lNy = landY + side * dx;
+                            if (isTileHeartConnectedBr(sNx, sNy) && !isOwnBridgeTileBr(sNx, sNy)
+                                && isTileHeartConnectedBr(lNx, lNy) && !isOwnBridgeTileBr(lNx, lNy)) {
+                                moatPaving = true;
+                                break;
+                            }
                         }
+                        if (moatPaving) continue;
                         if (!isTerrainWalkableFloor(ltd)) {
                             bool earthNearConnected = false;
                             for (int oy = -3; oy <= 3 && !earthNearConnected; ++oy) {
                                 for (int ox = -3; ox <= 3; ++ox) {
+                                    if (ox * dx + oy * dy < 0) continue;
                                     if (isTileHeartConnectedBr(landX + ox, landY + oy)) {
                                         earthNearConnected = true;
                                         break;

@@ -1481,8 +1481,31 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         }
         return tendancySpeedLeft;
     }
-    // v30.0 Wave E16-P1-6: Stop MANA-VAMPIRE in combat — lower 12k-mana dynamic bypass from <7 to <5 while fighting!
-    int dynBypass12kCap = dynFighting ? 5 : 7;
+    // v30.0 Wave E16-P1-6 + E16d-5: Safe 3-tier combat CreateImp scale (5 @ 12k, 6 @ max(24k,35%),
+    // 7 @ max(60k,45%) + recentSpawns300<3 + CD>=90u), preserving 2x Heal (manaAfter>=10k), losses300==0,
+    // netMana>0 & !isHornyManaBankingActive (0 MANA-VAMPIRE!).
+    int dynImpCostE16d = std::max(1500, (int) cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateImp));
+    int dynManaAfterE16d = cp->cplayer->mana - dynImpCostE16d;
+    uint32_t dynLastImpTickE16d = tactics->impSpawnTicks[(tactics->impSpawnTickNext + 7u) & 7u];
+    bool dynTier7CdReady = (dynLastImpTickE16d == 0u || tick < dynLastImpTickE16d
+                            || (tick - dynLastImpTickE16d) >= 90u);
+    bool dynSafeCombatScale = (!tactics->situation.heartInDanger && dynLosses300 == 0
+                               && playerNetManaPerSecond(cp) > 0
+                               && !isHornyManaBankingActive(cp, tactics, tick)
+                               && dynManaAfterE16d >= 10000);
+    int dynBypass12kCap = 7;
+    if (dynFighting) {
+        dynBypass12kCap = 5;
+        if (dynSafeCombatScale) {
+            int tier6Mana = std::max(24000, (int) ((int64_t) cp->cplayer->maxMana * 35 / 100));
+            int tier7Mana = std::max(60000, (int) ((int64_t) cp->cplayer->maxMana * 45 / 100));
+            if (cp->cplayer->mana >= tier7Mana && recentSpawns300 < 3 && dynTier7CdReady) {
+                dynBypass12kCap = 7;
+            } else if (cp->cplayer->mana >= tier6Mana) {
+                dynBypass12kCap = 6;
+            }
+        }
+    }
     bool criticalLowImpBypass = (!tactics->situation.heartInDanger && recentSpawns300 < 5
                                  && ((dynLosses300 < 2
                                       && ((currentImps < dynBypass12kCap && cp->cplayer->mana >= 12000)
@@ -1563,7 +1586,7 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         desiredImps = std::min(desiredImps, safeBrakeCap);
     }
     if (criticalLowImpBypass) {
-        desiredImps = std::max(desiredImps, std::min(7, maxImps));
+        desiredImps = std::max(desiredImps, std::min(dynBypass12kCap, maxImps));
     }
 
     if (currentImps >= desiredImps) {
@@ -1642,8 +1665,8 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
     const char *impArbReason = nullptr;
     int reserve = (currentImps < floorImps) ? spellMinMana() : effectiveManaReserve(cp);
     if (criticalLowImpBypass) {
-        // v29.0 A10-5 + A11-18: Lower combat reserve (<=3: 0, 4: 1500, >=5: 2500) so 5k/12k triggers actually fire!
-        reserve = dynFighting ? ((currentImps <= 3) ? 0 : ((currentImps == 4) ? 1500 : 2500)) : 0;
+        // v29.0 A10-5 + A11-18 + v30.0 Wave E16d-5: Keep 2x Heal (10k) bank for 6th/7th combat Imp!
+        reserve = dynFighting ? ((currentImps <= 3) ? 0 : ((currentImps == 4) ? 1500 : 10000)) : 0;
     } else if (currentImps >= floorImps && smartManaArbitrage()) {
         reserve = computeArbitratedManaReserve(cp, tactics, ManaConsumer::CreateImp, &impArbReason);
     } else {
@@ -1713,12 +1736,13 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         invalidateTickCaches(cp);
         recordImpSpawnTick(*tactics, tick);
         --tendancySpeedLeft;
+        const char *dynTagSuffix = usedE8ImpRamp ? " [e8-imp-ramp]"
+                                   : ((dynFighting && criticalLowImpBypass && currentImps >= 5) ? " [e16d-imp-tier]" : "");
         aiLog("[smart_ai] dynamic-imp: created player=%d tick=%u imps=%d->%d/%d (target=%d) "
               "tasks=%d netMana=%d upkeep=%d tile=%u,%u cost=%d mana=%d->%d%s",
               cp->cplayer->f0_tagId, tick, currentImps, currentImps + 1, maxImps, desiredImps,
               activeTasks, netMana, upkeep, (unsigned) tileX, (unsigned) tileY,
-              spellCost, manaBefore, cp->cplayer->mana,
-              usedE8ImpRamp ? " [e8-imp-ramp]" : "");
+              spellCost, manaBefore, cp->cplayer->mana, dynTagSuffix);
     }
 
     return tendancySpeedLeft;

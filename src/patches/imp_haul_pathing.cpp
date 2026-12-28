@@ -92,7 +92,7 @@ namespace {
         int16_t rawPath[kMaxExpansions + 2] = {};
         int16_t compPath[kMaxOutWaypoints + 2] = {};
 
-        // v30.0 Wave E16c-4: Zero-alloc 16-slot Stuck-Repath Bailout ring (reset in reset())
+        // v30.0 Wave E16c-4 + E16d-4: Zero-alloc 64-slot LRU Stuck-Repath Bailout cache (reset in reset())
         struct RecentHaulReq {
             uint16_t impTag = 0u;
             int16_t sx = 0;
@@ -102,8 +102,7 @@ namespace {
             uint32_t tick = 0u;
             bool used = false;
         };
-        RecentHaulReq recentReqs[16] = {};
-        uint32_t recentReqNext = 0u;
+        RecentHaulReq recentReqs[64] = {};
 
         // Per-match telemetry (reset cleanly in patch::smart_imp_haul_pathing::reset())
         uint32_t lastLogTickByPlayer[16] = {};
@@ -349,7 +348,6 @@ void patch::smart_imp_haul_pathing::reset() {
     g_haul.visCachedW = 0;
     g_haul.visCachedH = 0;
     std::memset(g_haul.recentReqs, 0, sizeof(g_haul.recentReqs));
-    g_haul.recentReqNext = 0u;
     std::memset(g_haul.lastLogTickByPlayer, 0, sizeof(g_haul.lastLogTickByPlayer));
     std::memset(g_haul.callsByPlayer, 0, sizeof(g_haul.callsByPlayer));
     g_haul.totalSuccess = 0u;
@@ -438,14 +436,15 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
     uint16_t myTag = owner->f0_tagId;
     uint32_t tick = world->getGameTick();
 
-    // v30.0 Wave E16c-4: Stuck-Repath Bailout — if the same Imp repeats an identical (sx,sy)->(ex,ey) haul
-    // request within <= 240t, the tile path hit a sub-tile obstacle (bars/pillar/jam) -> yield to native 0x004D0E10!
+    // v30.0 Wave E16c-4 + E16d-4: 64-slot LRU Stuck-Repath Bailout — if the same Imp repeats an identical
+    // (sx,sy)->(ex,ey) haul request within <= 600t, the tile path hit a sub-tile obstacle -> yield to native 0x004D0E10!
     const uint16_t impTag = c->f0_tagId;
-    for (int ri = 0; ri < 16; ++ri) {
-        const auto &r = g_haul.recentReqs[ri];
-        if (r.used && r.impTag == impTag && tick >= r.tick && (tick - r.tick) <= 240u
+    for (int ri = 0; ri < 64; ++ri) {
+        auto &r = g_haul.recentReqs[ri];
+        if (r.used && r.impTag == impTag && tick >= r.tick && (tick - r.tick) <= 600u
             && std::max(std::abs(static_cast<int>(r.sx) - sx), static_cast<int>(std::abs(static_cast<int>(r.sy) - sy))) <= 1
             && static_cast<int>(r.ex) == ex && static_cast<int>(r.ey) == ey) {
+            r.tick = tick;
             ++g_haul.totalFallback;
             return 0;
         }
@@ -742,16 +741,25 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
         }
     }
 
-    // v30.0 Wave E16c-4: Record successful haul path in Stuck-Repath Bailout ring (update impTag slot or ring next)
+    // v30.0 Wave E16c-4 + E16d-4: Record successful haul path in 64-slot LRU Stuck-Repath Bailout cache
     int recSlot = -1;
-    for (int ri = 0; ri < 16; ++ri) {
+    int emptySlot = -1;
+    int lruSlot = 0;
+    uint32_t lruTick = UINT32_MAX;
+    for (int ri = 0; ri < 64; ++ri) {
         if (g_haul.recentReqs[ri].used && g_haul.recentReqs[ri].impTag == impTag) {
             recSlot = ri;
             break;
         }
+        if (!g_haul.recentReqs[ri].used) {
+            if (emptySlot < 0) emptySlot = ri;
+        } else if (g_haul.recentReqs[ri].tick < lruTick) {
+            lruTick = g_haul.recentReqs[ri].tick;
+            lruSlot = ri;
+        }
     }
     if (recSlot < 0) {
-        recSlot = static_cast<int>(g_haul.recentReqNext++ & 15u);
+        recSlot = (emptySlot >= 0) ? emptySlot : lruSlot;
     }
     g_haul.recentReqs[recSlot] = {
         impTag, static_cast<int16_t>(sx), static_cast<int16_t>(sy),

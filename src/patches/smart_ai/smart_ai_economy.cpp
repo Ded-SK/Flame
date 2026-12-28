@@ -3009,8 +3009,36 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         bool combat5ImpHold = (!heartInDanger && !emCtaLossBrake && emLosses300 >= 2 && emLosses300 <= 4
                                && currentImps < 5 && cp->cplayer->mana >= 25000
                                && !isHornyManaBankingActive(cp, tactics, tick));
-        // v30.0 Wave E16-P1-6: Stop MANA-VAMPIRE in combat — lower 12k-mana emergency bypass from <7 to <5 while fighting!
-        int emBypass12kCap = fighting ? 5 : 7;
+        // v30.0 Wave E16-P1-6 + E16d-5: Safe 3-tier combat CreateImp scale (5 @ 12k, 6 @ max(24k,35%),
+        // 7 @ max(60k,45%) + recentSpawns300<3 + CD>=90u), preserving 2x Heal (manaAfter>=10k), losses300==0,
+        // netMana>0 & !isHornyManaBankingActive (0 MANA-VAMPIRE!).
+        int emRecentSpawns300 = 0;
+        for (int si = 0; si < 8; ++si) {
+            uint32_t st = tactics->impSpawnTicks[si];
+            if (st != 0u && tick >= st && (tick - st) <= 300u) ++emRecentSpawns300;
+        }
+        int emImpCostE16d = std::max(1500, (int) cp->cplayer->GetNumberOfCreaturesOfType_SpellShot(kSpellCreateImp));
+        int emManaAfterE16d = cp->cplayer->mana - emImpCostE16d;
+        uint32_t emLastImpTickE16d = tactics->impSpawnTicks[(tactics->impSpawnTickNext + 7u) & 7u];
+        bool emTier7CdReady = (emLastImpTickE16d == 0u || tick < emLastImpTickE16d
+                               || (tick - emLastImpTickE16d) >= 90u);
+        bool emSafeCombatScale = (!heartInDanger && emLosses300 == 0
+                                  && playerNetManaPerSecond(cp) > 0
+                                  && !isHornyManaBankingActive(cp, tactics, tick)
+                                  && emManaAfterE16d >= 10000);
+        int emBypass12kCap = 7;
+        if (fighting) {
+            emBypass12kCap = 5;
+            if (emSafeCombatScale) {
+                int tier6Mana = std::max(24000, (int) ((int64_t) cp->cplayer->maxMana * 35 / 100));
+                int tier7Mana = std::max(60000, (int) ((int64_t) cp->cplayer->maxMana * 45 / 100));
+                if (cp->cplayer->mana >= tier7Mana && emRecentSpawns300 < 3 && emTier7CdReady) {
+                    emBypass12kCap = 7;
+                } else if (cp->cplayer->mana >= tier6Mana) {
+                    emBypass12kCap = 6;
+                }
+            }
+        }
         bool criticalZeroImp = !emCtaLossBrake && !emLowManaBrake
                                && ((currentImps <= 2 && cp->cplayer->mana >= 3000)
                                    || peaceImpRecover
@@ -3047,9 +3075,9 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                 if (offCooldown) {
                     int spellCost = 0;
                     const char *availReason = nullptr;
-                    // A10-5 + A11-18: Sync combat Imp reserve with tickDynamicImpControl (<=3: 0, 4: 1500, >=5: 2500)!
+                    // A10-5 + A11-18 + E16d-5: Keep 2x Heal (10k) bank for 6th/7th combat Imp!
                     int impReserve = criticalZeroImp
-                                     ? (fighting ? ((currentImps <= 3) ? 0 : ((currentImps == 4) ? 1500 : 2500)) : 0)
+                                     ? (fighting ? ((currentImps <= 3) ? 0 : ((currentImps == 4) ? 1500 : 10000)) : 0)
                                      : spellMinMana();
                     if (canPlayerCastSpellNow(cp, kSpellCreateImp, impReserve, spellCost, availReason)) {
                         dk2::Vec3i pos = {0, 0, 0};
@@ -3064,10 +3092,11 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
                                 recordImpSpawnTick(*tactics, tick);
                                 --tendancySpeedLeft;
                                 aiLog("[smart_ai] smart-resource: emergency-imp player=%d tick=%u imps=%d/%d "
-                                      "tile=%u,%u fighting=%d cost=%d mana=%d->%d",
+                                      "tile=%u,%u fighting=%d cost=%d mana=%d->%d%s",
                                       cp->cplayer->f0_tagId, tick, currentImps, emImpTarget,
                                       (unsigned) tileX, (unsigned) tileY, (int) fighting,
-                                      spellCost, manaBefore, cp->cplayer->mana);
+                                      spellCost, manaBefore, cp->cplayer->mana,
+                                      (fighting && criticalZeroImp && currentImps >= 5) ? " [e16d-imp-tier]" : "");
                                 return tendancySpeedLeft;
                             }
                         } else if (shouldLogThrottled(tactics->emergencyResourceSkipLogged,

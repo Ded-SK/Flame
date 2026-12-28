@@ -1962,7 +1962,7 @@ namespace patch::smart_ai::detail {
         // not Possessed/Reaper/Boss). Any marching vanguard (2+ in r<=16), Lv4+, dHeart<=18, or VIP -> isMajorThreat!
         rep.isMajorThreat = tactics.situation.heartInDanger
                             || tactics.siegeAlarmActive
-                            || rep.heartHpPct < 100
+                            || rep.heartHpPct < 98
                             || rep.distFromHeart <= 18
                             || rep.hasPossessed
                             || rep.hasReaper
@@ -6864,7 +6864,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             int visEnSlot = countFairEnemyCombatNearTile(cp, visThreatPre, visWPre, visHPre,
                                                          (int) cp->respondToAttack[i].x,
                                                          (int) cp->respondToAttack[i].y, 10);
-            if (visEnSlot == 0 && realHeartHpPctCta >= 100
+            if (visEnSlot == 0 && realHeartHpPctCta >= 98
                 && !(dSq <= 14 * 14 && (tactics->siegeAlarmActive || tactics->situation.heartInDanger))) {
                 continue;
             }
@@ -9272,7 +9272,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         int visEnHeart = countFairEnemyCombatNearTile(cp, visH, visWH, visHH,
                                                                       (int) heart->x, (int) heart->y, 14);
                         int heartHpPctNow = computeOwnHeartHpPercent(cp, *tactics);
-                        if (visEnHeart == 0 && heartHpPctNow >= 100) {
+                        if (visEnHeart == 0 && heartHpPctNow >= 98) {
                             proportionalAbort = false;
                         } else if (!tactics->fairCtaIsDefense && ownNear >= 6) {
                             int ownHomeDef = countOwnCombatNearTile(cp, (int) heart->x, (int) heart->y, 14);
