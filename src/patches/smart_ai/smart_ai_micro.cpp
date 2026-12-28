@@ -1354,6 +1354,7 @@ char patch::smart_ai::tickStragglerPunish(dk2::MyComputerPlayer *cp, char tendan
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
+    if (isPeaceTruceActive(tick)) return tendancySpeedLeft;
     if (!g_aiState.stragglerPunishInitLogged) {
         g_aiState.stragglerPunishInitLogged = true;
         aiLog("[smart_ai] smart-straggler-punish enabled: fair-vis=true | interval=%d hp<=%d%% maxGroup=%d manaReserve=%d",
@@ -5105,7 +5106,7 @@ char patch::smart_ai::tickFrontlineImpClaim(dk2::MyComputerPlayer *cp, char tend
     if (!tactics) return tendancySpeedLeft;
 
     uint32_t tick = cp->world->getGameTick();
-    if (tactics->situation.heartInDanger) return tendancySpeedLeft;
+    if (tactics->situation.heartInDanger || isPeaceTruceActive(tick)) return tendancySpeedLeft;
     // v29.0 A9-7 + A11-14: Hoist creepBurst above lastFightAnchorTick & apply 20u claimCd + creepClaimX/Y anchor!
     bool creepBurst = (tactics->creepClaimUntilTick > tick && tactics->creepClaimX > 0 && tactics->creepClaimY > 0);
     if (!creepBurst) {
@@ -5272,7 +5273,7 @@ char patch::smart_ai::detail::tickActiveTurretAssault(dk2::MyComputerPlayer *cp,
         return tendancySpeedLeft;
     }
     uint32_t tick = cp->world->getGameTick();
-    if (tick < tactics->nextTurretAssaultTick) {
+    if (isPeaceTruceActive(tick) || tick < tactics->nextTurretAssaultTick) {
         return tendancySpeedLeft;
     }
 

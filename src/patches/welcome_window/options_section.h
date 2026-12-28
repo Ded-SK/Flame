@@ -59,6 +59,7 @@ struct OptionsSection {
     bool isChanged();
     void reset_defaults();
     void reset_to_keeper_defaults();
+    void apply_smart_ai_v30_preset();
 
 };
 

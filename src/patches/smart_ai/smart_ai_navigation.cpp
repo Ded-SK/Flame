@@ -7222,7 +7222,7 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     };
 
     if (!isDefense) {
-        if (isPeaceTruceActive(tickNow)) {
+        if (isPeaceTruceActive(tickNow) || (cp->flags2 & MCPF2_NeverAttack) != 0) {
             return tendancySpeedLeft;
         }
         int visW = 0;
@@ -7845,6 +7845,29 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                   (int) cp->cplayer->f0_tagId, tick, adoptX, adoptY,
                   (int) tactics->feintActive, (int) tactics->hornySpearheadActive);
             return 0;
+        }
+        // v30.0 Wave E16b: Reject vanilla def_503060 non-Heart CTA hijack during Peace Truce / Campaign NeverAttack
+        // OR when our Heart is ALREADY under real visible threat / damage (kills dur=0t phantom_dur0_heart_cta!).
+        if (!adoptNearHeart) {
+            if (isPeaceTruceActive(tick) || (cp->flags2 & MCPF2_NeverAttack) != 0) {
+                cancelCallToArmsClean(cp);
+                aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u cancelled vanilla-hijack-truce-or-passive at (%d,%d)",
+                      (int) cp->cplayer->f0_tagId, tick, adoptX, adoptY);
+                return 0;
+            }
+            if (adoptH) {
+                int visWA = 0, visHA = 0;
+                const std::vector<uint8_t> &visA = getFairVisibilityGrid(cp, *tactics, 3, 5, visWA, visHA);
+                int visEnHAdopt = countFairEnemyCombatNearTile(cp, visA, visWA, visHA,
+                                                               (int) adoptH->x, (int) adoptH->y, 14);
+                int heartHpAdopt = computeOwnHeartHpPercent(cp, *tactics);
+                if (visEnHAdopt > 0 || heartHpAdopt < 100 || tactics->situation.heartInDanger) {
+                    cancelCallToArmsClean(cp);
+                    aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u cancelled vanilla-hijack-under-siege at (%d,%d) (visEnHeart=%d heartHp=%d%%)",
+                          (int) cp->cplayer->f0_tagId, tick, adoptX, adoptY, visEnHAdopt, heartHpAdopt);
+                    return 0;
+                }
+            }
         }
         tactics->fairCtaActive = true;
         tactics->fairCtaIsDefense = adoptNearHeart;
@@ -9707,6 +9730,11 @@ bool patch::smart_ai::isGemMiningPaused(dk2::MyComputerPlayer *cp) {
 
 void patch::smart_ai::callVanillaGoldDigIfAllowed(dk2::MyComputerPlayer *cp) {
     if (!cp || !cp->cplayer || !cp->world) return;
+    // v30.0 Wave E16b-1: Pure Fix (enabled==false) must delegate straight to vanilla gold digger!
+    if (!enabled()) {
+        cp->fun_4FD590();
+        return;
+    }
     if (isGemMiningPaused(cp)) return;
     // v29.0 A11-3: Compact cp->goldDeposits[0..3] before fun_4FD590(), purging stale slots in digDangerZones/firingZones!
     if (PlayerTactics *tactics = findOrCreateTactics(cp)) {

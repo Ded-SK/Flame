@@ -117,6 +117,7 @@ void handle_fpv_mouse_move(HWND hWnd, POINT pos) {
 }
 
 void patch::replace_mouse_dinput_to_user32::handle_mouse_move(HWND hWnd, POINT pos) {
+    if (clientSize.x <= 0 || clientSize.y <= 0 || !dk2::MyInputManagerCb_instance.f60_mouse) return;
     bool relativeMode = false;
     // handle first person view mouse
     if(dk2::g_pWorld != NULL) {
@@ -243,10 +244,13 @@ void patch::replace_mouse_dinput_to_user32::emulate_dinput_from_user32(HWND hWnd
             switch (wParam) {
                 case VK_SHIFT:
                     controlFlags |= DK2_Shift;
+                    break;
                 case VK_CONTROL:
                     controlFlags |= DK2_Ctrl;
+                    break;
                 case VK_MENU:
                     controlFlags |= DK2_Alt;
+                    break;
             }
             break;
         }
@@ -254,10 +258,13 @@ void patch::replace_mouse_dinput_to_user32::emulate_dinput_from_user32(HWND hWnd
             switch (wParam) {
                 case VK_SHIFT:
                     controlFlags &= ~DK2_Shift;
+                    break;
                 case VK_CONTROL:
                     controlFlags &= ~DK2_Ctrl;
+                    break;
                 case VK_MENU:
                     controlFlags &= ~DK2_Alt;
+                    break;
             }
             break;
         }

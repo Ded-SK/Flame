@@ -514,6 +514,7 @@ struct WelcomeWindow {
         }, this, (int) _data_modes.size())) {
             auto &gameRes = _opt._options[o_gameRes.path]->value.str_value;
             if(_gameRes_current_data_mode) {
+                gameRes.clear();
                 size_t width = _data.modes[_gameRes_current_data_mode - 1].width;
                 size_t height = _data.modes[_gameRes_current_data_mode - 1].height;
                 _opt._options[op_Screen_Width]->value.int_value = (int) width;
@@ -560,11 +561,17 @@ struct WelcomeWindow {
         ImGui::TextColored(aiOn ? ImVec4(0.96f, 0.78f, 0.38f, 1.0f) : ImVec4(0.68f, 0.74f, 0.80f, 1.0f),
                            "%s", aiOn ? "Smart AI v30 (100% Fair)" : "Pure Fix (Vanilla AI)");
         if (ImGui::Button("Preset: Smart AI v30", ImVec2(170, 26))) {
-            auto it = _opt._options.find("flame:ai:enabled");
-            if (it != _opt._options.end() && it->second) {
-                it->second->value.bool_value = true;
-                _opt.update_changes();
+            // v30.0 Wave E16b-3: On a fresh install without config.toml, seed base [flame.ai] flags
+            // without touching graphics/sound/user prefs!
+            if (!getOptBool("flame:ai:fair-vision-gold") && !getOptBool("flame:ai:smart-spells")) {
+                _opt.apply_smart_ai_v30_preset();
+            } else {
+                auto it = _opt._options.find("flame:ai:enabled");
+                if (it != _opt._options.end() && it->second) {
+                    it->second->value.bool_value = true;
+                }
             }
+            _opt.update_changes();
         }
         Tooltip("Enables fair Ded_AI_v30 Skirmish/MP AI (keeps all your [flame.ai] settings).");
         ImGui::SameLine();
@@ -595,6 +602,12 @@ struct WelcomeWindow {
 
         quickBoolCheckbox("Veteran Map Knowledge (AI Briefing)", "flame:ai:fair-static-map-briefing",
                           "ON by default: AI knows static neutral map layout (Portals, Gems, Mana Vaults, Neutral Rooms) just like a human sees on the Skirmish preview, while staying 100% blind to enemy fog-of-war. Uncheck for strict blind exploration.");
+        quickBoolCheckbox("Living Heroes (Skirmish)", "flame:ai:living-heroes",
+                          "ON by default (Skirmish only, disabled in Campaign): Good Heroes organize Garrison Alarms, Counter-Raids, Prison Breaks, and Dwarf Breaches over open corridors.");
+        quickBoolCheckbox("Enable Doors (AI)", "flame:ai:enable-doors",
+                          "ON by default: Smart AI manufactures and places tactical Doors on base chokepoints. Uncheck for open-corridor Skirmish rules.");
+        quickBoolCheckbox("Enable Traps (AI)", "flame:ai:enable-traps",
+                          "ON by default: Smart AI manufactures and builds Heart killbox & choke Traps. Uncheck for no-trap Skirmish rules.");
         quickBoolCheckbox("Smart Imp Haul Pathing (Safe Rescue & Specials)", "flame:smart-imp-haul-pathing",
                           "ON by default (Human & AI): Imps carrying/rescuing unconscious units or Dungeon Specials prefer own claimed tiles, avoid enemy territory, and route around water when a dry detour is faster. Uncheck for vanilla straight-line Imp pathing.");
         quickBoolCheckbox("No Fog of War (Player Only, SP)", "flame:player-no-fog-of-war",

@@ -1728,7 +1728,8 @@ namespace patch::smart_ai::detail {
                     && hasLib && (rooms.combatPit.rooms > 0 || hasTrain)) {
                     score += 120;
                 }
-                if (rooms.prison.rooms == 0 && hasLib && rooms.combatPit.rooms > 0
+                bool hasPitOrFallbackTrain = (rooms.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && rooms.training.rooms > 0));
+                if (rooms.prison.rooms == 0 && hasLib && hasPitOrFallbackTrain
                     && tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor) {
                     score += 120;
                 }
@@ -1761,7 +1762,8 @@ namespace patch::smart_ai::detail {
                     score -= 180;  // build Prison before TortureRoom when Prison is enabled on map
                 }
             }
-            if (rooms.torture.rooms == 0 && (hasLib || !libBuildable) && rooms.combatPit.rooms > 0) {
+            bool hasPitOrFallbackTrainT = (rooms.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && rooms.training.rooms > 0));
+            if (rooms.torture.rooms == 0 && (hasLib || !libBuildable) && hasPitOrFallbackTrainT) {
                 if (tactics.archetype == PlayerTactics::KeeperArchetype::DarkInquisitor && prisonOkForTorture) {
                     score += 140;
                 } else if (tactics.archetype == PlayerTactics::KeeperArchetype::CrimsonAssassin) {
@@ -1774,7 +1776,9 @@ namespace patch::smart_ai::detail {
             if (tactics.goodHeroesSeen && rooms.prison.rooms > 0 && rooms.torture.rooms == 0) {
                 score += 220;
             }
-            if (speciesDeficitNow && rooms.torture.functionalRooms == 0 && rooms.combatPit.functionalRooms > 0) {
+            bool hasFuncPitOrTrain = (rooms.combatPit.functionalRooms > 0
+                                      || (!isCombatPitAvailableOnMap(cp) && rooms.training.functionalRooms > 0));
+            if (speciesDeficitNow && rooms.torture.functionalRooms == 0 && hasFuncPitOrTrain) {
                 score += 95;  // #2 Elite Portal Species Cap priority (Dark Mistresses!)
             }
             break;
@@ -5051,8 +5055,9 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             && (tick - tactics->lastBrokenRoomSellTick) < 600u && money < 4500) {
             continue;
         }
-        // v21.3/v23.5 + v29.0 A6-2: Urgent TortureRoom priority when VIP prisoner sits in Prison!
-        if (needTortureAfterPrison && preInv.combatPit.rooms > 0 && preInv.library.rooms > 0) {
+        // v21.3/v23.5 + v29.0 A6-2 + Wave E16b-7: Urgent TortureRoom priority (also works on No-CombatPit / No-Library maps!)
+        bool hasPrePitOrTrain = (preInv.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && preInv.training.rooms > 0));
+        if (needTortureAfterPrison && hasPrePitOrTrain && hasLibraryOrUnavailable(cp, preInv)) {
             bool hasVipPris = false;
             if (preInv.prison.used > 0) {
                 forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *prm) {

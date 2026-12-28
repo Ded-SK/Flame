@@ -3006,7 +3006,8 @@ namespace patch::smart_ai::detail {
                 uint16_t rTag = (uint16_t) (me->_roomIdFFF & 0x0FFFu);
                 if (isValidRoomTag(rTag)) {
                     const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rTag];
-                    if (br && !br->destroyed && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                    if (br && !br->destroyed && !br->beingDeleted
+                        && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
                         return true;
                     }
                 }
@@ -3100,7 +3101,7 @@ namespace patch::smart_ai::detail {
         // --------------------------------------------------------------------
         // PHASE 1 (A16-73): Garrison Alarm (r <= 14 open BFS around fighting/wounded Hero!)
         // --------------------------------------------------------------------
-        if (alarmSource && alarmX > 0 && alarmY > 0
+        if (alarmSource && alarmX >= 1 && alarmY >= 1 && alarmX < w - 1 && alarmY < h - 1
             && (gs.lastAlarmTick == 0u || tick < gs.lastAlarmTick || (tick - gs.lastAlarmTick) >= 80u)) {
             int nCells = w * h;
             std::vector<int8_t> dist((size_t) nCells, -1);
@@ -3147,11 +3148,12 @@ namespace patch::smart_ai::detail {
         }
 
         // --------------------------------------------------------------------
-        // PHASE 2 (A16-74): Organized Hero Counter-Raid & Prison Break (open corridors only!)
+        // PHASE 2 (A16-74 + Wave E16b-2): Organized Hero Counter-Raid & Prison Break (open corridors only!)
+        // Strictly gated on !isPeaceTruceActive(tick), bounds-safe vis[], and 240t scan backoff on sealed pockets!
         // --------------------------------------------------------------------
-        bool anyOpenPathToKeeper = false;
-        if (tick >= 3600u && (int) fighters.size() >= 4
-            && (gs.lastRaidTick == 0u || tick < gs.lastRaidTick || (tick - gs.lastRaidTick) >= 1200u)) {
+        if (!isPeaceTruceActive(tick) && tick >= 3600u && (int) fighters.size() >= 4
+            && (gs.lastRaidTick == 0u || tick < gs.lastRaidTick || (tick - gs.lastRaidTick) >= 1200u)
+            && (gs.lastRaidScanTick == 0u || tick < gs.lastRaidScanTick || (tick - gs.lastRaidScanTick) >= 240u)) {
             // Find largest idle cluster of >= 4 fighters
             dk2::CCreature *anchor = nullptr;
             int bestClusterSz = 0;
@@ -3172,96 +3174,107 @@ namespace patch::smart_ai::detail {
             if (anchor && bestClusterSz >= 4) {
                 int ax = (int) (anchor->f16_pos.x >> 12);
                 int ay = (int) (anchor->f16_pos.y >> 12);
-                int nCells = w * h;
-                std::vector<uint8_t> vis((size_t) nCells, 0u);
-                std::vector<int> q;
-                q.reserve(1024);
-                vis[(size_t) (ay * w + ax)] = 1u;
-                q.push_back(ay * w + ax);
-                for (size_t qi = 0; qi < q.size(); ++qi) {
-                    int u = q[qi];
-                    int ux = u % w, uy = u / w;
-                    for (int d = 0; d < 4; ++d) {
-                        int nx = ux + kD4[d][0], ny = uy + kD4[d][1];
-                        if (nx < 1 || ny < 1 || nx >= w - 1 || ny >= h - 1) continue;
-                        int v = ny * w + nx;
-                        if (vis[(size_t) v] != 0u) continue;
-                        if (!isPassableForHeroes(nx, ny, true)) continue;
-                        vis[(size_t) v] = 1u;
-                        q.push_back(v);
+                if (ax >= 1 && ay >= 1 && ax < w - 1 && ay < h - 1) {
+                    gs.lastOpenPathToKeeper = false;
+                    int nCells = w * h;
+                    std::vector<uint8_t> vis((size_t) nCells, 0u);
+                    std::vector<int> q;
+                    q.reserve(1024);
+                    vis[(size_t) (ay * w + ax)] = 1u;
+                    q.push_back(ay * w + ax);
+                    for (size_t qi = 0; qi < q.size(); ++qi) {
+                        int u = q[qi];
+                        int ux = u % w, uy = u / w;
+                        for (int d = 0; d < 4; ++d) {
+                            int nx = ux + kD4[d][0], ny = uy + kD4[d][1];
+                            if (nx < 1 || ny < 1 || nx >= w - 1 || ny >= h - 1) continue;
+                            int v = ny * w + nx;
+                            if (vis[(size_t) v] != 0u) continue;
+                            if (!isPassableForHeroes(nx, ny, true)) continue;
+                            vis[(size_t) v] = 1u;
+                            q.push_back(v);
+                        }
                     }
-                }
-                // Check reachable Keepers: Priority 1 = Prison Break (occupied Prison!), Priority 2 = Counter-Raid (Heart!)
-                uint16_t raidTargetKeeper = 0u;
-                int raidX = -1, raidY = -1;
-                const char *raidKind = nullptr;
-                int bestTargetSc = INT32_MIN;
+                    // Check reachable Keepers: Priority 1 = Prison Break (occupied Prison!), Priority 2 = Counter-Raid (Heart!)
+                    uint16_t raidTargetKeeper = 0u;
+                    int raidX = -1, raidY = -1;
+                    const char *raidKind = nullptr;
+                    int bestTargetSc = INT32_MIN;
 
-                uint16_t rmTag = world->rooms.firstRoomId;
-                for (int rg = 0; rg < 2048 && isValidRoomTag(rmTag); ++rg) {
-                    dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rmTag];
-                    if (!rm) break;
-                    uint16_t nextRm = rm->roomManagerNode.y;
-                    if (!rm->destroyed && !rm->beingDeleted
-                        && rm->playerId != 0u && rm->playerId != goodId && rm->playerId != dk2::g_neutralPlayerId
-                        && (rm->typeId == CRoom_typeId_Prison || rm->typeId == CRoom_typeId_DungeonHeart)) {
-                        int rx = (int) rm->centrePos.x, ry = (int) rm->centrePos.y;
-                        if (rx > 0 && ry > 0 && rx < w - 1 && ry < h - 1 && vis[(size_t) (ry * w + rx)] != 0u) {
-                            anyOpenPathToKeeper = true;
-                            bool isPrisonBreak = (rm->typeId == CRoom_typeId_Prison && rm->usedCreatureCapacity > 0u);
-                            if (isPrisonBreak || rm->typeId == CRoom_typeId_DungeonHeart) {
-                                int sc = isPrisonBreak ? 5000 : 1000;
-                                if (rm->playerId == gs.lastAttackerKeeper && tick - gs.lastAttackTick < 3600u) {
-                                    sc += 1200;
-                                }
-                                int dSq = (rx - ax) * (rx - ax) + (ry - ay) * (ry - ay);
-                                sc -= std::min(800, dSq / 4);
-                                if (sc > bestTargetSc) {
-                                    bestTargetSc = sc;
-                                    raidTargetKeeper = rm->playerId;
-                                    raidX = rx;
-                                    raidY = ry;
-                                    raidKind = isPrisonBreak ? "prison-break" : "counter-raid";
+                    uint16_t rmTag = world->rooms.firstRoomId;
+                    for (int rg = 0; rg < 2048 && isValidRoomTag(rmTag); ++rg) {
+                        dk2::CRoom *rm = (dk2::CRoom *) dk2::sceneObjects[rmTag];
+                        if (!rm) break;
+                        uint16_t nextRm = rm->roomManagerNode.y;
+                        if (!rm->destroyed && !rm->beingDeleted
+                            && rm->playerId != 0u && rm->playerId != goodId && rm->playerId != dk2::g_neutralPlayerId
+                            && (rm->typeId == CRoom_typeId_Prison || rm->typeId == CRoom_typeId_DungeonHeart)) {
+                            int rx = (int) rm->centrePos.x, ry = (int) rm->centrePos.y;
+                            if (rx > 0 && ry > 0 && rx < w - 1 && ry < h - 1 && vis[(size_t) (ry * w + rx)] != 0u) {
+                                gs.lastOpenPathToKeeper = true;
+                                bool isPrisonBreak = (rm->typeId == CRoom_typeId_Prison && rm->usedCreatureCapacity > 0u);
+                                if (isPrisonBreak || rm->typeId == CRoom_typeId_DungeonHeart) {
+                                    int sc = isPrisonBreak ? 5000 : 1000;
+                                    if (rm->playerId == gs.lastAttackerKeeper && tick >= gs.lastAttackTick
+                                        && (tick - gs.lastAttackTick) < 3600u) {
+                                        sc += 1200;
+                                    }
+                                    int dSq = (rx - ax) * (rx - ax) + (ry - ay) * (ry - ay);
+                                    sc -= std::min(800, dSq / 4);
+                                    if (sc > bestTargetSc) {
+                                        bestTargetSc = sc;
+                                        raidTargetKeeper = rm->playerId;
+                                        raidX = rx;
+                                        raidY = ry;
+                                        raidKind = isPrisonBreak ? "prison-break" : "counter-raid";
+                                    }
                                 }
                             }
                         }
+                        if (nextRm == rmTag) break;
+                        rmTag = nextRm;
                     }
-                    if (nextRm == rmTag) break;
-                    rmTag = nextRm;
-                }
 
-                if (raidTargetKeeper != 0u && raidX > 0 && raidY > 0 && raidKind) {
                     int sent = 0;
-                    for (dk2::CCreature *hf : fighters) {
-                        if (sent >= 8) break;
-                        if (hf->isInBattleFlag != 0) continue;
-                        int hx = (int) (hf->f16_pos.x >> 12), hy = (int) (hf->f16_pos.y >> 12);
-                        if (std::max(std::abs(hx - ax), std::abs(hy - ay)) > 12) continue;
-                        if (sendHeroWalk(hf, raidX, raidY, raidTargetKeeper)) {
-                            ++sent;
+                    if (raidTargetKeeper != 0u && raidX > 0 && raidY > 0 && raidKind) {
+                        for (dk2::CCreature *hf : fighters) {
+                            if (sent >= 8) break;
+                            if (hf->isInBattleFlag != 0) continue;
+                            int hx = (int) (hf->f16_pos.x >> 12), hy = (int) (hf->f16_pos.y >> 12);
+                            if (hx < 1 || hy < 1 || hx >= w - 1 || hy >= h - 1) continue;
+                            if (vis[(size_t) (hy * w + hx)] == 0u) continue;
+                            if (std::max(std::abs(hx - ax), std::abs(hy - ay)) > 12) continue;
+                            if (sendHeroWalk(hf, raidX, raidY, raidTargetKeeper)) {
+                                ++sent;
+                            }
+                        }
+                        if (sent >= 3) {
+                            gs.lastRaidTick = tick;
+                            if (raidKind[0] == 'p') ++gs.prisonBreakCount;
+                            else ++gs.raidCount;
+                            aiLog("[smart_ai] living-heroes: %s tick=%u party=%d -> P%u at (%d,%d) (raids=%d breaks=%d)",
+                                  raidKind, tick, sent, (unsigned) raidTargetKeeper, raidX, raidY,
+                                  gs.raidCount, gs.prisonBreakCount);
                         }
                     }
-                    if (sent >= 3) {
-                        gs.lastRaidTick = tick;
-                        if (raidKind[0] == 'p') ++gs.prisonBreakCount;
-                        else ++gs.raidCount;
-                        aiLog("[smart_ai] living-heroes: %s tick=%u party=%d -> P%u at (%d,%d) (raids=%d breaks=%d)",
-                              raidKind, tick, sent, (unsigned) raidTargetKeeper, raidX, raidY,
-                              gs.raidCount, gs.prisonBreakCount);
+                    if (sent < 3) {
+                        gs.lastRaidScanTick = tick;
                     }
                 }
             }
         }
 
         // --------------------------------------------------------------------
-        // PHASE 3 (A16-75): Living Dwarves breach 1-3 thin earth tiles out of sealed Hero pockets (>= 4800t)
+        // PHASE 3 (A16-75 + Wave E16b-2): Living Dwarves breach 1-3 thin earth tiles out of sealed Hero pockets (>= 4800t)
         // --------------------------------------------------------------------
-        if (tick >= 4800u && !dwarves.empty() && !anyOpenPathToKeeper
+        if (!isPeaceTruceActive(tick) && tick >= 4800u && !dwarves.empty() && !gs.lastOpenPathToKeeper
             && (gs.lastDwarfTick == 0u || tick < gs.lastDwarfTick || (tick - gs.lastDwarfTick) >= 480u)) {
-            dk2::CCreature *dw = dwarves[0];
-            int dx0 = (int) (dw->f16_pos.x >> 12);
-            int dy0 = (int) (dw->f16_pos.y >> 12);
-            if (dx0 > 2 && dy0 > 2 && dx0 < w - 3 && dy0 < h - 3) {
+            bool breachedAny = false;
+            for (dk2::CCreature *dw : dwarves) {
+                if (breachedAny) break;
+                int dx0 = (int) (dw->f16_pos.x >> 12);
+                int dy0 = (int) (dw->f16_pos.y >> 12);
+                if (dx0 <= 2 || dy0 <= 2 || dx0 >= w - 3 || dy0 >= h - 3) continue;
                 // Probe 4 cardinal directions for 1..3 thin kTerrainEarth tiles leading to non-Good open floor!
                 for (int d = 0; d < 4; ++d) {
                     int bx[3] = {}, by[3] = {};
@@ -3290,6 +3303,11 @@ namespace patch::smart_ai::detail {
                                 break;
                             }
                             break;
+                        } else {
+                            dk2::MyTerrainDataObj *td = world->v_f70_508DD0_getTerrainDataObj(terr);
+                            if (!isTerrainWalkableFloor(td)) {
+                                break;
+                            }
                         }
                     }
                     if (reachedOutside && earthLen > 0) {
@@ -3308,6 +3326,7 @@ namespace patch::smart_ai::detail {
                             ++gs.dwarfBreachCount;
                             aiLog("[smart_ai] living-heroes: dwarf-breach tick=%u from (%d,%d) -> (%d,%d) tiles=%d (total=%d)",
                                   tick, dx0, dy0, bx[earthLen - 1], by[earthLen - 1], dug, gs.dwarfBreachCount);
+                            breachedAny = true;
                             break;
                         }
                     }
@@ -6004,8 +6023,8 @@ char patch::smart_ai::dispatchPeacefulUtilityBus(dk2::MyComputerPlayer *cp, char
         add(640, &tickReleaseTrappedImps);
     }
 
-    // 15. v29.0 A7-6 + A11-5: Active Turret / Magic Door Assault (throttled cleanly via nextTurretAssaultTick!)
-    if (!sit.heartInDanger && tactics->visHostileDeviceCount > 0u
+    // 15. v29.0 A7-6 + A11-5 + Wave E16b-6: Active Turret / Magic Door Assault (blocked during Peace Truce!)
+    if (!isPeaceTruceActive(tick) && !sit.heartInDanger && tactics->visHostileDeviceCount > 0u
         && tick >= tactics->nextTurretAssaultTick) {
         add(770, &tickActiveTurretAssault);
     }

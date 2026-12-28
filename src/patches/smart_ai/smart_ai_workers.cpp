@@ -2015,6 +2015,30 @@ char patch::smart_ai::tickManaTileFocus(dk2::MyComputerPlayer *cp, char tendancy
             if (hotCount > 0 && isTileNearAnyHotPoint((uint16_t) x, (uint16_t) y, hotPoints, hotCount, 6)) {
                 continue;
             }
+            // v30.0 Wave E16b-6: During Peace Truce, never drop Imps to steal Mana Vaults on enemy half of map!
+            if (isPeaceTruceActive(tick)) {
+                bool enemyHalfVault = false;
+                bool matchedPoi = false;
+                for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
+                    if (poi.kind == PlayerTactics::StaticPoi::kManaVault
+                        && std::max(std::abs((int) poi.x - x), std::abs((int) poi.y - y)) <= 2) {
+                        matchedPoi = true;
+                        if (!poi.ownHalf) enemyHalfVault = true;
+                        break;
+                    }
+                }
+                if (!matchedPoi) {
+                    int mapWM = cp->world->v_getCMapWidth_508FA0();
+                    int mapHM = cp->world->v_getCMapHeight_508FB0();
+                    int dMySqM = (x - (int) heart->x) * (x - (int) heart->x)
+                                 + (y - (int) heart->y) * (y - (int) heart->y);
+                    int mirrorX = mapWM - 1 - (int) heart->x;
+                    int mirrorY = mapHM - 1 - (int) heart->y;
+                    int dMirSqM = (x - mirrorX) * (x - mirrorX) + (y - mirrorY) * (y - mirrorY);
+                    if (dMySqM > dMirSqM + 80) enemyHalfVault = true;
+                }
+                if (enemyHalfVault) continue;
+            }
 
             bool impNearby = false;
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {

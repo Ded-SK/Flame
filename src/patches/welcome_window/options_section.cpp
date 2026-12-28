@@ -346,7 +346,31 @@ void OptionsSection::reset_to_keeper_defaults() {
     setI("registry:configuration:video:Screen_Mode_Type", 4);
     setB("registry:configuration:video:Res_1024_768_Enabled", true);
 
-    // 3. Verified Fair Smart AI v23.4 Master Setup
+    // 3. Verified Fair Smart AI v30.0 Master Setup (delegated to shared SSOT)
+    setS("flame:alt-resources", "");
+    apply_smart_ai_v30_preset();
+}
+
+void OptionsSection::apply_smart_ai_v30_preset() {
+    auto setB = [&](const char *path, bool v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_Boolean) {
+            it->second->value.bool_value = v;
+        }
+    };
+    auto setI = [&](const char *path, int v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_Int) {
+            it->second->value.int_value = v;
+        }
+    };
+    auto setS = [&](const char *path, const char *v) {
+        auto it = _options.find(path);
+        if (it != _options.end() && it->second && it->second->value.ty == flame_config::VT_String) {
+            it->second->value.str_value = v;
+        }
+    };
+
     static const char *const kSmartAiTrueFlags[] = {
         "flame:ai:enabled",
         "flame:ai:ai-telemetry-snapshots",
@@ -449,8 +473,11 @@ void OptionsSection::reset_to_keeper_defaults() {
         "flame:ai:wounded-evac-to-lair",
     };
     for (const char *f : kSmartAiTrueFlags) setB(f, true);
+    setB("flame:ai:arena-separate-roles", false);
+    setB("flame:smart-imp-haul-pathing", true);
 
     setI("flame:ai:profile", 2);
+    setI("flame:ai:summon-horny-min-mana", 120000);
     setI("flame:ai:arena-heal-cooldown-ticks", 60);
     setI("flame:ai:chokepoint-interval-ticks", 90);
     setI("flame:ai:create-gold-min-mana-percent", 45);

@@ -2577,6 +2577,7 @@ namespace patch::smart_ai::detail {
             uint32_t lastRunTick = 0;
             uint32_t lastAlarmTick = 0;
             uint32_t lastRaidTick = 0;
+            uint32_t lastRaidScanTick = 0;
             uint32_t lastDwarfTick = 0;
             uint16_t lastAttackerKeeper = 0;
             uint32_t lastAttackTick = 0;
@@ -2585,6 +2586,7 @@ namespace patch::smart_ai::detail {
             int prisonBreakCount = 0;
             int dwarfBreachCount = 0;
             bool initLogged = false;
+            bool lastOpenPathToKeeper = false;
             RecentEvacAttempt heroOrderCds[32];
             uint32_t heroOrderNext = 0;
         } goodHeroes;

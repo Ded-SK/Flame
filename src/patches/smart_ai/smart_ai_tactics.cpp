@@ -1212,9 +1212,11 @@ namespace patch::smart_ai::detail {
             return false;
         }
         if (inv.prison.rooms > 0) return true;
-        // v29.0 A8-3: HeroCrusader wants early Prison immediately once Library + CombatPit are up!
+        bool hasLibOk = hasLibraryOrUnavailable(cp, inv);
+        bool hasTrainCore = (inv.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && inv.training.rooms > 0));
+        // v29.0 A8-3 + Wave E16b-7: HeroCrusader wants early Prison once Library (or unavailable) + Pit/Training are up!
         if (tactics.archetype == PlayerTactics::KeeperArchetype::HeroCrusader
-            && inv.library.rooms > 0 && inv.combatPit.rooms > 0) {
+            && hasLibOk && hasTrainCore) {
             return true;
         }
         // 1. Live combat / open enemy contact / Siege
@@ -1226,11 +1228,11 @@ namespace patch::smart_ai::detail {
         if (hf.captureMode) return true;
         // 3. Pre-build Prison at ~80% AttackReadiness so it finishes (~400t) right before the first big fight!
         AttackReadinessEval ar = evaluateAttackReadiness(cp, tactics, 0, 0, false);
-        if (ar.ready80Pct && inv.library.rooms > 0 && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)) {
+        if (ar.ready80Pct && hasLibOk && (inv.combatPit.rooms > 0 || inv.training.rooms > 0)) {
             return true;
         }
-        // 4. Gold abundance once combat core (Library + Pit + Workshop + Torture) is built
-        bool coreBuilt = (inv.library.rooms > 0 && inv.combatPit.rooms > 0
+        // 4. Gold abundance once combat core (Library + Pit/Training + Workshop + Torture) is built
+        bool coreBuilt = (hasLibOk && hasTrainCore
                           && inv.workshop.rooms > 0 && inv.torture.rooms > 0);
         if (coreBuilt && (money >= 25000 || tactics.hasSafeGem)) return true;
         return false;
@@ -1243,11 +1245,11 @@ namespace patch::smart_ai::detail {
             || patch::smart_ai::isRoomBuildDisabled(cp, CRoom_typeId_unk_7)) {
             return false;
         }
-        // v29.0 A14-0c: Pure vanilla DK2 Training Room is NEVER built by Smart AI when CombatPit is
+        // v29.0 A14-0c + Wave E16b-7: Pure vanilla DK2 Training Room is NEVER built by Smart AI when CombatPit is
         // available on the map (CombatPit is free, faster, and levels to Lv8!). Keep a clean fallback
-        // ONLY for custom/campaign maps where CombatPit is disabled.
+        // ONLY for custom/campaign maps where CombatPit is disabled (and work even on No-Library maps!).
         if (isCombatPitAvailableOnMap(cp)) return false;
-        return (inv.library.rooms > 0 && money >= 6000);
+        return (hasLibraryOrUnavailable(cp, inv) && money >= 6000);
     }
 
 }  // namespace patch::smart_ai::detail
@@ -1371,6 +1373,7 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     if (!enabled() || !cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) {
         return tendancySpeedLeft;
     }
+    if ((cp->flags2 & MCPF2_NeverAttack) != 0) return tendancySpeedLeft;
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);
     if (!tactics) return tendancySpeedLeft;

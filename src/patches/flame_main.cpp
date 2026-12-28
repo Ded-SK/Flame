@@ -888,7 +888,9 @@ void patch::flameInit(int argc, const char **argv) {
         res.win32_class_name = L"Flame_win32";
         res.win32_title = L"Dungeon Keeper 2 \x2014 Flame";
         res.win32_size = {440, 660};
-        patch::welcome_window::imgui_main(res);  // long blocking call
+        if(!patch::welcome_window::imgui_main(res)) {
+            res.play = true;  // Launcher DX9 init failed (VM/Wine) -> fall through to game instead of silent exit
+        }
         if(!res.play) {
             flameCleanup();
             ExitProcess(0);

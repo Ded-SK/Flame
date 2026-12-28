@@ -447,6 +447,7 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
 char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char tendancySpeedLeft) {
     if (!enabled() || !smartOffensiveCloser()) return tendancySpeedLeft;
     if (!cp || !cp->cplayer || !cp->world || tendancySpeedLeft <= 0) return tendancySpeedLeft;
+    if ((cp->flags2 & MCPF2_NeverAttack) != 0) return tendancySpeedLeft;
 
     syncMapState();
     PlayerTactics *tactics = findOrCreateTactics(cp);

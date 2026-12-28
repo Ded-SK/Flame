@@ -3106,6 +3106,10 @@ void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const 
     if (!preservedTuned.empty()) {
         g_aiState.tuned = std::move(preservedTuned);
     }
+    if (!enabled()) {
+        endMatchLogFile();
+        return;
+    }
     g_aiState.matchStarted = (!currentMap.empty() && currentMap != L"FrontEnd3DLevel");
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
@@ -3126,6 +3130,7 @@ void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const 
 }
 
 void patch::smart_ai::onSaveGame(dk2::CWorld *world, const char *savePath) {
+    if (!enabled()) return;
     std::wstring currentMap = g_aiState.mapName;
     if (currentMap.empty() && dk2::MyResources_instance.gameCfg.levelName) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
@@ -3140,6 +3145,10 @@ void patch::smart_ai::onLoadGame(dk2::CWorld *world, const char *savePath) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
     }
     clearAllAiState(currentMap);
+    if (!enabled()) {
+        endMatchLogFile();
+        return;
+    }
     // v30.0 Wave E5-1 (BUG-S2-01): Keep matchStarted alive after in-game Load Save so archetypes,
     // Phase-2 specialization & MATCH_END_SUMMARY work cleanly after reload!
     if (world != nullptr && dk2::MyResources_instance.gameCfg.useFe_playMode != 0
@@ -5634,7 +5643,7 @@ void patch::smart_ai::logNoSuitableDefender(dk2::MyComputerPlayer *cp, uint16_t 
 
 void patch::smart_ai::logRetreatChoice(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature,
                                        int radius, bool woundedPriority) {
-    if (!creature) return;
+    if (!enabled() || !creature) return;
     int task = getCurrentEventTask(cp);
     uint32_t tick = (cp && cp->world) ? cp->world->getGameTick() : 0u;
     aiLog(
@@ -5658,7 +5667,7 @@ void patch::smart_ai::logRetreatChoice(dk2::MyComputerPlayer *cp, const dk2::CCr
 
 void patch::smart_ai::logRetreatNone(dk2::MyComputerPlayer *cp, uint16_t threatX,
                                      uint16_t threatY, int radius, int inRadius) {
-    if (!cp || !cp->world) return;
+    if (!enabled() || !cp || !cp->world) return;
     int task = getCurrentEventTask(cp);
     int threatLvl = (int) cp->respondToAttack[task]._threatLevel;
     // v28.0 Phase F9 (#51) + F11 (#61): Skip spam log on neutral/negative threatLevel <= -1000 with 0 inRadius,
@@ -5687,7 +5696,7 @@ void patch::smart_ai::logRetreatNone(dk2::MyComputerPlayer *cp, uint16_t threatX
 
 void patch::smart_ai::logDefenderMoved(const dk2::CCreature *creature, bool moved,
                                        int threatBefore, int threatAfter) {
-    if (!creature) return;
+    if (!enabled() || !creature) return;
     uint32_t tick = g_aiState.lastObservedWorldTick;
     PlayerTactics *tactics = nullptr;
     uint16_t ownerTag = (uint16_t) creature->f24_playerId;
@@ -5731,7 +5740,7 @@ void patch::smart_ai::logDefenderMoved(const dk2::CCreature *creature, bool move
 void patch::smart_ai::logCreatureRetreated(const dk2::CCreature *creature, bool moved,
                                            int threatBefore, int threatAfter,
                                            bool woundedPriority) {
-    if (!creature) return;
+    if (!enabled() || !creature) return;
     uint32_t tick = dk2::g_pCWorld ? dk2::g_pCWorld->getGameTick() : 0u;
     uint16_t retOwner = (uint16_t) creature->f24_playerId;
     if (moved) {

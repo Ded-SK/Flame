@@ -2265,9 +2265,9 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
         hasThreatAnchor = true;
     }
 
-    // v14.0 Stage 1: Offensive Closer CTA + Summon Horny synchronization
+    // v14.0 Stage 1 + Wave E16b-6: Offensive Closer CTA + Summon Horny sync (blocked during Peace Truce!)
     bool offensiveCtaSync = false;
-    if (!hasThreatAnchor && smartOffensiveCloser()
+    if (!hasThreatAnchor && !isPeaceTruceActive(tick) && smartOffensiveCloser()
         && (cp->flags & MCPF_CallToArmsInUse) != 0
         && !tactics->fairCtaIsDefense) {
         int ctaX = cp->callToArmsPos.x >> 12;
@@ -2295,7 +2295,7 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
         // hasOwnFloorNear (r<=6) BEFORE calling isTileReachableByOpenGrid (eliminates ~95% redundant BFS!).
         bool scanDue = (tactics->lastSiegeDoorScanTick == 0u || tick < tactics->lastSiegeDoorScanTick
                         || (tick - tactics->lastSiegeDoorScanTick) >= 60u);
-        if (siegeCond && scanDue && !tactics->situation.heartInDanger && cp->cplayer->mana >= summonHornyMinMana()) {
+        if (!isPeaceTruceActive(tick) && siegeCond && scanDue && !tactics->situation.heartInDanger && cp->cplayer->mana >= summonHornyMinMana()) {
             tactics->lastSiegeDoorScanTick = tick;
             int visWB = 0, visHB = 0;
             const std::vector<uint8_t> &visB = getFairVisibilityGrid(cp, *tactics, 3, 5, visWB, visHB);
