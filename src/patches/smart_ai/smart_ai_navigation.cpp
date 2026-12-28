@@ -9198,16 +9198,15 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
 
     const char *cancelReason = nullptr;
 
-    // v29.0 A16-89b + v31.0 Wave E10a-2 ([V30-06b]): Two-echelon long-range cta-ferry-drop powered by unified
-    // findFurthestSafeOwnFrontierTileToward() SSOT (fixes silent clamp(18,1,12) cutoff & 1750t silence on deep pushes!).
-    //  - Echelon 1 (opening surge, activeDuration 30..120, every 30t, <=3 units, ownNear < min(16, 70% army)):
-    //    curDCta >= 20, dStage >= 14, saved >= 12 (10 for BileDemon/Giant).
-    //  - Echelon 2 (sustained reinforcements, activeDuration > 120, every 60t, <=2 units, regardless of ownNear!):
-    //    curDCta >= 24, dStage >= 14, saved >= 16 (12 for BileDemon/Giant).
-    if (tactics && liveCtaExists && !tactics->fairCtaIsDefense && !tactics->situation.heartInDanger
+    // v29.0 A16-89b + v31.0 Wave E10a-2 + v30.0 Wave E20b-3 ([e20b-fast-ferry]):
+    // Two-echelon long-range cta-ferry-drop for BOTH offensive AND defensive CTAs:
+    //  - Echelon 1 (activeDuration 30..120, every 30t, curWalk >= 16, dStage >= 8, saved >= 8, batch 4/3)
+    //  - Echelon 2 (activeDuration > 120, every 30t, curWalk >= 14, dStage >= 8, saved >= 8, batch 4/3)
+    //  - Strictly preserves lastDroppedCounter >= 45u & sniperDropImmunity 45u -> 0 xmod_pp40!
+    if (tactics && liveCtaExists && (tactics->fairCtaIsDefense || !tactics->situation.heartInDanger)
         && cp->world && cp->cplayer) {
         bool isEchelon1 = (activeDuration >= 30 && activeDuration <= 120 && (tick % 30u) == 0u);
-        bool isEchelon2 = (activeDuration > 120 && (tick % 60u) == 0u);
+        bool isEchelon2 = (activeDuration > 120 && (tick % 30u) == 0u);
         if (isEchelon1 || isEchelon2) {
             int liveArmyFerry = countLivingCombatCreatures(cp);
             bool echelonGateOk = (liveArmyFerry >= 6)
@@ -9218,6 +9217,14 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 uint16_t myTagF = cp->cplayer->f0_tagId;
                 int visWF = 0, visHF = 0;
                 const std::vector<uint8_t> &visF = getFairVisibilityGrid(cp, *tactics, 3, 5, visWF, visHF);
+                bool defHeartDirectThreat = false;
+                if (tactics->fairCtaIsDefense) {
+                    dk2::Pos2us *hPosF = cp->cplayer->getDungeonHeartPosition();
+                    if (hPosF && hPosF->x > 0 && hPosF->y > 0) {
+                        defHeartDirectThreat = (countFairEnemyCombatNearTile(
+                            cp, visF, visWF, visHF, (int) hPosF->x, (int) hPosF->y, 3) > 0);
+                    }
+                }
                 int stageFX = -1, stageFY = -1, stageWalkDist = 0;
                 bool foundFrontier = findFurthestSafeOwnFrontierTileToward(
                     cp, *tactics, visF, visWF, visHF, ctaX, ctaY, 72,
@@ -9238,10 +9245,13 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     bool wkspQueuedF = (cp->cplayer->manufactures.numberOfUsedItems > 0);
                     int stageWalkCta = walkToCtaF(stageFX, stageFY);
                     if (stageWalkCta >= 0xFFFF) stageWalkCta = stageWalkDist;
-                    // v30.0 Wave E17-4: Narrow Echelon 2 corridor deadzone (curWalk >= 18, walkSaved >= 12,
-                    // batch = 3 when ownNear < liveArmy / 2, keeping lastDroppedCounter >= 45u & sniperDropImmunity!)
-                    int minCurWalkCta = isEchelon1 ? 20 : 18;
-                    int maxBatchFerry = isEchelon1 ? 3 : ((ownNear * 2 < liveArmyFerry) ? 3 : 2);
+                    // v30.0 Wave E17-4 + E20b-3: Fast ferry (curWalk >= 16/14, dStage >= 8, saved >= 8, batch 4/3,
+                    // 30t cadence, 90u combatMicroCooldowns, keeping lastDroppedCounter >= 45u & sniperDropImmunity 45u!)
+                    int minCurWalkCta = isEchelon1 ? 16 : 14;
+                    if (tactics->fairCtaIsDefense && defHeartDirectThreat) {
+                        minCurWalkCta = std::max(minCurWalkCta, 16);
+                    }
+                    int maxBatchFerry = (ownNear * 2 < liveArmyFerry) ? 4 : 3;
                     for (dk2::CCreature *fc : safeOwnedCreatures(cp->cplayer)) {
                         if (!isLivingCombatCreature(fc) || !fc->_belongsTo((int16_t) myTagF)) continue;
                         if (cp->cplayer->hasThingInHand(fc->f0_tagId)) continue;
@@ -9260,7 +9270,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                             if (frm && frm->typeId == CRoom_typeId_Workshop && wkspQueuedF
                                 && (fc->typeId == 10 || fc->typeId == 35 || isBileDemonCreature(fc))) continue;
                         }
-                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 240u)) continue;
+                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 90u)) continue;
                         if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick) || isWoundedRecoveryActive(cp, fc)) continue;
                         // v30.0 Wave E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slowed fighters!)
                         if (isSlapDropProtected(cp, fc, 100)) continue;
@@ -9268,26 +9278,26 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         dk2::MyMapElement *fcme = cp->world->v_getMapElem(fcx, fcy);
                         if (!fcme || (fcme->_playerIdFFF & 0x0FFFu) != myTagF) continue;
                         bool slowTankF = isBileDemonCreature(fc) || (fc->typeId == 15u /*Giant*/);
-                        int minSaveWalk = isEchelon1 ? (slowTankF ? 10 : 12) : (slowTankF ? 10 : 12);
+                        int minSaveWalk = 8;
                         int dStage = std::max(std::abs(fcx - stageFX), std::abs(fcy - stageFY));
                         int curWalkCta = walkToCtaF(fcx, fcy);
                         if (curWalkCta >= 0xFFFF) {
                             // Far straggler outside 72-step BFS: lower bound is max(73, cheb)
                             curWalkCta = std::max(73, std::max(std::abs(fcx - ctaX), std::abs(fcy - ctaY)));
                         }
-                        if (curWalkCta < minCurWalkCta || dStage < 12 || (curWalkCta - stageWalkCta) < minSaveWalk) continue;
+                        if (curWalkCta < minCurWalkCta || dStage < 8 || (curWalkCta - stageWalkCta) < minSaveWalk) continue;
                         int fsc = (int) fc->level * 60 + fhp + std::min(curWalkCta, 60) * 3 + (slowTankF ? 120 : 0);
                         fpicks.push_back({fc, fsc, curWalkCta, slowTankF});
                     }
                     std::sort(fpicks.begin(), fpicks.end(),
                               [](const FerryPick &a, const FerryPick &b) { return a.sc > b.sc; });
                     int ferried = 0;
-                    int fxUsed[3] = {-1, -1, -1}, fyUsed[3] = {-1, -1, -1};
+                    int fxUsed[4] = {-1, -1, -1, -1}, fyUsed[4] = {-1, -1, -1, -1};
                     for (const FerryPick &fp : fpicks) {
                         if (ferried >= maxBatchFerry) break;
                         uint16_t dX = 0, dY = 0;
                         bool foundF = false;
-                        int minDropSave = isEchelon1 ? 10 : (fp.slow ? 10 : 12);
+                        int minDropSave = 8;
                         for (int r = 0; r <= 3 && !foundF; ++r) {
                             for (int oy = -r; oy <= r && !foundF; ++oy) {
                                 for (int ox = -r; ox <= r && !foundF; ++ox) {
@@ -9329,9 +9339,10 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                         invalidateTickCaches(cp);
                         bool isDeepFrontier = (stageWalkDist > 12 || activeDuration > 120);
                         aiLog("[smart_ai] cta-ferry-drop: player=%d tick=%u ferried %d straggler(s) -> (%d,%d) for CTA (%d,%d) "
-                              "ownNear=%d/%d walkDist=%d ech=%d%s",
+                              "ownNear=%d/%d walkDist=%d ech=%d%s%s [e20b-fast-ferry]",
                               (int) myTagF, tick, ferried, stageFX, stageFY, ctaX, ctaY,
                               ownNear, liveArmyFerry, stageWalkDist, isEchelon1 ? 1 : 2,
+                              tactics->fairCtaIsDefense ? " [def-ferry]" : "",
                               isDeepFrontier ? " [deep-frontier-ferry]" : "");
                     }
                 }

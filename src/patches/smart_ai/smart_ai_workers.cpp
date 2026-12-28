@@ -358,6 +358,17 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     int libMovesDone = 0;
     int wkspMovesDone = 0;
 
+    bool hasWorkingPitForLib = false;
+    forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *prLib) {
+        if (!hasWorkingPitForLib && prLib && !prLib->destroyed && !prLib->beingDeleted
+            && prLib->functional != 0 && prLib->typeId == kRoomCombatPit && prLib->size >= 12u) {
+            hasWorkingPitForLib = true;
+        }
+    });
+    bool hasWarlockForLib = (cp->cplayer->GetNumberOfCreaturesOfType(5u /*Warlock*/)
+                             + cp->cplayer->GetNumberOfCreaturesOfType(34u /*Almeric*/)
+                             + cp->cplayer->GetNumberOfCreaturesOfType(16u /*Wizard*/)) > 0;
+
     auto runLibraryPhase = [&]() {
         while (movesDone < maxMoves && libMovesDone < libraryBudget
                && tendancySpeedLeft > 0 && pendingResearch && freeLibrary != nullptr) {
@@ -377,6 +388,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 bool allowDroppedRes = (needUrgentHealRes || libraryFullyIdle) && creatureHasJob(c, kJobResearch);
                 if (!isCommonEligible(c, libRoleCd, needLibraryBoost || needUrgentHealRes, allowDroppedRes, true)) continue;
                 if (!creatureHasJob(c, kJobResearch)) continue;
+                // v30.0 Wave E20b-1: Keep DarkAngel Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
+                if (isDarkAngelCreature(c) && (int) c->level < 8 && hasWorkingPitForLib && hasWarlockForLib) continue;
                 int hp = creatureHealthPercent(c);
                 // v23.3: Break pre-Heal low-HP Warlock deadlock (e.g. 43% HP Warlock with 100% mana & fight=0!).
                 int minLibHp = (needUrgentHealRes && !hasRealCombatImpl(cp)) ? 30 : 50;
@@ -599,12 +612,15 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     bool wantTempleMana = templeManaMicro() && templeMaxPrayers() > 0 && isTempleManaRecoveryActive(cp, false);
     bool wantTempleCalm = (freeTemple != nullptr && !hasRealCombatImpl(cp));
     bool hasFreePitForPray = false;
+    bool hasWorkingPitPray = false;
     if (freeTemple != nullptr) {
         forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *pr) {
-            if (!hasFreePitForPray && pr && !pr->destroyed && !pr->beingDeleted
-                && pr->functional != 0 && pr->typeId == kRoomCombatPit && pr->size >= 12u
-                && roomHasFreeSpot(pr)) {
-                hasFreePitForPray = true;
+            if (pr && !pr->destroyed && !pr->beingDeleted
+                && pr->functional != 0 && pr->typeId == kRoomCombatPit && pr->size >= 12u) {
+                hasWorkingPitPray = true;
+                if (!hasFreePitForPray && roomHasFreeSpot(pr)) {
+                    hasFreePitForPray = true;
+                }
             }
         });
     }
@@ -635,6 +651,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 int prayMana = creaturePrayerMana(c);
                 bool isAngry = (c->cstate.anger.state > 0);
                 if (!(wantTempleMana && prayMana > 0) && !(wantTempleCalm && isAngry)) return true;
+                // v30.0 Wave E20b-1: DarkAngel Lv1..7 trains in CombatPit first (never sent to pray when happy & Pit exists!)
+                if (!isAngry && hasWorkingPitPray && isDarkAngelCreature(c) && (int) c->level < 8) return true;
                 if (!isAngry && !isCreatureAllowedToPrayNow(cp, tactics, c, false, hasFreePitForPray)) return true;
                 int hp = creatureHealthPercent(c);
                 if (hp <= 40) return true;
@@ -650,14 +668,16 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
 
                 int score = (isIdle ? 500 : 0) + (isAngry ? 600 : 0) + prayMana * 10 + (int) c->level * 20;
-                if ((int) c->level >= pitMaxLvlPray || isHeroMonk(c) || isDarkAngelCreature(c)) {
-                    score += 360;  // v29.0 A14-5: Graduates (Lv8+), Monks & Dark Angels always pray before Lv1-7 fighters!
+                if ((int) c->level >= pitMaxLvlPray || isHeroMonk(c)
+                    || (isDarkAngelCreature(c) && (!hasWorkingPitPray || (int) c->level >= 8))) {
+                    score += 360;  // v29.0 A14-5 + v30.0 Wave E20b-1: Graduates (Lv8+), Monks & Lv8+ Dark Angels pray first!
                 }
                 if (isHeroMonk(c)) {
                     score += 320;  // v22.6: Converted Monks generate huge mana & stay Happy in Temple!
                 }
-                if (isDarkTemplarPray && prayMana > 0 && (c->level >= 8 || isDarkAngelCreature(c))) {
-                    score += 240;  // v29.0 A8-2: DarkTemplar Lv8+ graduates & Dark Angels fuel Prayer Mana Engine!
+                if (isDarkTemplarPray && prayMana > 0
+                    && (c->level >= 8 || (isDarkAngelCreature(c) && (!hasWorkingPitPray || (int) c->level >= 8)))) {
+                    score += 240;  // v29.0 A8-2 + v30.0 Wave E20b-1: DarkTemplar Lv8+ graduates & Lv8+ Dark Angels fuel Prayer!
                 }
                 if (!bestPrayer || score > bestScore) {
                     bestPrayer = c;
@@ -727,7 +747,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *c) -> bool {
                 if (!isCommonEligible(c, creatureCd)) return true;
                 if (c->typeId != 6u /*DarkElf*/) return true;
-                if (requireTrainedElf && (int) c->level < 4) return true;
+                // v30.0 Wave E20b-2: In peacetime with working CombatPit, staff GuardPost ONLY with Lv8 veterans (0 ping-pong!)
+                if (requireTrainedElf && (int) c->level < 8) return true;
                 if (creatureHealthPercent(c) < 75) return true;
                 if (isValidRoomTag(c->roomId)) {
                     const dk2::CRoom *curRm = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
@@ -968,11 +989,14 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 }
                 int lvI = (int) c->level;
                 bool isMaxedVet = (lvI >= pitMaxLvlIdle) || !hasWorkingPitIdle;
+                // v30.0 Wave E20b-1: Keep DarkAngel Lv1..7 out of Library when CombatPit + Warlock/Wizard exist!
+                bool skipDarkAngelLibIdle = (isDarkAngelCreature(c) && lvI < 8 && hasWorkingPitIdle && hasWarlockForLib);
                 // v29.0 A16-51: When Library is completely empty (activeResearchers == 0) with pending research,
-                // allow ANY free kJobResearch unit (incl. Lv4+ DarkAngel & Vampire at 2.5x-4.5x speed!) to staff it!
-                bool emptyLibUrgent = (idleLib != nullptr && activeResearchers == 0 && creatureHasJob(c, kJobResearch));
+                // allow ANY free kJobResearch unit (incl. Lv8+ DarkAngel & Vampire at 2.5x-4.5x speed!) to staff it!
+                bool emptyLibUrgent = (!skipDarkAngelLibIdle && idleLib != nullptr && activeResearchers == 0
+                                       && creatureHasJob(c, kJobResearch));
                 bool needLibSlot = emptyLibUrgent
-                                   || (idleLib && creatureHasJob(c, kJobResearch)
+                                   || (!skipDarkAngelLibIdle && idleLib && creatureHasJob(c, kJobResearch)
                                        && (activeResearchers < desiredResearchers || isMaxedVet));
                 dk2::CRoom *bestIdleRoom = nullptr;
                 const char *bestIdleTag = nullptr;
@@ -993,7 +1017,8 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                     int mu = 600 + creaturePrayerMana(c) * 4 + (c->cstate.anger.state > 0 ? 250 : 0);
                     if (mu > bestMu) { bestMu = mu; bestIdleRoom = idleTemple; bestIdleTag = "idle-temple"; }
                 }
-                if (idleGuard && isMaxedVet) {
+                // v30.0 Wave E20b-2: In peacetime with working CombatPit, send ONLY Lv8+ veterans to GuardPost (0 ping-pong!)
+                if (idleGuard && isMaxedVet && (!hasWorkingPitIdle || lvI >= 8)) {
                     int mu = 420 + lvI * 20 + (c->typeId == 6u ? 150 : 0);
                     if (mu > bestMu) { bestMu = mu; bestIdleRoom = idleGuard; bestIdleTag = "idle-guard"; }
                 }
