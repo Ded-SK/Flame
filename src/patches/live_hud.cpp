@@ -485,52 +485,10 @@ namespace {
         SelectObject(hdc, oldBrush);
     }
 
-    // v30.0 Wave E5-2 (BUG-S1-03): Shared winner-banner renderer using 1-based Keeper P1..P4 + color label!
-    void paintWinnerBanner(HDC hdc, int bx, int by, int bw, int bh, const KeeperRow *spectatorWinner) {
-        if (!spectatorWinner) return;
-        RECT brc{bx, by, bx + bw, by + bh};
-        HBRUSH bgBr = CreateSolidBrush(RGB(18, 14, 10));
-        FillRect(hdc, &brc, bgBr);
-        DeleteObject(bgBr);
-        HPEN bPen = CreatePen(PS_SOLID, 2, RGB(225, 185, 70));
-        HGDIOBJ oldP = SelectObject(hdc, bPen);
-        HGDIOBJ oldB = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        Rectangle(hdc, bx, by, bx + bw, by + bh);
-        SelectObject(hdc, oldB);
-        SelectObject(hdc, oldP);
-        DeleteObject(bPen);
-        SetBkMode(hdc, TRANSPARENT);
-        static HFONT s_bannerFont = nullptr;
-        if (!s_bannerFont) {
-            s_bannerFont = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
-                                       DEFAULT_PITCH | FF_SWISS, "Segoe UI");
-        }
-        HGDIOBJ oldF = s_bannerFont ? SelectObject(hdc, s_bannerFont) : nullptr;
-        char msg[200];
-        int wSlot = (spectatorWinner->playerNum >= 3 && spectatorWinner->playerNum <= 6)
-                    ? (spectatorWinner->playerNum - 3) : 0;
-        int dispNum = (spectatorWinner->playerNum >= 3 && spectatorWinner->playerNum <= 6)
-                      ? (wSlot + 1) : spectatorWinner->playerNum;
-        const char *wCol = keeperColorLabel(wSlot);
-        const char *wArch = nullptr, *wGam = nullptr, *wPh = nullptr, *wTmp = nullptr;
-        if (patch::smart_ai::getKeeperLiveBrief((uint16_t) spectatorWinner->tag, wArch, wGam, wPh, wTmp) && wArch) {
-            std::snprintf(msg, sizeof(msg), "MATCH FINISHED  -  WINNER: Keeper P%d [%s] (%s)  |  Press ESC to exit",
-                          dispNum, wCol, wArch);
-        } else {
-            std::snprintf(msg, sizeof(msg), "MATCH FINISHED  -  WINNER: Keeper P%d [%s]  |  Press ESC to exit",
-                          dispNum, wCol);
-        }
-        SetTextColor(hdc, RGB(255, 220, 96));
-        DrawTextA(hdc, msg, -1, &brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (oldF) SelectObject(hdc, oldF);
-    }
-
     // Software DIB -> DirectDraw Lock fallback if GetDC fails on any GPU/wrapper
     bool blitHudViaLock(
         LPDIRECTDRAWSURFACE ddSurf, int x0, int y0, int panelW, int panelH,
-        bool spectatorMode, uint32_t tick, const std::vector<KeeperRow> &rows,
-        const KeeperRow *bannerWinner = nullptr
+        bool spectatorMode, uint32_t tick, const std::vector<KeeperRow> &rows
     ) {
         static HDC s_memDc = nullptr;
         static HBITMAP s_dib = nullptr;
@@ -571,11 +529,7 @@ namespace {
             s_dibH = allocH;
         }
 
-        if (bannerWinner) {
-            paintWinnerBanner(s_memDc, 0, 0, panelW, panelH, bannerWinner);
-        } else {
-            paintHudPanel(s_memDc, 0, 0, panelW, panelH, spectatorMode, tick, rows);
-        }
+        paintHudPanel(s_memDc, 0, 0, panelW, panelH, spectatorMode, tick, rows);
         GdiFlush();
 
         DDSURFACEDESC ddsd{};
@@ -742,8 +696,7 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
 
     auto &cfg = dk2::MyResources_instance.gameCfg;
     if (cfg.useFe3d || cfg.useFe2d_unk1) return;
-    // v30.0 Wave E5-2 (BUG-S1-03): Keep spectator winner banner reachable even when live-hud = false!
-    if (!g_hudVisible && !g_pendingCameraJump && !g_spectatorActive) return;
+    if (!g_hudVisible && !g_pendingCameraJump) return;
 
     dk2::CWorld *world = &dk2::CWorld_instance;
     if (!world || world->cmap.width <= 20 || world->cmap.height <= 20) return;
@@ -815,19 +768,7 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
     if (patch::opengl_patch::enabled) return;
 
     uint32_t tick = world->getGameTick();
-    // v29.0 A14-4: Spectator Mode winner banner (strictly visual, never auto-closes, zero sandbox impact!)
-    const KeeperRow *spectatorWinner = nullptr;
-    if (spectatorMode && !patch::ai_sandbox::enabled() && tick >= 300u && rows.size() >= 2) {
-        int aliveKeepers = 0;
-        for (const KeeperRow &r : rows) {
-            if (r.alive) {
-                ++aliveKeepers;
-                spectatorWinner = &r;
-            }
-        }
-        if (aliveKeepers != 1) spectatorWinner = nullptr;
-    }
-    if (!g_hudVisible && !spectatorWinner) return;
+    if (!g_hudVisible) return;
 
     int surfW = offScreenSurf->surf.size.w;
     int surfH = offScreenSurf->surf.size.h;
@@ -857,13 +798,6 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
                 paintHudPanel(hdc, x0, y0, panelW, panelH, spectatorMode, tick, rows);
             }
         }
-        if (spectatorWinner) {
-            int bw = std::min(600, surfW - 40);
-            int bh = 54;
-            int bx = (surfW - bw) / 2;
-            int by = 18;
-            paintWinnerBanner(hdc, bx, by, bw, bh, spectatorWinner);
-        }
         offScreenSurf->dd_surf.dd_surface->ReleaseDC(hdc);
         return;
     }
@@ -875,15 +809,6 @@ void patch::live_hud::render(dk2::MyDdSurfaceEx *offScreenSurf) {
         int y0 = 12;
         if (x0 + panelW <= surfW && y0 + panelH <= surfH) {
             blitHudViaLock(offScreenSurf->dd_surf.dd_surface, x0, y0, panelW, panelH, spectatorMode, tick, rows);
-        }
-    }
-    if (spectatorWinner) {
-        int bw = std::min(600, surfW - 40);
-        int bh = 54;
-        int bx = (surfW - bw) / 2;
-        int by = 18;
-        if (bx >= 0 && by >= 0 && bx + bw <= surfW && by + bh <= surfH) {
-            blitHudViaLock(offScreenSurf->dd_surf.dd_surface, bx, by, bw, bh, spectatorMode, tick, rows, spectatorWinner);
         }
     }
 }
