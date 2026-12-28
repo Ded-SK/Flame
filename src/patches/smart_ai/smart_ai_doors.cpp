@@ -1028,6 +1028,34 @@ char patch::smart_ai::tickSmartOffensiveCloser(dk2::MyComputerPlayer *cp, char t
             }
         }
         if (bestEdgeX > 0 && bestEdgeY > 0) {
+            // v30.0 Wave E17-6: Skip side strict-fog-rock-bypass tunnel if an open BFS path <= 16 already reaches
+            // the target AND our local frontline ratio is >= 150%!
+            int ownNearSf = countOwnCombatNearTile(cp, bestTargetX, bestTargetY, 12);
+            int visEnSf = countFairEnemyCombatNearTile(cp, sfVis, sfVisW, sfVisH, bestTargetX, bestTargetY, 12);
+            if (ownNearSf >= 3 && ownNearSf * 2 >= std::max(1, visEnSf) * 3) {
+                int frontSfX = -1, frontSfY = -1, bestSfD = INT32_MAX;
+                for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
+                    if (!isLivingCombatCreature(oc) || isUnconsciousBody(oc) || oc->f3C_health <= 0) continue;
+                    int ox = (int) (oc->f16_pos.x >> 12), oy = (int) (oc->f16_pos.y >> 12);
+                    int d = std::max(std::abs(ox - bestTargetX), std::abs(oy - bestTargetY));
+                    if (d < bestSfD) { bestSfD = d; frontSfX = ox; frontSfY = oy; }
+                }
+                if (frontSfX >= 0) {
+                    int bfsSfW = 0, bfsSfH = 0;
+                    computeFairLocalWalkBfs(cp, *tactics, sfVis, sfVisW, sfVisH, &frontSfX, &frontSfY, 1, 16, bfsSfW, bfsSfH);
+                    if (bfsSfW > 0 && bestTargetX >= 0 && bestTargetY >= 0 && bestTargetX < bfsSfW && bestTargetY < bfsSfH
+                        && tactics->navCostScratch[bestTargetY * bfsSfW + bestTargetX] <= 16u) {
+                        if (tactics->lastE17FlankSkipLogTick == 0u || tick < tactics->lastE17FlankSkipLogTick
+                            || (tick - tactics->lastE17FlankSkipLogTick) >= 360u) {
+                            tactics->lastE17FlankSkipLogTick = tick;
+                            aiLog("[smart_ai] offensive-closer: skip strict-fog-rock-bypass player=%d tick=%u openBfs=%u own=%d visEn=%d [e17-flank-skip]",
+                                  (int) sfTag, tick,
+                                  (unsigned) tactics->navCostScratch[bestTargetY * bfsSfW + bestTargetX], ownNearSf, visEnSf);
+                        }
+                        return tendancySpeedLeft;
+                    }
+                }
+            }
             int sfx = -1, sfy = -1, sfDist = INT32_MAX;
             int sfDug = dispatchDigCorridorToward(cp, bestEdgeX, bestEdgeY, 6, sfx, sfy, sfDist, nullptr, true);
             if (sfDug > 0) {

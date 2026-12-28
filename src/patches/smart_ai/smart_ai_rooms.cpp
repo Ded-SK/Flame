@@ -338,6 +338,11 @@ namespace patch::smart_ai::detail {
                 outY = treasGoldY[pick];
                 return true;
             }
+            // v30.0 Wave E17-1: When dropping a creature specifically for Payday (paymentNeeded > 0),
+            // NEVER drop onto an empty Treasury slab with 0 gold pile if no gold stacks were found!
+            if (creature->paymentNeeded > 0 && getRoomStoredGold(room) == 0u) {
+                return false;
+            }
             if (treasCount > 0) {
                 int pick = (int) ((uint32_t) creature->f0_tagId % (uint32_t) treasCount);
                 outX = treasX[pick];
@@ -4307,17 +4312,28 @@ void patch::smart_ai::sanitizeNextRoomToBuild(dk2::MyComputerPlayer *cp) {
             cp->nextRoomToBuild = CRoom_typeId_Entrance;
             return;
         } else if (baseType == CRoom_typeId_Temple) {
-            // v29.0 A14-10: Never let vanilla stamp 1x1/3x1 Temple stubs when gold < 27k+min(wage,5k)
-            // OR when a repairable Temple (>=4 slabs) already exists!
+            // v29.0 A14-10 + v30.0 Wave E17-2: Never stamp 1x1/3x1 Temple stubs when gold < 27k+min(wage,5k)
+            // OR when a repairable Temple (>=4 slabs) already exists — EXCEPT strictly capped 2nd 5x5 Temple
+            // fallback when templeExpandBlocked && maxTempleSlabs < 25 && gold >= 45k && core rooms ready!
             bool hasRepairableTemple = false;
+            int templeCntSan = 0;
+            int maxTempleSlabsSan = 0;
             forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *tr) {
-                if (tr && !tr->destroyed && !tr->beingDeleted && tr->typeId == CRoom_typeId_Temple && tr->size >= 4u) {
-                    hasRepairableTemple = true;
+                if (tr && !tr->destroyed && !tr->beingDeleted && tr->typeId == CRoom_typeId_Temple) {
+                    ++templeCntSan;
+                    if ((int) tr->size > maxTempleSlabsSan) maxTempleSlabsSan = (int) tr->size;
+                    if (tr->size >= 4u) hasRepairableTemple = true;
                 }
             });
             int tWage = sanTactics ? std::min(sanTactics->totalArmyWage, 5000) : 0;
             bool tPayTight = sanTactics && sanTactics->paydayTight;
-            if (hasRepairableTemple || tPayTight || money < 27000 + tWage) {
+            bool allow2ndTempleSan = (templeCntSan == 1 && maxTempleSlabsSan < 25
+                                      && sanTactics && sanTactics->templeExpandBlocked
+                                      && !tPayTight && money >= 45000
+                                      && capInv.lair.rooms > 0 && capInv.hatchery.rooms > 0
+                                      && hasLibraryOrUnavailable(cp, capInv)
+                                      && (capInv.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && capInv.training.rooms > 0)));
+            if ((!allow2ndTempleSan && hasRepairableTemple) || tPayTight || money < 27000 + tWage) {
                 cp->flags &= ~MCPF_NextRoomToBuildSet;
                 cp->nextRoomToBuild = CRoom_typeId_Entrance;
                 return;
@@ -4925,9 +4941,28 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                                   && preInv.prison.capacity > 0
                                   && preInv.prison.used + 2 >= preInv.prison.capacity
                                   && tactics && tactics->prisonExpandBlocked);
+        // v30.0 Wave E17-2: Strictly capped 2nd 5x5 Temple fallback when 1st Temple (<25 slabs) is boxed in
+        // (templeExpandBlocked), core rooms exist, and gold >= 45k!
+        int maxTempleSlabsSel = 0;
+        if (hasExisting && roomTy == CRoom_typeId_Temple) {
+            forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *tr) {
+                if (tr && !tr->destroyed && !tr->beingDeleted && tr->typeId == CRoom_typeId_Temple
+                    && (int) tr->size > maxTempleSlabsSel) {
+                    maxTempleSlabsSel = (int) tr->size;
+                }
+            });
+        }
+        bool allowSecondTemple = (hasExisting && roomTy == CRoom_typeId_Temple
+                                  && preInv.temple.rooms == 1 && maxTempleSlabsSel < 25
+                                  && (!tactics || tactics->roomBuildFailCount[CRoom_typeId_Temple] < 3u)
+                                  && !paydayTight && money >= 45000
+                                  && preInv.lair.rooms > 0 && preInv.hatchery.rooms > 0
+                                  && hasLibraryOrUnavailable(cp, preInv)
+                                  && (preInv.combatPit.rooms > 0 || (!isCombatPitAvailableOnMap(cp) && preInv.training.rooms > 0))
+                                  && tactics && tactics->templeExpandBlocked);
         if (hasExisting && !allowSecondLair && !allowSecondPit && !allowSecondLibrary
             && !allowSecondTreasury && !allowSecondHatchery
-            && !allowSecondTorture && !allowSecondPrison) continue;
+            && !allowSecondTorture && !allowSecondPrison && !allowSecondTemple) continue;
         // v28.0 Phase F2 (#15): Defer empty Prison until confrontation / 80% AttackReadiness / CaptureMode Heroes / gold surplus!
         if (roomTy == CRoom_typeId_Prison && preInv.prison.rooms == 0 && !prisonWanted) {
             continue;
@@ -5060,7 +5095,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
             && tactics && !isTrainingRoomWantedNow(cp, *tactics, preInv, money)) {
             continue;
         }
-        // v29.0 A14-10: Keep selectSmartNextRoom synced with sanitizeNextRoomToBuild on Temple gold/repair gate!
+        // v29.0 A14-10 + v30.0 Wave E17-2: Keep selectSmartNextRoom synced with sanitizeNextRoomToBuild on Temple!
         if (roomTy == CRoom_typeId_Temple) {
             int tWageSel = tactics ? std::min(tactics->totalArmyWage, 5000) : 0;
             bool tPaySel = tactics && tactics->paydayTight;
@@ -5070,7 +5105,7 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
                     hasRepTemple = true;
                 }
             });
-            if (hasRepTemple || tPaySel || money < 27000 + tWageSel) {
+            if ((!allowSecondTemple && hasRepTemple) || tPaySel || money < 27000 + tWageSel) {
                 continue;
             }
         }
@@ -5138,7 +5173,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
         // v28.0 Phase E (E2): Eliminate wasteful 4x4 (16-slab = 48k) Temples — 3x3 (27k) already unlocks
         // sacrifices, prayer & Maiden of the Nest, while Dark Angel strictly requires 5x5 (25 slabs = 75k)!
         // Build starter Temple at 3x3 (9 slabs), then expand directly to 5x5 when rich (>= 78k)!
-        if (roomTy == CRoom_typeId_Temple && er.targetSlabs > 9 && money < slabCost * 25 + 3000) {
+        if (roomTy == CRoom_typeId_Temple && allowSecondTemple) {
+            er.targetSlabs = 25;
+            minSlabs = 25;
+        } else if (roomTy == CRoom_typeId_Temple && er.targetSlabs > 9 && money < slabCost * 25 + 3000) {
             er.targetSlabs = 9;
             minSlabs = 9;
         }
@@ -5710,6 +5748,10 @@ bool patch::smart_ai::selectSmartNextRoom(dk2::MyComputerPlayer *cp) {
               cp->cplayer->f0_tagId, tick, (unsigned) chosen->typeId,
               friendlyRoomName((int) chosen->typeId), chosenPass,
               money, chosen->minCost, chosen->targetSlabs);
+        if (chosen->typeId == CRoom_typeId_Temple && preInv.temple.rooms >= 1) {
+            aiLog("[smart_ai] smart-room-planning: player=%d tick=%u 2nd 5x5 Temple fallback selected (gold=%d) [e17-temple-fallback]",
+                  cp->cplayer->f0_tagId, tick, money);
+        }
     }
     if (tactics && aiTelemetrySnapshots()) {
         char chosenBuf[64];

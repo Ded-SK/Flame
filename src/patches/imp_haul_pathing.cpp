@@ -747,14 +747,17 @@ int __cdecl patch::smart_imp_haul_pathing::impHaulTryCalcPath(
     int lruSlot = 0;
     uint32_t lruTick = UINT32_MAX;
     for (int ri = 0; ri < 64; ++ri) {
-        if (g_haul.recentReqs[ri].used && g_haul.recentReqs[ri].impTag == impTag) {
+        const auto &curR = g_haul.recentReqs[ri];
+        if (curR.used && curR.impTag == impTag
+            && std::max(std::abs(static_cast<int>(curR.sx) - sx), std::abs(static_cast<int>(curR.sy) - sy)) <= 1
+            && static_cast<int>(curR.ex) == ex && static_cast<int>(curR.ey) == ey) {
             recSlot = ri;
             break;
         }
-        if (!g_haul.recentReqs[ri].used) {
+        if (!curR.used) {
             if (emptySlot < 0) emptySlot = ri;
-        } else if (g_haul.recentReqs[ri].tick < lruTick) {
-            lruTick = g_haul.recentReqs[ri].tick;
+        } else if (curR.tick < lruTick) {
+            lruTick = curR.tick;
             lruSlot = ri;
         }
     }

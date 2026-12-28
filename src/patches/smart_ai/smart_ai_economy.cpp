@@ -701,7 +701,19 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
         }
         DropRole role = creatureDropRole(c);
         bool arenaRot = smartArenaRotation();
-        uint32_t rotCdTicks = (inTrainingNow && pitCount > 0) ? 60u : 240u;
+        // v30.0 Wave E17-3: Shorten solo-pair-fill retry CD from 240u -> 60u when a CombatPit has free bowl capacity!
+        bool hasEmptyOrFreePitCand = false;
+        if (pitCount > 0) {
+            for (int piE = 0; piE < pitCount; ++piE) {
+                int pmE = 0, prE = 0;
+                inspectRoomRoles(cp, combatPits[piE], pmE, prE);
+                if ((pmE + prE) < effectiveCombatPitFighterCap(cp->world, combatPits[piE])) {
+                    hasEmptyOrFreePitCand = true;
+                    break;
+                }
+            }
+        }
+        uint32_t rotCdTicks = ((inTrainingNow || hasEmptyOrFreePitCand) && pitCount > 0) ? 60u : 240u;
         if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, c->f0_tagId, tick, rotCdTicks)) {
             continue;
         }
@@ -1560,10 +1572,13 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     tactics->lastDrillTick = tick;
     int movesDone = 0;
     int totalRangedPitCands = 0;
+    int totalMeleePitCands = 0;
     for (const TraineeCandidate &rc : candidates) {
-        if (rc.preferPit && rc.role == DropRole::RangedOrMagic) ++totalRangedPitCands;
+        if (!rc.preferPit) continue;
+        if (rc.role == DropRole::RangedOrMagic) ++totalRangedPitCands;
+        else ++totalMeleePitCands;
     }
-    uint16_t pairedSkipTags[4] = {};
+    uint16_t pairedSkipTags[8] = {};
     int pairedSkipCount = 0;
     // v29.0 A16-119: Track same-tick (dt=0t) Pit drops while GameAction is still queued!
     struct SameTickPitDrop {
@@ -1582,7 +1597,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             if (pairedSkipTags[psi] == cand.creature->f0_tagId) { alreadyPaired = true; break; }
         }
         if (alreadyPaired) continue;
-        uint32_t candRotCd = (cand.inTrainingNow && pitCount > 0) ? 60u : 240u;
+        // v30.0 Wave E17-3: Shorten solo-pair-fill retry CD from 240u -> 60u when >=2 same-role candidates wait!
+        bool candSameRolePairWaiting = (cand.preferPit && pitCount > 0
+                                        && ((cand.role == DropRole::Melee && totalMeleePitCands >= 2)
+                                            || (cand.role == DropRole::RangedOrMagic && totalRangedPitCands >= 2)));
+        uint32_t candRotCd = ((cand.inTrainingNow || candSameRolePairWaiting) && pitCount > 0) ? 60u : 240u;
         if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, cand.creature->f0_tagId, tick, candRotCd)) {
             continue;
         }
@@ -1705,7 +1724,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     if (peerPaired) continue;
                     bool allow28xE = (std::max(cand.level, peer.level) <= 4) || hasPitHeal45E;
                     if (!areCombatPitBuddiesCompatible(cand.creature, peer.creature, allow28xE)) continue;
-                    uint32_t peerRotCd = (peer.inTrainingNow && pitCount > 0) ? 60u : 240u;
+                    bool peerSameRolePairWaiting = (peer.preferPit && pitCount > 0
+                                                    && ((peer.role == DropRole::Melee && totalMeleePitCands >= 2)
+                                                        || (peer.role == DropRole::RangedOrMagic && totalRangedPitCands >= 2)));
+                    uint32_t peerRotCd = ((peer.inTrainingNow || peerSameRolePairWaiting) && pitCount > 0) ? 60u : 240u;
                     if (arenaRot && wasTagOnCooldown(tactics->arenaRotateCooldowns, 12, peer.creature->f0_tagId, tick, peerRotCd)) {
                         continue;
                     }
@@ -1815,8 +1837,11 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             recordFocusAction(*tactics, PlayerTactics::FocusKind::Train, tick);
             bool e7FastFillTag = (softReserveOneSlot && chosenRoom->typeId == kRoomCombatPit
                                   && movesDone >= 2 && (preOccM + preOccR) < 4);
+            bool e17PitTopupTag = (chosenRoom->typeId == kRoomCombatPit
+                                   && (preOccM + preOccR) >= 2
+                                   && (preOccM + preOccR) < std::min(6, effectiveCombatPitFighterCap(cp->world, chosenRoom)));
             aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
-                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s%s%s%s",
+                  "-> %s(roomTag=%u) at %u,%u occ=(%dM/%dR)%s%s%s%s%s",
                   cp->cplayer->f0_tagId, tick, cand.creature->f0_tagId, (unsigned) cand.creature->typeId,
                   cand.level, cand.hpPercent, dropRoleName(cand.role),
                   (chosenRoom->typeId == kRoomCombatPit) ? "CombatPit" : "TrainingRoom",
@@ -1825,7 +1850,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                   cand.inTrainingNow ? " [from-Training]" : "",
                   e7CompatPrimary ? " [e7-compat]" : "",
                   cand.corePrioApplied ? " [e7-core-prio]" : "",
-                  e7FastFillTag ? " [fast-fill-e7]" : "");
+                  e7FastFillTag ? " [fast-fill-e7]" : "",
+                  e17PitTopupTag ? " [e17-pit-fill]" : "");
             // v29.0 A6-8 + v30.0 Wave E7-3: Immediately drop the paired buddy into the empty CombatPit in the same tick
             // using real active fighter capacity chosenPitCap (never blocked by rim spectators in roomHasFreeSpot!)
             const int chosenPitCap = (chosenRoom->typeId == kRoomCombatPit)
@@ -1855,7 +1881,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                         for (int ri = 0; ri < 16; ++ri) {
                             if (tactics->arenaReadyReturnTags[ri] == atomicPairPeer->creature->f0_tagId) tactics->arenaReadyReturnTags[ri] = 0u;
                         }
-                        if (pairedSkipCount < 4) pairedSkipTags[pairedSkipCount++] = atomicPairPeer->creature->f0_tagId;
+                        if (pairedSkipCount < 8) pairedSkipTags[pairedSkipCount++] = atomicPairPeer->creature->f0_tagId;
                         ++movesDone;
                         --tendancySpeedLeft;
                         int hp1 = std::max(100, maxHealthFor(cand.creature));
@@ -1871,6 +1897,72 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                               atomicPairPeer->inTrainingNow ? ",from-Training" : "",
                               e7CompatPair ? " [e7-compat]" : "",
                               atomicPairPeer->corePrioApplied ? " [e7-core-prio]" : "");
+
+                        // v30.0 Wave E17-3: After launching the 1st compatible pair in the bowl, top up compatible
+                        // same-role buddies up to min(6, chosenPitCap) in the same pass while tendancySpeedLeft > 0!
+                        int pitFillTarget = std::min(6, chosenPitCap);
+                        int pitCurFill = preOccM + preOccR + 2;
+                        bool hasPitHeal45Fill = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                                 && cp->cplayer->maxMana > 0
+                                                 && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 45);
+                        for (const TraineeCandidate &extra : candidates) {
+                            if (pitCurFill >= pitFillTarget || tendancySpeedLeft <= 0 || movesDone >= movesLimit) break;
+                            if (!extra.preferPit || !extra.creature || extra.creature == cand.creature
+                                || extra.creature == atomicPairPeer->creature) continue;
+                            if (extra.role != cand.role) continue;
+                            bool extraUsed = false;
+                            for (int psi = 0; psi < pairedSkipCount; ++psi) {
+                                if (pairedSkipTags[psi] == extra.creature->f0_tagId) { extraUsed = true; break; }
+                            }
+                            if (extraUsed) continue;
+                            if (extra.creature->lastDroppedCounter < 40u) continue;
+                            bool allow28xF = (std::max(extra.level, cand.level) <= 4) || hasPitHeal45Fill;
+                            if (!areCombatPitBuddiesCompatible(extra.creature, cand.creature, allow28xF)
+                                || !areCombatPitBuddiesCompatible(extra.creature, atomicPairPeer->creature, allow28xF)) {
+                                continue;
+                            }
+                            bool extraCompatAll = true;
+                            for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
+                                if (sameTickDrops[stdi].pitTag != chosenRoom->f0_tagId || !sameTickDrops[stdi].creature) continue;
+                                bool a28 = (std::max(extra.level, sameTickDrops[stdi].level) <= 4) || hasPitHeal45Fill;
+                                if (!areCombatPitBuddiesCompatible(extra.creature, sameTickDrops[stdi].creature, a28)) {
+                                    extraCompatAll = false;
+                                    break;
+                                }
+                            }
+                            if (!extraCompatAll) continue;
+                            uint16_t eDropX = 0, eDropY = 0;
+                            if (!findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, extra.creature, chosenRoom,
+                                                       eDropX, eDropY)) {
+                                break;
+                            }
+                            bool eMoved = safeMoveCreatureToTile(cp, extra.creature, eDropX, eDropY, "arena-dispatch");
+                            recordTagCooldown(tactics->arenaCreatureCooldowns,
+                                              (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
+                                              tactics->arenaCreatureCooldownNext,
+                                              extra.creature->f0_tagId, tick, eMoved);
+                            if (eMoved) {
+                                if (sameTickDropCount < 8) {
+                                    sameTickDrops[sameTickDropCount++] = {
+                                        chosenRoom->f0_tagId, extra.creature, extra.creature->typeId,
+                                        extra.level, extra.role
+                                    };
+                                }
+                                for (int ri = 0; ri < 16; ++ri) {
+                                    if (tactics->arenaReadyReturnTags[ri] == extra.creature->f0_tagId) tactics->arenaReadyReturnTags[ri] = 0u;
+                                }
+                                if (pairedSkipCount < 8) pairedSkipTags[pairedSkipCount++] = extra.creature->f0_tagId;
+                                ++movesDone;
+                                --tendancySpeedLeft;
+                                ++pitCurFill;
+                                aiLog("[smart_ai] arena-dispatch: player=%d tick=%u tag=%d type=%u lvl=%d hp=%d%% role=%s "
+                                      "-> CombatPit(roomTag=%u) at %u,%u occ=%d/%d [e17-pit-fill]",
+                                      cp->cplayer->f0_tagId, tick, extra.creature->f0_tagId,
+                                      (unsigned) extra.creature->typeId, extra.level, extra.hpPercent,
+                                      dropRoleName(extra.role), (unsigned) chosenRoom->f0_tagId,
+                                      (unsigned) eDropX, (unsigned) eDropY, pitCurFill, pitFillTarget);
+                            }
+                        }
                     }
                 }
             }
@@ -3854,9 +3946,13 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
                 dest = freeWksp;
                 destName = "Workshop";
             } else {
-                // v28.0 Phase D (D4): No 75..79% HP dead zone — healthy fighters >= 80% enter CombatPit,
-                // 75..79% fall smoothly into Training (lv < 4) or safe Lair/Hatchery!
-                bool canPit = (!elasticRetreat && hpPct >= 80 && freePit
+                // v28.0 Phase D (D4) + v30.0 Wave E17-3: Lower post-combat CombatPit re-entry floor for Lv1-3
+                // from 80% -> 72% when Heal is researched & mana >= 45% (and do NOT impose 240u arenaRotateCooldowns!).
+                bool hasHeal45Post = (cp->cplayer->fun_4BAFA0(kSpellHeal) == 3
+                                      && cp->cplayer->maxMana > 0
+                                      && (int) ((int64_t) cp->cplayer->mana * 100 / cp->cplayer->maxMana) >= 45);
+                int postPitMinHp = (c->level <= 3 && hasHeal45Post) ? 72 : 80;
+                bool canPit = (!elasticRetreat && hpPct >= postPitMinHp && freePit
                                && (!isSkeletonCreature(c) || canSkeletonEnterCombatPit(cp, tactics, c))
                                && (!isVampireCreature(c) || c->level >= 4)
                                && (int) c->level < std::min(8, arenaMaxLevel()));
@@ -3925,9 +4021,6 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
                               tactics->roleMicroCooldownNext, c->f0_tagId, tick, true);
             if (isPitDrop) {
                 if (sameTickPitDropCount < 4) sameTickPitDrops[sameTickPitDropCount++] = c;
-                recordTagCooldown(tactics->arenaRotateCooldowns,
-                                  (int) (sizeof(tactics->arenaRotateCooldowns) / sizeof(tactics->arenaRotateCooldowns[0])),
-                                  tactics->arenaRotateCooldownNext, c->f0_tagId, tick, true);
             }
             ++moved;
             ++tactics->postCtaRedistMoves;

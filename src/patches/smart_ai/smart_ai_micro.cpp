@@ -3346,21 +3346,31 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
         }
         if (pinnedRanged) {
-            int bestX = -1, bestY = -1, bestTileScore = INT32_MIN;
+            int bestX = -1, bestY = -1, bestTileScore = INT32_MIN, bestKiteBfs = 0;
             int toHeartX = heartX - fightX;
             int toHeartY = heartY - fightY;
-            // v29.0 A16-36: Mathematical break-even: 40t (2.0s) drop-stun lets enemy close ~4.4 tiles!
-            // Require step >= 6 (net separation >= +1.6 tiles) and 0 enemies within r <= 3 at destination!
+            // v29.0 A16-36 + v30.0 Wave E17-4: Precompute 1 bounded BFS (maxDist=14) from (fightX, fightY) in
+            // navCostScratch (warm heart-connected grid first!) -> O(1) lookup per tile, plus stack BFS only on
+            // surviving candidates -> 0 cross-rock dead-end pockets at full 600+ TPS!
+            (void) getHeartConnectedGrid(cp);
+            int kBfsW = 0, kBfsH = 0;
+            computeFairLocalWalkBfs(cp, *tactics, visGrid, visW, visH, &fightX, &fightY, 1, 14, kBfsW, kBfsH);
+            const bool haveKBfs = (kBfsW == mapW && kBfsH == mapH
+                                   && (int) tactics->navCostScratch.size() >= mapW * mapH);
             for (int dy = -9; dy <= 9; ++dy) {
                 for (int dx = -9; dx <= 9; ++dx) {
                     int step = std::max(std::abs(dx), std::abs(dy));
                     if (step < 6 || step > 9) continue;
                     int tx = pinnedRanged->x + dx;
                     int ty = pinnedRanged->y + dy;
+                    if (tx < 1 || ty < 1 || tx >= mapW - 1 || ty >= mapH - 1) continue;
+                    int bfsToFight = haveKBfs ? (int) tactics->navCostScratch[ty * mapW + tx] : 0xFFFF;
+                    if (bfsToFight > 14) continue;
                     if (!isValidOwnDropTile(pinnedRanged->c, tx, ty)) continue;
                     int dEn = minDistToEnemy(tx, ty, false);
                     if (dEn < 4 || dEn > 9) continue;
                     if (countEnemiesWithin(tx, ty, 3, false, false) > 0) continue;
+                    if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
                     int nearTanks = countFriendlyTanksNear(tx, ty, 4, pinnedRanged->c);
                     int sc = (dEn >= 5 && dEn <= 7 ? 260 : 180) + step * 18;
                     sc += std::min(nearTanks, 3) * 85;
@@ -3369,11 +3379,14 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         int forts = countOwnFortsBehindLine(tx, ty, 3);
                         if (forts > 0) sc += std::min(forts, 2) * 115;
                     }
-                    if (sc > bestTileScore) {
-                        bestTileScore = sc;
-                        bestX = tx;
-                        bestY = ty;
-                    }
+                    if (sc <= bestTileScore) continue;
+                    int bfsFromUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                               pinnedRanged->x, pinnedRanged->y, tx, ty, 14);
+                    if (bfsFromUnit > 14) continue;
+                    bestTileScore = sc;
+                    bestX = tx;
+                    bestY = ty;
+                    bestKiteBfs = bfsToFight;
                 }
             }
             if (bestX >= 0 && safeMoveCreatureToTile(cp, pinnedRanged->c,
@@ -3386,10 +3399,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 recordTagCooldown(tactics->sniperDropImmunity,
                                   tactics->sniperDropImmunityNext, pinnedRanged->c->f0_tagId, tick, true);
                 invalidateTickCaches(cp);
-                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d",
+                aiLog("[smart_ai] combat-micro: player=%d tick=%u action=kite-back tag=%d type=%d lvl=%d hp=%d%% (%d,%d)->(%d,%d) dEn=%d bfs=%d",
                       (int) myTag, tick, (int) pinnedRanged->c->f0_tagId, (int) pinnedRanged->c->typeId,
                       pinnedRanged->level, pinnedRanged->hpPct, pinnedRanged->x, pinnedRanged->y,
-                      bestX, bestY, minDistToEnemy(bestX, bestY, true));
+                      bestX, bestY, minDistToEnemy(bestX, bestY, true), bestKiteBfs);
                 --tendancySpeedLeft;
                 if (tendancySpeedLeft <= 0) return 0;
             }
@@ -3528,11 +3541,20 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             }
             if (bodyguard) {
                 uint16_t peelX = 0, peelY = 0;
+                int peelBfsFight = 0xFFFF;
+                int peelBfsUnit = 0xFFFF;
                 if (findValidDropTileAroundPoint(cp->world, myTag, bodyguard->c,
                                                  (uint16_t) threatenedMage->x, (uint16_t) threatenedMage->y,
                                                  2, peelX, peelY)
                     && isValidOwnDropTile(bodyguard->c, (int) peelX, (int) peelY)
+                    && isTileConnectedToHeart(cp, peelX, peelY)
                     && hasDirectOpenPath((int) peelX, (int) peelY, threatenedMage->x, threatenedMage->y)
+                    && (peelBfsUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                               bodyguard->x, bodyguard->y,
+                                                               (int) peelX, (int) peelY, 14)) <= 14
+                    && (peelBfsFight = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                                (int) peelX, (int) peelY,
+                                                                fightX, fightY, 14)) <= 14
                     && countEnemiesWithin((int) peelX, (int) peelY, 3, false, false)
                        < countFriendlyTanksNear((int) peelX, (int) peelY, 3, bodyguard->c) + 3
                     && safeMoveCreatureToTile(cp, bodyguard->c, peelX, peelY, "pro-micro-peel")) {
@@ -3544,10 +3566,11 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     recordTagCooldown(tactics->sniperDropImmunity,
                                       tactics->sniperDropImmunityNext, bodyguard->c->f0_tagId, tick, true);
                     invalidateTickCaches(cp);
-                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=peel-drop tag=%d type=%d lvl=%d hp=%d%% -> (%u,%u) guarding mage=%d vs assassin(type=%u lv%d)",
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=peel-drop tag=%d type=%d lvl=%d hp=%d%% -> (%u,%u) guarding mage=%d vs assassin(type=%u lv%d) bfs=%d",
                           (int) myTag, tick, (int) bodyguard->c->f0_tagId, (int) bodyguard->c->typeId,
                           bodyguard->level, bodyguard->hpPct, (unsigned) peelX, (unsigned) peelY,
-                          (int) threatenedMage->c->f0_tagId, (unsigned) assassinOnMage->c->typeId, assassinOnMage->level);
+                          (int) threatenedMage->c->f0_tagId, (unsigned) assassinOnMage->c->typeId,
+                          assassinOnMage->level, peelBfsFight);
                     --tendancySpeedLeft;
                     if (tendancySpeedLeft <= 0) return 0;
                 }
@@ -4323,6 +4346,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 bool isCrimsonAssassinDrop = (syn.assassinWeight >= 55);
                 bool isShadowRaiderFragile = (tactics->archetype == PlayerTactics::KeeperArchetype::ShadowRaider
                                               && bestTank->level <= 3);
+                int bestSnipeBfs = 0;
                 for (int dy = -2; dy <= 2; ++dy) {
                     for (int dx = -2; dx <= 2; ++dx) {
                         int d = std::max(std::abs(dx), std::abs(dy));
@@ -4332,6 +4356,14 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         if (!isValidOwnDropTile(bestTank->c, tx, ty)) continue;
                         // CRITICAL: verify direct open path from drop tile to target (no wall between them!)
                         if (!hasDirectOpenPath(tx, ty, tgt.x, tgt.y)) continue;
+                        // v30.0 Wave E17-4: Fair bounded BFS guard against cross-rock dead-end pockets!
+                        if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
+                        int snipeBfsUnit = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                                    bestTank->x, bestTank->y, tx, ty, 14);
+                        if (snipeBfsUnit > 14) continue;
+                        int snipeBfsFight = fairBoundedLocalWalkDist(cp, visGrid, visW, visH,
+                                                                     tx, ty, fightX, fightY, 14);
+                        if (snipeBfsFight > 14) continue;
                         if (countEnemiesWithin(tx, ty, 0) > 0) continue;
                         // v29.0 A4-1 (#46/#55): Never sniper-drop a lone tank into a dense Deathball (>=6 enemies)!
                         int localEn4 = countEnemiesWithin(tx, ty, 4, false, false);
@@ -4354,6 +4386,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             bestDropScore = sc;
                             dropX = tx;
                             dropY = ty;
+                            bestSnipeBfs = snipeBfsFight;
                         }
                     }
                 }
@@ -4376,10 +4409,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                       tactics->sniperDropImmunityNext, bestTank->c->f0_tagId, tick, true);
                     invalidateTickCaches(cp);
                     --tendancySpeedLeft;
-                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=sniper-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) vs enemy(%s lv%d at %d,%d)",
+                    aiLog("[smart_ai] combat-micro: player=%d tick=%u action=sniper-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) vs enemy(%s lv%d at %d,%d) bfs=%d",
                           (int) myTag, tick, (int) bestTank->c->f0_tagId, (int) bestTank->c->typeId,
                           bestTank->level, bestTank->hpPct, dropX, dropY,
-                          dropRoleName(tgt.role), tgt.level, tgt.x, tgt.y);
+                          dropRoleName(tgt.role), tgt.level, tgt.x, tgt.y, bestSnipeBfs);
                     return tendancySpeedLeft;
                 }
             }
@@ -4707,11 +4740,26 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             frRelayX, frRelayY, frRelayWd);
                     }
                     if (frontierRelayAvail && frRelayX >= 0) {
+                        // v30.0 Wave E17-4: Warm heart-connected grid & compute real BFS walkDist from (fightX, fightY)
+                        // so secondary r=0..3 spread NEVER picks a dead-end pocket across Impenetrable Rock!
+                        (void) getHeartConnectedGrid(cp);
+                        int bfsWR = 0, bfsHR = 0;
+                        computeFairLocalWalkBfs(cp, *tactics, visGrid, visW, visH, &fightX, &fightY, 1, 72, bfsWR, bfsHR);
+                        const bool haveRelayBfs = (bfsWR == mapW && bfsHR == mapH
+                                                   && (int) tactics->navCostScratch.size() >= mapW * mapH);
+                        auto relayWalkDist = [&](int qx, int qy) -> int {
+                            if (!haveRelayBfs || qx < 0 || qy < 0 || qx >= mapW || qy >= mapH) return 0xFFFF;
+                            uint16_t d = tactics->navCostScratch[qy * mapW + qx];
+                            return (d == 0xFFFFu) ? 0xFFFF : (int) d;
+                        };
                         bool slowRelay = isBileDemonCreature(straggler->c) || (straggler->c->typeId == 15u /*Giant*/);
                         int minRelaySave = slowRelay ? 12 : 16;
-                        int stageDistF = std::max(std::abs(frRelayX - fightX), std::abs(frRelayY - fightY));
+                        int curWalkF = relayWalkDist(straggler->x, straggler->y);
+                        if (curWalkF >= 0xFFFF) curWalkF = std::max(73, curDist);
+                        int stageWalkF = relayWalkDist(frRelayX, frRelayY);
+                        if (stageWalkF >= 0xFFFF) stageWalkF = frRelayWd;
                         int dToStageF = std::max(std::abs(straggler->x - frRelayX), std::abs(straggler->y - frRelayY));
-                        if ((curDist - stageDistF) >= minRelaySave && dToStageF >= 14) {
+                        if ((curWalkF - stageWalkF) >= minRelaySave && dToStageF >= 14) {
                             for (int r = 0; r <= 3 && candPX < 0; ++r) {
                                 for (int oy = -r; oy <= r && candPX < 0; ++oy) {
                                     for (int ox = -r; ox <= r && candPX < 0; ++ox) {
@@ -4724,8 +4772,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                                         if (!isTileConnectedToHeart(cp, (uint16_t) tx, (uint16_t) ty)) continue;
                                         if (countEnemiesWithin(tx, ty, 3, false, false) > 0) continue;
                                         if (isVisibleEnemyReaperNear(cp, visGrid, visW, visH, tx, ty, 8)) continue;
-                                        int dropDistF = std::max(std::abs(tx - fightX), std::abs(ty - fightY));
-                                        if (curDist - dropDistF < (minRelaySave - 2)) continue;
+                                        int dropWalkF = relayWalkDist(tx, ty);
+                                        if (dropWalkF >= 0xFFFF || (curWalkF - dropWalkF) < (minRelaySave - 2)) continue;
                                         bool exactWaveDup = false;
                                         int crowdAllies = 0;
                                         for (int wi = 0; wi < droppedInWave; ++wi) {

@@ -178,9 +178,11 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52
                 || c->cstate.currentStateId == 193) continue;
             if (c->lastDroppedCounter < 50u || isWoundedRecoveryActive(cp, c)) continue;
-            if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 360u)) continue;
+            // v30.0 Wave E17-1: Longer 720u moodCareCooldowns & wider distP threshold (9 slow / 12 fast) to stop
+            // repetitive payday-express ping-ponging fighters back into Treasury!
+            if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 720u)) continue;
             uint32_t reqG = (uint32_t) std::max(1, c->paymentNeeded);
-            // v31.0 Wave E12-6 + v30.0 Wave E16-P2-1: Strictly prefer nearest-to-Heart funded Treasury + 360u moodCareCooldowns!
+            // v31.0 Wave E12-6 + v30.0 Wave E16-P2-1: Strictly prefer nearest-to-Heart funded Treasury + 720u moodCareCooldowns!
             dk2::CRoom *dstPay = pickNearestFundedPayRoom(reqG);
             if (!dstPay || creatureIsInRoom(cp, c, dstPay)) continue;
             int cxP = (int) (c->f16_pos.x >> 12), cyP = (int) (c->f16_pos.y >> 12);
@@ -189,7 +191,7 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             uint8_t ptid = c->typeId;
             bool isSlowP = (ptid == 3u || ptid == 10u || ptid == 15u || ptid == 5u || ptid == 16u
                             || ptid == 22u || ptid == 23u || ptid == 11u || ptid == 19u);
-            if (distP < (isSlowP ? 7 : 10)) continue;
+            if (distP < (isSlowP ? 9 : 12)) continue;
             uint16_t px = 0u, py = 0u;
             bool okP = (dstPay->typeId == CRoom_typeId_DungeonHeart)
                        ? findNearestSafeOwnDropTile(cp, c, dstPay->centrePos.x, dstPay->centrePos.y, 3, px, py)
@@ -764,6 +766,125 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
                 aiLog("[smart_ai] role-micro: guard-elf player=%d tick=%u tag=%d lvl=%d -> GuardPost(%u,%u)",
                       (int) cp->cplayer->f0_tagId, tick, (int) bestElf->f0_tagId, (int) bestElf->level,
                       (unsigned) gx, (unsigned) gy);
+            }
+        }
+    }
+
+    // v30.0 Wave E17-1: Lightweight treasury-idle-evict pass (every 120t, up to 2 fighters, strictly peace/out-of-combat):
+    // Move paid idle combat fighters lingering in Treasury (paymentNeeded==0, !basicNeed, dropAge>=80t) to CombatPit /
+    // Library / Temple / Lair so they stop camping gold tiles!
+    if (tendancySpeedLeft > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger
+        && (cp->flags & MCPF_CallToArmsInUse) == 0 && !tactics->fairCtaActive
+        && (tactics->lastTreasuryEvictTick == 0u || tick < tactics->lastTreasuryEvictTick
+            || (tick - tactics->lastTreasuryEvictTick) >= 120u)) {
+        tactics->lastTreasuryEvictTick = tick;
+        dk2::CRoom *evictPit = nullptr;
+        dk2::CRoom *evictLib = nullptr;
+        dk2::CRoom *evictTemple = nullptr;
+        dk2::CRoom *evictLair = nullptr;
+        forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *r) {
+            if (!r || r->destroyed || r->beingDeleted || r->functional == 0) return;
+            if (!evictPit && r->typeId == kRoomCombatPit && effectiveCombatPitFighterCap(cp->world, r) >= 2) {
+                int pm = 0, pr = 0;
+                inspectRoomRoles(cp, r, pm, pr);
+                if (pm + pr > 0 && (pm + pr) < effectiveCombatPitFighterCap(cp->world, r)) evictPit = r;
+            } else if (!evictLib && r->typeId == CRoom_typeId_Library
+                       && roomHasFreeSpot(r) && roomHasFreeBookcaseSlot(cp->world, r)) {
+                evictLib = r;
+            } else if (!evictTemple && r->typeId == CRoom_typeId_Temple && roomHasFreeSpot(r)) {
+                evictTemple = r;
+            } else if (r->typeId == kRoomLair) {
+                if (!evictLair || (!roomHasFreeSpot(evictLair) && roomHasFreeSpot(r))) evictLair = r;
+            }
+        });
+        int evictedTreas = 0;
+        uint16_t myTagEv = cp->cplayer->f0_tagId;
+        for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+            if (evictedTreas >= 2 || tendancySpeedLeft <= 0) break;
+            if (!c || !c->creatureData || !isLivingCombatCreature(c)) continue;
+            if ((c->creatureData->flags & 0x4000) != 0) continue;
+            if (!c->_belongsTo((int16_t) myTagEv) || cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+            if (c->paymentNeeded != 0 || c->isInBattleFlag != 0 || isUnconsciousBody(c)) continue;
+            if ((c->stateFlags & 0x00308001u) != 0u) continue;
+            if (c->cstate.currentStateId == 0x4C || c->cstate.currentStateId == 0xC5
+                || c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
+            if (c->lastDroppedCounter < 80u) continue;
+            if (isCreatureSatisfyingBasicNeed(cp, c)) continue;
+            if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 300u)) continue;
+            if (wasTagOnCooldown(tactics->roleMicroCooldowns,
+                                 (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                 c->f0_tagId, tick, 120u)) continue;
+            // Verify creature is physically in own Treasury (roomId OR map element)
+            bool inTreas = false;
+            if (isValidRoomTag(c->roomId)) {
+                const dk2::CRoom *cr = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
+                if (cr && !cr->destroyed && !cr->beingDeleted && cr->playerId == myTagEv
+                    && cr->typeId == CRoom_typeId_Treasury) {
+                    inTreas = true;
+                }
+            }
+            if (!inTreas) {
+                int txE = c->f16_pos.x >> 12, tyE = c->f16_pos.y >> 12;
+                if (cp->world->v_testCoordsInBounds_509090((uint32_t) txE, (uint32_t) tyE)) {
+                    dk2::MyMapElement *meE = cp->world->v_getMapElem(txE, tyE);
+                    uint16_t rtE = meE ? (uint16_t) (meE->_roomIdFFF & 0x0FFFu) : 0u;
+                    if (isValidRoomTag(rtE)) {
+                        const dk2::CRoom *trE = (const dk2::CRoom *) dk2::sceneObjects[rtE];
+                        if (trE && !trE->destroyed && !trE->beingDeleted && trE->playerId == myTagEv
+                            && trE->typeId == CRoom_typeId_Treasury) {
+                            inTreas = true;
+                        }
+                    }
+                }
+            }
+            if (!inTreas) continue;
+
+            dk2::CRoom *dstEv = nullptr;
+            const char *dstEvName = nullptr;
+            int hpEv = creatureHealthPercent(c);
+            if (evictLib && pendingResearch && creatureHasJob(c, kJobResearch)) {
+                dstEv = evictLib;
+                dstEvName = "Library";
+            } else if (evictPit && hpEv >= 72 && (int) c->level < std::min(8, arenaMaxLevel())
+                       && !isWoundedRecoveryActive(cp, c)
+                       && (!isSkeletonCreature(c) || canSkeletonEnterCombatPit(cp, tactics, c))
+                       && (!isVampireCreature(c) || c->level >= 4)) {
+                bool compatEv = true;
+                int pmE = 0, prE = 0;
+                inspectRoomRoles(cp, evictPit, pmE, prE);
+                if (pmE + prE == 0 || (pmE + prE) >= effectiveCombatPitFighterCap(cp->world, evictPit)) {
+                    compatEv = false;
+                }
+                if (compatEv) {
+                    for (dk2::CCreature *pc : safeOwnedCreatures(cp->cplayer)) {
+                        if (!isActiveOrFreshPitOccupant(cp, pc, evictPit)) continue;
+                        if (!areCombatPitBuddiesCompatible(c, pc, true)) { compatEv = false; break; }
+                    }
+                }
+                if (compatEv) {
+                    dstEv = evictPit;
+                    dstEvName = "CombatPit";
+                }
+            }
+            if (!dstEv && evictTemple && creaturePrayerMana(c) > 0 && hpEv > 40) {
+                dstEv = evictTemple;
+                dstEvName = "Temple";
+            }
+            if (!dstEv && evictLair) {
+                dstEv = evictLair;
+                dstEvName = "Lair";
+            }
+            uint16_t exD = 0u, eyD = 0u;
+            if (dstEv && findValidRoomDropTile(cp->world, myTagEv, c, dstEv, exD, eyD)
+                && safeMoveCreatureToTile(cp, c, exD, eyD, "treasury-idle-evict")) {
+                recordTagCooldown(tactics->roleMicroCooldowns,
+                                  (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
+                                  tactics->roleMicroCooldownNext, c->f0_tagId, tick, true);
+                ++evictedTreas;
+                --tendancySpeedLeft;
+                aiLog("[smart_ai] role-micro: treasury-evict player=%d tick=%u tag=%d(type=%u lv=%d) -> %s(%u,%u) [e17-treasury-evict]",
+                      (int) myTagEv, tick, (int) c->f0_tagId, (unsigned) c->typeId, (int) c->level,
+                      dstEvName ? dstEvName : "Room", (unsigned) exD, (unsigned) eyD);
             }
         }
     }

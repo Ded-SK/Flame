@@ -1364,6 +1364,7 @@ namespace patch::smart_ai::detail {
         bool hatchExpandBlocked = false;
         bool libExpandBlocked = false;
         bool pitExpandBlocked = false;
+        bool templeExpandBlocked = false;
         bool tortureExpandBlocked = false;
         bool prisonExpandBlocked = false;
         uint8_t parallelRoomType = 0;
@@ -2156,6 +2157,12 @@ namespace patch::smart_ai::detail {
         uint32_t backstabDefenseUntilTick = 0;
         uint16_t backstabTargetX = 0;
         uint16_t backstabTargetY = 0;
+        // v30.0 Wave E17: Lair-Ambush-Before-Heart, Treasury idle evict & flank-skip throttles (all reset on clearAllAiState!)
+        uint32_t lairAmbushUntilTick = 0u;
+        uint32_t lairAmbushCooldownUntil = 0u;
+        uint16_t lairAmbushRoomTag = 0u;
+        uint32_t lastTreasuryEvictTick = 0u;
+        uint32_t lastE17FlankSkipLogTick = 0u;
         uint32_t captureSnowballPauseUntilTick = 0;
         uint32_t captureSnowballCooldownUntilTick = 0;
         uint32_t elasticLowHpSinceTick = 0;
@@ -3592,6 +3599,16 @@ namespace patch::smart_ai::detail {
         const std::vector<uint8_t> &visGrid, int visW, int visH,
         int goalX, int goalY, int maxWalkSteps,
         int &outX, int &outY, int &outWalkDist);
+    // v30.0 Wave E17-4/E17-5/E17-6/E17-7: Zero-alloc fair visible open-passability BFS helpers
+    void computeFairLocalWalkBfs(
+        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        const int *seedX, const int *seedY, int seedCount,
+        int maxDist, int &outMapW, int &outMapH);
+    int fairBoundedLocalWalkDist(
+        dk2::MyComputerPlayer *cp,
+        const std::vector<uint8_t> &visGrid, int visW, int visH,
+        int sx, int sy, int gx, int gy, int maxDist);
     int countLibraryBookcaseTiles(dk2::CWorld *world, dk2::CPlayer *player);
     bool roomHasFreeBookcaseSlot(dk2::CWorld *world, const dk2::CRoom *r);
     bool hasFreeLibraryBookcaseSlot(dk2::CWorld *world, dk2::CPlayer *player);

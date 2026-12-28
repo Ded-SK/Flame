@@ -2258,6 +2258,69 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
         }
     }
 
+    // v30.0 Wave E17-5: Find the centroid of the DENSEST visible living enemy cluster (>= 2 in r<=6; >= 1 near Heart
+    // during heartInDanger) instead of anchoring on the first stray fighting creature!
+    struct VisEnPt { int x; int y; };
+    VisEnPt visEnPts[64] = {};
+    int visEnPtCnt = 0;
+    {
+        uint16_t myTagC = cp->cplayer->f0_tagId;
+        int plGuardH = 0;
+        for (uint16_t pTagH = cp->world->playerList.allocatedList;
+             pTagH != 0 && pTagH < 4096u && dk2::sceneObjectsPresent[pTagH] && plGuardH < 32;
+             ++plGuardH) {
+            auto *opH = (dk2::CPlayer *) getSceneObjectSafe(pTagH);
+            if (!opH) break;
+            uint16_t nextPH = opH->nextIdx;
+            if (opH->f0_tagId != myTagC && opH->status == 0
+                && cp->cplayer->fun_4BF390(opH->f0_tagId) != 0) {
+                forEachOwnedCreatureSafe(opH, [&](dk2::CCreature *ec) -> bool {
+                    if (visEnPtCnt >= 64) return false;
+                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0) return true;
+                    if ((ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) return true;
+                    int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
+                    if (!isGridCellVisible(hVis, hVisW, hVisH, ex, ey)) return true;
+                    visEnPts[visEnPtCnt++] = {ex, ey};
+                    return true;
+                });
+            }
+            if (nextPH == pTagH) break;
+            pTagH = nextPH;
+        }
+        int bestClusterCnt = 0;
+        int bestClusterCx = -1, bestClusterCy = -1;
+        dk2::Pos2us *ownHeartC = cp->cplayer->getDungeonHeartPosition();
+        for (int i = 0; i < visEnPtCnt; ++i) {
+            int cnt = 0, sx = 0, sy = 0;
+            for (int j = 0; j < visEnPtCnt; ++j) {
+                if (std::max(std::abs(visEnPts[j].x - visEnPts[i].x), std::abs(visEnPts[j].y - visEnPts[i].y)) <= 6) {
+                    ++cnt;
+                    sx += visEnPts[j].x;
+                    sy += visEnPts[j].y;
+                }
+            }
+            bool nearHeartSoloOk = (tactics->situation.heartInDanger && ownHeartC
+                                    && std::max(std::abs(visEnPts[i].x - (int) ownHeartC->x),
+                                                std::abs(visEnPts[i].y - (int) ownHeartC->y)) <= 14);
+            if (cnt >= 2 || (nearHeartSoloOk && cnt >= 1)) {
+                if (cnt > bestClusterCnt) {
+                    bestClusterCnt = cnt;
+                    bestClusterCx = sx / cnt;
+                    bestClusterCy = sy / cnt;
+                }
+            }
+        }
+        if (bestClusterCx >= 0 && bestClusterCy >= 0) {
+            fightAnchorX = (uint16_t) std::clamp(bestClusterCx, 0, 255);
+            fightAnchorY = (uint16_t) std::clamp(bestClusterCy, 0, 255);
+            if (!hasThreatAnchor || bestClusterCnt >= 3) {
+                anchorX = fightAnchorX;
+                anchorY = fightAnchorY;
+                hasThreatAnchor = true;
+            }
+        }
+    }
+
     bool siegeAlarm = siegeDefenseOn && tactics->siegeAlarmActive;
     if (!hasThreatAnchor && siegeAlarm && (tactics->siegeAlarmX != 0 || tactics->siegeAlarmY != 0)) {
         anchorX = tactics->siegeAlarmX;
@@ -2624,9 +2687,39 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
 
     dk2::Vec3i summonPos = {0, 0, 0};
     bool foundTile = false;
-    // v29.0 Stage 1 (#10): Prefer open corridor axis / adjacent-to-door tiles over dead-end wall corners
-    // next to locked doors so Horned Reaper never spawns trapped in a side pocket!
+    int bestHornyBfs = 0;
+
+    // v30.0 Wave E17-5: Build 1 bounded local BFS (maxDist = 10) from visible enemy cluster tiles (or door anchor
+    // on siegeDoorBreachReady) and HARD-REQUIRE bfsDist(tx, ty -> cluster) <= 6 (<= 8 on heartInDanger/door breach)!
+    // Never waste 100,000 mana summoning Horny behind Impenetrable Rock for a 51-tile walk!
+    int hornySeedX[24] = {};
+    int hornySeedY[24] = {};
+    int hornySeedCnt = 0;
+    for (int i = 0; i < visEnPtCnt && hornySeedCnt < 20; ++i) {
+        if (std::max(std::abs(visEnPts[i].x - (int) anchorX), std::abs(visEnPts[i].y - (int) anchorY)) <= 8) {
+            hornySeedX[hornySeedCnt] = visEnPts[i].x;
+            hornySeedY[hornySeedCnt] = visEnPts[i].y;
+            ++hornySeedCnt;
+        }
+    }
+    if (hornySeedCnt == 0 && (siegeDoorBreachReady || tactics->situation.heartInDanger)) {
+        hornySeedX[0] = (int) anchorX;
+        hornySeedY[0] = (int) anchorY;
+        hornySeedCnt = 1;
+    }
+    int hornyBfsW = 0, hornyBfsH = 0;
+    if (hornySeedCnt > 0) {
+        computeFairLocalWalkBfs(cp, *tactics, hVis, hVisW, hVisH,
+                                hornySeedX, hornySeedY, hornySeedCnt, 10, hornyBfsW, hornyBfsH);
+    }
+    const bool haveHornyBfs = (hornySeedCnt > 0 && hornyBfsW > 0 && hornyBfsH > 0
+                               && (int) tactics->navCostScratch.size() >= hornyBfsW * hornyBfsH);
+    const int maxHornyBfs = (tactics->situation.heartInDanger || siegeDoorBreachReady) ? 8 : 6;
+
+    // v29.0 Stage 1 (#10) + v30.0 Wave E17-5: Prefer open corridor axis / adjacent-to-door tiles over dead-end
+    // wall corners AND strictly enforce fair BFS walkDist <= maxHornyBfs (6 normal / 8 Heart or Door breach)!
     auto searchRing = [&](uint16_t cx, uint16_t cy, int minR, int maxR) -> bool {
+        if (!haveHornyBfs) return false;
         bool foundLocal = false;
         int bestCandScore = INT32_MIN;
         for (int r = minR; r <= maxR; ++r) {
@@ -2635,7 +2728,9 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                     if (std::max(std::abs(dx), std::abs(dy)) != r) continue;
                     int tx = (int) cx + dx;
                     int ty = (int) cy + dy;
-                    if (tx < 0 || ty < 0) continue;
+                    if (tx < 0 || ty < 0 || tx >= hornyBfsW || ty >= hornyBfsH) continue;
+                    uint16_t wd = tactics->navCostScratch[ty * hornyBfsW + tx];
+                    if (wd == 0xFFFFu || (int) wd > maxHornyBfs) continue;
                     if (!cp->world->v_testCoordsInBounds_509090((uint32_t) tx, (uint32_t) ty)) continue;
                     dk2::Vec3i candidate = {(tx << 12) + 2048, (ty << 12) + 2048, 0};
                     if (!cp->cplayer->sub_4BB8A0(kSpellSummonHorny, (int) (uintptr_t) &candidate, 0)) continue;
@@ -2681,10 +2776,11 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
                             ++openNbrs;
                         }
                     }
-                    int sc = -r * 25 + openNbrs * 18 + (adjLockedDoor ? 40 : 0) - (openNbrs <= 1 ? 80 : 0);
+                    int sc = -((int) wd) * 28 - r * 12 + openNbrs * 18 + (adjLockedDoor ? 40 : 0) - (openNbrs <= 1 ? 80 : 0);
                     if (sc > bestCandScore) {
                         bestCandScore = sc;
                         summonPos = candidate;
+                        bestHornyBfs = (int) wd;
                         foundLocal = true;
                     }
                 }
@@ -2785,10 +2881,10 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
             }
         }
         aiLog("[smart_ai] summon-horny: player=%d tick=%u summoned at %d,%d "
-              "(anchor=%d,%d maxThreat=%d fighting=%d cost=%d mana=%d->%d)",
+              "(anchor=%d,%d maxThreat=%d fighting=%d bfs=%d cost=%d mana=%d->%d) [e17-horny-bfs]",
               cp->cplayer->f0_tagId, tick,
               summonPos.x >> 12, summonPos.y >> 12,
-              (int) anchorX, (int) anchorY, maxThreat, fightingCount,
+              (int) anchorX, (int) anchorY, maxThreat, fightingCount, bestHornyBfs,
               spellCost, manaBefore, cp->cplayer->mana);
         return (char) std::max(0, (int) tendancySpeedLeft - 1);
     }

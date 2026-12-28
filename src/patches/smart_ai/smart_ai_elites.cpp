@@ -1633,6 +1633,12 @@ char patch::smart_ai::tickRoomGeometryRepair(dk2::MyComputerPlayer *cp, char ten
                     } else if (room->typeId == CRoom_typeId_CombatPit && slabCount >= 25) {
                         tactics->pitExpandBlocked = false;
                     }
+                    // v30.0 Wave E17-2: Track templeExpandBlocked for 2nd 5x5 Temple fallback (reset once any Temple >= 25 slabs!)
+                    if (undersizedTemple) {
+                        tactics->templeExpandBlocked = trulyBlocked;
+                    } else if (room->typeId == CRoom_typeId_Temple && slabCount >= 25) {
+                        tactics->templeExpandBlocked = false;
+                    }
                     if (undersizedTorture) {
                         sawTortureCheck = true;
                         if (safeRearRoomForGeo && !trulyBlocked) anyTortureExpandable = true;
