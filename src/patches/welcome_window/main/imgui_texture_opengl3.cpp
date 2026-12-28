@@ -37,3 +37,10 @@ ImTextureID patch::welcome_window::LoadTextureFromBuffer(void* data, size_t size
 
     return (ImTextureID)(intptr_t)image_texture;
 }
+
+void patch::welcome_window::ReleaseTexture(ImTextureID tex) {
+    if (tex != ImTextureID_Invalid) {
+        GLuint glTex = (GLuint) (intptr_t) tex;
+        glDeleteTextures(1, &glTex);
+    }
+}

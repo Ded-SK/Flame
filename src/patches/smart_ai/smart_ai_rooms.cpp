@@ -3187,10 +3187,12 @@ namespace patch::smart_ai::detail {
         // v26.0 Wave 4G (#47): Track minAliveObsPower strictly across LIVE hostile Keepers (excluding
         // eliminated players, g_goodPlayerId Heroes & g_neutralPlayerId!). Identical to maxObsPower in 1v1,
         // and breaks 3P/4P FFA ContainChokes deadlocks where 3 players hid behind a distant leader's maxObsPower!
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardRm1 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardRm1 < 32; ++plGuardRm1) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0) continue;
             if (other->f0_tagId == dk2::g_goodPlayerId || other->f0_tagId == dk2::g_neutralPlayerId) continue;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;

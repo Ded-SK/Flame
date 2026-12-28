@@ -1698,7 +1698,7 @@ char patch::smart_ai::castSmartCombatSpells(dk2::MyComputerPlayer *cp, char tend
                             // v31.0 Wave E12-5: Allow Turncoat(7) at nearbyCombatEnemies >= 3 && tcRawPwr >= 2500
                             // && mana >= 60000 while strictly preserving HARD ZERO #36 (nearby >= 3 && targetLvl >= 3)!
                             bool richTurncoat3 = (cp->cplayer->mana >= 60000 && c.nearbyCombatEnemies >= 3);
-                            int minCluster = (heartClutch || possessedPack || richTurncoat3) ? 3 : 4;
+                            int minCluster = possessedPack ? 2 : ((heartClutch || richTurncoat3) ? 3 : 4);
                             if (c.hpPercent < 55 || c.nearbyCombatEnemies < minCluster) return INT32_MIN;
                             int tcRawPwr = c.creature ? rawPower1v1(c.creature->typeId, c.level) : 500;
                             int minTcPwr = richTurncoat3 ? 2500 : 3000;
@@ -2208,9 +2208,10 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     if (siegeDefenseOn) {
         if (cp->cplayer->status != 0) return tendancySpeedLeft;
         dk2::CRoom *heartRoom = nullptr;
+        int hMaxAlive = 4000;
         bool heartAlive = (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &heartRoom) != 0)
                           && heartRoom && !heartRoom->destroyed && !heartRoom->beingDeleted
-                          && heartRoom->health > 0;
+                          && readDungeonHeartCrystalHealth(heartRoom, hMaxAlive) > 0;
         if (!heartAlive) {
             return tendancySpeedLeft;
         }
@@ -2583,14 +2584,8 @@ char patch::smart_ai::trySummonHorny(dk2::MyComputerPlayer *cp, char tendancySpe
     // v22.9 + v29.0 A16-23: Stepped mana floor so Horny ALWAYS has post-cast work mana!
     // Offensive: spellCost + 30k (130k, clamped by maxMana-5k) | Defense: spellCost + 15k (115k)
     // True Heart Crisis (Heart < 90% HP or >=4 enemies at Heart): spellCost + 5k (105k).
-    int ownHeartHpPctH = 100;
-    {
-        dk2::CRoom *hRm = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &hRm) && hRm && !hRm->destroyed) {
-            int refMaxH = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
-            ownHeartHpPctH = std::clamp((int) ((int64_t) hRm->health * 100 / std::max(1, refMaxH)), 0, 100);
-        }
-    }
+    // v30.0 Wave E16-P0-1: Real Dungeon Heart Crystal HP% SSOT (CObject typeId == 0x0D)!
+    int ownHeartHpPctH = computeOwnHeartHpPercent(cp, *tactics);
     // v22.9 + v29.0 A16-23 + v31.0 Wave E12-4: Unified effHornyMin = min(160k, max(115k, maxMana-10k))
     // guarantees 40k-60k post-summon work mana (cutting self-dismiss 40-49% -> <= 10%), while preserving
     // the heartInDanger / trueHeartCrisis emergency exception (>= 105k)!

@@ -320,6 +320,13 @@ struct WelcomeWindow {
         load_options();
     }
 
+    ~WelcomeWindow() {
+        if (_bg != ImTextureID_Invalid) {
+            patch::welcome_window::ReleaseTexture(_bg);
+            _bg = ImTextureID_Invalid;
+        }
+    }
+
     void load_options() {
         _opt.load();
         options_loaded = true;
@@ -858,8 +865,8 @@ struct WelcomeWindow {
                 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 confirm_defaults = false;
             }
-            ImGui::End();
         }
+        ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
     }
@@ -919,8 +926,8 @@ struct WelcomeWindow {
                 || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 confirm_clear_logs = false;
             }
-            ImGui::End();
         }
+        ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
     }
@@ -1026,8 +1033,8 @@ struct WelcomeWindow {
                     ImDrawList *dl = ImGui::GetWindowDrawList();
                     dl->AddImage(_bg, {0.0f, 0.0f}, io.DisplaySize);
                     dl->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, IM_COL32(11, 7, 6, 224));
-                    ImGui::End();
                 }
+                ImGui::End();
                 ImGui::PopStyleVar();
             }
 
@@ -1040,8 +1047,8 @@ struct WelcomeWindow {
                 ImGui::BeginDisabled(anyModal);
                 settings_tick();
                 ImGui::EndDisabled();
-                ImGui::End();
             }
+            ImGui::End();
             ImGui::PopStyleColor();
 
             ImGui::SetNextWindowPos({0.0f, io.DisplaySize.y - bt_h});
@@ -1055,8 +1062,8 @@ struct WelcomeWindow {
                 ImGui::BeginDisabled(anyModal);
                 settings_bottom_tick();
                 ImGui::EndDisabled();
-                ImGui::End();
             }
+            ImGui::End();
             ImGui::PopStyleColor();
             ImGui::PopStyleVar();
 
@@ -1073,8 +1080,8 @@ struct WelcomeWindow {
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.035f, 0.03f, 1.0f));
             if(ImGui::Begin("main_win", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar)) {
                 main_tick();
-                ImGui::End();
             }
+            ImGui::End();
             ImGui::PopStyleColor();
             ImGui::PopStyleVar(2);
         }

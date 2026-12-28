@@ -1897,12 +1897,8 @@ namespace patch::smart_ai::detail {
             rep.distFromHeart = std::max(std::abs(centerX - (int) ownHeart->x),
                                          std::abs(centerY - (int) ownHeart->y));
         }
-        dk2::CRoom *heartRm = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &heartRm) != 0
-            && heartRm && !heartRm->destroyed) {
-            int refH = (tactics.initialHeartHealth > 0) ? tactics.initialHeartHealth : 250000;
-            rep.heartHpPct = std::clamp((int) ((int64_t) heartRm->health * 100 / std::max(1, refH)), 0, 100);
-        }
+        // v30.0 Wave E16-P0-1: Real Dungeon Heart Crystal HP% SSOT (CObject typeId == 0x0D)!
+        rep.heartHpPct = computeOwnHeartHpPercent(cp, tactics);
         for (dk2::CCreature *ac : safeOwnedCreatures(cp->cplayer)) {
             if (!isLivingCombatCreature(ac) || isUnconsciousBody(ac)) continue;
             rep.ownArmyPower += std::max(50, defenceFor(ac));
@@ -1985,10 +1981,12 @@ namespace patch::smart_ai::detail {
         int64_t maxDistSq = (int64_t) radius * (int64_t) radius;
         int visibleEnemies = 0;
         uint16_t myTag = cp->cplayer->f0_tagId;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardN1 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN1 < 32; ++plGuardN1) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             forEachOwnedCreatureSafe(other, [&](dk2::CCreature *ec) -> bool {
                 if (ec->f3C_health <= 0) return true;
@@ -2084,16 +2082,19 @@ namespace patch::smart_ai::detail {
             if (tactics && tick >= 300u) {
                 tactics->postCtaRedistributeUntilTick = tick + 90u;
                 tactics->postCtaWasHeartDanger = tactics->situation.heartInDanger;
-                // v29.0 A15+-1: Strictly fair (visGrid-only via enemyMemory) offensive CTA stall check
-                // against real Heart maxHP (initialHeartHealth or 250,000 -> 85% = 212,500, zero maphack!).
+                // v29.0 A15+-1 + v30.0 Wave E16-P0-1: Strictly fair (visGrid-only via enemyMemory) offensive CTA stall check
+                // against real Heart Crystal maxHP (CObject typeId==0x0D, zero maphack!).
                 if (!tactics->fairCtaIsDefense && tactics->fairCtaStartTick > 0u
                     && tick >= tactics->fairCtaStartTick && (tick - tactics->fairCtaStartTick) >= 240u) {
-                    int refMaxHeartHp = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
-                    int hp85Threshold = (int) ((int64_t) refMaxHeartHp * 85 / 100);
+                    int defaultMaxHeartHp = (tactics->initialHeartHealth > 0)
+                                            ? tactics->initialHeartHealth
+                                            : ((dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0) ? dk2::g_pObj6F2550->f3FB : 4000);
                     bool anyEnemyHeartDamaged = false;
                     for (int ei = 0; ei < 16; ++ei) {
                         const auto &mem = tactics->enemyMemory[ei];
                         if (!mem.seen || !mem.hasDiscoveredHeart) continue;
+                        int refMaxHeartHp = (mem.lastSeenHeartMaxHealth > 0) ? mem.lastSeenHeartMaxHealth : defaultMaxHeartHp;
+                        int hp85Threshold = (int) ((int64_t) std::max(1, refMaxHeartHp) * 85 / 100);
                         if (mem.lastSeenHeartTick > 0u && mem.lastSeenHeartHealth < hp85Threshold) {
                             anyEnemyHeartDamaged = true;
                             break;
@@ -2549,6 +2550,9 @@ namespace patch::smart_ai::detail {
             return &tactics->cachedHeartConnGrid;
         }
 
+        // v30.0 Wave E16-P0-6: Fetch live fair visGrid so live hostile doors & enemy bridges are NEVER read in dark fog!
+        int visWHc = 0, visHHc = 0;
+        const std::vector<uint8_t> &visGridHc = getFairVisibilityGrid(cp, *tactics, 3, 5, visWHc, visHHc);
         std::vector<uint8_t> &visited = tactics->cachedHeartConnGrid;
         visited.assign((size_t) (w * h), 0u);
         std::vector<uint8_t> &ownDoorTile = tactics->bfsMarkScratch2;
@@ -2591,13 +2595,14 @@ namespace patch::smart_ai::detail {
                 }
                 dk2::MyMapElement *me = cp->world->v_getMapElem(nx, ny);
                 if (!me) continue;
-                // Strict fog-of-war (Invariant #1): never step across unexplored non-owned territory
-                // or locked/blocked hostile Keeper doors!
+                // Strict fog-of-war (Invariant #1 + Wave E16-P0-6): never step across unexplored non-owned territory
+                // and gate live hostile doors & live enemy bridges STRICTLY under isGridCellVisible!
                 uint16_t cellOwner = (uint16_t) (me->_playerIdFFF & 0x0FFFu);
                 if (cellOwner != cp->cplayer->f0_tagId && !isTileExplored(*tactics, nx, ny)) {
                     continue;
                 }
-                if (blockHostileDoors && cellOwner != 0u && cellOwner != cp->cplayer->f0_tagId
+                bool cellVisNow = isGridCellVisible(visGridHc, visWHc, visHHc, nx, ny);
+                if (blockHostileDoors && cellVisNow && cellOwner != 0u && cellOwner != cp->cplayer->f0_tagId
                     && cellOwner != dk2::g_neutralPlayerId
                     && (cellOwner == dk2::g_goodPlayerId || isHostileKeeperId(cp, cellOwner))
                     && me->sub_454110()) {
@@ -2610,7 +2615,8 @@ namespace patch::smart_ai::detail {
                     if (isValidRoomTag(rt)) {
                         const dk2::CRoom *br = (const dk2::CRoom *) dk2::sceneObjects[rt];
                         if (br && !br->destroyed && !br->beingDeleted
-                            && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)) {
+                            && (br->typeId == CRoom_typeId_WoodenBridge || br->typeId == CRoom_typeId__StoneBridge)
+                            && (br->playerId == cp->cplayer->f0_tagId || br->playerId == dk2::g_neutralPlayerId || cellVisNow)) {
                             passable = true;
                         }
                     }
@@ -2664,10 +2670,12 @@ namespace patch::smart_ai::detail {
         int ownPowerFfa = 400;
         if (ffaVultureMode) {
             ownPowerFfa = std::max(400, refreshBeliefBlackboard(cp, tactics).ownCombatPower);
-            for (uint16_t pTagC = cp->world->playerList.allocatedList; pTagC != 0; ) {
+            int plGuardN2 = 0;
+            for (uint16_t pTagC = cp->world->playerList.allocatedList; pTagC != 0 && plGuardN2 < 32; ++plGuardN2) {
                 dk2::CPlayer *othC = (dk2::CPlayer *) getSceneObjectSafe(pTagC);
                 if (!othC) break;
-                pTagC = othC->nextIdx;
+                uint16_t nextP = othC->nextIdx;
+                pTagC = (nextP == pTagC) ? 0u : nextP;
                 if (othC == cp->cplayer || othC->status != 0
                     || othC->f0_tagId == dk2::g_goodPlayerId || othC->f0_tagId == dk2::g_neutralPlayerId
                     || !cp->cplayer->fun_4BF390(othC->f0_tagId)) continue;
@@ -2689,10 +2697,12 @@ namespace patch::smart_ai::detail {
         int cdSkipCount = 0;
         bool bestHadWoundedHeart = false;
 
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardN3 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN3 < 32; ++plGuardN3) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0 || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             int idx = (int) (other->playerNumber & 15u);
             if ((cp->playersAttackedFlags & (1u << idx)) == 0) continue;
@@ -2721,12 +2731,18 @@ namespace patch::smart_ai::detail {
                 int distCheb = heart ? std::max(std::abs((int) tx - (int) heart->x),
                                                 std::abs((int) ty - (int) heart->y)) : 0;
                 int distPenalty = std::clamp(distCheb * 45, 0, 2800);
-                // 1) Wounded Enemy Heart (<85% -> +2200, <50% -> +3600)
+                // 1) Wounded Enemy Heart (<85% -> +2200, <50% -> +3600, real Crystal HP!)
+                int refMaxHeartV = (mem.lastSeenHeartMaxHealth > 0)
+                                   ? mem.lastSeenHeartMaxHealth
+                                   : ((tactics.initialHeartHealth > 0)
+                                      ? tactics.initialHeartHealth
+                                      : ((dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0) ? dk2::g_pObj6F2550->f3FB : 4000));
                 if (mem.hasDiscoveredHeart && mem.lastSeenHeartHealth > 0
-                    && mem.lastSeenHeartHealth < 212500
+                    && (int64_t) mem.lastSeenHeartHealth * 100 < (int64_t) std::max(1, refMaxHeartV) * 85
                     && mem.lastSeenHeartTick > 0u && tickF >= mem.lastSeenHeartTick
                     && (tickF - mem.lastSeenHeartTick) <= 2400u) {
-                    vultureBonus += (mem.lastSeenHeartHealth < 125000) ? 3600 : 2200;
+                    vultureBonus += ((int64_t) mem.lastSeenHeartHealth * 100 < (int64_t) std::max(1, refMaxHeartV) * 50)
+                                    ? 3600 : 2200;
                     woundedHeartCand = true;
                 }
                 // 2) Bled-out Army (<=55% of peakObservedPower within 1800t)
@@ -2910,10 +2926,12 @@ namespace patch::smart_ai::detail {
         uint16_t fDoorX[64] = {};
         uint16_t fDoorY[64] = {};
         int fDoorCnt = 0;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardN4 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN4 < 32; ++plGuardN4) {
             auto *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other->status != 0) continue;
             bool isHostile = (other != cp->cplayer && isHostileKeeperId(cp, other->f0_tagId));
             // Locked own doors & visible hostile doors block corridor BFS
@@ -3558,10 +3576,12 @@ void patch::smart_ai::tickFairImprisonPolicy(dk2::MyComputerPlayer *cp) {
     uint8_t playerBit = cp->cplayer->playerNumber > 0 ? (uint8_t) (cp->cplayer->playerNumber - 1) : 0;
     uint16_t bitMask = (uint16_t) (1u << (playerBit & 15u));
 
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardN5 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN5 < 32; ++plGuardN5) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextP = other->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (want) {
@@ -3736,10 +3756,12 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             }
         }
 
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardN6 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN6 < 32; ++plGuardN6) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             int idx = (int) (other->playerNumber & 15u);
             bool isGoodPl = (other->f0_tagId == dk2::g_goodPlayerId);
@@ -4009,10 +4031,15 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
                     mem.discoveredRoomY = (uint16_t) ry;
                 }
                 if (r->typeId == CRoom_typeId_DungeonHeart) {
+                    int eHeartMax = 4000;
+                    int eHeartHp = readDungeonHeartCrystalHealth(r, eHeartMax);
                     mem.hasDiscoveredHeart = true;
                     mem.discoveredHeartX = (uint16_t) rx;
                     mem.discoveredHeartY = (uint16_t) ry;
-                    mem.lastSeenHeartHealth = r->health;
+                    mem.lastSeenHeartHealth = eHeartHp;
+                    if (eHeartMax > mem.lastSeenHeartMaxHealth) {
+                        mem.lastSeenHeartMaxHealth = eHeartMax;
+                    }
                     mem.lastSeenHeartTick = tick;
                 }
                 ++curRooms[idx];
@@ -4156,10 +4183,12 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
         // 3. Scan unclaimed/neutral/Hero/enemy Magic Boxes visible in fair visGrid and measure local guard power.
         auto computeVisibleGuardPower = [&](int bx, int by) -> int {
             int gPwr = 0;
-            for (uint16_t hpTag = cp->world->playerList.allocatedList; hpTag != 0; ) {
+            int plGuardN7 = 0;
+            for (uint16_t hpTag = cp->world->playerList.allocatedList; hpTag != 0 && plGuardN7 < 32; ++plGuardN7) {
                 dk2::CPlayer *hp = (dk2::CPlayer *) getSceneObjectSafe(hpTag);
                 if (!hp) break;
-                hpTag = hp->nextIdx;
+                uint16_t nextP = hp->nextIdx;
+                hpTag = (nextP == hpTag) ? 0u : nextP;
                 if (hp == cp->cplayer || !cp->cplayer->fun_4BF390(hp->f0_tagId)) continue;
                 int cg = 0;
                 for (dk2::CCreature *ec = (dk2::CCreature *) getSceneObjectSafe(hp->ownedCreature_first);
@@ -4183,10 +4212,12 @@ void patch::smart_ai::updateFairVisibilityAndMemory(dk2::MyComputerPlayer *cp) {
             return gPwr;
         };
 
-        for (uint16_t opTag = cp->world->playerList.allocatedList; opTag != 0; ) {
+        int plGuardN8 = 0;
+        for (uint16_t opTag = cp->world->playerList.allocatedList; opTag != 0 && plGuardN8 < 32; ++plGuardN8) {
             dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(opTag);
             if (!op) break;
-            opTag = op->nextIdx;
+            uint16_t nextP = op->nextIdx;
+            opTag = (nextP == opTag) ? 0u : nextP;
             if (op == cp->cplayer) continue;
             int16_t objTag = op->ownedObject_first;
             for (int guard = 0; guard < 512 && objTag > 0 && objTag < 4096; ++guard) {
@@ -4569,8 +4600,9 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
         plannedRoom = (int) (cp->currentRoomToBuild & 0x7Fu);
     }
 
+    uint32_t planTick = cp->world ? cp->world->getGameTick() : 0u;
     auto rejectReservedOverlap = [&](int &curTask) {
-        if (curTask == 1 && tactics && pre4fcCount > 0 && plannedRoom > 0 && plannedRoom < 32
+        if ((curTask == 1 || curTask == 2 || curTask == 3) && tactics && plannedRoom > 0 && plannedRoom < 32
             && cp->digRoomAtX > 0 && cp->digRoomAtY > 0) {
             int ddx = (cp->digDX < 0) ? -1 : 1;
             int ddy = (cp->digDY < 0) ? -1 : 1;
@@ -4582,8 +4614,28 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
             int ry0 = std::min((int) cp->digRoomAtY, y1);
             int rw = std::abs(x1 - (int) cp->digRoomAtX) + 1;
             int rh = std::abs(y1 - (int) cp->digRoomAtY) + 1;
-            bool ignoreExp = (tactics->roomBuildFailCount[plannedRoom] >= 2u);
-            if (doesRectOverlapReservation(pre4fcRects, pre4fcCount, rx0, ry0, rw, rh, 0u, ignoreExp)) {
+            bool overlapRej = false;
+            if (curTask == 1 && pre4fcCount > 0) {
+                bool ignoreExp = (tactics->roomBuildFailCount[plannedRoom] >= 2u);
+                overlapRej = doesRectOverlapReservation(pre4fcRects, pre4fcCount, rx0, ry0, rw, rh, 0u, ignoreExp);
+            }
+            // v30.0 Wave E16-P0-4: Reject unsafe frontline sites right inside runFairRoomPlanningCall BEFORE
+            // L4674 resets roomBuildFailCount=0, so task drops to 0 -> direct 3x3 placer / rear carve!
+            int mapWP = cp->world ? cp->world->v_getCMapWidth_508FA0() : 0;
+            int mapHP = cp->world ? cp->world->v_getCMapHeight_508FB0() : 0;
+            bool frontlineRej = false;
+            if (!overlapRej && mapWP > 4 && mapHP > 4) {
+                int minRxP = std::clamp(rx0, 1, mapWP - 2);
+                int maxRxP = std::clamp(rx0 + rw - 1, 1, mapWP - 2);
+                int minRyP = std::clamp(ry0, 1, mapHP - 2);
+                int maxRyP = std::clamp(ry0 + rh - 1, 1, mapHP - 2);
+                int siteCx = (minRxP + maxRxP) / 2;
+                int siteCy = (minRyP + maxRyP) / 2;
+                if (!isTileSafeForRearRoomBuild(cp, *tactics, siteCx, siteCy, planTick, plannedRoom)) {
+                    frontlineRej = true;
+                }
+            }
+            if (overlapRej || frontlineRej) {
                 cp->flags = (cp->flags & ~MCPF_Task) | task_toFlags(0);
                 cp->flags = (cp->flags & ~MCPF_NextTask) | nextTask_toFlags(0);
                 cp->currentRoomToBuild = 0xE5u;
@@ -4596,7 +4648,6 @@ void patch::smart_ai::runFairRoomPlanningCall(dk2::MyComputerPlayer *cp) {
 
     int task = getTask(cp);
     rejectReservedOverlap(task);
-    uint32_t planTick = cp->world ? cp->world->getGameTick() : 0u;
     if (task == 0 && tactics && smartDoctrinePlanner()
         && plannedRoom > 0 && plannedRoom < 32
         && isBuildableRoomType(plannedRoom)
@@ -4842,10 +4893,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
     int attackVisH = 0;
     const std::vector<uint8_t> *attackVisGrid = nullptr;
 
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardN9 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardN9 < 32; ++plGuardN9) {
         dk2::CPlayer *enemy = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!enemy) break;
-        pTag = enemy->nextIdx;
+        uint16_t nextP = enemy->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         if (!cp->cplayer->fun_4BF390(enemy->f0_tagId)) continue;
         if (enemy->status == 1 || enemy->status == 3) continue;
 
@@ -5068,9 +5121,14 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         if (!isGoodHeroPlayer && mem.hasDiscoveredHeart && isFfaPlan
             && ownCount >= 10 && contactAge <= 1200u) {
             int ownAvgLv10 = tactics->attackReadyCacheValid ? tactics->attackReadyTop6LvTenths : 30;
+            int refMaxHeartK = (mem.lastSeenHeartMaxHealth > 0)
+                               ? mem.lastSeenHeartMaxHealth
+                               : ((tactics->initialHeartHealth > 0)
+                                  ? tactics->initialHeartHealth
+                                  : ((dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0) ? dk2::g_pObj6F2550->f3FB : 4000));
             bool woundedHeartKill = (mem.lastSeenHeartHealth > 0 && mem.lastSeenHeartTick > 0u
                                      && tick >= mem.lastSeenHeartTick && (tick - mem.lastSeenHeartTick) <= 1800u
-                                     && mem.lastSeenHeartHealth * 100 < std::max(1, tactics->initialHeartHealth) * 85);
+                                     && (int64_t) mem.lastSeenHeartHealth * 100 < (int64_t) std::max(1, refMaxHeartK) * 85);
             bool clearOvermatch = (ownCount >= 12 && mem.observedPower > 0 && ownPower * 10 >= mem.observedPower * 13)
                                   || (ownCount >= 12 && mem.obsMaxLevel > 0 && ownAvgLv10 >= mem.obsMaxLevel * 10 + 15)
                                   || woundedHeartKill;
@@ -5094,10 +5152,12 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
                 int weakKey = INT32_MAX;
                 int weakObsPwr = 0;
                 dk2::Pos2us *clHeart = cp->cplayer->getDungeonHeartPosition();
-                for (uint16_t pT = cp->world->playerList.allocatedList; pT != 0; ) {
+                int plGuardN10 = 0;
+                for (uint16_t pT = cp->world->playerList.allocatedList; pT != 0 && plGuardN10 < 32; ++plGuardN10) {
                     auto *opC = (dk2::CPlayer *) getSceneObjectSafe(pT);
                     if (!opC) break;
-                    pT = opC->nextIdx;
+                    uint16_t nextP = opC->nextIdx;
+                    pT = (nextP == pT) ? 0u : nextP;
                     if (opC == cp->cplayer || opC->status != 0
                         || opC->f0_tagId == dk2::g_goodPlayerId || opC->f0_tagId == dk2::g_neutralPlayerId
                         || !cp->cplayer->fun_4BF390(opC->f0_tagId)) continue;
@@ -5133,18 +5193,25 @@ int patch::smart_ai::planFairAttack(dk2::MyComputerPlayer *cp) {
         // v31.0 Wave E13b-1 sync: Respect per-enemy anti-headbutt targetCooldownUntilTick in planFairAttack,
         // NEVER penalizing an active elimLock target or a wounded Heart < 85% (and capped at -18000 < breach/elimLock)!
         int ffaHeadbuttPen = 0;
+        int refMaxHeartP = (mem.lastSeenHeartMaxHealth > 0)
+                           ? mem.lastSeenHeartMaxHealth
+                           : ((tactics->initialHeartHealth > 0)
+                              ? tactics->initialHeartHealth
+                              : ((dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0) ? dk2::g_pObj6F2550->f3FB : 4000));
         bool woundedHeartPlan = (mem.hasDiscoveredHeart && mem.lastSeenHeartHealth > 0
-                                 && mem.lastSeenHeartHealth < 212500
+                                 && (int64_t) mem.lastSeenHeartHealth * 100 < (int64_t) std::max(1, refMaxHeartP) * 85
                                  && mem.lastSeenHeartTick > 0u && tick >= mem.lastSeenHeartTick
                                  && (tick - mem.lastSeenHeartTick) <= 2400u);
         bool elimLockPlan = (tactics->elimLockEnemyIdx == idx && tick < tactics->elimLockUntilTick);
         if (!isGoodHeroPlayer && isFfaPlan && !elimLockPlan && !woundedHeartPlan
             && tick < mem.targetCooldownUntilTick) {
             bool hasOtherReady = false;
-            for (uint16_t pT2 = cp->world->playerList.allocatedList; pT2 != 0; ) {
+            int plGuardN11 = 0;
+            for (uint16_t pT2 = cp->world->playerList.allocatedList; pT2 != 0 && plGuardN11 < 32; ++plGuardN11) {
                 auto *op2 = (dk2::CPlayer *) getSceneObjectSafe(pT2);
                 if (!op2) break;
-                pT2 = op2->nextIdx;
+                uint16_t nextP = op2->nextIdx;
+                pT2 = (nextP == pT2) ? 0u : nextP;
                 if (op2 == cp->cplayer || op2->status != 0
                     || op2->f0_tagId == dk2::g_goodPlayerId || op2->f0_tagId == dk2::g_neutralPlayerId
                     || !cp->cplayer->fun_4BF390(op2->f0_tagId)) continue;
@@ -5826,16 +5893,15 @@ char patch::smart_ai::castFairSightOfEvil(dk2::MyComputerPlayer *cp, char tendan
                 if (rm->playerRoomListNodeY == nrt) break;
                 nrt = rm->playerRoomListNodeY;
             }
-            // v27.0 Live-Spectator Fix + v31.0 Wave E13-4 (Dead-Keeper Spoils):
-            // Also scan briefingPois when bestPX <= 0 OR to prioritize a fallen Keeper's unlocked kPortal!
-            if ((bestPX <= 0 || (spoilsWindowAllowed && bestFallenSlot < 0)) && patch::smart_ai::fairStaticMapBriefing()) {
+            // v27.0 Live-Spectator Fix + v31.0 Wave E13-4 + v30.0 Wave E16-P1-5:
+            // Always allow briefingPois to compete fairly by sc < bestPScore (never starve closer Portal behind a distant NeutralRoom!).
+            if (patch::smart_ai::fairStaticMapBriefing()) {
                 for (const PlayerTactics::StaticPoi &poi : tactics->briefingPois) {
                     if (poi.scouted || isPoiOnCooldown(poi, tick)) continue;
                     // Audit Fix (#4) + v31.0 Wave N1-3: Respect 8-slot exponential backoff for briefingPois too!
                     if (isNeutralDigOnBackoff((int) poi.x, (int) poi.y)) continue;
                     int fallenSlotB = (spoilsWindowAllowed && poi.kind == PlayerTactics::StaticPoi::kPortal)
                                       ? findFallenSpoilsSlotNear(*tactics, (int) poi.x, (int) poi.y, tick) : -1;
-                    if (bestPX > 0 && fallenSlotB < 0) continue;
                     bool isBPortal = (poi.kind == PlayerTactics::StaticPoi::kPortal && (ownedPortals < 2 || fallenSlotB >= 0));
                     bool isBNeutralRoom = (poi.kind == PlayerTactics::StaticPoi::kNeutralRoom);
                     if (!isBPortal && !isBNeutralRoom) continue;
@@ -6778,9 +6844,12 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
     const char *source = nullptr;
 
     // 1. Active defense / combat report on own dungeon (prioritize threats closest to
-    //    Dungeon Heart so CTA never places on a distant flank while Heart is threatened,
-    //    which would cause tickFairCallToArmsMonitor to cancel it on the same tick).
+    //    Dungeon Heart & validate EVERY respondToAttack slot via fair visGrid so stale phantoms
+    //    are skipped instead of choking fair-attack-target!).
     dk2::Pos2us *heartPosCta = cp->cplayer->getDungeonHeartPosition();
+    int visWPre = 0, visHPre = 0;
+    const std::vector<uint8_t> &visThreatPre = getFairVisibilityGrid(cp, *tactics, 3, 5, visWPre, visHPre);
+    int realHeartHpPctCta = computeOwnHeartHpPercent(cp, *tactics);
     int bestThreatDistSq = INT32_MAX;
     bool hasHeartThreat = false;
     for (int i = 0; i < 3; ++i) {
@@ -6790,8 +6859,16 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                 int dx = (int) cp->respondToAttack[i].x - (int) heartPosCta->x;
                 int dy = (int) cp->respondToAttack[i].y - (int) heartPosCta->y;
                 dSq = dx * dx + dy * dy;
-                if (dSq <= 14 * 14) hasHeartThreat = true;
             }
+            // v30.0 Wave E16-P0-3: Validate each respondToAttack slot against live fair visGrid / real Heart HP!
+            int visEnSlot = countFairEnemyCombatNearTile(cp, visThreatPre, visWPre, visHPre,
+                                                         (int) cp->respondToAttack[i].x,
+                                                         (int) cp->respondToAttack[i].y, 10);
+            if (visEnSlot == 0 && realHeartHpPctCta >= 100
+                && !(dSq <= 14 * 14 && (tactics->siegeAlarmActive || tactics->situation.heartInDanger))) {
+                continue;
+            }
+            if (heartPosCta && dSq <= 14 * 14) hasHeartThreat = true;
             // v23.4 + v29.0 A12-9: When hasBackstabDef is active, skip distant respondToAttack (dSq > 14*14)
             // so backstab-defense launches cleanly instead of looping back into distant-threat-offense!
             if (dSq > 14 * 14
@@ -6888,9 +6965,6 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
             const std::vector<uint8_t> &visT = getFairVisibilityGrid(cp, *tactics, 3, 5, visWT, visHT);
             LocalThreatReport trCta = assessLocalThreatTier(cp, *tactics, visT, visWT, visHT,
                                                             (int) targetX, (int) targetY, 10);
-            if (trCta.enemyCount == 0 && trCta.heartHpPct >= 100) {
-                return tendancySpeedLeft;
-            }
             if (dThreatH > 18 && std::strcmp(source, "threat") == 0 && !trCta.isMajorThreat) {
                 if (tactics->lastMinorCtaHoldLogTick == 0u || tickNow < tactics->lastMinorCtaHoldLogTick
                     || (tickNow - tactics->lastMinorCtaHoldLogTick) >= 240u) {
@@ -7061,10 +7135,12 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
         uint16_t myTagH = cp->cplayer->f0_tagId;
         int mapWH = cp->world->v_getCMapWidth_508FA0();
         int mapHH = cp->world->v_getCMapHeight_508FB0();
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && hazardCount < 32; ) {
+        int plGuardN12 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && hazardCount < 32 && plGuardN12 < 32; ++plGuardN12) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
             uint16_t tTag = (uint16_t) other->ownedTrap_first;
             for (int tg = 0; tg < 128 && tTag > 0 && tTag < 4096 && hazardCount < 32; ++tg) {
@@ -7841,10 +7917,12 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
         if (visibleEnemiesNear == 0) {
             int bestWideDSq = INT32_MAX;
             int bestWideReachDSq = INT32_MAX;
-            for (uint16_t pTagW = cp->world->playerList.allocatedList; pTagW != 0; ) {
+            int plGuardN13 = 0;
+            for (uint16_t pTagW = cp->world->playerList.allocatedList; pTagW != 0 && plGuardN13 < 32; ++plGuardN13) {
                 auto *opW = (dk2::CPlayer *) getSceneObjectSafe(pTagW);
                 if (!opW) break;
-                pTagW = opW->nextIdx;
+                uint16_t nextP = opW->nextIdx;
+                pTagW = (nextP == pTagW) ? 0u : nextP;
                 if (opW == cp->cplayer || opW->status != 0 || !cp->cplayer->fun_4BF390(opW->f0_tagId)) continue;
                 for (dk2::CCreature *ecW : safeOwnedCreatures(opW)) {
                     if (!isLivingCombatCreature(ecW) || isUnconsciousBody(ecW)
@@ -8538,7 +8616,7 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                 && (fc->typeId == 10 || fc->typeId == 35 || isBileDemonCreature(fc))) continue;
                         }
                         if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, fc->f0_tagId, tick, 240u)) continue;
-                        if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick)) continue;
+                        if (wasRecentlyEvacuated(*tactics, fc->f0_tagId, tick) || isWoundedRecoveryActive(cp, fc)) continue;
                         // v30.0 Wave E15-P0-1: Binary-exact Slap-Drop shield (never blocks Slowed fighters!)
                         if (isSlapDropProtected(cp, fc, 100)) continue;
                         int fcx = (int) (fc->f16_pos.x >> 12), fcy = (int) (fc->f16_pos.y >> 12);
@@ -8673,10 +8751,12 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                     int rollDoorN = 0;
                     {
                         uint16_t myTagRD = cp->cplayer->f0_tagId;
-                        for (uint16_t pTagRD = cp->world->playerList.allocatedList; pTagRD != 0 && rollDoorN < 32; ) {
+                        int plGuardN14 = 0;
+                        for (uint16_t pTagRD = cp->world->playerList.allocatedList; pTagRD != 0 && rollDoorN < 32 && plGuardN14 < 32; ++plGuardN14) {
                             auto *plRD = (dk2::CPlayer *) getSceneObjectSafe(pTagRD);
                             if (!plRD) break;
-                            pTagRD = plRD->nextIdx;
+                            uint16_t nextP = plRD->nextIdx;
+                            pTagRD = (nextP == pTagRD) ? 0u : nextP;
                             uint16_t dTagRD = plRD->ownedDoor_first;
                             for (int g = 0; g < 128 && dTagRD > 0 && rollDoorN < 32; ++g) {
                                 auto *drRD = (dk2::CDoor *) getSceneObjectSafe(dTagRD);
@@ -9161,20 +9241,21 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 }
                 if (rawHeartThreat) {
                     bool proportionalAbort = true;
-                    if (tactics && !tactics->fairCtaIsDefense && ownNear >= 6) {
+                    if (tactics) {
+                        // v30.0 Wave E16-P0-1 + P0-3: ALWAYS validate rawHeartThreat against live fair visGrid &
+                        // real Heart Crystal HP BEFORE firing heart-in-danger (kills dur=0t phantom aborts!).
                         int visWH = 0, visHH = 0;
                         const std::vector<uint8_t> &visH = getFairVisibilityGrid(cp, *tactics, 3, 5, visWH, visHH);
                         int visEnHeart = countFairEnemyCombatNearTile(cp, visH, visWH, visHH,
                                                                       (int) heart->x, (int) heart->y, 14);
-                        int ownHomeDef = countOwnCombatNearTile(cp, (int) heart->x, (int) heart->y, 14);
-                        int heartHpPctNow = 100;
-                        dk2::CRoom *hrP = nullptr;
-                        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &hrP) != 0 && hrP && !hrP->destroyed) {
-                            int refH = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
-                            heartHpPctNow = std::clamp((int) ((int64_t) hrP->health * 100 / std::max(1, refH)), 0, 100);
-                        }
-                        if (visEnHeart < 3 && heartHpPctNow >= 95 && visEnHeart <= ownHomeDef) {
+                        int heartHpPctNow = computeOwnHeartHpPercent(cp, *tactics);
+                        if (visEnHeart == 0 && heartHpPctNow >= 100) {
                             proportionalAbort = false;
+                        } else if (!tactics->fairCtaIsDefense && ownNear >= 6) {
+                            int ownHomeDef = countOwnCombatNearTile(cp, (int) heart->x, (int) heart->y, 14);
+                            if (visEnHeart < 3 && heartHpPctNow >= 95 && visEnHeart <= ownHomeDef) {
+                                proportionalAbort = false;
+                            }
                         }
                     }
                     if (proportionalAbort) {
@@ -9331,12 +9412,8 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                             }
                         }
                     }
-                    int ownHeartHpPctBs = 100;
-                    dk2::CRoom *hrBs = nullptr;
-                    if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &hrBs) != 0 && hrBs && !hrBs->destroyed) {
-                        int refHB = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
-                        ownHeartHpPctBs = std::clamp((int) ((int64_t) hrBs->health * 100 / std::max(1, refHB)), 0, 100);
-                    }
+                    // v30.0 Wave E16-P0-1: Real Dungeon Heart Crystal HP% SSOT (CObject typeId == 0x0D)!
+                    int ownHeartHpPctBs = computeOwnHeartHpPercent(cp, *tactics);
                     int ownHomeDef = (bsCount >= 3)
                                      ? countOwnCombatNearTile(cp, (int) heart->x, (int) heart->y, backstabR)
                                      : 0;

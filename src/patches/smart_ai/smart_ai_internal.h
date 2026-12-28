@@ -994,6 +994,7 @@ namespace patch::smart_ai::detail {
             uint16_t discoveredHeartY = 0;
             bool hasDiscoveredHeart = false;
             int lastSeenHeartHealth = 0;
+            int lastSeenHeartMaxHealth = 0;
             uint32_t lastSeenHeartTick = 0;
             // v28.0 Phase F6: Honest Fleeing-Enemy Trail (where wounded/fleeing visible enemies run home -> enemy base!)
             uint16_t lastRetreatX = 0;
@@ -3442,20 +3443,66 @@ namespace patch::smart_ai::detail {
         return std::max(15, std::max(1, ownedPortals) * 15);
     }
 
-    // v29.0 A16-111/114: Unified read-only own DungeonHeart HP% helper (100% own-data, zero maphack)
+    // v30.0 Wave E16-P0-1 (Binary-Verified DKII-DX.EXE 0x004D9A88..0x004D9AC5):
+    // CRoom::health (250,000) is the indestructible floor slab HP (always 100% until instant death 0%).
+    // Real Dungeon Heart HP lives on the auto-placed Crystal CObject (typeId == 0x0D) in
+    // heartRm->autoPlacedObjectList (+0x0E), linked via obj->autoPlacedObjectNode.y (+0x12A),
+    // with current HP in obj->f3C_health (+0x40) and max HP in dk2::g_pObj6F2550->f3FB (+0x3FB).
+    inline int readDungeonHeartCrystalHealth(const dk2::CRoom *heartRm, int &outMaxHp) {
+        int cfgMax = (dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0)
+                     ? dk2::g_pObj6F2550->f3FB : 4000;
+        outMaxHp = cfgMax;
+        if (!heartRm || heartRm->destroyed || heartRm->beingDeleted) {
+            return 0;
+        }
+        uint16_t oTag = heartRm->autoPlacedObjectList;
+        for (int guard = 0; guard < 64 && oTag > 0u && oTag < 4096u; ++guard) {
+            if (!dk2::sceneObjectsPresent[oTag]) break;
+            auto *th = (dk2::CThing *) dk2::sceneObjects[oTag];
+            if (!th || th->fE_type != 2u) break;
+            auto *obj = (dk2::CObject *) th;
+            uint16_t nextTag = obj->autoPlacedObjectNode.y;
+            if (obj->typeId == 0x0Du) {
+                int hp = std::max(0, obj->f3C_health);
+                if (hp > outMaxHp) outMaxHp = hp;
+                return hp;
+            }
+            if (nextTag == oTag) break;
+            oTag = nextTag;
+        }
+        return 0;
+    }
+
+    // v29.0 A16-111/114 + v30.0 Wave E16-P0-1: Unified read-only own DungeonHeart Crystal HP% SSOT (zero maphack)
     inline int computeOwnHeartHpPercent(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
         if (!cp || !cp->cplayer) return 0;
         dk2::CRoom *ownHeartRm = nullptr;
         if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) == 0
-            || !ownHeartRm || ownHeartRm->destroyed || ownHeartRm->health <= 0) {
+            || !ownHeartRm || ownHeartRm->destroyed || ownHeartRm->beingDeleted) {
             return 0;
         }
-        int observedMaxH = std::max(4000, (int) ownHeartRm->health);
-        if (observedMaxH > tactics.initialHeartHealth) {
-            tactics.initialHeartHealth = observedMaxH;
+        int maxH = 4000;
+        int curH = readDungeonHeartCrystalHealth(ownHeartRm, maxH);
+        if (curH <= 0) return 0;
+        if (maxH > tactics.initialHeartHealth) {
+            tactics.initialHeartHealth = maxH;
         }
-        int refMaxH = (tactics.initialHeartHealth > 0) ? tactics.initialHeartHealth : 250000;
-        return std::clamp((int) ((int64_t) ownHeartRm->health * 100LL / std::max(1, refMaxH)), 0, 100);
+        int refMaxH = std::max(1, std::max(tactics.initialHeartHealth, maxH));
+        return std::clamp((int) ((int64_t) curH * 100LL / refMaxH), 0, 100);
+    }
+
+    inline int computeOwnHeartHpPercent(dk2::MyComputerPlayer *cp, const PlayerTactics &tactics) {
+        if (!cp || !cp->cplayer) return 0;
+        dk2::CRoom *ownHeartRm = nullptr;
+        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) == 0
+            || !ownHeartRm || ownHeartRm->destroyed || ownHeartRm->beingDeleted) {
+            return 0;
+        }
+        int maxH = 4000;
+        int curH = readDungeonHeartCrystalHealth(ownHeartRm, maxH);
+        if (curH <= 0) return 0;
+        int refMaxH = std::max(1, std::max(tactics.initialHeartHealth, maxH));
+        return std::clamp((int) ((int64_t) curH * 100LL / refMaxH), 0, 100);
     }
 
     // v29.0 A16-121 (Binary-Verified DKII-DX.EXE 0x00463488 setEatJob, 0x0046F4A4 setSleepJob):

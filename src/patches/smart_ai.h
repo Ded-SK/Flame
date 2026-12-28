@@ -28,6 +28,7 @@ namespace patch::smart_ai {
      * and the overlay is always skipped while original_compatible is enabled.
      */
     bool enabled();
+    bool multiplayerEnabled();
 
     /**
      * Active AI check distinguishing real AI / active Computer Assistant

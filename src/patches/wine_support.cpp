@@ -108,7 +108,7 @@ std::string get_ModuleName() {
     CHAR fileName[MAX_PATH];
 //    DWORD len = GetModuleBaseNameA(NULL, NULL, fileName, sizeof(fileName));
     DWORD len = GetModuleFileNameA(NULL, fileName, sizeof(fileName));
-    if(!len) return "";
+    if(!len || len >= sizeof(fileName)) return "";
     fileName[len] = '\0';
     for(CHAR *p = &fileName[len - 1]; p >= fileName; p--) {
         CHAR ch = *p;

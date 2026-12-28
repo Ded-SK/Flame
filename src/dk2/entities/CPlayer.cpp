@@ -108,8 +108,18 @@ int dk2::CPlayer::act4_dropThingFromHand() {
     dropPos.z = 0x2000;
 
     if (patch::drop_thing_from_hand_fix::enabled) {
+        // v30.0 Wave E16-P0-2: Guard empty hand (thingsInHand_count == 0 -> [-1] OOB!) & invalid tag!
+        if (this->thingsInHand_count == 0) {
+            return 0;
+        }
         uint16_t v5_tagId = thingsInHand[this->thingsInHand_count - 1];
+        if (v5_tagId == 0u || v5_tagId >= 4096u || !sceneObjectsPresent[v5_tagId]) {
+            return 0;
+        }
         CThing *v6_thing = (CThing *) sceneObjects[v5_tagId];
+        if (!v6_thing) {
+            return 0;
+        }
         BOOL allowToDrop = checkPlayerAllowToDrop(
                 g_pWorld, this->f0_tagId, v6_thing,
                 dropPos.x >> 12, dropPos.y >> 12);

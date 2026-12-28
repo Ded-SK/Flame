@@ -28,7 +28,7 @@ namespace patch::welcome_window {
     D3DPRESENT_PARAMETERS g_d3dpp = {};
 
     inline bool operator<(const DisplayMode_t& lhs, const DisplayMode_t& rhs) {
-        return lhs.width < rhs.width && lhs.height < rhs.height;
+        return (lhs.width != rhs.width) ? (lhs.width < rhs.width) : (lhs.height < rhs.height);
     }
 }
 using namespace patch::welcome_window;
@@ -96,7 +96,10 @@ bool patch::welcome_window::imgui_main(welcome_data_t& data) {
     // Initialize Direct3D
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
+        ::DestroyWindow(hwnd);
         ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (hAppIcon) ::DestroyIcon(hAppIcon);
+        if (hAppIconSm) ::DestroyIcon(hAppIconSm);
         return false;
     }
 
@@ -187,6 +190,11 @@ bool patch::welcome_window::imgui_main(welcome_data_t& data) {
         }
         if (done)
             break;
+
+        if (::IsIconic(hwnd)) {
+            ::Sleep(10);
+            continue;
+        }
 
         // Handle lost D3D9 device
         if (g_DeviceLost) {

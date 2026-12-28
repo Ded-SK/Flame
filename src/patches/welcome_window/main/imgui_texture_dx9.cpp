@@ -23,3 +23,10 @@ ImTextureID patch::welcome_window::LoadTextureFromBuffer(void* data, size_t size
     return (ImTextureID)(intptr_t)texture;
 }
 
+void patch::welcome_window::ReleaseTexture(ImTextureID tex) {
+    if (tex != ImTextureID_Invalid) {
+        auto *texture = (PDIRECT3DTEXTURE9) (intptr_t) tex;
+        texture->Release();
+    }
+}
+

@@ -117,10 +117,15 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
     // ========================================================================
     if (tendancySpeedLeft > 0 && !hasRealCombatImpl(cp) && !tactics->situation.heartInDanger
         && (cp->flags & MCPF_CallToArmsInUse) == 0 && cp->cplayer->money >= 100) {
+        // v30.0 Wave E16-P2-1: Pick the NEAREST-to-Heart Treasury holding >= reqG gold (fallback Heart >= reqG,
+        // then max-gold Treasury, then Heart) — stops ferrying veterans 56 tiles to a distant conquered depot!
         dk2::CRoom *payHeart = nullptr;
         uint32_t payHeartGold = 0u;
         dk2::CRoom *payTreas = nullptr;
         uint32_t payTreasGold = 0u;
+        dk2::CRoom *payTreasList[16] = {};
+        uint32_t payTreasGoldList[16] = {};
+        int payTreasCnt = 0;
         forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *rm) {
             if (!rm || rm->destroyed || rm->beingDeleted) return;
             if (rm->typeId == CRoom_typeId_DungeonHeart) {
@@ -129,12 +134,37 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             } else if (rm->typeId == CRoom_typeId_Treasury
                        && (hotCount == 0 || !isTileNearAnyHotPoint(rm->centrePos.x, rm->centrePos.y, hotPoints, hotCount, 7))) {
                 uint32_t tg = getRoomStoredGold(rm);
+                if (tg > 0u && payTreasCnt < 16) {
+                    payTreasList[payTreasCnt] = rm;
+                    payTreasGoldList[payTreasCnt] = tg;
+                    ++payTreasCnt;
+                }
                 if (tg > payTreasGold || (!payTreas && (tg > 0u || rm->usedObjectCapacity > 0u))) {
                     payTreas = rm;
                     payTreasGold = tg;
                 }
             }
         });
+        auto pickNearestFundedPayRoom = [&](uint32_t reqG) -> dk2::CRoom * {
+            dk2::CRoom *nearest = nullptr;
+            int bestDistH = INT32_MAX;
+            uint32_t bestG = 0u;
+            for (int ti = 0; ti < payTreasCnt; ++ti) {
+                if (payTreasGoldList[ti] < reqG) continue;
+                int dH = payHeart
+                         ? std::max(std::abs((int) payTreasList[ti]->centrePos.x - (int) payHeart->centrePos.x),
+                                    std::abs((int) payTreasList[ti]->centrePos.y - (int) payHeart->centrePos.y))
+                         : 0;
+                if (!nearest || dH < bestDistH || (dH == bestDistH && payTreasGoldList[ti] > bestG)) {
+                    nearest = payTreasList[ti];
+                    bestDistH = dH;
+                    bestG = payTreasGoldList[ti];
+                }
+            }
+            if (nearest) return nearest;
+            if (payHeart && payHeartGold >= reqG) return payHeart;
+            return payTreas ? payTreas : payHeart;
+        };
         int paydayMoved = 0;
         for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
             if (paydayMoved >= 3 || tendancySpeedLeft <= 0) break;
@@ -150,11 +180,9 @@ char patch::smart_ai::tickSmartRoleMicro(dk2::MyComputerPlayer *cp, char tendanc
             if (c->lastDroppedCounter < 50u || isWoundedRecoveryActive(cp, c)) continue;
             if (wasTagOnCooldown(tactics->moodCareCooldowns, 16, c->f0_tagId, tick, 360u)) continue;
             uint32_t reqG = (uint32_t) std::max(1, c->paymentNeeded);
-            // v31.0 Wave E12-6: Strictly prefer funded payTreas over payHeart + share 360u moodCareCooldowns!
-            dk2::CRoom *dstPay = (payTreas && payTreasGold >= reqG) ? payTreas
-                                 : ((payHeart && payHeartGold >= reqG) ? payHeart
-                                    : (payTreas ? payTreas : payHeart));
-            if (!dstPay || c->roomId == dstPay->f0_tagId) continue;
+            // v31.0 Wave E12-6 + v30.0 Wave E16-P2-1: Strictly prefer nearest-to-Heart funded Treasury + 360u moodCareCooldowns!
+            dk2::CRoom *dstPay = pickNearestFundedPayRoom(reqG);
+            if (!dstPay || creatureIsInRoom(cp, c, dstPay)) continue;
             int cxP = (int) (c->f16_pos.x >> 12), cyP = (int) (c->f16_pos.y >> 12);
             int distP = std::max(std::abs(cxP - (int) dstPay->centrePos.x),
                                  std::abs(cyP - (int) dstPay->centrePos.y));
@@ -1112,10 +1140,10 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         readyForDarkAngel = has5x5Temple;
     }
     bool needWorkshopCrafter = (inv.workshop.rooms > 0 && crafterCount <= 1 && goblinCount >= 1);
-    bool needElitePortalSlot = (tactics && tactics->activeElitePattern != 0u && portalUsed >= maxCap);
+    bool needElitePortalSlot = (tactics->activeElitePattern != 0u && portalUsed >= maxCap);
     // v29.0 A5-3 (#8) + A10-7 (Broke-Drought Roster Trim): Track sustained gold drought (< max(1000, wage/4),
     // resetting ONLY at >= max(2500, wage)) so 250g Imp drops don't reset the timer!
-    if (tactics) {
+    {
         int droughtLow = std::max(1000, tactics->totalArmyWage / 4);
         int droughtReset = std::max(2500, tactics->totalArmyWage);
         if (cp->cplayer->money < droughtLow) {
@@ -1126,12 +1154,12 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
             tactics->brokeDroughtSinceTick = 0u;
         }
     }
-    bool brokeDroughtTrim = (tactics && !tactics->gemEconomyOnline && !ctaActive && livingCombat >= 14
+    bool brokeDroughtTrim = (!tactics->gemEconomyOnline && !ctaActive && livingCombat >= 14
                              && tactics->unhappyCount >= 5
                              && tactics->brokeDroughtSinceTick > 0u && tick >= tactics->brokeDroughtSinceTick
                              && (tick - tactics->brokeDroughtSinceTick) >= 1800u);
     bool ecoCullMode = brokeDroughtTrim
-                       || (tactics && !tactics->gemEconomyOnline && !ctaActive && livingCombat >= 12
+                       || (!tactics->gemEconomyOnline && !ctaActive && livingCombat >= 12
                            && tactics->totalArmyWage > 0 && cp->cplayer->money < tactics->totalArmyWage
                            && (!tactics->safeEcoComputed || tactics->safeGoldRemaining < 20000));
     int normalMinArmyToCull = needElitePortalSlot
@@ -1169,9 +1197,9 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
             ++cullMeleeCount;
         }
     }
-    int wantMeleePctCull = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide) ? 55
-                           : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
-                              : ((tactics && tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25));
+    int wantMeleePctCull = (tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide) ? 55
+                           : ((tactics->archetype == PlayerTactics::KeeperArchetype::PyroDespot) ? 35
+                              : ((tactics->archetype == PlayerTactics::KeeperArchetype::ArcaneOverlord) ? 30 : 25));
     bool protectMeleeQuota = (livingCombat >= 8 && cullMeleeCount * 100 < livingCombat * wantMeleePctCull);
     // v31.0 Wave E12-2: Trolls-Lean under !enableDoors() && !enableTraps() (untouched when doors/traps enabled!).
     bool trapsAndDoorsOffCull = (!enableDoors() && !enableTraps());
@@ -1186,10 +1214,10 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         if ((c->creatureData->flags & 0x4000) != 0) continue;  // never Reaper/special
         if ((c->stateFlags & 0x00208001u) != 0) continue;
         if (c->isInBattleFlag != 0 || isCreatureInCombatPit(c)) continue;
-        if (c->roomId == entrance->f0_tagId) continue;  // Already inside Entrance Portal leaving!
+        if (creatureIsInRoom(cp, c, entrance)) continue;  // Already inside Entrance Portal leaving!
         if (isConvertedHeroFighter(c)) continue;  // v22.6: never dismiss converted Hero forces!
         if (c->typeId >= 32 && c->typeId <= 45) continue;  // v24.2 + v26.0: NEVER dismiss unique Elites or Maiden of the Nest (45)!
-        bool juggRogueCull = (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide
+        bool juggRogueCull = (tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide
                               && c->typeId == 24u /*Rogue*/ && c->level <= 2);
         bool leanTrollCull = (trapsAndDoorsOffCull && c->typeId == 10u && trollCount > leanMinTrolls);
         if (protectMeleeQuota && !needElitePortalSlot && !juggRogueCull && !leanTrollCull
@@ -1215,9 +1243,10 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
                            : 2;
         if (c->level > maxCullLevel) continue;  // preserve trained veterans
         bool allowIdleWorkshopTrollCull = (trapsAndDoorsOffCull && tid == 10u && mfgQCull == 0 && trollCount > leanMinTrolls);
-        if (isValidRoomTag(c->roomId)) {
-            const dk2::CRoom *r = (const dk2::CRoom *) dk2::sceneObjects[c->roomId];
-            if (r && (r->typeId == kRoomLibrary || (r->typeId == kRoomWorkshop && !allowIdleWorkshopTrollCull))) continue;
+        // v30.0 Wave E16-P2-3: Physical tile checks (c->roomId can be 0 on researchers/crafters!).
+        if (isCreatureInOwnLibrary(cp->world, myTag, c)
+            || (!allowIdleWorkshopTrollCull && isCreatureInOwnWorkshop(cp->world, myTag, c))) {
+            continue;
         }
 
         int score = INT32_MIN;
@@ -1237,7 +1266,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         } else if (tid == 11 || tid == 39) {
             // v28.0 Phase B (B3) + F11 (#66): NEVER dismiss Salamanders on any lava/liquid map (hasLava || >=6%);
             // on completely dry maps only cull Lv1-2 surplus at full cap when an Elite Portal slot is needed & meleeCount >= 8!
-            if (tactics && tactics->passport.computed
+            if (tactics->passport.computed
                 && (tactics->passport.hasLava || tactics->passport.lavaWaterRatioPct >= 6)) {
                 continue;
             }
@@ -1246,7 +1275,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
             }
         } else if (tid == 24u /*Rogue*/) {
             // v29.0 A8-1: JuggernautTide culls low-level Rogues (24u) to free Portal slots for Black Knights & Bile Demons!
-            if (tactics && tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide
+            if (tactics->archetype == PlayerTactics::KeeperArchetype::JuggernautTide
                 && livingCombat >= 10 && c->level <= 2) {
                 score = 720 - (int) c->level * 120;
             }
@@ -1256,7 +1285,7 @@ char patch::smart_ai::tickSmartRosterCulling(dk2::MyComputerPlayer *cp, char ten
         // units (strictly protecting Lv4+, Warlock, Mistress, DarkAngel, Vampire, BlackKnight, BileDemon, Monk, Skeleton!)
         // so wage drops into CreateGold's payable zone instead of 45.5% 4P mutiny!
         int unitEffCull = effectiveUnitValue(tid, (int) c->level);
-        bool keepForLava = (tid == 11u && tactics && tactics->passport.computed && tactics->passport.hasLava);
+        bool keepForLava = (tid == 11u && tactics->passport.computed && tactics->passport.hasLava);
         // v29.0 A16-85: Never cull Lv1-2 Dark Elves (tid==6) from our own GuardPost (up to 3 snipers)
         // in ordinary ecoCullMode — prevents building GuardPost for 5.4k and immediately firing its own Dark Elves!
         bool keepOwnGuardDarkElf = (tid == 6u && hasGuardPost
@@ -1452,9 +1481,11 @@ char patch::smart_ai::tickDynamicImpControl(dk2::MyComputerPlayer *cp, char tend
         }
         return tendancySpeedLeft;
     }
+    // v30.0 Wave E16-P1-6: Stop MANA-VAMPIRE in combat — lower 12k-mana dynamic bypass from <7 to <5 while fighting!
+    int dynBypass12kCap = dynFighting ? 5 : 7;
     bool criticalLowImpBypass = (!tactics->situation.heartInDanger && recentSpawns300 < 5
                                  && ((dynLosses300 < 2
-                                      && ((currentImps < 7 && cp->cplayer->mana >= 12000)
+                                      && ((currentImps < dynBypass12kCap && cp->cplayer->mana >= 12000)
                                           || (currentImps < 5 && cp->cplayer->mana >= 5000)))
                                      || (dynLosses300 >= 2 && currentImps < 4 && cp->cplayer->mana >= 12000)));
     if (!dynDiscAllowed && !criticalLowImpBypass) {
@@ -1770,8 +1801,9 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
         return true;
     });
 
-    // Audit Fix (4.4): Peacetime Stray-Imp Rally runs BEFORE slap's early return on its own clean 90t timer
-    // (no longer dead code behind bestTarget + tick%90!) and NEVER pulls Imps mining Gold/Gems or claiming Mana Vaults!
+    // Audit Fix (4.4) + v30.0 Wave E16-P1-7: Peacetime Stray-Imp Rally runs BEFORE slap's early return on its own
+    // clean 90t timer; never select 0x4C / slap-protected Imps, never slap strayImp/0x4C/in-hand, and write slapProtect!
+    dk2::CCreature *strayImp = nullptr;
     if (tendancySpeedLeft > 0 && !hasRealCombatImpl(cp)
         && (tactics->lastImpRallyTick == 0u || tick < tactics->lastImpRallyTick
             || (tick - tactics->lastImpRallyTick) >= 90u)) {
@@ -1804,7 +1836,6 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
                 return false;
             };
             int impsAtBuild = 0;
-            dk2::CCreature *strayImp = nullptr;
             int bestStrayDistSq = 0;
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
                 if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) return true;
@@ -1813,7 +1844,9 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
                 if (dBld <= 5) { ++impsAtBuild; return true; }
                 if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) return true;
                 if (cp->cplayer->hasThingInHand(ic->f0_tagId) || (ic->stateFlags & 0x00200001u) != 0) return true;
-                if (isUnconsciousBody(ic) || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52) return true;
+                if (isUnconsciousBody(ic) || ic->cstate.currentStateId == 0x4C
+                    || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52) return true;
+                if (isSlapDropProtected(cp, ic, 100)) return true;
                 if (creatureHealthPercent(ic) < 70) return true;
                 if (wasRecentlyImpMoved(*tactics, ic->f0_tagId, tick, patch::smart_ai::impEvacuateWorkerCooldown())
                     || wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 120u)
@@ -1845,7 +1878,8 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
         }
     }
 
-    if (bestTarget && tendancySpeedLeft > 0) {
+    if (bestTarget && bestTarget != strayImp && bestTarget->cstate.currentStateId != 0x4C
+        && !cp->cplayer->hasThingInHand(bestTarget->f0_tagId) && tendancySpeedLeft > 0) {
         dk2::GameAction act{};
         act.data1 = bestTarget->f0_tagId;
         act.data2 = 0;
@@ -1855,6 +1889,8 @@ char patch::smart_ai::tickProWorkSlap(dk2::MyComputerPlayer *cp, char tendancySp
         if (cp->world->callActionHandler(&act) != 0) {
             tactics->lastWorkSlapTick = tick;
             ++tactics->workSlapCount;
+            recordTagCooldown(tactics->slapProtectCooldowns, 16, tactics->slapProtectCooldownNext,
+                              bestTarget->f0_tagId, tick, true);
             if (tactics->workSlapCount <= 5 || (tactics->workSlapCount % 20) == 0) {
                 aiLog("[smart_ai] pro-work-slap: player=%d tick=%u role=%s tag=%d(lv%d hp=%d%% st=%u lt=%u) total=%d",
                       (int) myTag, tick, bestRole, (int) bestTarget->f0_tagId,
@@ -2275,10 +2311,12 @@ char patch::smart_ai::detail::tickSmartImpDigFerry(dk2::MyComputerPlayer *cp, ch
         RoomInventory pChk;
         collectRoomInventory(cp, pChk);
         if (pChk.prison.rooms > 0 && pChk.prison.used < pChk.prison.capacity) {
-            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && !anyUnconsciousBody; ) {
+            int plGuardW1 = 0;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && !anyUnconsciousBody && plGuardW1 < 32; ++plGuardW1) {
                 auto *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!other) break;
-                pTag = other->nextIdx;
+                uint16_t nextP = other->nextIdx;
+                pTag = (nextP == pTag) ? 0u : nextP;
                 if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
                 for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                     if (!ec || isWorker(ec) || ec->f3C_health <= 0 || !isUnconsciousBody(ec) || ec->beingDragged != 0) continue;
@@ -2359,10 +2397,12 @@ char patch::smart_ai::detail::tickSmartImpDigFerry(dk2::MyComputerPlayer *cp, ch
 
     int visEnX[64], visEnY[64];
     int visEnCnt = 0;
-    for (uint16_t pTagE = cp->world->playerList.allocatedList; pTagE != 0 && visEnCnt < 64; ) {
+    int plGuardW2 = 0;
+    for (uint16_t pTagE = cp->world->playerList.allocatedList; pTagE != 0 && visEnCnt < 64 && plGuardW2 < 32; ++plGuardW2) {
         auto *otherE = (dk2::CPlayer *) getSceneObjectSafe(pTagE);
         if (!otherE) break;
-        pTagE = otherE->nextIdx;
+        uint16_t nextP = otherE->nextIdx;
+        pTagE = (nextP == pTagE) ? 0u : nextP;
         if (otherE == cp->cplayer || otherE->status != 0 || !cp->cplayer->fun_4BF390(otherE->f0_tagId)) continue;
         for (dk2::CCreature *ec : safeOwnedCreatures(otherE)) {
             if (!ec || isWorker(ec) || ec->f3C_health <= 0 || isUnconsciousBody(ec) || isEnemyHiddenOrCaptive(ec)) continue;

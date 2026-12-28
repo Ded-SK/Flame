@@ -616,7 +616,7 @@ namespace patch::smart_ai::detail {
                 bool hasWkspG = (cp->cplayer->findRoomOfType(CRoom_typeId_Workshop, &wkChkG) != 0
                                  && wkChkG && !wkChkG->destroyed && !wkChkG->beingDeleted);
                 bool fortReady = (patch::smart_ai::enableTraps() && hasWkspG)
-                                 ? (stats.doorCount >= 2 && stats.trapCount >= 4)
+                                 ? ((!patch::smart_ai::enableDoors() || stats.doorCount >= 2) && stats.trapCount >= 4)
                                  : (bb.avgCombatLevelX10 >= 32);
                 // v31.0 Wave E11-1: Trigger MagicFortressShift from t>=4500 with healed midgame army (not dead until 12k!)
                 triggerMet = (hasHorny && mana >= 115000)
@@ -1150,10 +1150,12 @@ namespace patch::smart_ai::detail {
         int sTierValuable = 0;
         int aTierValuable = 0;
         int totalVisibleHeroes = 0;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardT1 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardT1 < 32; ++plGuardT1) {
             auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!pl) break;
-            pTag = pl->nextIdx;
+            uint16_t nextP = pl->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (pl->f0_tagId != dk2::g_goodPlayerId) continue;
             forEachOwnedCreatureSafe(pl, [&](dk2::CCreature *hc) -> bool {
                 if (!hc || !hc->creatureData || hc->f3C_health <= 0) return true;
@@ -1392,13 +1394,13 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
     uint16_t myTag = cp->cplayer->f0_tagId;
 
     // ------------------------------------------------------------------------
-    // v29.0 A14-17 + A15+-1: Strictly fair (visGrid-only via enemyMemory!) Anti-Bunker Economic Strangle.
-    // Compares lastSeenHeartHealth against real refMaxHeartHp (initialHeartHealth or 250,000 -> 85% = 212,500)
-    // and checks uncaptured POIs fairly without ever reading enemy Heart/tiles through fog of war!
+    // v29.0 A14-17 + A15+-1 + v30.0 Wave E16-P0-1: Strictly fair (visGrid-only via enemyMemory!) Anti-Bunker
+    // Economic Strangle comparing real Crystal HP (CObject typeId==0x0D) against real refMaxHeartHp (85%)!
     const PlayerTactics::BeliefBlackboard &bb = refreshBeliefBlackboard(cp, *tactics);
     {
-        int refMaxHeartHp = (tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : 250000;
-        int hp85Threshold = (int) ((int64_t) refMaxHeartHp * 85 / 100);
+        int defaultMaxHeartHp = (tactics->initialHeartHealth > 0)
+                                ? tactics->initialHeartHealth
+                                : ((dk2::g_pObj6F2550 && dk2::g_pObj6F2550->f3FB > 0) ? dk2::g_pObj6F2550->f3FB : 4000);
         bool anyEnemyHeartHealthy = false;
         int bestEnemyArmy = 0, bestEnemyMaxLv = 1;
         for (int i = 0; i < 16; ++i) {
@@ -1408,6 +1410,8 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
             if (memObsCombat > bestEnemyArmy) bestEnemyArmy = memObsCombat;
             if (mem.obsMaxLevel > bestEnemyMaxLv) bestEnemyMaxLv = mem.obsMaxLevel;
             if (mem.hasDiscoveredHeart) {
+                int refMaxHeartHp = (mem.lastSeenHeartMaxHealth > 0) ? mem.lastSeenHeartMaxHealth : defaultMaxHeartHp;
+                int hp85Threshold = (int) ((int64_t) std::max(1, refMaxHeartHp) * 85 / 100);
                 if (mem.lastSeenHeartTick == 0u || mem.lastSeenHeartHealth >= hp85Threshold) {
                     anyEnemyHeartHealthy = true;
                 }
@@ -1472,10 +1476,12 @@ char patch::smart_ai::tickSmartBreachOrchestrator(dk2::MyComputerPlayer *cp, cha
             uint16_t tgtX = 0u, tgtY = 0u;
             uint16_t dropBaseX = 0u, dropBaseY = 0u;
             int bestRaidSc = INT32_MIN;
-            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+            int plGuardT2 = 0;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardT2 < 32; ++plGuardT2) {
                 dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!other) break;
-                pTag = other->nextIdx;
+                uint16_t nextP = other->nextIdx;
+                pTag = (nextP == pTag) ? 0u : nextP;
                 if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
                 uint16_t rTag = other->roomList;
                 for (int rg = 0; rg < 96 && isValidRoomTag(rTag); ++rg) {

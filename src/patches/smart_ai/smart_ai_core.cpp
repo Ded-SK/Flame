@@ -1999,10 +1999,12 @@ namespace patch::smart_ai::detail {
                                   int visW, int visH, int x, int y, int radius) {
         if (!cp || !cp->world || !cp->cplayer) return false;
         uint8_t reaperTid = cp->world->hornedReaperTypeId;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardC1 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardC1 < 32; ++plGuardC1) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
             for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                 if (ec && ec->f3C_health > 0 && isCreatureHornedReaper(cp->world, ec)) {
@@ -3039,6 +3041,10 @@ bool patch::smart_ai::enabled() {
     return true;
 }
 
+bool patch::smart_ai::multiplayerEnabled() {
+    return o_multiplayer.get();
+}
+
 bool patch::smart_ai::isActiveComputerPlayer(const dk2::CPlayer *player) {
     return player != nullptr && player->computerPlayerOn != 0 && player->pComputerPlayer != nullptr;
 }
@@ -3087,7 +3093,19 @@ void patch::smart_ai::onMatchStart(dk2::CWorld *world, bool isLoadedSave, const 
     if (dk2::MyResources_instance.gameCfg.levelName) {
         currentMap = dk2::MyResources_instance.gameCfg.levelName;
     }
+    // v30.0 Wave E16-P1-11: Preserve post-loadLevel g_aiState.tuned entries belonging to the same world!
+    std::vector<TunedPlayer> preservedTuned;
+    if (world) {
+        for (const TunedPlayer &entry : g_aiState.tuned) {
+            if (entry.cp && entry.cp->world == world) {
+                preservedTuned.push_back(entry);
+            }
+        }
+    }
     clearAllAiState(currentMap);
+    if (!preservedTuned.empty()) {
+        g_aiState.tuned = std::move(preservedTuned);
+    }
     g_aiState.matchStarted = (!currentMap.empty() && currentMap != L"FrontEnd3DLevel");
     g_aiState.lastWorldPtr = world;
     g_aiState.lastObservedWorldTick = world ? world->getGameTick() : 0u;
@@ -3766,15 +3784,17 @@ bool patch::smart_ai::isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2:
 int patch::smart_ai::getDungeonHeartHpPercent(dk2::MyComputerPlayer *cp) {
     if (!cp || !cp->cplayer) return 100;
     PlayerTactics *tactics = findOrCreateTactics(cp);
+    if (tactics) {
+        return computeOwnHeartHpPercent(cp, *tactics);
+    }
     dk2::CRoom *ownHeartRm = nullptr;
     if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) != 0
-        && ownHeartRm && !ownHeartRm->destroyed && ownHeartRm->health > 0) {
-        int observedMaxH = std::max(ownHeartRm->health, 4000);
-        if (tactics && observedMaxH > tactics->initialHeartHealth) {
-            tactics->initialHeartHealth = observedMaxH;
+        && ownHeartRm && !ownHeartRm->destroyed && !ownHeartRm->beingDeleted) {
+        int maxH = 4000;
+        int curH = readDungeonHeartCrystalHealth(ownHeartRm, maxH);
+        if (curH > 0) {
+            return std::clamp((int) ((int64_t) curH * 100 / std::max(1, maxH)), 0, 100);
         }
-        int denom = (tactics && tactics->initialHeartHealth > 0) ? tactics->initialHeartHealth : observedMaxH;
-        return std::clamp((int) ((int64_t) ownHeartRm->health * 100 / denom), 0, 100);
     }
     return 0;
 }
@@ -3933,7 +3953,14 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
                 if (isHeartRm || (!isBridgeRm && rDistSq <= 22 * 22)) {
                     ++curRooms;
                     curTotalRoomSlabs += std::max(0, (int) rm->size);
-                    int rHp = std::max(0, rm->health);
+                    int rHp = 0;
+                    if (isHeartRm) {
+                        int hMax = 4000;
+                        rHp = readDungeonHeartCrystalHealth(rm, hMax);
+                        if (hMax > tactics.initialHeartHealth) tactics.initialHeartHealth = hMax;
+                    } else {
+                        rHp = std::max(0, rm->health);
+                    }
                     curRoomHealthSum += (uint64_t) rHp;
                     if (isHeartRm) {
                         curHeartHp = rHp;
@@ -4026,10 +4053,12 @@ void patch::smart_ai::logReserveHold(dk2::MyComputerPlayer *cp, const ThreatScan
             if (possHeart) {
                 int pVisW = 0, pVisH = 0;
                 const std::vector<uint8_t> &pVis = getFairVisibilityGrid(cp, tactics, 3, 5, pVisW, pVisH);
-                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+                int plGuardC2 = 0;
+                for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardC2 < 32; ++plGuardC2) {
                     dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                     if (!other) break;
-                    pTag = other->nextIdx;
+                    uint16_t nextP = other->nextIdx;
+                    pTag = (nextP == pTag) ? 0u : nextP;
                     if (other == cp->cplayer || other->status != 0) continue;
                     if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
                     if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
@@ -4700,10 +4729,12 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
     int enemySumX = 0;
     int enemySumY = 0;
     if (visGridPtr && !visGridPtr->empty()) {
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardC3 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardC3 < 32; ++plGuardC3) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0) continue;
             if (!cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             uint16_t cTag = other->ownedCreature_first;
@@ -4794,10 +4825,12 @@ int patch::smart_ai::computeTacticalDropPositions(dk2::MyComputerPlayer *cp,
         if (threatOnOwn && tactics) {
             int visWP = 0, visHP = 0;
             const std::vector<uint8_t> &visGridP = getFairVisibilityGrid(cp, *tactics, 3, 5, visWP, visHP);
-            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0u; ) {
+            int plGuardC4 = 0;
+            for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0u && plGuardC4 < 32; ++plGuardC4) {
                 dk2::CPlayer *othP = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!othP) break;
-                pTag = othP->nextIdx;
+                uint16_t nextP = othP->nextIdx;
+                pTag = (nextP == pTag) ? 0u : nextP;
                 if (othP == cp->cplayer || othP->status != 0 || !isHostileKeeperId(cp, othP->f0_tagId)) continue;
                 if (othP->creaturePossessed > 0u && othP->creaturePossessed < 4096u
                     && dk2::sceneObjectsPresent[othP->creaturePossessed]) {
@@ -4999,10 +5032,12 @@ const uint8_t *patch::smart_ai::detail::computeLocalWalkDist(
 
     // Pre-mark locked doors & live-visible hostile doors inside the 25x25 window (O(doors), zero Fog-of-War X-ray!)
     uint8_t doorBlocked[25 * 25] = {};
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardC5 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardC5 < 32; ++plGuardC5) {
         auto *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!pl) break;
-        pTag = pl->nextIdx;
+        uint16_t nextP = pl->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         uint16_t dTag = pl->ownedDoor_first;
         for (int g = 0; g < 128 && dTag > 0; ++g) {
             auto *dr = (dk2::CDoor *) getSceneObjectSafe(dTag);

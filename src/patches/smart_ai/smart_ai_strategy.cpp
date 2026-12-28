@@ -148,10 +148,12 @@ namespace patch::smart_ai::detail {
                                             const std::vector<uint8_t> &visGrid, int visW, int visH,
                                             const dk2::Pos2us *heart, int radius) {
         if (!cp || !cp->cplayer || !cp->world || !heart) return false;
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardSt1 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardSt1 < 32; ++plGuardSt1) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
             for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                 if (!isLivingCombatCreature(ec)) continue;
@@ -2714,10 +2716,13 @@ namespace patch::smart_ai::detail {
                              ? findBestSafeOwnRoom(cp, CRoom_typeId_Casino, true, false, hotPoints, hotCount, tick)
                              : nullptr;
         dk2::CRoom *freeLair = findBestSafeOwnRoom(cp, CRoom_typeId_unk_2, true, false, hotPoints, hotCount, tick);
-        // v29.0 A7-2 + A16-35 (Payday Express): Locate funded DungeonHeart & Treasury holding ACTUAL gold
-        // (binary-verified PayState 0x004723E8: CRoom::field_49_union_start uint32_t gold > 0)!
+        // v29.0 A7-2 + A16-35 + v30.0 Wave E16-P2-1: Locate funded DungeonHeart & nearest-to-Heart Treasury
+        // holding ACTUAL gold >= req (stops ferrying veterans 56 tiles to a conquered distant depot!).
         dk2::CRoom *goldTreasury = nullptr;
         uint32_t bestTreasuryGold = 0u;
+        dk2::CRoom *fundedTreas[16] = {};
+        uint32_t fundedTreasGold[16] = {};
+        int fundedTreasCount = 0;
         dk2::CRoom *heartRoomMood = nullptr;
         uint32_t heartStoredGold = 0u;
         forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *rm) {
@@ -2731,6 +2736,11 @@ namespace patch::smart_ai::detail {
                 // mood-treasury NEVER drops unpaid creatures 20x into an empty 0g Home Treasury when gold sits in a depot!
                 uint32_t tg = getRoomStoredGold(rm);
                 if (tg > 0u) {
+                    if (fundedTreasCount < 16) {
+                        fundedTreas[fundedTreasCount] = rm;
+                        fundedTreasGold[fundedTreasCount] = tg;
+                        ++fundedTreasCount;
+                    }
                     if (!goldTreasury || tg > bestTreasuryGold) {
                         goldTreasury = rm;
                         bestTreasuryGold = tg;
@@ -2740,9 +2750,24 @@ namespace patch::smart_ai::detail {
         });
         auto pickFundedPayRoom = [&](int wageNeed) -> dk2::CRoom * {
             uint32_t req = (uint32_t) std::max(1, wageNeed);
-            // v31.0 Wave E12-6: Strictly prefer funded goldTreasury over heartRoomMood so creatures walk
-            // directly onto Treasury gold piles instead of bouncing around DungeonHeart perimeter!
-            if (goldTreasury && bestTreasuryGold >= req) return goldTreasury;
+            // v31.0 Wave E12-6 + v30.0 Wave E16-P2-1: Pick the NEAREST-to-Heart Treasury holding >= req gold
+            // (fallback to Heart >= req, then max-gold Treasury, then Heart > 0).
+            dk2::CRoom *nearestFunded = nullptr;
+            int bestHeartDist = INT32_MAX;
+            uint32_t nearestGold = 0u;
+            for (int ti = 0; ti < fundedTreasCount; ++ti) {
+                if (fundedTreasGold[ti] < req) continue;
+                int dH = heartRoomMood
+                         ? std::max(std::abs((int) fundedTreas[ti]->centrePos.x - (int) heartRoomMood->centrePos.x),
+                                    std::abs((int) fundedTreas[ti]->centrePos.y - (int) heartRoomMood->centrePos.y))
+                         : 0;
+                if (!nearestFunded || dH < bestHeartDist || (dH == bestHeartDist && fundedTreasGold[ti] > nearestGold)) {
+                    nearestFunded = fundedTreas[ti];
+                    bestHeartDist = dH;
+                    nearestGold = fundedTreasGold[ti];
+                }
+            }
+            if (nearestFunded) return nearestFunded;
             if (heartRoomMood && heartStoredGold >= req) return heartRoomMood;
             if (goldTreasury && bestTreasuryGold > 0u) return goldTreasury;
             if (heartRoomMood && heartStoredGold > 0u) return heartRoomMood;
@@ -2790,8 +2815,10 @@ namespace patch::smart_ai::detail {
                 if (alreadyDone) continue;
                 if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                 if (c->isInBattleFlag != 0 || isUnconsciousBody(c) || c->cstate.currentStateId == 76) continue;
-                // Strict CTA (0x00100000) + combat-zone (r<=8) + Dying/Unconscious/Hand guards!
-                if ((c->stateFlags & 0x00308001u) != 0) continue;
+                // v30.0 Wave E16-P0-5: Separate StateFlags1_CallToArms (0x00100000) from hard InHand|Pit|Dying
+                // (0x00208001) so unpaid angry rear-base units can still get paid during long offensive CTAs!
+                if ((c->stateFlags & 0x00208001u) != 0) continue;
+                bool hasCtaFlag = ((c->stateFlags & 0x00100000u) != 0u);
                 if (patch::smart_ai::isCreatureInCombatPit(c)) continue;
                 if (c->cstate.currentStateId == 51 || c->cstate.currentStateId == 52) continue;
                 bool allowAngryOutOfRec = (c->cstate.anger.state >= 1 && creatureHealthPercent(c) >= 40);
@@ -2806,7 +2833,7 @@ namespace patch::smart_ai::detail {
                 // v29.0 A16-35 (Payday Express): Proactively ferry creatures ALREADY walking for Payday (state 0xBB)
                 // when gold exists and walk distance beats 40t drop-stun (>=7 slow / >=10 fast), saving 20-40s!
                 bool isGoingForPayday = (c->cstate.currentStateId == 0xBB);
-                if (peacePaydayExpressOk && !isSkeletonCreature(c) && c->paymentNeeded > 0
+                if (peacePaydayExpressOk && !hasCtaFlag && !isSkeletonCreature(c) && c->paymentNeeded > 0
                     && (isGoingForPayday || c->paymentAttempts > 0 || c->cstate.anger.state >= 1)
                     && c->lastDroppedCounter >= 50u
                     && cp->cplayer->money >= std::max(1, (int) c->paymentNeeded)) {
@@ -2846,15 +2873,30 @@ namespace patch::smart_ai::detail {
                         && (c->paymentAttempts > 0 || c->cstate.anger.state >= 1)
                         && cp->cplayer->money >= std::max(100, (int) c->paymentNeeded)
                         && payRmFallback && !isPhysicallyInRoom(c, payRmFallback)) {
-                        if (distantOffCtaMood) {
-                            if (tactics.lastE12MoodSkipLogTick == 0u || tick < tactics.lastE12MoodSkipLogTick
-                                || (tick - tactics.lastE12MoodSkipLogTick) >= 600u) {
-                                tactics.lastE12MoodSkipLogTick = tick;
-                                aiLog("[smart_ai] [e12-mood-treasury] player=%d tick=%u action=skip-off-cta tag=%d wage=%d anger=%d",
-                                      (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId,
-                                      (int) c->paymentNeeded, (int) c->cstate.anger.state);
+                        if (distantOffCtaMood || hasCtaFlag) {
+                            // v30.0 Wave E16-P0-5: Fix RICH-MUTINY during long offensive CTAs strictly for
+                            // rear-base unpaid angry/payAttempts>=2 units (frontline fighters are NEVER touched!).
+                            int cxM = (int) (c->f16_pos.x >> 12), cyM = (int) (c->f16_pos.y >> 12);
+                            int dHeartM = heartRoomMood
+                                          ? std::max(std::abs(cxM - (int) heartRoomMood->centrePos.x),
+                                                     std::abs(cyM - (int) heartRoomMood->centrePos.y))
+                                          : 999;
+                            int dPayM = std::max(std::abs(cxM - (int) payRmFallback->centrePos.x),
+                                                 std::abs(cyM - (int) payRmFallback->centrePos.y));
+                            bool inRearBaseForPay = (hotCount == 0 || !isNearAnyHotPoint(c, hotPoints, hotCount, 12))
+                                                    && (dHeartM <= 18 || dPayM <= 14);
+                            bool urgentRearPayOk = (c->cstate.anger.state >= 1 || c->paymentAttempts >= 2)
+                                                   && inRearBaseForPay;
+                            if (!urgentRearPayOk) {
+                                if (tactics.lastE12MoodSkipLogTick == 0u || tick < tactics.lastE12MoodSkipLogTick
+                                    || (tick - tactics.lastE12MoodSkipLogTick) >= 600u) {
+                                    tactics.lastE12MoodSkipLogTick = tick;
+                                    aiLog("[smart_ai] [e12-mood-treasury] player=%d tick=%u action=skip-off-cta tag=%d wage=%d anger=%d",
+                                          (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId,
+                                          (int) c->paymentNeeded, (int) c->cstate.anger.state);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         int sc = 450 + (int) c->cstate.anger.state * 80;
                         if (sc > bestMoodScore) {
@@ -2862,6 +2904,7 @@ namespace patch::smart_ai::detail {
                         }
                         continue;
                     }
+                    if (hasCtaFlag) continue;
                     // v29.0 Stage 2 (#36) + v30.0 Wave E4a-7 (S8-01): Use physical tile check isPhysicallyInRoom
                     // for ALL mood rooms (Temple/Torture/Hatchery/Casino/Lair) — fixes c->roomId == 0 2,084x loop!
                     if ((temple && isPhysicallyInRoom(c, temple))
@@ -3014,10 +3057,12 @@ namespace patch::smart_ai::detail {
         if (alarmSource && alarmX > 0 && alarmY > 0) {
             uint16_t bestKeeper = 0u;
             int bestDSq = 16 * 16;
-            for (uint16_t pTag = world->playerList.allocatedList; pTag != 0u; ) {
+            int plGuardSt2 = 0;
+            for (uint16_t pTag = world->playerList.allocatedList; pTag != 0u && plGuardSt2 < 32; ++plGuardSt2) {
                 dk2::CPlayer *pl = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                 if (!pl) break;
-                pTag = pl->nextIdx;
+                uint16_t nextP = pl->nextIdx;
+                pTag = (nextP == pTag) ? 0u : nextP;
                 if (pl->status != 0 || pl->f0_tagId == goodId || pl->f0_tagId == dk2::g_neutralPlayerId) continue;
                 for (dk2::CCreature *ec : safeOwnedCreatures(pl)) {
                     if (!ec || ec->f3C_health <= 0 || isUnconsciousBody(ec)) continue;
@@ -4256,7 +4301,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
                                   && stats.combatCount >= 6
                                   && cp->cplayer->fun_4BAB20(CRoom_typeId_TortureRoom) == 3
                                   && !isRoomBuildDisabled(cp, CRoom_typeId_TortureRoom)
-                                  && stats.doorCount >= 2 && cp->cplayer->money < 14000);
+                                  && (!enableDoors() || stats.doorCount >= 2) && cp->cplayer->money < 14000);
     if (inquisitorTortureHold) {
         protectedReserve = std::max(protectedReserve, 13500);
     }
@@ -4267,7 +4312,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
     bool softFlankFortBudget = false;
     if (spendableGold <= 0 && !inquisitorTortureHold
         && stats.ticksToPayday > 450 && cp->cplayer->money >= 2500
-        && (stats.doorCount < 2 || stats.trapCount < 3)) {
+        && ((enableDoors() && stats.doorCount < 2) || (enableTraps() && stats.trapCount < 3))) {
         spendableGold = 1500;
         softFlankFortBudget = true;
     }
@@ -4321,7 +4366,7 @@ char patch::smart_ai::tickSmartChokepointDefense(dk2::MyComputerPlayer *cp, char
         && (tactics->chokepoints.size() >= 4u || tactics->wideBreachCount > 0)) {
         effectiveMaxTrapsForDoorInterleave = std::min(16, effectiveMaxTrapsForDoorInterleave + 4);
     }
-    bool deferDoorForTraps = smartTrapChains()
+    bool deferDoorForTraps = enableTraps() && smartTrapChains()
                              && stats.doorCount >= 2
                              && stats.trapCount < std::min(effectiveMaxTrapsForDoorInterleave, stats.doorCount * 2);
     int effectiveMaxDoors = enableDoors()

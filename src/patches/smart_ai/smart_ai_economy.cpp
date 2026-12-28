@@ -686,9 +686,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     }
                 }
             }
+            int lv4InLibAfter = lv4InLibPre - (cInLibNow ? 1 : 0);
             bool needThisLv4InLib = (lvl >= 4 && (isWarlock || isHeroWizard(c))
                                      && hasFreeLibraryBookcaseSlotCached(cp)
-                                     && lv4InLibPre < std::max(1, unifiedLibQuotaArena));
+                                     && lv4InLibAfter < std::max(1, unifiedLibQuotaArena));
             bool allowExcessVeteranPit = (pitCount > 0 && lvl >= 4 && !cInLibNow && !needThisLv4InLib
                                           && resLeftAfter >= unifiedLibQuotaArena);
             if (needThisLv4InLib
@@ -1140,7 +1141,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                     && lv4WarlocksInLib < std::max(1, unifiedLibQuotaArena)) {
                     forEachOwnRoom(cp->cplayer, [&](dk2::CRoom *lr) {
                         if (!hasFreeLibForGrad && lr && !lr->destroyed && !lr->beingDeleted
-                            && lr->typeId == CRoom_typeId_Library && lr->functional != 0 && roomHasFreeSpot(lr)) {
+                            && lr->typeId == CRoom_typeId_Library && lr->functional != 0
+                            && roomHasFreeSpot(lr) && roomHasFreeBookcaseSlot(cp->world, lr)) {
                             hasFreeLibForGrad = true;
                         }
                     });
@@ -1258,7 +1260,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                                 uint16_t nextLb = lib->playerRoomListNodeY;
                                 if (!lib->destroyed && !lib->beingDeleted && lib->playerId == cp->cplayer->f0_tagId
                                     && lib->typeId == CRoom_typeId_Library && lib->functional != 0
-                                    && roomHasFreeSpot(lib)
+                                    && roomHasFreeSpot(lib) && roomHasFreeBookcaseSlot(cp->world, lib)
                                     && findValidRoomDropTile(cp->world, cp->cplayer->f0_tagId, c, lib, destX, destY)) {
                                     destName = "Library";
                                     break;
@@ -1539,7 +1541,8 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
     // once any Pit is running (occ >= 2) or on pitCount == 0, strictly preserve 1 macro slot for dig/expansion!
     if (softReserveOneSlot) {
         bool allowTwoPitMoves = false;
-        if (pitCount > 0 && tactics->adaptedPressureLevel < 2) {
+        // v30.0 Wave E16-P1-1: Allow atomic 0->2 launch of an empty CombatPit in peace even under press=2!
+        if (pitCount > 0) {
             for (int pi = 0; pi < pitCount; ++pi) {
                 int mCapChk = 0, rCapChk = 0;
                 inspectRoomRoles(cp, combatPits[pi], mCapChk, rCapChk);
@@ -1603,9 +1606,10 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
                 int pitMinLvl = 99;
                 int pitMaxLvl = 0;
                 inspectRoomRoles(cp, pit, meleeCnt, rangedCnt, &pitMinLvl, &pitMaxLvl);
-                // Include same-tick (dt=0t) queued drops into this Pit!
+                // Include same-tick (dt=0t) queued drops into this Pit (skip already-counted occupants)!
                 for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
                     if (sameTickDrops[stdi].pitTag != pit->f0_tagId) continue;
+                    if (sameTickDrops[stdi].creature && isActiveOrFreshPitOccupant(cp, sameTickDrops[stdi].creature, pit)) continue;
                     if (sameTickDrops[stdi].role == DropRole::RangedOrMagic) ++rangedCnt;
                     else ++meleeCnt;
                     if (sameTickDrops[stdi].level < pitMinLvl) pitMinLvl = sameTickDrops[stdi].level;
@@ -1779,6 +1783,7 @@ char patch::smart_ai::dispatchSmartArenaTraining(dk2::MyComputerPlayer *cp, char
             }
             for (int stdi = 0; stdi < sameTickDropCount; ++stdi) {
                 if (sameTickDrops[stdi].pitTag != chosenRoom->f0_tagId) continue;
+                if (sameTickDrops[stdi].creature && isActiveOrFreshPitOccupant(cp, sameTickDrops[stdi].creature, chosenRoom)) continue;
                 if (sameTickDrops[stdi].role == DropRole::RangedOrMagic) ++preOccR;
                 else ++preOccM;
                 if (!e7CompatPrimary && sameTickDrops[stdi].creature) {
@@ -3005,17 +3010,19 @@ char patch::smart_ai::tickSmartResourceManagement(dk2::MyComputerPlayer *cp, cha
         bool combat5ImpHold = (!heartInDanger && !emCtaLossBrake && emLosses300 >= 2 && emLosses300 <= 4
                                && currentImps < 5 && cp->cplayer->mana >= 25000
                                && !isHornyManaBankingActive(cp, tactics, tick));
+        // v30.0 Wave E16-P1-6: Stop MANA-VAMPIRE in combat — lower 12k-mana emergency bypass from <7 to <5 while fighting!
+        int emBypass12kCap = fighting ? 5 : 7;
         bool criticalZeroImp = !emCtaLossBrake && !emLowManaBrake
                                && ((currentImps <= 2 && cp->cplayer->mana >= 3000)
                                    || peaceImpRecover
                                    || combat5ImpHold
                                    || (!heartInDanger && emLosses300 < 2
                                        && ((currentImps < 4 && cp->cplayer->mana >= 5000)
-                                           || (currentImps < 7 && cp->cplayer->mana >= 12000)))
+                                           || (currentImps < emBypass12kCap && cp->cplayer->mana >= 12000)))
                                    || (!heartInDanger && emLosses300 >= 2
                                        && currentImps < 4 && cp->cplayer->mana >= 12000));
         int effMinFloor = criticalZeroImp
-                          ? std::max(minFloor, (emLosses300 >= 2 && !peaceImpRecover) ? (combat5ImpHold ? 5 : 4) : 7)
+                          ? std::max(minFloor, (emLosses300 >= 2 && !peaceImpRecover) ? (combat5ImpHold ? 5 : 4) : emBypass12kCap)
                           : minFloor;
         int emImpTarget = std::min(effMinFloor, (int) cp->maximumImps);
         if (emImpTarget > 0 && currentImps < emImpTarget && !emCtaLossBrake && !emLowManaBrake

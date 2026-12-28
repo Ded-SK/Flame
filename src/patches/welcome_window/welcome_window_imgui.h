@@ -16,6 +16,7 @@ namespace patch::welcome_window {
     void destroy(void *ptr);
 
     ImTextureID LoadTextureFromBuffer(void* data, size_t size, SIZE& texSize);
+    void ReleaseTexture(ImTextureID tex);
 
 }
 

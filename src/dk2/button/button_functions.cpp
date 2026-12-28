@@ -1111,8 +1111,9 @@ namespace {
         dk2::MyPlayerConfig &cfg = dk2::g_MyPlayerConfig_instance_arr[slot];
         if ((cfg.flags & 7) != 1) return 0;
 
-        if (patch::smart_ai::enabled()) {
-            // Smart AI active: lock Skirmish/MP AI selector exclusively to Ded_AI_v26 (slot 0 -> baked index 8)
+        if (patch::smart_ai::enabled()
+            && (front->_tableTy != 16 || patch::smart_ai::multiplayerEnabled())) {
+            // Smart AI active: lock Skirmish/MP AI selector exclusively to Ded_AI_v30 (slot 0 -> baked index 8)
             *(DWORD *) cfg.name_or_aiId = 0;
             btn->f30_arg = (uint32_t *) 8;
             return 0;
@@ -1144,7 +1145,8 @@ int __cdecl dk2::Button_changeAiType_rightClick(int a1, int a2, CFrontEndCompone
 }
 
 uint8_t *__cdecl dk2::MyMbStringList_idx1091_getMbString(uint32_t strId) {
-    if (strId >= 1604u && strId <= 1612u && patch::smart_ai::enabled()) {
+    if (strId >= 1604u && strId <= 1612u && patch::smart_ai::enabled()
+        && (CFrontEndComponent_instance._tableTy != 16 || patch::smart_ai::multiplayerEnabled())) {
         static uint8_t s_dedAiMb[64] = {};
         static bool s_dedAiReady = false;
         if (!s_dedAiReady) {

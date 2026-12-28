@@ -344,10 +344,12 @@ int patch::smart_ai::computeBurstDefenseBonus(dk2::MyComputerPlayer *cp,
     bool possessedAssassin = false;
     bool enemyReaperNearThreat = !heartUnderAttack
                                  && isVisibleEnemyReaperNear(cp, visGrid, visW, visH, (int) threatX, (int) threatY, 9);
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && !possessedAssassin; ) {
+    int plGuardD1 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && !possessedAssassin && plGuardD1 < 32; ++plGuardD1) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextP = other->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         if (other == cp->cplayer || other->status != 0) continue;
         if (!isHostileKeeperId(cp, other->f0_tagId)) continue;
         if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
@@ -1107,10 +1109,12 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                 int doorHDy = dy - (int) heart->y;
                 int doorHDistSq = doorHDx * doorHDx + doorHDy * doorHDy;
                 if (doorHDistSq <= 16 * 16) {
-                    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+                    int plGuardD2 = 0;
+                    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardD2 < 32; ++plGuardD2) {
                         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
                         if (!other) break;
-                        pTag = other->nextIdx;
+                        uint16_t nextP = other->nextIdx;
+                        pTag = (nextP == pTag) ? 0u : nextP;
                         if (other == cp->cplayer || other->status != 0 || !isHostileKeeperId(cp, other->f0_tagId)) continue;
                         if (other->creaturePossessed > 0u && other->creaturePossessed < 4096u
                             && dk2::sceneObjectsPresent[other->creaturePossessed]) {
@@ -1173,10 +1177,12 @@ char patch::smart_ai::tickSmartTacticalDoors(dk2::MyComputerPlayer *cp, char ten
                 }
                 if (trapsInside >= 2) {
                     int enemiesInside = 0;
-                    for (uint16_t pTagK = cp->world->playerList.allocatedList; pTagK != 0; ) {
+                    int plGuardD3 = 0;
+                    for (uint16_t pTagK = cp->world->playerList.allocatedList; pTagK != 0 && plGuardD3 < 32; ++plGuardD3) {
                         dk2::CPlayer *op = (dk2::CPlayer *) getSceneObjectSafe(pTagK);
                         if (!op) break;
-                        pTagK = op->nextIdx;
+                        uint16_t nextP = op->nextIdx;
+                        pTagK = (nextP == pTagK) ? 0u : nextP;
                         if (op == cp->cplayer || op->status != 0 || !cp->cplayer->fun_4BF390(op->f0_tagId)) continue;
                         for (dk2::CCreature *ec : safeOwnedCreatures(op)) {
                             if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec)
@@ -1426,8 +1432,10 @@ char patch::smart_ai::tickSmartGraveyardVampires(dk2::MyComputerPlayer *cp, char
         if (cp->cplayer->hasThingInHand(ic->f0_tagId)) continue;
         if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) continue;
         if ((ic->stateFlags & 0x00200001u) != 0 || isUnconsciousBody(ic)
+            || ic->cstate.currentStateId == 0x4C
             || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52
             || ic->cstate.currentStateId == 193) continue;
+        if (isSlapDropProtected(cp, ic, 100)) continue;
         if (creatureHealthPercent(ic) < 75) continue;
         if (hotCount > 0 && isNearAnyHotPoint(ic, hotPoints, hotCount, 3)) continue;
         bool impRecent = false;
@@ -2025,10 +2033,12 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
     bool bestNeedsLv4Imp = false;
     bool bestStrictExact = false;
 
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardD4 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardD4 < 32; ++plGuardD4) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextP = other->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
 
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
@@ -3459,7 +3469,8 @@ char patch::smart_ai::tickSmartBridgeBuilder(dk2::MyComputerPlayer *cp, char ten
             forEachOwnedCreatureSafe(cp->cplayer, [&](dk2::CCreature *ic) -> bool {
                 if (!ic || !isWorker(ic) || ic->f3C_health <= 0 || !ic->_belongsTo((int16_t) myTag)) return true;
                 if (cp->cplayer->hasThingInHand(ic->f0_tagId) || isImpCarryingCargo(ic)) return true;
-                if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0) return true;
+                if ((ic->stateFlags & 0x00200001u) != 0 || ic->isInBattleFlag != 0
+                    || ic->cstate.currentStateId == 0x4C || isSlapDropProtected(cp, ic, 100)) return true;
                 if (creatureHealthPercent(ic) < 80) return true;
                 if ((int) ic->level > bestImpLv) { bestImpLv = (int) ic->level; hopImp = ic; }
                 return true;
@@ -4008,10 +4019,12 @@ char patch::smart_ai::tickSmartSpecialActivation(dk2::MyComputerPlayer *cp, char
     int bestSnipeScore = INT32_MIN;
     int bestSnipeLevel = 0;
     if (haveKillBox) {
-        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+        int plGuardD5 = 0;
+        for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardD5 < 32; ++plGuardD5) {
             dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
             if (!other) break;
-            pTag = other->nextIdx;
+            uint16_t nextP = other->nextIdx;
+            pTag = (nextP == pTag) ? 0u : nextP;
             if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
             for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
                 if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;
@@ -4300,10 +4313,12 @@ char patch::smart_ai::tickSmartBridgeTrap(dk2::MyComputerPlayer *cp, char tendan
     };
     std::vector<VisEnemyPt> enemies;
     enemies.reserve(32);
-    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0; ) {
+    int plGuardD6 = 0;
+    for (uint16_t pTag = cp->world->playerList.allocatedList; pTag != 0 && plGuardD6 < 32; ++plGuardD6) {
         dk2::CPlayer *other = (dk2::CPlayer *) getSceneObjectSafe(pTag);
         if (!other) break;
-        pTag = other->nextIdx;
+        uint16_t nextP = other->nextIdx;
+        pTag = (nextP == pTag) ? 0u : nextP;
         if (other == cp->cplayer || !cp->cplayer->fun_4BF390(other->f0_tagId)) continue;
         for (dk2::CCreature *ec : safeOwnedCreatures(other)) {
             if (!ec->creatureData || ec->f3C_health <= 0 || isWorker(ec)) continue;

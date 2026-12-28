@@ -1088,7 +1088,7 @@ namespace patch::smart_ai::detail {
         if (ic->draggingId != 0 || ic->carryingId != 0 || ic->isInBattleFlag != 0) return true;
         if ((ic->stateFlags & 0x00200001u) != 0) return true;
         uint32_t st = ic->cstate.currentStateId;
-        if (st == 0xD8 || st == 0xD9 || st == 51 || st == 52 || st == 193) return true;
+        if (st == 0x4C || st == 0xD8 || st == 0xD9 || st == 51 || st == 52 || st == 193) return true;
         // v30.0 Wave E15-P1-3: Sync 210u haul shield window in isImpOnProtectedTask when dragging or hp >= 75%!
         uint32_t haulProtWin = (ic->draggingId != 0 || creatureHealthPercent(ic) >= 75) ? 210u : 135u;
         for (const RecentImpMove &rm : tactics.rescueImpCooldowns) {
@@ -1116,8 +1116,10 @@ namespace patch::smart_ai::detail {
                 && c->f3C_health > 0
                 && c->_belongsTo((int16_t) myTag)
                 && !cp->cplayer->hasThingInHand(c->f0_tagId)
+                && !isSlapDropProtected(cp, c, 100)
                 && (!tactics ? (c->carryingId == 0 && c->draggingId == 0 && c->isInBattleFlag == 0
                                 && (c->stateFlags & 0x00200001u) == 0
+                                && c->cstate.currentStateId != 0x4C
                                 && c->cstate.currentStateId != 51 && c->cstate.currentStateId != 52
                                 && c->cstate.currentStateId != 193 && !isUnconsciousBody(c))
                              : !isImpOnProtectedTask(*tactics, c, tick))
@@ -3569,20 +3571,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
     // v29.0 Stage 2 (#35) + A5-2 (#1): Run Deathball detector & Last-Stand CTA at ANY Heart HP%
     // (previously gated behind heartHpPct >= 55, disabling Last-Stand CTA exactly when the Heart was dying!).
     if (enemyCount >= 3 && (!ctaActive || tactics->fairCtaIsDefense)) {
+        // v30.0 Wave E16-P0-1: Real Dungeon Heart Crystal HP% SSOT (CObject typeId == 0x0D)!
         dk2::CRoom *ownHeartRm = nullptr;
-        int heartHpPct = 0;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm) != 0
-            && ownHeartRm && !ownHeartRm->destroyed && ownHeartRm->health > 0) {
-            // Audit Fix (4.3): Floor initialHeartHealth at stock DK2 Heart max HP (4000) so loading a save
-            // with an already-damaged Heart never falsely reports 100% HP!
-            int observedMaxH = std::max(ownHeartRm->health, 4000);
-            if (observedMaxH > tactics->initialHeartHealth) {
-                tactics->initialHeartHealth = observedMaxH;
-            }
-            if (tactics->initialHeartHealth > 0) {
-                heartHpPct = std::clamp((int) ((int64_t) ownHeartRm->health * 100 / tactics->initialHeartHealth), 0, 100);
-            }
-        }
+        (void) cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &ownHeartRm);
+        int heartHpPct = computeOwnHeartHpPercent(cp, *tactics);
         int visKeeperEnemyCnt = 0;
         int visKeeperEnemyPwr = 0;
         int visMaxEnLv = 1;
@@ -4111,12 +4103,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
         && (tactics->lastVolleyDropTick == 0u || tick < tactics->lastVolleyDropTick
             || (tick - tactics->lastVolleyDropTick) >= 150u)) {
         // Find densest enemy cluster in dHeart in [11..18] (or any dHeart <= 18 if Heart < 55% HP)
-        int volleyHeartHp = 100;
-        dk2::CRoom *vHeartRm = nullptr;
-        if (cp->cplayer->findRoomOfType(CRoom_typeId_DungeonHeart, &vHeartRm) != 0
-            && vHeartRm && !vHeartRm->destroyed && tactics->initialHeartHealth > 0) {
-            volleyHeartHp = std::clamp((int) ((int64_t) vHeartRm->health * 100 / tactics->initialHeartHealth), 0, 100);
-        }
+        // v30.0 Wave E16-P0-1: Real Dungeon Heart Crystal HP% SSOT (CObject typeId == 0x0D)!
+        int volleyHeartHp = computeOwnHeartHpPercent(cp, *tactics);
         int bestClusterX = -1, bestClusterY = -1, bestClusterCnt = 0;
         for (int ei = 0; ei < enemyCount; ++ei) {
             int dH = std::max(std::abs(enemies[ei].x - heartX), std::abs(enemies[ei].y - heartY));
@@ -4289,6 +4277,7 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 // minSnipeDist 4 -> 6, sniperCd 240t -> 330t (450t for ShadowRaider to stop 43.6/slot spam!).
                 int mistressHpFloor = (syn.assassinWeight >= 55) ? 82 : 75;
                 if (!a.pickable || a.isScout || a.busyEco || a.hpPct < mistressHpFloor) continue;
+                if (isWoundedRecoveryActive(cp, a.c)) continue;
                 bool healthyMistress = (a.c->typeId == 4 /*Mistress*/ && a.hpPct >= mistressHpFloor);
                 if (!healthyMistress && a.hpPct < 75) continue;
                 if (a.isBackliner && !healthyMistress) continue;
@@ -4450,7 +4439,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     if (!ic->_belongsTo((int16_t) myTag) || cp->cplayer->hasThingInHand(ic->f0_tagId)) return true;
                     if (ic->carryingId != 0 || ic->draggingId != 0 || ic->isInBattleFlag != 0) return true;
                     if ((ic->stateFlags & 0x00200001u) != 0 || isUnconsciousBody(ic)
+                        || ic->cstate.currentStateId == 0x4C
                         || ic->cstate.currentStateId == 51 || ic->cstate.currentStateId == 52) return true;
+                    if (isSlapDropProtected(cp, ic, 100)) return true;
                     if (creatureHealthPercent(ic) < 75) return true;
                     if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, 120u)
                         || wasRecentlyImpMoved(*tactics, ic->f0_tagId, tick, patch::smart_ai::impEvacuateWorkerCooldown())) return true;

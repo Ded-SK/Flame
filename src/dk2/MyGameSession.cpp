@@ -237,6 +237,7 @@ int dk2::MyGameSession::tick(int a2_isNeedBlt) {
                 if (this->pWorld && (hadRestartAction || (preTickVal > 5u && this->pWorld->getGameTick() <= 1u))) {
                     patch::resetEngineGameplayFixes();
                     patch::live_hud::onMatchStart(this->pWorld, false);
+                    patch::smart_ai::onMatchStart(this->pWorld, false, nullptr);
                 }
                 patch::tickEngineGameplayFixes(this->pWorld);
                 patch::smart_ai::tickHumanPlayerTelemetry(this->pWorld);
