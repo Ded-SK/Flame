@@ -1840,17 +1840,19 @@ char patch::smart_ai::tickStragglerSelfPreserve(dk2::MyComputerPlayer *cp, char 
 
                     // v16.0 Phase 1 + v26.0 Wave 4H-A (#71): Stop sabotaging our own CTA waves & imp-room-raid Imps!
                     if (worker) {
-                        // v28.0 Phase F3 + F9 (#44): Protect Imps actively dragging OR on fresh 90t rescue/prisoner-haul!
-                        bool onRescueMissionW = (c->draggingId != 0 && hpPct > 45);
+                        // v28.0 Phase F3 + F9 (#44) + v30.0 Wave E14-5a: Extend rescue/prisoner-haul shield to 210u
+                        // strictly when (draggingId != 0 || hpPct >= 75); wounded Imps (<= 50% HP) ALWAYS evacuate!
+                        bool onRescueMissionW = (c->draggingId != 0 && hpPct > 50);
                         if (!onRescueMissionW && hpPct > 50) {
+                            uint32_t haulWinW = (c->draggingId != 0 || hpPct >= 75) ? 210u : 90u;
                             for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
-                                if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                                if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulWinW) {
                                     onRescueMissionW = true;
                                     break;
                                 }
                             }
                             for (const RecentImpMove &rm : tactics->prisonerImpCooldowns) {
-                                if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                                if (rm.used && rm.tag == c->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulWinW) {
                                     onRescueMissionW = true;
                                     break;
                                 }
@@ -2796,21 +2798,49 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                         continue;
                     }
                 }
-                // v29.0 A4-1 + A6-8: Narrow level0Rescue to hp <= 28% for valuable units (Lv>=3 / Elite / effVal>=900),
-                // AND enforce 120u CD whenever already in woundedRecovery (kills Lv1 Goblin 46-65t Hatchery ping-pong!).
+                // v29.0 A4-1 + A6-8 + v30.0 Wave E14-8 (Heart-Siege Pull-Out Cascade Calibration):
+                // NEVER touch level0Rescue for HP <= 22%! At a falling/besieged Heart (heartHp <= 50% && dHeart <= 8),
+                // hold non-VIP (level < 6 && !isElite) pull-outs in 23..35% HP so we don't shatter the tank wall!
+                int heartHpPullE14 = (dHeart <= 8) ? getDungeonHeartHpPercent(cp) : 100;
+                bool heartSiegeNonVipHold = (dHeart <= 8 && heartHpPullE14 <= 50
+                                             && !a.isElite && a.level < 6
+                                             && a.hpPct >= 23 && a.hpPct <= 35);
                 int unitPwr1v1 = rawPower1v1(a.c->typeId, a.level);
                 bool valuableForFastSave = (a.level >= 3 || a.isElite || effectiveUnitValue(a.c->typeId, a.level) >= 900);
                 bool level0Rescue = valuableForFastSave
-                                    && ((a.hpPct <= 25)
-                                        || (a.isBackliner && unitPwr1v1 <= 500 && a.hpPct <= 28
+                                    && ((a.hpPct <= 22)
+                                        || (!heartSiegeNonVipHold && a.hpPct <= 25)
+                                        || (!heartSiegeNonVipHold && a.isBackliner && unitPwr1v1 <= 500 && a.hpPct <= 28
                                             && countEnemiesWithin(a.x, a.y, 1, false, true) > 0));
                 if (!level0Rescue && !baitedIntoAmbush) {
+                    if (heartSiegeNonVipHold) {
+                        if (tactics->lastE14CascadeSplitLogTick == 0u || tick < tactics->lastE14CascadeSplitLogTick
+                            || (tick - tactics->lastE14CascadeSplitLogTick) >= 180u) {
+                            tactics->lastE14CascadeSplitLogTick = tick;
+                            aiLog("[smart_ai] e14-cascade-split: player=%d tick=%u held heart-siege non-VIP tag=%d lv=%d hp=%d%% heartHp=%d%% dHeart=%d [e14-cascade-split]",
+                                  (int) myTag, tick, (int) a.c->f0_tagId, a.level, a.hpPct, heartHpPullE14, dHeart);
+                        }
+                        continue;
+                    }
                     bool heavyClashOrHome = (tactics->situation.fightingCount >= 6 || dHeart <= 12);
                     if (heavyClashOrHome && tactics->lastPullOutTick != 0u && tick >= tactics->lastPullOutTick
                         && (tick - tactics->lastPullOutTick) < 30u) {
+                        if (a.hpPct >= 23 && a.hpPct <= 35
+                            && (tactics->lastE14CascadeSplitLogTick == 0u || tick < tactics->lastE14CascadeSplitLogTick
+                                || (tick - tactics->lastE14CascadeSplitLogTick) >= 180u)) {
+                            tactics->lastE14CascadeSplitLogTick = tick;
+                            aiLog("[smart_ai] e14-cascade-split: player=%d tick=%u throttled cascade tag=%d lv=%d hp=%d%% dHeart=%d [e14-cascade-split]",
+                                  (int) myTag, tick, (int) a.c->f0_tagId, a.level, a.hpPct, dHeart);
+                        }
                         continue;
                     }
                     if (!a.isBackliner && a.hpPct > 25 && localAllies <= 3 && heavyClashOrHome) {
+                        if (tactics->lastE14CascadeSplitLogTick == 0u || tick < tactics->lastE14CascadeSplitLogTick
+                            || (tick - tactics->lastE14CascadeSplitLogTick) >= 180u) {
+                            tactics->lastE14CascadeSplitLogTick = tick;
+                            aiLog("[smart_ai] e14-cascade-split: player=%d tick=%u held tank-wall tag=%d lv=%d hp=%d%% allies=%d [e14-cascade-split]",
+                                  (int) myTag, tick, (int) a.c->f0_tagId, a.level, a.hpPct, localAllies);
+                        }
                         continue;  // Keep frontline tank wall intact instead of cascading 11 pull-outs in 100t!
                     }
                 }
@@ -2986,28 +3016,46 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (ic->f0_tagId == tactics->lastImpDecoyTag && tick < tactics->lastImpDecoyProtectUntil) return true;
                 uint32_t impSaveCd = (ihp <= 65) ? 90u : 150u;
                 if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, ic->f0_tagId, tick, impSaveCd)) return true;
-                // v28.0 Phase F1/F3 + F9 (#44) + v29.0 A11-7: Check BOTH rescueImpCooldowns & prisonerImpCooldowns
-                // (no if (!onRescueOrHaul) skip!) with 90t freshRescueDropStun at ihp >= 70 matching Lv1-3 floor!
+                // v28.0 Phase F1/F3 + F9 (#44) + v29.0 A11-7 + v30.0 Wave E14-5a:
+                // Extend rescueImpCooldowns & prisonerImpCooldowns shield from 135u -> 210u STRICTLY when
+                // (draggingId != 0 || ihp >= 75); wounded Imps (ihp <= 50) ALWAYS evacuate immediately!
+                uint32_t haulShieldImpWin = (ic->draggingId != 0 || ihp >= 75) ? 210u : 135u;
                 bool onRescueOrHaul = false;
                 bool freshRescueDropStun = false;
                 for (const RecentImpMove &rm : tactics->rescueImpCooldowns) {
-                    if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 135u) {
+                    if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulShieldImpWin) {
                         onRescueOrHaul = true;
                         if ((tick - rm.tick) < 90u) freshRescueDropStun = true;
                         break;
                     }
                 }
                 for (const RecentImpMove &rm : tactics->prisonerImpCooldowns) {
-                    if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 135u) {
+                    if (rm.used && rm.tag == ic->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulShieldImpWin) {
                         onRescueOrHaul = true;
                         if ((tick - rm.tick) < 90u) freshRescueDropStun = true;
                         break;
                     }
                 }
-                if (ic->draggingId != 0 && ihp > 50) return true;
-                if (onRescueOrHaul) {
+                if (ic->draggingId != 0 && ihp > 50) {
+                    if (tactics->lastE14HaulShieldLogTick == 0u || tick < tactics->lastE14HaulShieldLogTick
+                        || (tick - tactics->lastE14HaulShieldLogTick) >= 240u) {
+                        tactics->lastE14HaulShieldLogTick = tick;
+                        aiLog("[smart_ai] e14-haul-shield: player=%d tick=%u src=imp-emerg-drag imp=%d hp=%d%% [e14-haul-shield]",
+                              (int) myTag, tick, (int) ic->f0_tagId, ihp);
+                    }
+                    return true;
+                }
+                if (onRescueOrHaul && ihp > 50) {
                     if (ic->level >= 4 && ihp > 50) return true;
-                    if (ic->level < 4 && freshRescueDropStun && ihp >= 70) return true;
+                    if (ic->level < 4 && (freshRescueDropStun || ihp >= 75) && ihp >= 70) {
+                        if (tactics->lastE14HaulShieldLogTick == 0u || tick < tactics->lastE14HaulShieldLogTick
+                            || (tick - tactics->lastE14HaulShieldLogTick) >= 240u) {
+                            tactics->lastE14HaulShieldLogTick = tick;
+                            aiLog("[smart_ai] e14-haul-shield: player=%d tick=%u src=imp-emerg-210u imp=%d hp=%d%% win=%ut [e14-haul-shield]",
+                                  (int) myTag, tick, (int) ic->f0_tagId, ihp, haulShieldImpWin);
+                        }
+                        return true;
+                    }
                     if (ic->level < 4) {
                         int enR1 = countEnemiesWithin(ix, iy, 1, false, false);
                         int enR2 = countEnemiesWithin(ix, iy, 2, false, false);
@@ -3097,7 +3145,19 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (&a == &tc || !a.pickable || !a.isBackliner || a.isScout) continue;
                 if (a.c->turncoatTimer != 0) continue;
                 if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 120u)) continue;
-                if (std::max(std::abs(a.x - tc.x), std::abs(a.y - tc.y)) > 2) continue;
+                int dTc = std::max(std::abs(a.x - tc.x), std::abs(a.y - tc.y));
+                if (dTc > 2) continue;
+                // v30.0 Wave E14-3c: Respect lastDroppedCounter >= 45u and !sniperDropImmunity unless traitor is at r <= 1!
+                if (dTc > 1 && (a.c->lastDroppedCounter < 45u
+                                || wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 45u))) {
+                    if (tactics->lastE14LockSyncLogTick == 0u || tick < tactics->lastE14LockSyncLogTick
+                        || (tick - tactics->lastE14LockSyncLogTick) >= 240u) {
+                        tactics->lastE14LockSyncLogTick = tick;
+                        aiLog("[smart_ai] e14-lock-sync: player=%d tick=%u src=anti-turncoat tag=%d dropAge=%u dTc=%d [e14-lock-sync]",
+                              (int) myTag, tick, (int) a.c->f0_tagId, (unsigned) a.c->lastDroppedCounter, dTc);
+                    }
+                    continue;
+                }
                 int sc = a.level * 60 + (a.isElite ? 200 : 0) + (100 - a.hpPct);
                 if (sc > tcScore) {
                     tcScore = sc;
@@ -3378,6 +3438,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 tactics->lastWorkSlapTick = tick;
                 slappedMistressTagThisTick = c->f0_tagId;
                 recordTagCooldown(tactics->combatMicroCooldowns, 64, tactics->combatMicroCooldownNext,
+                                  c->f0_tagId, tick, true);
+                // v30.0 Wave E14-1: Record into dedicated LRU slapProtectCooldowns[16] (80u shield across ALL droppers!)
+                recordTagCooldown(tactics->slapProtectCooldowns, 16, tactics->slapProtectCooldownNext,
                                   c->f0_tagId, tick, true);
                 --tendancySpeedLeft;
                 aiLog("[smart_ai] combat-micro: player=%d tick=%u action=%s tag=%d type=%u lvl=%d hp=%d%%",
@@ -3725,13 +3788,47 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 int dropsDone = 0;
                 int maxHeartDrops = std::min<int>(6, (int) tendancySpeedLeft);
                 // Pass 1: Synchronized 1-tile Corner Cannon for ALL pickable Backliners/Casters FIRST!
+                // v30.0 Wave E14-7 (Corner-Cannon Safety): Require ownHealthyPwr * 3 >= visKeeperEnemyPwr || heartHpPct <= 40,
+                // countEnemiesWithin(cx, cy, 2) == 0 before EVERY drop, hpPct >= 72, and lastDroppedCounter >= 45u!
                 if (tactics->heartCannonX > 2 && tactics->heartCannonY > 2) {
                     int cx = (int) tactics->heartCannonX;
                     int cy = (int) tactics->heartCannonY;
-                    for (const AllyInfo &a : allies) {
+                    bool cannonPowerSafe = (ownHealthyPwr * 3 >= visKeeperEnemyPwr || heartHpPct <= 40);
+                    if (!cannonPowerSafe) {
+                        if (tactics->lastE14CannonSafeLogTick == 0u || tick < tactics->lastE14CannonSafeLogTick
+                            || (tick - tactics->lastE14CannonSafeLogTick) >= 240u) {
+                            tactics->lastE14CannonSafeLogTick = tick;
+                            aiLog("[smart_ai] e14-cannon-safe: player=%d tick=%u held corner(%d,%d) ownPwr=%d enPwr=%d heartHp=%d%% [e14-cannon-safe]",
+                                  (int) myTag, tick, cx, cy, ownHealthyPwr, visKeeperEnemyPwr, heartHpPct);
+                        }
+                    } else for (const AllyInfo &a : allies) {
                         if (dropsDone >= maxHeartDrops || tendancySpeedLeft <= 0) break;
-                        if (!a.pickable || !a.isBackliner || a.isScout || a.inRecovery || a.hpPct < 55) continue;
+                        if (!a.pickable || !a.isBackliner || a.isScout || a.hpPct < 72) continue;
+                        // v30.0 Wave E14-2b: Respect BOTH a.inRecovery AND isWoundedRecoveryActive(cp, a.c)!
+                        bool recovActiveC = a.inRecovery || isWoundedRecoveryActive(cp, a.c);
+                        if (recovActiveC) {
+                            if (!a.inRecovery && (tactics->lastE14RecovHoldLogTick == 0u || tick < tactics->lastE14RecovHoldLogTick
+                                                  || (tick - tactics->lastE14RecovHoldLogTick) >= 240u)) {
+                                tactics->lastE14RecovHoldLogTick = tick;
+                                aiLog("[smart_ai] e14-recov-hold: player=%d tick=%u src=heart-corner-cannon tag=%d hp=%d%% [e14-recov-hold]",
+                                      (int) myTag, tick, (int) a.c->f0_tagId, a.hpPct);
+                            }
+                            continue;
+                        }
                         if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+                        // v30.0 Wave E14-1: Unified Slap-Drop shield
+                        if (a.c->f0_tagId == slappedMistressTagThisTick
+                            || isSlapDropProtected(cp, a.c, heartHpPct)) continue;
+                        // v30.0 Wave E14-7: Verify corner tile has 0 visible enemies within r <= 2 before EVERY drop!
+                        if (countEnemiesWithin(cx, cy, 2, false, false) > 0) {
+                            if (tactics->lastE14CannonSafeLogTick == 0u || tick < tactics->lastE14CannonSafeLogTick
+                                || (tick - tactics->lastE14CannonSafeLogTick) >= 240u) {
+                                tactics->lastE14CannonSafeLogTick = tick;
+                                aiLog("[smart_ai] e14-cannon-safe: player=%d tick=%u corner(%d,%d) enemy-in-r2 aborted [e14-cannon-safe]",
+                                      (int) myTag, tick, cx, cy);
+                            }
+                            break;
+                        }
                         int dToCorner = std::max(std::abs(a.x - cx), std::abs(a.y - cy));
                         if (dToCorner <= 1) continue;  // Already stacked in active cannon corner!
                         // v28.0 Phase D (D7): Do NOT yank a caster who is ALREADY standing safely in the Heart hall
@@ -3743,9 +3840,8 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             && hasHeartLineOfSight(a.x, a.y, enCx, enCy)) {
                             continue;
                         }
-                        // v29.0 A15-11 + A15+-4: Unconditional 35t drop-stun guard (kills dt=1t defender->heart-corner-cannon!),
-                        // plus 50t guard when no melee is on the caster!
-                        if (a.c->lastDroppedCounter < 35u) continue;
+                        // v29.0 A15-11 + A15+-4 + v30.0 Wave E14-7: Unconditional 45t drop-stun guard!
+                        if (a.c->lastDroppedCounter < 45u) continue;
                         if (!enemyOnCaster && a.c->lastDroppedCounter < 50u) continue;
                         uint32_t cannonCd = enemyOnCaster ? 130u : 150u;
                         if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, cannonCd)) continue;
@@ -3760,61 +3856,116 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                             invalidateTickCaches(cp);
                             ++dropsDone;
                             --tendancySpeedLeft;
-                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-corner-cannon tag=%d type=%d lvl=%d hp=%d%% -> corner(%d,%d) heartHp=%d%% enPwr=%d/own=%d",
+                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-corner-cannon tag=%d type=%d lvl=%d hp=%d%% -> corner(%d,%d) heartHp=%d%% enPwr=%d/own=%d [e14-cannon-safe]",
                                   (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
                                   a.level, a.hpPct, cx, cy, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
                         }
                     }
                 }
                 // Pass 2: Pull remaining melee fighters to flank around the Heart
-                // v29.0 A4-1 (#46 + #55): NEVER touch fighters already in battle (isInBattleFlag != 0) or
-                // already within cheb<=5 of target; 180u CD kills 594x heart-tank-drop -> heart-tank-drop drop-stun loop!
+                // v29.0 A4-1 (#46 + #55) + v30.0 Wave E14-1/E14-2a/E14-2b/E14-6:
+                // Anti-Trickle: at heartHp >= 40% && totalHealthyOwn > 2, never trickle <3 tanks into enPwr >= ownNearPwr * 3!
+                int totalHealthyOwnH = 0;
+                int ownNearHeartPwrH = 0;
+                int readyHeartTanksH = 0;
+                bool hasPrimaryTankHeart = hasHealthyPrimaryMeleeTank(cp);
                 for (const AllyInfo &a : allies) {
-                    if (dropsDone >= maxHeartDrops || tendancySpeedLeft <= 0) break;
-                    if (!a.pickable || a.isBackliner || a.isScout || a.inRecovery || a.hpPct < 60) continue;
-                    if (a.c->isInBattleFlag != 0) continue;
-                    // v29.0 A15-11 (P1 #8): Symmetry with MyComputerPlayer.cpp:234 — never double-drop-stun a fresh defender!
-                    if (a.c->lastDroppedCounter < 50u) continue;
-                    if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
-                    int dCurH = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
-                    if (dCurH <= 6) continue;  // Already fighting/staging at the Heart!
-                    if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 180u)) continue;
-                    int bestHX = -1, bestHY = -1, bestHSc = INT32_MIN;
-                    bool overwhelmingHeartEnemy = (visKeeperEnemyPwr > ownHealthyPwr * 3 / 2 && heartHpPct >= 80);
-                    for (int dy = -5; dy <= 5; ++dy) {
-                        for (int dx = -5; dx <= 5; ++dx) {
-                            int cheb = std::max(std::abs(dx), std::abs(dy));
-                            if (cheb < 2 || cheb > 4) continue;
-                            int tx = heartX + dx, ty = heartY + dy;
-                            if (!isValidOwnDropTile(a.c, tx, ty)) continue;
-                            if (countEnemiesWithin(tx, ty, 0) > 0) continue;
-                            // v29.0 A16-40 (Lanchester Anti-Trickle): When outnumbered >1.5x at a healthy Heart,
-                            // never drop 1 tank into r<=2 of >=3 enemies (40t drop-stun -> instant melt!).
-                            int enR2H = countEnemiesWithin(tx, ty, 2, false, false);
-                            if (overwhelmingHeartEnemy && enR2H >= 3) continue;
-                            int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
-                            int sc = 120 - std::abs(dToEn - (overwhelmingHeartEnemy ? 4 : 3)) * 18 - cheb * 6
-                                     - enR2H * 35;
-                            if (sc > bestHSc) {
-                                bestHSc = sc;
-                                bestHX = tx;
-                                bestHY = ty;
-                            }
+                    if (!a.isScout && !a.inRecovery && !isWoundedRecoveryActive(cp, a.c) && a.hpPct >= 60) {
+                        ++totalHealthyOwnH;
+                        if (std::max(std::abs(a.x - heartX), std::abs(a.y - heartY)) <= 10) {
+                            ownNearHeartPwrH += effectiveTeamCombatPower(a.c, ownMeleeScreen >= 3);
+                        }
+                        if (a.pickable && !a.isBackliner && a.c->isInBattleFlag == 0
+                            && a.c->lastDroppedCounter >= 50u && a.c->typeId != 7u && a.c->typeId != 12u
+                            && std::max(std::abs(a.x - heartX), std::abs(a.y - heartY)) > 6
+                            && !wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 180u)) {
+                            ++readyHeartTanksH;
                         }
                     }
-                    if (bestHX >= 0 && safeMoveCreatureToTile(cp, a.c, (uint16_t) bestHX, (uint16_t) bestHY, "heart-tank-drop")) {
-                        tactics->lastCombatMicroTick = tick;
-                        ++tactics->combatMicroDrops;
-                        recordTagCooldown(tactics->combatMicroCooldowns, 64,
-                                          tactics->combatMicroCooldownNext, a.c->f0_tagId, tick, true);
-                        recordTagCooldown(tactics->sniperDropImmunity,
-                                          tactics->sniperDropImmunityNext, a.c->f0_tagId, tick, true);
-                        invalidateTickCaches(cp);
-                        ++dropsDone;
-                        --tendancySpeedLeft;
-                        aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-tank-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) heartHp=%d%% enPwr=%d/own=%d",
-                              (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
-                              a.level, a.hpPct, bestHX, bestHY, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
+                }
+                bool antiTrickleBlockH = (heartHpPct >= 40 && totalHealthyOwnH > 2
+                                          && visKeeperEnemyPwr >= std::max(1, ownNearHeartPwrH) * 3
+                                          && readyHeartTanksH < 3);
+                if (antiTrickleBlockH) {
+                    if (tactics->lastE14AntiTrickleLogTick == 0u || tick < tactics->lastE14AntiTrickleLogTick
+                        || (tick - tactics->lastE14AntiTrickleLogTick) >= 240u) {
+                        tactics->lastE14AntiTrickleLogTick = tick;
+                        aiLog("[smart_ai] e14-anti-trickle: player=%d tick=%u held trickle ready=%d healthyOwn=%d enPwr=%d ownNear=%d heartHp=%d%% [e14-anti-trickle]",
+                              (int) myTag, tick, readyHeartTanksH, totalHealthyOwnH, visKeeperEnemyPwr, ownNearHeartPwrH, heartHpPct);
+                    }
+                } else for (int tankPass = 0; tankPass < 2 && dropsDone < maxHeartDrops && tendancySpeedLeft > 0; ++tankPass) {
+                    // Pass 0: primary melee tanks (and Lv4+ Mistresses); Pass 1: fragile Lv1-3 Mistresses (only >=80% HP if needed)
+                    for (const AllyInfo &a : allies) {
+                        if (dropsDone >= maxHeartDrops || tendancySpeedLeft <= 0) break;
+                        if (!a.pickable || a.isBackliner || a.isScout || a.hpPct < 60) continue;
+                        bool recovActiveT = a.inRecovery || isWoundedRecoveryActive(cp, a.c);
+                        if (recovActiveT) {
+                            if (!a.inRecovery && (tactics->lastE14RecovHoldLogTick == 0u || tick < tactics->lastE14RecovHoldLogTick
+                                                  || (tick - tactics->lastE14RecovHoldLogTick) >= 240u)) {
+                                tactics->lastE14RecovHoldLogTick = tick;
+                                aiLog("[smart_ai] e14-recov-hold: player=%d tick=%u src=heart-tank-drop tag=%d hp=%d%% [e14-recov-hold]",
+                                      (int) myTag, tick, (int) a.c->f0_tagId, a.hpPct);
+                            }
+                            continue;
+                        }
+                        if (a.c->isInBattleFlag != 0) continue;
+                        if (a.c->lastDroppedCounter < 50u) continue;
+                        if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
+                        // v30.0 Wave E14-1: Unified Slap-Drop shield
+                        if (a.c->f0_tagId == slappedMistressTagThisTick
+                            || isSlapDropProtected(cp, a.c, heartHpPct)) continue;
+                        // v30.0 Wave E14-6: Deprioritize fragile Lv1-3 Dark Mistress as primary tank & require HP >= 80%
+                        bool fragileMistressH = (a.c->typeId == CCreature_typeId_DarkMistress && a.level <= 3);
+                        if (hasPrimaryTankHeart && fragileMistressH) {
+                            if (tankPass == 0) {
+                                noteE14MistressGuard(cp, a.c, "heart-tank-defer");
+                                continue;
+                            }
+                            if (a.hpPct < 80) {
+                                noteE14MistressGuard(cp, a.c, "heart-tank-hp80");
+                                continue;
+                            }
+                        } else if (tankPass == 1) {
+                            continue;
+                        }
+                        int dCurH = std::max(std::abs(a.x - heartX), std::abs(a.y - heartY));
+                        if (dCurH <= 6) continue;  // Already fighting/staging at the Heart!
+                        if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 180u)) continue;
+                        int bestHX = -1, bestHY = -1, bestHSc = INT32_MIN;
+                        bool overwhelmingHeartEnemy = (visKeeperEnemyPwr > ownHealthyPwr * 3 / 2 && heartHpPct >= 80);
+                        for (int dy = -5; dy <= 5; ++dy) {
+                            for (int dx = -5; dx <= 5; ++dx) {
+                                int cheb = std::max(std::abs(dx), std::abs(dy));
+                                if (cheb < 2 || cheb > 4) continue;
+                                int tx = heartX + dx, ty = heartY + dy;
+                                if (!isValidOwnDropTile(a.c, tx, ty)) continue;
+                                if (countEnemiesWithin(tx, ty, 0) > 0) continue;
+                                int enR2H = countEnemiesWithin(tx, ty, 2, false, false);
+                                if (overwhelmingHeartEnemy && enR2H >= 3) continue;
+                                int dToEn = std::abs(tx - enCx) + std::abs(ty - enCy);
+                                int sc = 120 - std::abs(dToEn - (overwhelmingHeartEnemy ? 4 : 3)) * 18 - cheb * 6
+                                         - enR2H * 35;
+                                if (sc > bestHSc) {
+                                    bestHSc = sc;
+                                    bestHX = tx;
+                                    bestHY = ty;
+                                }
+                            }
+                        }
+                        if (bestHX >= 0 && safeMoveCreatureToTile(cp, a.c, (uint16_t) bestHX, (uint16_t) bestHY, "heart-tank-drop")) {
+                            tactics->lastCombatMicroTick = tick;
+                            ++tactics->combatMicroDrops;
+                            recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                                              tactics->combatMicroCooldownNext, a.c->f0_tagId, tick, true);
+                            recordTagCooldown(tactics->sniperDropImmunity,
+                                              tactics->sniperDropImmunityNext, a.c->f0_tagId, tick, true);
+                            invalidateTickCaches(cp);
+                            ++dropsDone;
+                            --tendancySpeedLeft;
+                            aiLog("[smart_ai] combat-micro: player=%d tick=%u action=heart-tank-drop tag=%d type=%d lvl=%d hp=%d%% -> (%d,%d) heartHp=%d%% enPwr=%d/own=%d",
+                                  (int) myTag, tick, (int) a.c->f0_tagId, (int) a.c->typeId,
+                                  a.level, a.hpPct, bestHX, bestHY, heartHpPct, visKeeperEnemyPwr, ownHealthyPwr);
+                        }
                     }
                 }
                 if (dropsDone > 0) return tendancySpeedLeft;
@@ -3868,8 +4019,20 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     int maxSnap = std::min<int>(3 - pinningTanks, (int) tendancySpeedLeft);
                     for (const AllyInfo &a : allies) {
                         if (snapDropped >= maxSnap || tendancySpeedLeft <= 0) break;
-                        if (!a.pickable || a.isBackliner || a.isScout || a.busyEco || a.inRecovery || a.hpPct < 75) continue;
-                        if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0) continue;
+                        if (!a.pickable || a.isBackliner || a.isScout || a.busyEco || a.hpPct < 75) continue;
+                        // v30.0 Wave E14-2b: Respect BOTH a.inRecovery AND isWoundedRecoveryActive(cp, a.c)!
+                        if (a.inRecovery || isWoundedRecoveryActive(cp, a.c)) {
+                            if (!a.inRecovery && (tactics->lastE14RecovHoldLogTick == 0u || tick < tactics->lastE14RecovHoldLogTick
+                                                  || (tick - tactics->lastE14RecovHoldLogTick) >= 240u)) {
+                                tactics->lastE14RecovHoldLogTick = tick;
+                                aiLog("[smart_ai] e14-recov-hold: player=%d tick=%u src=hero-snap-drop tag=%d hp=%d%% [e14-recov-hold]",
+                                      (int) myTag, tick, (int) a.c->f0_tagId, a.hpPct);
+                            }
+                            continue;
+                        }
+                        if (a.c->isInBattleFlag != 0 || a.c->lastDroppedCounter < 50u || a.c->speedChangeTimer != 0
+                            || a.c->f0_tagId == slappedMistressTagThisTick
+                            || isSlapDropProtected(cp, a.c, 100)) continue;
                         if (a.c->typeId == 7u || a.c->typeId == 12u) continue;
                         if (std::max(std::abs(a.x - hero.x), std::abs(a.y - hero.y)) <= 4) continue;
                         if (wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 151u)
@@ -3993,18 +4156,26 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                     int maxVolley = std::min<int>(3, (int) tendancySpeedLeft);
                     for (const AllyInfo &a : allies) {
                         if (volleyDropped >= maxVolley || tendancySpeedLeft <= 0) break;
-                        if (!a.pickable || !a.isBackliner || a.isScout || a.busyEco || a.inRecovery || a.hpPct < 55) continue;
+                        if (!a.pickable || !a.isBackliner || a.isScout || a.busyEco || a.hpPct < 55) continue;
+                        // v30.0 Wave E14-2b: Respect BOTH a.inRecovery AND isWoundedRecoveryActive(cp, a.c)!
+                        if (a.inRecovery || isWoundedRecoveryActive(cp, a.c)) {
+                            if (!a.inRecovery && (tactics->lastE14RecovHoldLogTick == 0u || tick < tactics->lastE14RecovHoldLogTick
+                                                  || (tick - tactics->lastE14RecovHoldLogTick) >= 240u)) {
+                                tactics->lastE14RecovHoldLogTick = tick;
+                                aiLog("[smart_ai] e14-recov-hold: player=%d tick=%u src=volley-drop tag=%d hp=%d%% [e14-recov-hold]",
+                                      (int) myTag, tick, (int) a.c->f0_tagId, a.hpPct);
+                            }
+                            continue;
+                        }
                         if (isProtectedResearcher(cp, a.c)) continue;
                         if (std::max(std::abs(a.x - bestClusterX), std::abs(a.y - bestClusterY)) <= 6) continue;
                         if (wasTagOnCooldown(tactics->combatMicroCooldowns, 64, a.c->f0_tagId, tick, 90u)
                             || wasTagOnCooldown(tactics->sniperDropImmunity, a.c->f0_tagId, tick, 151u)
                             || wasTagOnCooldown(tactics->roleMicroCooldowns, a.c->f0_tagId, tick, 90u)
                             || wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
-                        // v31.0 Wave E10a: Never pick up a freshly slapped speed-buffed Mistress (0 slap->drop ping-pong!).
+                        // v30.0 Wave E14-1: Unified Slap-Drop shield (LRU slapProtectCooldowns 80u + speedChangeTimer)
                         if (a.c->f0_tagId == slappedMistressTagThisTick
-                            || a.c->speedChangeTimer != 0
-                            || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
-                                && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
+                            || isSlapDropProtected(cp, a.c, 100)) continue;
                         int slot = (bileDemonNear && (volleyDropped & 1) == 1 && vTileX[1] >= 0) ? 1 : 0;
                         int tx = vTileX[slot], ty = vTileY[slot];
                         if (!isValidOwnDropTile(a.c, tx, ty)) continue;
@@ -4104,11 +4275,10 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
                 if (!healthyMistress && a.hpPct < 75) continue;
                 if (a.isBackliner && !healthyMistress) continue;
                 if (a.role != DropRole::Melee && !healthyMistress) continue;
-                // v27.0 + v29.0 A16-37/38: Never sniper-drop Lv1 fodder, Goblins/Fireflies, or slap-speed-buffed Mistresses!
+                // v27.0 + v29.0 A16-37/38 + v30.0 Wave E14-1: Unified Slap-Drop shield!
                 if (a.c->typeId == 7u || a.c->typeId == 12u || a.level < 2) continue;
-                if (a.c->speedChangeTimer != 0
-                    || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
-                        && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
+                if (a.c->f0_tagId == slappedMistressTagThisTick
+                    || isSlapDropProtected(cp, a.c, 100)) continue;
                 // Don't feed Lv1 goblins to Lv5+ enemies — send real combat tanks!
                 if (tgt.level >= 5 && a.level < 3 && !a.isElite) continue;
                 if (wasRecentlyEvacuated(*tactics, a.c->f0_tagId, tick)) continue;
@@ -4362,11 +4532,9 @@ char patch::smart_ai::tickProCombatUnitMicro(dk2::MyComputerPlayer *cp, char ten
             if (wasTagOnCooldown(tactics->arenaCreatureCooldowns,
                                  (int) (sizeof(tactics->arenaCreatureCooldowns) / sizeof(tactics->arenaCreatureCooldowns[0])),
                                  a.c->f0_tagId, tick, 180u)) continue;
-            // v31.0 Wave E10a: Never proxy-drop a freshly slapped speed-buffed Mistress (0 cta-mistress-slap->proxy-drop!).
+            // v30.0 Wave E10a + E14-1: Unified Slap-Drop shield (LRU slapProtectCooldowns 80u + speedChangeTimer)!
             if (a.c->f0_tagId == slappedMistressTagThisTick
-                || a.c->speedChangeTimer != 0
-                || (a.c->lastSlapTick > 0 && tick >= (uint32_t) a.c->lastSlapTick
-                    && (tick - (uint32_t) a.c->lastSlapTick) < 80u)) continue;
+                || isSlapDropProtected(cp, a.c, 100)) continue;
             if ((a.c->typeId == 5 /*Warlock*/ || a.c->typeId == 34 /*Almeric*/)
                 && isSpellPendingResearch(cp, kSpellHeal)) continue;
             if (countEnemiesWithin(a.x, a.y, 2, false, true) > 0) continue;

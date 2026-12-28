@@ -186,6 +186,8 @@ namespace dk2 {
             }
             bool allowPitPull = patch::smart_ai::enabled()
                                 && (patch::smart_ai::smartArenaTactics() || heartUnderAttack);
+            bool hasPrimaryTanksDef = patch::smart_ai::enabled()
+                                      && patch::smart_ai::hasHealthyPrimaryMeleeTank(cp);
             for(
                     i_creature = (CCreature *) sceneObjects[cp->cplayer->ownedCreature_first];
                     i_creature;
@@ -203,8 +205,15 @@ namespace dk2 {
                              && i_creature->_belongsTo(cp->cplayer->f0_tagId);
                 char v25 = g_stateEntries[i_creature->cstate.currentStateId].f16;
                 if (!inPit && (v25 == 7 || v25 == 3)) continue;
-                int hpFloorDiv = heartUnderAttack ? 8 : (criticalDefense ? 3 : 2);
-                if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / hpFloorDiv)) continue;
+                // v30.0 Wave E14-2c: Raise defender HP floor from 50% -> 65% while !heartUnderAttack || heartHp >= 35%
+                // (prevents dropping battered 50-64% fighters straight into 40t drop-stun -> pull-out ping-pong!).
+                if (patch::smart_ai::enabled()) {
+                    int minDefHpPct = (!heartUnderAttack || heartHpPctDef >= 35) ? 65 : 13;
+                    if ((int64_t) i_creature->f3C_health * 100 <= (int64_t) getMaxHealth(i_creature) * minDefHpPct) continue;
+                } else {
+                    int hpFloorDiv = heartUnderAttack ? 8 : (criticalDefense ? 3 : 2);
+                    if (i_creature->f3C_health <= (int) (getMaxHealth(i_creature) / hpFloorDiv)) continue;
+                }
                 if (!inPit && i_creature->cstate.fun_478050() == 22) continue;
                 if (cp->cplayer->hasThingInHand(i_creature->f0_tagId)) continue;
                 if (i_creature->cstate.currentStateId == 76) continue;
@@ -233,14 +242,22 @@ namespace dk2 {
                         }
                         continue;
                     }
-                    // v28.0 Phase F8 (#30) + v29.0 A4-1 (Tech #3): Outside Heart attack respect full micro/researcher guard;
-                    // DURING Heart attack respect ONLY fresh 45t combat-micro drop lock for units ALREADY defending
-                    // near Heart (r<=7) — kills heart-tank-drop <-> defender drop-stun carousel while mobilizing crafters!
+                    // v28.0 Phase F8 (#30) + v29.0 A4-1 + v30.0 Wave E14-1/E14-3d/E14-4c:
+                    // Always respect unified Slap-Drop shield (bypassed <35% Heart HP or <=22% HP).
+                    // Outside Heart attack respect full micro/arena(45u)/researcher guard;
+                    // DURING Heart attack respect fresh 45t combatMicroCooldowns globally while Heart >= 35%
+                    // (protects fresh kite-back beyond dHeart<=7!), narrowing to dHeart<=7 only under <35% collapse!
+                    if (patch::smart_ai::isSlapDropProtected(cp, i_creature, heartHpPctDef)) {
+                        continue;
+                    }
                     if (!heartUnderAttack) {
                         if (patch::smart_ai::shouldSkipRecentlyMicroMoved(cp, i_creature)) {
                             continue;
                         }
                     } else if (patch::smart_ai::isFreshCombatMicroDropLock(cp, i_creature, 45u)) {
+                        if (heartHpPctDef >= 35) {
+                            continue;
+                        }
                         Pos2us *hPosLock = cp->cplayer ? cp->cplayer->getDungeonHeartPosition() : nullptr;
                         if (hPosLock) {
                             int cxL = (int) (i_creature->f16_pos.x >> 12);
@@ -291,6 +308,14 @@ namespace dk2 {
                     }
                     if (!heartUnderAttack && threatMaxDistance > 0 && distanceSq > threatMaxDistance * threatMaxDistance) {
                         ++scan.tooFar;
+                        continue;
+                    }
+                    // v30.0 Wave E14-6: Protect fragile Lv1-3 Dark Mistress (typeId == 4) — require HP >= 80%
+                    // whenever living healthy primary melee tanks exist (Lv4+ Mistress unaffected!).
+                    if (hasPrimaryTanksDef && i_creature->typeId == 4u && i_creature->level <= 3
+                        && (!heartUnderAttack || heartHpPctDef >= 35)
+                        && patch::smart_ai::creatureHealthPercent(i_creature) < 80) {
+                        patch::smart_ai::noteE14MistressGuard(cp, i_creature, "defender-hp80");
                         continue;
                     }
                     int quality = patch::smart_ai::creatureCombatScore(i_creature);
@@ -456,11 +481,11 @@ namespace dk2 {
                         }
                     }
 
-                    // v28.0 Phase F11 (#55) + v29.0 Stage 0 (#14): Never drop lone defenders directly onto a
-                    // visible invulnerable Horned Reaper outside Heart defense, and cleanly finish eventTask
-                    // (instead of bare break;) + suppress tile for 50t so tickRespondToAttack never paralyzes the AI tick!
+                    // v28.0 Phase F11 (#55) + v29.0 Stage 0 (#14) + v30.0 Wave E14-3b (SSOT Reaper radius r = 4):
+                    // Never drop lone defenders within r <= 4 of a visible invulnerable Horned Reaper outside Heart
+                    // defense (matches reaperDanger radius in smart_ai_micro.cpp -> kills defender->reaper-evac!).
                     if (patch::smart_ai::enabled() && !heartUnderAttack
-                        && patch::smart_ai::isVisibleEnemyReaperNearTile(cp, (int) roleDropX, (int) roleDropY, 2)) {
+                        && patch::smart_ai::isVisibleEnemyReaperNearTile(cp, (int) roleDropX, (int) roleDropY, 4)) {
                         int cet = getCurrentEventTask(cp);
                         patch::smart_ai::noteReaperThreatSuppressed(cp, (int) threatTileX, (int) threatTileY, cet);
                         MyRespondToAttack *mrtaReap = &cp->respondToAttack[cet];

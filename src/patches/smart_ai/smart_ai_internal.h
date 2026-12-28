@@ -1915,6 +1915,18 @@ namespace patch::smart_ai::detail {
         uint32_t taskAuditLastGoldTick = 0;
         RecentEvacAttempt combatMicroCooldowns[64];
         uint32_t combatMicroCooldownNext = 0;
+        // v30.0 Wave E14-1: Unified Slap-Drop shield LRU ring + throttled E14 telemetry ticks (0 static)
+        RecentEvacAttempt slapProtectCooldowns[16] = {};
+        uint32_t slapProtectCooldownNext = 0u;
+        uint32_t lastE14SlapShieldLogTick = 0u;
+        uint32_t lastE14AntiTrickleLogTick = 0u;
+        uint32_t lastE14RecovHoldLogTick = 0u;
+        uint32_t lastE14LockSyncLogTick = 0u;
+        uint32_t lastE14XmodSyncLogTick = 0u;
+        uint32_t lastE14HaulShieldLogTick = 0u;
+        uint32_t lastE14MistressGuardLogTick = 0u;
+        uint32_t lastE14CannonSafeLogTick = 0u;
+        uint32_t lastE14CascadeSplitLogTick = 0u;
         int combatMicroPullOuts = 0;
         int combatMicroKites = 0;
         int combatMicroDrops = 0;
@@ -3630,6 +3642,13 @@ namespace patch::smart_ai::detail {
     constexpr uint8_t CCreature_typeId_EliteZachariah = 44u;  // Unique Dark Angel
     constexpr uint8_t CCreature_typeId_Maiden         = 45u;
     constexpr uint8_t CCreature_typeId_Jack           = 46u;
+
+    inline bool isPrimaryMeleeTankType(uint8_t tid) {
+        return tid == CCreature_typeId_BlackKnight || tid == CCreature_typeId_EliteKaleb
+               || tid == CCreature_typeId_BileDemon || tid == CCreature_typeId_EliteBloz
+               || tid == CCreature_typeId_HeroKnight || tid == CCreature_typeId_Giant
+               || tid == CCreature_typeId_Troll || tid == CCreature_typeId_EliteKnud;
+    }
 
     bool isArenaCombatEmergency(dk2::MyComputerPlayer *cp, const PlayerTactics *tactics);
     const PlayerTactics::BeliefBlackboard &refreshBeliefBlackboard(dk2::MyComputerPlayer *cp,

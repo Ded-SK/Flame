@@ -230,6 +230,10 @@ namespace patch::smart_ai {
     bool shouldHoldWoundedRecovery(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
     bool shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
     bool isFreshCombatMicroDropLock(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature, uint32_t lockTicks = 45u);
+    bool isSlapDropProtected(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature, int heartHpPct = 100);
+    bool isFreshArenaDropLock(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature, uint32_t lockTicks = 45u);
+    bool hasHealthyPrimaryMeleeTank(dk2::MyComputerPlayer *cp);
+    void noteE14MistressGuard(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature, const char *stage);
     void noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature);
     bool isRecentlyPulledOutWounded(dk2::MyComputerPlayer *cp, dk2::CCreature *creature);
     int getDungeonHeartHpPercent(dk2::MyComputerPlayer *cp);

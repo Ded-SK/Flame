@@ -2334,7 +2334,23 @@ char patch::smart_ai::tickArenaCare(dk2::MyComputerPlayer *cp, char tendancySpee
                     if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
                     if ((c->stateFlags & 0x00200001u) != 0) continue;
                     if (isUnconsciousBody(c) || c->cstate.currentStateId == 0x4C) continue;
-                    if (creatureAlreadyInRecoveryRoom(c)) continue;
+                    // v30.0 Wave E14-4b: Use SSOT isCreatureInOwnHealingRoom + isWoundedRecoveryActive + lastDroppedCounter>=50u
+                    // + !isSkeletonCreature (kills pull-out -> low-hp-lair-evac xmod_pp40!).
+                    if (isCreatureInOwnHealingRoom(cp->world, cp->cplayer->f0_tagId, c)
+                        || isWoundedRecoveryActive(cp, c)
+                        || c->lastDroppedCounter < 50u
+                        || isSkeletonCreature(c)) {
+                        if (c->lastDroppedCounter < 50u || isWoundedRecoveryActive(cp, c)) {
+                            if (tactics->lastE14XmodSyncLogTick == 0u || tick < tactics->lastE14XmodSyncLogTick
+                                || (tick - tactics->lastE14XmodSyncLogTick) >= 240u) {
+                                tactics->lastE14XmodSyncLogTick = tick;
+                                aiLog("[smart_ai] e14-xmod-sync: player=%d tick=%u src=low-hp-lair-evac tag=%d dropAge=%u recov=%d [e14-xmod-sync]",
+                                      (int) cp->cplayer->f0_tagId, tick, (int) c->f0_tagId,
+                                      (unsigned) c->lastDroppedCounter, isWoundedRecoveryActive(cp, c) ? 1 : 0);
+                            }
+                        }
+                        continue;
+                    }
                     if (wasTagOnCooldown(tactics->lowHpEvacCooldowns, 12, c->f0_tagId, tick, 300u)) continue;
                     int hp = creatureHealthPercent(c);
                     if (hp < critHp) {
@@ -2802,6 +2818,18 @@ char patch::smart_ai::tickUnconsciousRescue(dk2::MyComputerPlayer *cp, char tend
                     uint8_t wd = sampleLocalWalkDist(rWalk, (int) tgt.tileX, (int) tgt.tileY, cx, cy);
                     if (wd > 8u || wd > bestWd) continue;
                     if (!dk2::checkPlayerAllowToDrop(cp->world, myTagR, (dk2::CThing *) bestImp, cx, cy)) continue;
+                    // v30.0 Wave E14-5b (100% Fair visGrid-only): On any fallback tile (cx != tgt.tileX || cy != tgt.tileY),
+                    // forbid dropping an Imp within r <= 3 of visible enemy combat creatures!
+                    if ((cx != (int) tgt.tileX || cy != (int) tgt.tileY)
+                        && countFairEnemyCombatNearTile(cp, visImp, visWImp, visHImp, cx, cy, 3) > 0) {
+                        if (tactics->lastE14HaulShieldLogTick == 0u || tick < tactics->lastE14HaulShieldLogTick
+                            || (tick - tactics->lastE14HaulShieldLogTick) >= 240u) {
+                            tactics->lastE14HaulShieldLogTick = tick;
+                            aiLog("[smart_ai] e14-haul-shield: player=%d tick=%u src=rescue-fallback tile=(%d,%d) blocked-enR3 [e14-haul-shield]",
+                                  (int) myTagR, tick, cx, cy);
+                        }
+                        continue;
+                    }
                     int enAdj = 0;
                     for (int d = 0; d < 4; ++d) {
                         int nx = cx + kR4[d][0], ny = cy + kR4[d][1];
@@ -3749,6 +3777,19 @@ static char runPostCtaHandRedistributeImpl(dk2::MyComputerPlayer *cp, char tenda
         if (wasTagOnCooldown(tactics->roleMicroCooldowns,
                              (int) (sizeof(tactics->roleMicroCooldowns) / sizeof(tactics->roleMicroCooldowns[0])),
                              c->f0_tagId, tick, 60u)) continue;
+        // v30.0 Wave E14-4a (Cross-Module Purity): Respect fresh hand drops (lastDroppedCounter < 50u),
+        // combatMicroCooldowns (90u), and sniperDropImmunity (90u) -> eliminates defender/proxy/kite -> post-cta-redist!
+        if (c->lastDroppedCounter < 50u
+            || wasTagOnCooldown(tactics->combatMicroCooldowns, 64, c->f0_tagId, tick, 90u)
+            || wasTagOnCooldown(tactics->sniperDropImmunity, c->f0_tagId, tick, 90u)) {
+            if (tactics->lastE14XmodSyncLogTick == 0u || tick < tactics->lastE14XmodSyncLogTick
+                || (tick - tactics->lastE14XmodSyncLogTick) >= 240u) {
+                tactics->lastE14XmodSyncLogTick = tick;
+                aiLog("[smart_ai] e14-xmod-sync: player=%d tick=%u src=post-cta-redist tag=%d dropAge=%u [e14-xmod-sync]",
+                      (int) myTag, tick, (int) c->f0_tagId, (unsigned) c->lastDroppedCounter);
+            }
+            continue;
+        }
 
         int hpPct = creatureHealthPercent(c);
         uint16_t dropX = 0, dropY = 0;

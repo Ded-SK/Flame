@@ -1,32 +1,34 @@
-# Flame — Fair Smart AI Fork (`v25.0`)
+# Flame — Fair Smart AI Fork (`v30.0` / `Ded_AI_v30`)
 
-A community fork of **[DiaLight/Flame](https://github.com/DiaLight/Flame)** for **Dungeon Keeper 2 v1.70** (GOG / Steam / Disk), focused on a **100% fair, high-skill Skirmish AI**, a **DK2-themed Flame Launcher**, and **stock engine crash fixes**.
+A community fork of **[DiaLight/Flame](https://github.com/DiaLight/Flame)** for **Dungeon Keeper 2 v1.70** (GOG / Steam / Disk), delivering a **100% fair, high-skill Skirmish AI (`Ded_AI_v30`)**, **Smart Imp Haul Pathing** (for both Human and AI), **Living Good Heroes**, **Spectator Mode + Live HUD `[F9]`**, **46 curated Skirmish maps**, and **21+ stock engine crash & performance fixes** (including high-res 1080p/4K ESC-menu FPS fix).
 
 > **Credits & Upstream:** All core engine recompilation, `PATCH.dll` loader infrastructure, and base bug fixes belong to **[@DiaLight](https://github.com/DiaLight/Flame)** (with level editor patches by **@Quuz**). This fork strictly builds on top of upstream Flame and contains **zero EA executables or proprietary game assets**.
 
 ---
 
-## What This Fork Adds
+## What `v30.0` Adds
 
-### 1. Fair Smart AI (`v15.0`–`v25.0`, 12 Keeper Archetypes)
-All AI systems follow strict fair-play rules:
-- **True Fog-of-War (`visGrid`-only):** no map-hack (`fair-static-map-briefing = false`), fair `Sight of Evil` scouting (`fair-sight-of-evil = true`), and direct digging only toward neutral Portals/rooms actually revealed in fog.
-- **Fair Hand Drops & Room Payment:** own-tile drop validation via `CPlayer::dropThingFromHand`, fair gold deduction, and multiplayer-safe deterministic behavior.
-- **12 Distinct Keeper Archetypes:** `TempoAggressor`, `DarkInquisitor`, `Trapmaster`, `ArcaneOverlord`, `BloodWarlord`, `ShadowRaider`, `NecroLord`, `IronBastion`, `CrimsonAssassin`, `PyroDespot`, `GoldenTycoon`, `SiegeBreaker`.
-- **Smart Economy & Room Discipline:** clean single-side rectangular room expansion (`3x3 -> 4x4 -> 5x5`), `4x4` Combat Pit & Library sizing, binary-verified Library bookcase capacity tracking (`sub_454110()`), `<= 12`-slab Treasury cap (`16` for `GoldenTycoon`), Torture Room & Temple progression, and fair Workshop trap/door manufacturing.
-- **Fair Combat, Spells & Micro:** role-aware drops (melee/ranged/magic), `Heal` / `Thunderbolt` / `Tremor` / `Turncoat` / `Chicken` / `Inferno` / `Summon Horny` targeting (zero wasted casts on unconscious/dragged/captive units), tactical doors with hysteresis, door-aware `Call to Arms`, wounded Lair evacuation, and synchronous `CombatPit` training/evacuation.
-- **Advanced DK2 1.7 Mechanics:**
-  - **Fair Elite Creatures (`32..44`):** full combat/role recognition + fair `5x5`-corner attraction patterns for **Almeric (34)**, **Knud (35)**, and **Bane (37)** with automatic corner restoration on arrival.
-  - **Official Temple Sacrifices:** drops directly into the true inner Temple water pool (`elem->sub_454110()`).
-  - **Portal Roster Sculpting:** dismisses surplus early Fireflies/Goblins directly into the Entrance vortex center (`elem->fC == 4`).
+### 1. 100% Fair Smart AI (`Ded_AI_v30` — 15 Balanced Archetypes across 3 Economy Tiers)
+Every AI subsystem obeys strict fair-play rules — zero map-hack, zero hidden gold/mana bonuses, and deterministic multiplayer/save-load behavior:
+- **True Fog-of-War (`visGrid`-only):** all scouting, combat micro, spells, doors, traps, bridges, and objective decisions rely strictly on tiles/units fairly visible to that Keeper. Closed-loop `Sight of Evil` scouting (`LRU` intel memory, spatial anti-dup, post-Sight action loops) replaces blind digging.
+- **15 Balanced Keeper Archetypes across 3 Economy Tiers (`Poor` / `Mid` / `Rich`, 0% duplicate picks per match):**
+  `TempoAggressor`, `DarkInquisitor`, `Trapmaster`, `ArcaneOverlord`, `BloodWarlord`, `ShadowRaider`, `IronBastion`, `CrimsonAssassin`, `PyroDespot`, `GoldenTycoon`, `SiegeBreaker`, `JuggernautTide`, `DarkTemplar`, `HeroCrusader`, `RiftTactician`.
+- **3P/4P Multi-Keeper FFA & 2v2 Team Brain:** clean SSOT separation between `duel`, `team` (2v2), and `ffa` (3P/4P), fair Vulture & Anti-Headbutt target selection, proportional Backstab-Watch, long-march CTA scaling, Dead-Keeper Spoils Portal claiming, and post-elimination closer logic.
+- **Grandmaster Combat Micro & Hand Purity:** unified LRU `Slap-Drop` shield, Anti-Trickle & wounded-recovery guards, synchronized `defender <-> micro <-> post-cta-redist` drop-stun locks, Horned Reaper avoidance, fragile `Lv1–3` Mistress guard, safe Corner-Cannon & Heart-siege pull-out calibration, Deep Frontier-Ferry & Mistress March-Slap, plus full 5-class Anti-Kite defense.
+- **Smart Navigation, Economy & Traps:** 2D route-guided Water & Lava bridges (with L-shaped rock detours and mixed Wood/Stone slabs), clean corridor digging with async tail-pruning, paired `Lv4` Warlock CombatPit acceleration, adaptive 5-slot Heart Killbox + choke traps (`Variant C`), disciplined `Summon Horny` mana banking, and official Temple sacrifices / Elite attraction (`32..44`).
+- **Living Good Heroes:** optional roaming Hero squads and controlled Prison/Torture capture pipelines.
 
-### 2. DK2-Themed Flame Launcher
-- Redesigned Obsidian & Forged Gold ImGui + Win32 launcher (`src/patches/welcome_window/`) with native DK2 icon, **Quick Setup** visual toggles, **All Options** live search, and a curated **DEFAULTS** preset modal (preserving user hotkeys, audio, and profile).
-- Experimental `aaa_lighting` (`F11` toggle) and `EnableBumpMapping` are **disabled by default** for 100% glitch-free stock lighting on all GPUs.
+### 2. Smart Imp Haul Pathing (Human & AI, ON by default)
+- Paired binary pathfinding hooks (`0x004718BB` / `0x004D5150`, disabled cleanly under `-original-compatible`) running zero-allocation 2D Dijkstra + supercover LOS: Imps rescuing unconscious units, hauling prisoners, or carrying Dungeon Specials avoid enemy territory and route around water when a dry detour is faster. Toggleable in the Flame Launcher (`flame:smart-imp-haul-pathing`).
 
-### 3. Stability & Automated AI Sandbox
-- Verified across **459+ consecutive crash-free AI-vs-AI Skirmish matches** (`0` crashes, `0` API/hand errors).
-- Includes `ai_sandbox` (`src/patches/ai_sandbox.cpp`) for reproducible headless/fast-forward AI-vs-AI testing and JSONL telemetry.
+### 3. DK2-Themed Flame Launcher, Pure Fix, Spectator Mode & Live HUD (`F9`)
+- **Obsidian & Forged Gold ImGui Launcher** (`src/patches/welcome_window/`) with 1-click **Preset: Smart AI v30** vs **Preset: Pure Fix (Vanilla AI)**, live search across all options, and curated **DEFAULTS** reset (preserving user hotkeys, audio, and profile).
+- **Spectator Mode & Live HUD (`F9` / `F10`):** watch AI-vs-AI Skirmish with free camera, F10 Keeper jump, and real-time Keeper economy/army/archetype overlay.
+- **46 Curated Skirmish Maps (`AI_*` / `SK_*`)** with thumbnails, balanced across 2P, 3P, and 4P layouts.
+
+### 4. Stability, Performance & Dual-Brain Elo Arena
+- **21+ Engine & Crash Fixes:** including `0x00502230` infinite room-perimeter loop guard, `sub_4D0084` division guard, `0x00512E60` / `0x00512CA6` null guards, and **ESC-Menu high-res (1080p/4K) FPS fix** (deferred `CDefaultPlayerInterface` redraw + per-tile dirty diff).
+- **Dual-Brain A/B Elo Arena:** optional C-ABI guest DLL harness (`ai_sandbox` + `ab_arena.py`) for mirrored head-to-head benchmarking (`v30.0` vs `v29.0` across 2P duels and 4P 2v2 teams with zero crashes).
 
 ---
 
@@ -34,28 +36,40 @@ All AI systems follow strict fair-play rules:
 
 | Path | Purpose |
 |---|---|
-| `src/patches/smart_ai.h` & `src/patches/smart_ai/*` | Modular Fair Smart AI (`core`, `economy`, `combat`, `navigation`, `strategy`, `config`, `internal`) |
-| `src/patches/ai_sandbox.cpp`, `.h` | Deterministic Skirmish AI-vs-AI benchmark harness (`[flame.sandbox]`) |
-| `src/dk2/MyComputerPlayer.cpp`, `CDefaultPlayerInterface.cpp`, `CRoom.cpp`, `entities/CPlayer.cpp` | Fair AI hooks, fair hand drops, defender/recovery guards, crash guards |
-| `src/patches/welcome_window/*` | DK2-themed Flame launcher, Quick Setup, live options search, Defaults modal |
-| `src/dk2/engine/scene/aaa_lighting.h` | Optional experimental lighting shader (**OFF** by default, toggle with `F11`) |
+| `src/patches/smart_ai.h` & `src/patches/smart_ai/*` | Modular Fair Smart AI (`core`, `economy`, `workers`, `rooms`, `elites`, `micro`, `spells`, `doors`, `navigation`, `strategy`, `tactics`, `config`, `internal`) |
+| `src/patches/imp_haul_pathing.cpp`, `.h` | Smart Imp Haul Pathing (2D Dijkstra + supercover LOS for Human & AI) |
+| `src/patches/live_hud.cpp`, `.h` | In-game Obsidian & Forged Gold Live HUD (`F9`) & Spectator Mode (`F10`) |
+| `src/patches/ai_sandbox.cpp`, `.h` | Deterministic Skirmish AI-vs-AI benchmark & Dual-Brain A/B harness |
+| `src/dk2/MyComputerPlayer.cpp`, `CDefaultPlayerInterface.cpp`, `CRoom.cpp`, `button/button_functions.cpp`, `entities/CPlayer.cpp` | Fair AI hooks, `Ded_AI_v30`, ESC-menu FPS fix, fair hand drops, crash guards |
+| `src/patches/welcome_window/*` | DK2-themed Flame launcher, Smart AI v30 / Pure Fix presets, Defaults modal |
 
 ---
 
-## Build Requirements
+## How to Install a Release Package (Windows)
 
-- **CMake 3.25+** — https://cmake.org/download/
-- **Visual Studio 2022** with **Desktop development with C++** (x86 / Win32 toolset)
-- **Python 3** — https://www.python.org/downloads/windows/ (CMake automatically creates `.venv` and installs `requirements.txt`)
-- **Dungeon Keeper II v1.70** (GOG / Steam / Disk — required for `DKII-DX.exe` when using `-DDK2_DIR`)
+1. Download the latest `DK2_Flame_SmartAI_v30.0.zip` release archive.
+2. Extract it into your **Dungeon Keeper 2 v1.70** directory (overwriting `PATCH.dll`, `Flame.dll`, `DKII.dll`, and adding `flame/` + custom `AI_*` / `SK_*` Skirmish maps & thumbnails).
+3. Run `DKII-DX.exe` as usual.
+
+### Linux / Wine / Proton / Steam Deck
+
+No external `.exe` launcher is required — Flame loads directly through `DKII-DX.exe` via `PATCH.dll`:
+1. Install runtime dependencies into your Wine/Proton prefix:
+   ```bash
+   winetricks vcrun2022 d3dx9_43
+   ```
+2. Launch `DKII-DX.exe` with the native DLL override (or set it in Steam Launch Options):
+   ```bash
+   WINEDLLOVERRIDES="patch=n,b" %command%
+   ```
+
+> **Warning (Upstream Flame note):** Saves and network sessions between Flame and non-Flame Dungeon Keeper 2 versions are [incompatible](https://github.com/DiaLight/Flame/issues/57). You can pass `-original-compatible` to disable patches that break compatibility.
 
 ---
 
-## How to Build (Release Win32 — Exact Release Build Steps)
+## Build Requirements & Release Build (Win32)
 
-### Option A: Visual Studio 2022 Generator (Recommended / Used for Releases)
-
-Run from **Developer Command Prompt for VS 2022** (or PowerShell with `cmake` in `PATH`):
+- **CMake 3.25+**, **Visual Studio 2022** (Desktop development with C++, x86 / Win32 toolset), **Python 3**, and **Dungeon Keeper II v1.70** (`DKII-DX.exe`).
 
 ```cmd
 cmake -S . -B build -G "Visual Studio 17 2022" -A Win32 -DDK2_DIR="C:\Path\To\Dungeon Keeper 2"
@@ -67,39 +81,9 @@ Built binaries:
 - `build\bin\flame\Release\DKII.dll` -> `<DK2_DIR>\flame\DKII.dll` (and `<DK2_DIR>\DKII.dll`)
 - `build\bin\Release\PATCH.dll` -> `<DK2_DIR>\PATCH.dll`
 
-*(If you want to build without copying directly into your game folder, omit `-DDK2_DIR` and build `--target flame dkii_dll_stub flame_loader`.)*
-
-### Option B: Ninja + `vcvars32.bat` (Upstream Flame Workflow)
-
-Run from **cmd.exe** (not PowerShell):
-
-```cmd
-mkdir build && cd build
-"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat"
-cmake -DCMAKE_BUILD_TYPE=Release -GNinja -DCMAKE_INSTALL_PREFIX=../install ..
-cmake --build .
-cmake --install .
-copy /Y "..\install\PATCH.dll" "<Dungeon Keeper 2 dir>\PATCH.dll"
-xcopy /E /I /Y "..\install\flame" "<Dungeon Keeper 2 dir>\flame"
-```
-
 ---
 
-## How to Install a Release Package
-
-1. Download the latest `DK2_Flame_SmartAI_v*.zip` release archive.
-2. Extract it into your **Dungeon Keeper 2 v1.70** directory (overwriting `PATCH.dll`, `Flame.dll`, `DKII.dll`, and adding `flame/` + custom `AI_*` Skirmish maps & thumbnails).
-3. Run `DKII-DX.exe` as usual.
-
-> **Warning (Upstream Flame note):** Saves and network sessions between Flame and non-Flame Dungeon Keeper 2 versions are [incompatible](https://github.com/DiaLight/Flame/issues/57). You can pass `-original-compatible` to disable patches that break compatibility.
-
----
-
-## Upstream Flame — How It Works
-
-Flame modifies the Dungeon Keeper 2 code to fix bugs found in both single and multiplayer (Disk, Steam, and GOG v1.70).
-
-Flame recompiles selected functions of `DKII.EXE` into `flame/Flame.dll`. Since `DKII-DX.EXE` depends on `PATCH.dll`, Flame replaces `PATCH.dll` with its own loader that loads `flame/Flame.dll` and redirects references from the original functions to the recompiled, patchable implementations.
+## Upstream Flame
 
 - Upstream repository: https://github.com/DiaLight/Flame
 - Keeper Klan Discord: https://discord.gg/RvrQpCFUZc

@@ -2879,28 +2879,38 @@ namespace patch::smart_ai::detail {
                 }
             }
 
-            // v28.0 Phase F3: NEVER yank an Imp that is actively dragging an unconscious ally/prisoner
-            // or was just dropped by unconscious-rescue within the last 90t (unless critically wounded <= 45% HP)!
-            if (creature->draggingId != 0 && creatureHealthPercent(creature) > 45) {
+            // v28.0 Phase F3 + v30.0 Wave E14-5: Protect Imps actively dragging OR on 210u rescue/prisoner-haul
+            // strictly when (draggingId != 0 || ihp >= 75); wounded Imps (<= 50% HP) ALWAYS evacuate immediately!
+            int evacImpHp = creatureHealthPercent(creature);
+            if (creature->draggingId != 0 && evacImpHp > 45) {
                 continue;
             }
             {
+                uint32_t haulShieldWin = (creature->draggingId != 0 || evacImpHp >= 75) ? 210u : 90u;
                 bool onRescueMission = false;
                 for (const RecentImpMove &rm : tactics.rescueImpCooldowns) {
-                    if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                    if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulShieldWin) {
                         onRescueMission = true;
                         break;
                     }
                 }
                 if (!onRescueMission) {
                     for (const RecentImpMove &rm : tactics.prisonerImpCooldowns) {
-                        if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < 90u) {
+                        if (rm.used && rm.tag == creature->f0_tagId && tick >= rm.tick && (tick - rm.tick) < haulShieldWin) {
                             onRescueMission = true;
                             break;
                         }
                     }
                 }
-                if (onRescueMission && creatureHealthPercent(creature) > 50) continue;
+                if (onRescueMission && evacImpHp > 50) {
+                    if (tactics.lastE14HaulShieldLogTick == 0u || tick < tactics.lastE14HaulShieldLogTick
+                        || (tick - tactics.lastE14HaulShieldLogTick) >= 240u) {
+                        tactics.lastE14HaulShieldLogTick = tick;
+                        aiLog("[smart_ai] e14-haul-shield: player=%d tick=%u src=evacuateImps imp=%d hp=%d%% drag=%u win=%ut [e14-haul-shield]",
+                              cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, (int) creature->f0_tagId, evacImpHp, (unsigned) creature->draggingId, haulShieldWin);
+                    }
+                    continue;
+                }
             }
             ++workersNear;
 
@@ -3562,14 +3572,12 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
     if (creature->cstate.currentStateId == 0xC5 /*197: Portal dismissal in progress*/) {
         return true;
     }
-    // v29.0 A16-38: Never yank a slap-speed-buffed Mistress into 40t drop-stun (defender/proxy-drop)!
-    if (creature->speedChangeTimer != 0
-        || (creature->lastSlapTick > 0 && tick >= (uint32_t) creature->lastSlapTick
-            && (tick - (uint32_t) creature->lastSlapTick) < 80u)) {
+    // v29.0 A16-38 + v30.0 Wave E14-1: Unified Slap-Drop shield (LRU slapProtectCooldowns 80u + speedChangeTimer)
+    if (isSlapDropProtected(cp, creature, 100)) {
         return true;
     }
     // v18.5/v24.5: Unified cross-module anti-ping-pong guard so vanilla defender/role-drop does not
-    // immediately overwrite a fresh self-preserve (120t), combat-micro (90t), or role-micro (120t) drop!
+    // immediately overwrite a fresh self-preserve (120t), combat-micro (90t), role-micro (120t), or arena (45t) drop!
     if (wasTagOnCooldown(tactics->selfPreserveCooldowns, 32, creature->f0_tagId, tick, 120u)) {
         return true;
     }
@@ -3577,6 +3585,10 @@ bool patch::smart_ai::shouldSkipRecentlyMicroMoved(dk2::MyComputerPlayer *cp,
         return true;
     }
     if (wasTagOnCooldown(tactics->roleMicroCooldowns, creature->f0_tagId, tick, 120u)) {
+        return true;
+    }
+    // v30.0 Wave E14-4c: Respect fresh arenaCreatureCooldowns (45u) outside Heart attack (kills arena->defender pp40!)
+    if (isFreshArenaDropLock(cp, creature, 45u)) {
         return true;
     }
     // v26.0 Wave 4B (#19/#20) + Wave 4D (#33): Unified researcher & Workshop crafter guards!
@@ -3599,17 +3611,98 @@ bool patch::smart_ai::isFreshCombatMicroDropLock(dk2::MyComputerPlayer *cp,
     return false;
 }
 
+bool patch::smart_ai::isSlapDropProtected(dk2::MyComputerPlayer *cp,
+                                          const dk2::CCreature *creature,
+                                          int heartHpPct) {
+    if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return false;
+    if (heartHpPct < 35 || creatureHealthPercent(creature) <= 22) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    uint32_t tick = cp->world->getGameTick();
+    bool onRing = wasTagOnCooldown(tactics->slapProtectCooldowns, 16, creature->f0_tagId, tick, 80u);
+    bool speedBuffed = (creature->speedChangeTimer != 0)
+                       || (creature->lastSlapTick > 0 && tick >= (uint32_t) creature->lastSlapTick
+                           && (tick - (uint32_t) creature->lastSlapTick) < 80u);
+    if (onRing || speedBuffed) {
+        if (tactics->lastE14SlapShieldLogTick == 0u || tick < tactics->lastE14SlapShieldLogTick
+            || (tick - tactics->lastE14SlapShieldLogTick) >= 240u) {
+            tactics->lastE14SlapShieldLogTick = tick;
+            aiLog("[smart_ai] e14-slap-shield: player=%d tick=%u tag=%d type=%u onRing=%d spd=%d heartHp=%d%% [e14-slap-shield]",
+                  cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, (int) creature->f0_tagId,
+                  (unsigned) creature->typeId, onRing ? 1 : 0, (int) creature->speedChangeTimer, heartHpPct);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool patch::smart_ai::isFreshArenaDropLock(dk2::MyComputerPlayer *cp,
+                                           const dk2::CCreature *creature,
+                                           uint32_t lockTicks) {
+    if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return false;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return false;
+    uint32_t tick = cp->world->getGameTick();
+    if (wasTagOnCooldown(tactics->arenaCreatureCooldowns, creature->f0_tagId, tick, lockTicks)) {
+        if (tactics->lastE14XmodSyncLogTick == 0u || tick < tactics->lastE14XmodSyncLogTick
+            || (tick - tactics->lastE14XmodSyncLogTick) >= 240u) {
+            tactics->lastE14XmodSyncLogTick = tick;
+            aiLog("[smart_ai] e14-xmod-sync: player=%d tick=%u src=arena-def-lock tag=%d cd=%ut [e14-xmod-sync]",
+                  cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, (int) creature->f0_tagId, lockTicks);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool patch::smart_ai::hasHealthyPrimaryMeleeTank(dk2::MyComputerPlayer *cp) {
+    if (!cp || !cp->cplayer) return false;
+    uint16_t myTag = cp->cplayer->f0_tagId;
+    for (dk2::CCreature *c : safeOwnedCreatures(cp->cplayer)) {
+        if (!isLivingCombatCreature(c) || !c->_belongsTo((int16_t) myTag)) continue;
+        if (!isPrimaryMeleeTankType(c->typeId)) continue;
+        if (cp->cplayer->hasThingInHand(c->f0_tagId)) continue;
+        if ((c->stateFlags & 0x00200001u) != 0) continue;
+        if (creatureHealthPercent(c) >= 65) return true;
+    }
+    return false;
+}
+
+void patch::smart_ai::noteE14MistressGuard(dk2::MyComputerPlayer *cp,
+                                           const dk2::CCreature *creature,
+                                           const char *stage) {
+    if (!cp || !cp->world || !creature) return;
+    PlayerTactics *tactics = findTactics(cp);
+    if (!tactics) return;
+    uint32_t tick = cp->world->getGameTick();
+    if (tactics->lastE14MistressGuardLogTick == 0u || tick < tactics->lastE14MistressGuardLogTick
+        || (tick - tactics->lastE14MistressGuardLogTick) >= 240u) {
+        tactics->lastE14MistressGuardLogTick = tick;
+        aiLog("[smart_ai] e14-mistress-guard: player=%d tick=%u stage=%s tag=%d lv=%d hp=%d%% [e14-mistress-guard]",
+              cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, stage ? stage : "def",
+              (int) creature->f0_tagId, (int) creature->level, creatureHealthPercent(creature));
+    }
+}
+
 void patch::smart_ai::noteDefenderDropped(dk2::MyComputerPlayer *cp, const dk2::CCreature *creature) {
     if (!enabled() || !cp || !cp->world || !creature || !creature->f0_tagId) return;
     PlayerTactics *tactics = findTactics(cp);
     if (!tactics) return;
     uint32_t tick = cp->world->getGameTick();
-    // v28.0 Phase F8 (#30) + v29.0 A15+-4: Protect freshly dropped defenders from immediate
-    // straggler-self-preserve, anti-bait-pull & split-push pull-out bounce-back during drop-stun!
+    // v28.0 Phase F8 (#30) + v29.0 A15+-4 + v30.0 Wave E14-3a (SSOT defender <-> Micro lock sync):
+    // Also record into combatMicroCooldowns via LRU so micro maneuvers immediately respect fresh defender drops!
     recordTagCooldown(tactics->selfPreserveCooldowns, 32,
                       tactics->selfPreserveCooldownNext, creature->f0_tagId, tick, true);
     recordTagCooldown(tactics->sniperDropImmunity,
                       tactics->sniperDropImmunityNext, creature->f0_tagId, tick, true);
+    recordTagCooldown(tactics->combatMicroCooldowns, 64,
+                      tactics->combatMicroCooldownNext, creature->f0_tagId, tick, true);
+    if (tactics->lastE14LockSyncLogTick == 0u || tick < tactics->lastE14LockSyncLogTick
+        || (tick - tactics->lastE14LockSyncLogTick) >= 300u) {
+        tactics->lastE14LockSyncLogTick = tick;
+        aiLog("[smart_ai] e14-lock-sync: player=%d tick=%u src=defender-drop tag=%d [e14-lock-sync]",
+              cp->cplayer ? (int) cp->cplayer->f0_tagId : 0, tick, (int) creature->f0_tagId);
+    }
     for (int sri = 0; sri < 3; ++sri) {
         if (tactics->splitRaidTags[sri] == creature->f0_tagId) {
             tactics->splitRaidTags[sri] = 0u;
@@ -4458,6 +4551,11 @@ int patch::smart_ai::targetScoringPenalty(const dk2::CCreature *creature) {
     }
     if (level <= 1) penalty += scoringNovicePenalty();
     else if (level == 2) penalty += scoringLevel2Penalty();
+    // v30.0 Wave E14-6: Deprioritize fragile Lv1-3 Dark Mistress (typeId == 4) as a frontline tank!
+    // Lv4+ Mistress (unlocked Lightning) carries zero penalty.
+    if (creature->typeId == CCreature_typeId_DarkMistress && level <= 3) {
+        penalty += 180;
+    }
     return penalty;
 }
 

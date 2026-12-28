@@ -2192,6 +2192,18 @@ char patch::smart_ai::tickSmartPrisonerHaul(dk2::MyComputerPlayer *cp, char tend
                     uint8_t wd = sampleLocalWalkDist(wDist, (int) bestX, (int) bestY, cx, cy);
                     if (wd > 8u || wd > bestWdP) continue;
                     if (!dk2::checkPlayerAllowToDrop(cp->world, myTag, (dk2::CThing *) bestImp, cx, cy)) continue;
+                    // v30.0 Wave E14-5b (100% Fair visGrid-only): On any fallback tile (cx != bestX || cy != bestY),
+                    // forbid dropping a prisoner-hauling Imp within r <= 3 of visible enemy combat creatures!
+                    if ((cx != (int) bestX || cy != (int) bestY)
+                        && countFairEnemyCombatNearTile(cp, visGrid, visW, visH, cx, cy, 3) > 0) {
+                        if (tactics->lastE14HaulShieldLogTick == 0u || tick < tactics->lastE14HaulShieldLogTick
+                            || (tick - tactics->lastE14HaulShieldLogTick) >= 240u) {
+                            tactics->lastE14HaulShieldLogTick = tick;
+                            aiLog("[smart_ai] e14-haul-shield: player=%d tick=%u src=prisoner-fallback tile=(%d,%d) blocked-enR3 [e14-haul-shield]",
+                                  (int) myTag, tick, cx, cy);
+                        }
+                        continue;
+                    }
                     int enAdj = 0;
                     for (int d = 0; d < 4; ++d) {
                         int nx = cx + kP4[d][0], ny = cy + kP4[d][1];
