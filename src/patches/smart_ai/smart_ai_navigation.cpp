@@ -3520,229 +3520,6 @@ namespace patch::smart_ai::detail {
         return 0xFFFF;
     }
 
-    // v30.0 Wave E17-7 (Lair-Ambush-Before-Heart — strictly 100% Fair visGrid-only, 3 hard stop-cranes!):
-    // Before pushing an enemy Heart (>=45% HP), ambush a visible reachable enemy Lair holding >=3 (or >=35% power)
-    // sleeping/wounded fighters within BFS<=16 & bfsToLair <= bfsToHeart + 6 (never diverting from a winning Heart kill!).
-    static bool tryFindFairLairAmbushTarget(
-        dk2::MyComputerPlayer *cp, PlayerTactics &tactics,
-        const std::vector<uint8_t> &visGrid, int visW, int visH,
-        uint32_t tick, int refX, int refY, int enemyHeartX, int enemyHeartY,
-        uint16_t &outLairX, uint16_t &outLairY, int &outSleepers,
-        int &outBfsLair, int &outBfsHeart, int &outEnHeartHpPct) {
-        outLairX = 0;
-        outLairY = 0;
-        outSleepers = 0;
-        outBfsLair = 999;
-        outBfsHeart = 999;
-        outEnHeartHpPct = 100;
-        if (!cp || !cp->world || !cp->cplayer) return false;
-        if (tactics.situation.heartInDanger || isPeaceTruceActive(tick)) return false;
-        if (enemyHeartX <= 2 || enemyHeartY <= 2) return false;
-        const uint16_t myTag = cp->cplayer->f0_tagId;
-
-        // Identify the visible enemy Keeper owning (enemyHeartX, enemyHeartY) strictly via visGrid / map element
-        uint16_t enemyTag = 0u;
-        int enemyHeartHpPct = 100;
-        if (isGridCellVisible(visGrid, visW, visH, enemyHeartX, enemyHeartY)) {
-            dk2::MyMapElement *hme = cp->world->v_getMapElem(enemyHeartX, enemyHeartY);
-            if (hme) {
-                uint16_t hOwn = (uint16_t) (hme->_playerIdFFF & 0x0FFFu);
-                if (hOwn > 0u && hOwn != myTag && isHostileKeeperId(cp, hOwn)) {
-                    enemyTag = hOwn;
-                }
-                uint16_t hrTag = (uint16_t) (hme->_roomIdFFF & 0x0FFFu);
-                if (isValidRoomTag(hrTag)) {
-                    const dk2::CRoom *hRm = (const dk2::CRoom *) dk2::sceneObjects[hrTag];
-                    if (hRm && !hRm->destroyed && !hRm->beingDeleted && hRm->typeId == CRoom_typeId_DungeonHeart) {
-                        int hMax = 4000;
-                        int hCur = readDungeonHeartCrystalHealth(hRm, hMax);
-                        enemyHeartHpPct = (hCur <= 0) ? 0 : std::clamp((int) ((int64_t) hCur * 100 / std::max(1, hMax)), 0, 100);
-                    }
-                }
-            }
-        }
-        outEnHeartHpPct = enemyHeartHpPct;
-        // Stop-Crane (a): NEVER divert from an enemy Heart below 45% HP!
-        if (enemyHeartHpPct < 45) {
-            if (tactics.lairAmbushRoomTag != 0u) {
-                tactics.lairAmbushRoomTag = 0u;
-                tactics.lairAmbushUntilTick = 0u;
-            }
-            return false;
-        }
-
-        // Stop-Crane (b): NEVER divert if our force at enemy Heart already has >= 2.2x visible enemy defenders!
-        int64_t ownNearHeartPwr = 0;
-        for (dk2::CCreature *oc : safeOwnedCreatures(cp->cplayer)) {
-            if (!isLivingCombatCreature(oc) || isUnconsciousBody(oc) || oc->f3C_health <= 0) continue;
-            int ox = (int) (oc->f16_pos.x >> 12), oy = (int) (oc->f16_pos.y >> 12);
-            if (std::max(std::abs(ox - enemyHeartX), std::abs(oy - enemyHeartY)) <= 10) {
-                ownNearHeartPwr += std::max(50, defenceFor(oc));
-            }
-        }
-        int64_t visDefAtHeartPwr = 0;
-        int64_t totalVisEnemyPwr = 0;
-        int plGuardL = 0;
-        for (uint16_t pTag = cp->world->playerList.allocatedList;
-             pTag != 0 && pTag < 4096u && dk2::sceneObjectsPresent[pTag] && plGuardL < 32;
-             ++plGuardL) {
-            auto *op = (dk2::CPlayer *) getSceneObjectSafe(pTag);
-            if (!op) break;
-            uint16_t nextP = op->nextIdx;
-            if (op->f0_tagId != myTag && op->status == 0 && isHostileKeeperId(cp, op->f0_tagId)
-                && (enemyTag == 0u || op->f0_tagId == enemyTag)) {
-                forEachOwnedCreatureSafe(op, [&](dk2::CCreature *ec) -> bool {
-                    if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0) return true;
-                    if ((ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) return true;
-                    int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
-                    if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) return true;
-                    int64_t ep = std::max(50, defenceFor(ec));
-                    totalVisEnemyPwr += ep;
-                    if (std::max(std::abs(ex - enemyHeartX), std::abs(ey - enemyHeartY)) <= 10) {
-                        visDefAtHeartPwr += ep;
-                    }
-                    return true;
-                });
-            }
-            if (nextP == pTag) break;
-            pTag = nextP;
-        }
-        if (ownNearHeartPwr > 0 && ownNearHeartPwr * 10 >= visDefAtHeartPwr * 22) {
-            return false;
-        }
-
-        auto countVisibleLairTargets = [&](const dk2::CRoom *lairRm, int &outTotalLive, int64_t &outTargetPwr) -> int {
-            outTotalLive = 0;
-            outTargetPwr = 0;
-            if (!lairRm || lairRm->destroyed || lairRm->beingDeleted || lairRm->typeId != kRoomLair) return 0;
-            auto *ownerPl = (dk2::CPlayer *) getSceneObjectSafe(lairRm->playerId);
-            if (!ownerPl || ownerPl->status != 0) return 0;
-            int sleepers = 0;
-            forEachOwnedCreatureSafe(ownerPl, [&](dk2::CCreature *ec) -> bool {
-                if (!isLivingCombatCreature(ec) || isUnconsciousBody(ec) || ec->f3C_health <= 0) return true;
-                if ((ec->stateFlags & 0x00200001u) != 0u || isEnemyHiddenOrCaptive(ec)) return true;
-                int ex = (int) (ec->f16_pos.x >> 12), ey = (int) (ec->f16_pos.y >> 12);
-                if (!isGridCellVisible(visGrid, visW, visH, ex, ey)) return true;
-                bool inLair = creatureIsInRoom(cp, ec, lairRm);
-                if (!inLair) return true;
-                ++outTotalLive;
-                int hpPct = creatureHealthPercent(ec);
-                int jobSt = ec->cstate.fun_478050();
-                if (hpPct < 65 || jobSt == 10 /*Sleep*/ || ec->isInBattleFlag == 0) {
-                    ++sleepers;
-                    outTargetPwr += std::max(50, defenceFor(ec));
-                }
-                return true;
-            });
-            return sleepers;
-        };
-
-        // Active hysteresis check (commit 240..360t; early exit once <= 1 live visible enemy remains in Lair!)
-        if (tactics.lairAmbushRoomTag != 0u && tick < tactics.lairAmbushUntilTick) {
-            if (isValidRoomTag(tactics.lairAmbushRoomTag)) {
-                const dk2::CRoom *actRm = (const dk2::CRoom *) dk2::sceneObjects[tactics.lairAmbushRoomTag];
-                if (actRm && !actRm->destroyed && !actRm->beingDeleted && actRm->typeId == kRoomLair
-                    && isHostileKeeperId(cp, actRm->playerId)
-                    && isGridCellVisible(visGrid, visW, visH, (int) actRm->centrePos.x, (int) actRm->centrePos.y)
-                    && isTileReachableByOpenGrid(cp, visGrid, visW, visH, actRm->centrePos.x, actRm->centrePos.y)) {
-                    int liveInAct = 0;
-                    int64_t pwrAct = 0;
-                    int slAct = countVisibleLairTargets(actRm, liveInAct, pwrAct);
-                    if (liveInAct > 1) {
-                        outLairX = actRm->centrePos.x;
-                        outLairY = actRm->centrePos.y;
-                        outSleepers = std::max(slAct, liveInAct);
-                        outBfsLair = 0;
-                        outBfsHeart = 0;
-                        return true;
-                    }
-                }
-            }
-            // Early exit -> clear lock & arm 900u cooldown so Rolling CTA advances straight onto enemy Heart!
-            tactics.lairAmbushRoomTag = 0u;
-            tactics.lairAmbushUntilTick = 0u;
-            tactics.lairAmbushCooldownUntil = std::max(tactics.lairAmbushCooldownUntil, tick + 900u);
-            return false;
-        }
-
-        if (tick < tactics.lairAmbushCooldownUntil) return false;
-
-        // Warm heart-connected grid before running BFS in navCostScratch
-        (void) getHeartConnectedGrid(cp);
-        int bfsW = 0, bfsH = 0;
-        computeFairLocalWalkBfs(cp, tactics, visGrid, visW, visH, &refX, &refY, 1, 32, bfsW, bfsH);
-        if (bfsW <= 0 || bfsH <= 0 || (int) tactics.navCostScratch.size() < bfsW * bfsH) return false;
-        uint16_t rawBfsHeart = tactics.navCostScratch[enemyHeartY * bfsW + enemyHeartX];
-        int bfsToHeart = (rawBfsHeart == 0xFFFFu) ? 32 : (int) rawBfsHeart;
-
-        const dk2::CRoom *bestLair = nullptr;
-        int bestLairScore = INT32_MIN;
-        int bestSleepers = 0;
-        int bestBfsL = 999;
-
-        int plGuardR = 0;
-        for (uint16_t pTag = cp->world->playerList.allocatedList;
-             pTag != 0 && pTag < 4096u && dk2::sceneObjectsPresent[pTag] && plGuardR < 32;
-             ++plGuardR) {
-            auto *op = (dk2::CPlayer *) getSceneObjectSafe(pTag);
-            if (!op) break;
-            uint16_t nextP = op->nextIdx;
-            if (op->f0_tagId != myTag && op->status == 0 && isHostileKeeperId(cp, op->f0_tagId)
-                && (enemyTag == 0u || op->f0_tagId == enemyTag)) {
-                uint16_t rt = op->roomList;
-                for (int rg = 0; rg < 128 && isValidRoomTag(rt); ++rg) {
-                    const dk2::CRoom *rm = (const dk2::CRoom *) dk2::sceneObjects[rt];
-                    if (!rm) break;
-                    uint16_t nextRt = rm->playerRoomListNodeY;
-                    if (!rm->destroyed && !rm->beingDeleted && rm->typeId == kRoomLair
-                        && rm->centrePos.x > 2 && rm->centrePos.y > 2
-                        && (int) rm->centrePos.x < bfsW - 2 && (int) rm->centrePos.y < bfsH - 2
-                        && isGridCellVisible(visGrid, visW, visH, (int) rm->centrePos.x, (int) rm->centrePos.y)) {
-                        uint16_t rawBfsL = tactics.navCostScratch[(int) rm->centrePos.y * bfsW + (int) rm->centrePos.x];
-                        // Stop-Crane (c): bfsToLair <= 16 AND bfsToLair <= bfsToHeart + 6!
-                        if (rawBfsL != 0xFFFFu && (int) rawBfsL <= 16 && (int) rawBfsL <= bfsToHeart + 6
-                            && !isCtaTargetBlocked(tactics, rm->centrePos.x, rm->centrePos.y, tick)
-                            && isTileReachableByOpenGrid(cp, visGrid, visW, visH, rm->centrePos.x, rm->centrePos.y)) {
-                            int liveL = 0;
-                            int64_t pwrL = 0;
-                            int sl = countVisibleLairTargets(rm, liveL, pwrL);
-                            bool meetsQuota = (sl >= 3) || (sl >= 2 && totalVisEnemyPwr > 0 && pwrL * 100 >= totalVisEnemyPwr * 35);
-                            if (meetsQuota) {
-                                int sc = sl * 120 + (int) (pwrL / 40) - (int) rawBfsL * 12;
-                                if (sc > bestLairScore) {
-                                    bestLairScore = sc;
-                                    bestLair = rm;
-                                    bestSleepers = sl;
-                                    bestBfsL = (int) rawBfsL;
-                                }
-                            }
-                        }
-                    }
-                    if (nextRt == rt) break;
-                    rt = nextRt;
-                }
-            }
-            if (nextP == pTag) break;
-            pTag = nextP;
-        }
-
-        if (!bestLair) return false;
-        tactics.lairAmbushRoomTag = bestLair->f0_tagId;
-        tactics.lairAmbushUntilTick = tick + 300u;
-        tactics.lairAmbushCooldownUntil = tick + 900u;
-        outLairX = bestLair->centrePos.x;
-        outLairY = bestLair->centrePos.y;
-        outSleepers = bestSleepers;
-        outBfsLair = bestBfsL;
-        outBfsHeart = bfsToHeart;
-        aiLog("[smart_ai] fair-call-to-arms: player=%d tick=%u lair-ambush roomTag=%u at (%u,%u) "
-              "sleepers=%d bfsLair=%d bfsHeart=%d enHeartHp=%d%% [e17-lair-ambush]",
-              (int) myTag, tick, (unsigned) bestLair->f0_tagId,
-              (unsigned) outLairX, (unsigned) outLairY,
-              bestSleepers, bestBfsL, bfsToHeart, enemyHeartHpPct);
-        return true;
-    }
-
     void clearBlockedAttackTarget(dk2::MyComputerPlayer *cp, PlayerTactics &tactics) {
         tactics.fairCtaTargetX = 0;
         tactics.fairCtaTargetY = 0;
@@ -7558,32 +7335,6 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
 
     if (!source || (!targetX && !targetY)) return tendancySpeedLeft;
     bool isDefense = (std::strcmp(source, "threat") == 0 || std::strcmp(source, "backstab-defense") == 0);
-    // v30.0 Wave E17-7: Before launching ANY offensive CTA onto a discovered enemy Heart (fair-attack-target /
-    // enemy-memory), check Lair-Ambush-Before-Heart strictly via visGrid with all 3 hard stop-cranes!
-    if (!isDefense && !tactics->situation.heartInDanger && !isPeaceTruceActive(tickNow)
-        && std::strcmp(source, "lair-ambush") != 0) {
-        int visWAmb = 0, visHAmb = 0;
-        const std::vector<uint8_t> &visAmb = getFairVisibilityGrid(cp, *tactics, 3, 5, visWAmb, visHAmb);
-        for (int eiA = 0; eiA < 16; ++eiA) {
-            const auto &emA = tactics->enemyMemory[eiA];
-            if (!emA.seen || !emA.hasDiscoveredHeart) continue;
-            int dToEnH = std::max(std::abs((int) targetX - (int) emA.discoveredHeartX),
-                                  std::abs((int) targetY - (int) emA.discoveredHeartY));
-            if (dToEnH <= 18) {
-                uint16_t ambX = 0, ambY = 0;
-                int ambSl = 0, ambBfsL = 0, ambBfsH = 0, ambEnHp = 100;
-                if (tryFindFairLairAmbushTarget(cp, *tactics, visAmb, visWAmb, visHAmb, tickNow,
-                                                (int) targetX, (int) targetY,
-                                                (int) emA.discoveredHeartX, (int) emA.discoveredHeartY,
-                                                ambX, ambY, ambSl, ambBfsL, ambBfsH, ambEnHp)) {
-                    targetX = ambX;
-                    targetY = ambY;
-                    source = "lair-ambush";
-                }
-                break;
-            }
-        }
-    }
     // v26.0 Wave 4C (#22): Distant respondToAttack tiles (>22 tiles from Heart on non-own-room ground, e.g.
     // a stray Imp slapped 50 tiles away in enemy territory!) are NOT home defense! Only treat threats within
     // <=22 tiles (or <=32 tiles on an actual own room/Portal!) as isDefense; skip distant non-room threats
@@ -7649,20 +7400,9 @@ char patch::smart_ai::tickFairCallToArmsStart(dk2::MyComputerPlayer *cp, char te
                     }
                 }
                 if (bestHX > 2 && bestHY > 2) {
-                    uint16_t ambX = 0, ambY = 0;
-                    int ambSl = 0, ambBfsL = 0, ambBfsH = 0, ambEnHp = 100;
-                    if (tryFindFairLairAmbushTarget(cp, *tactics, visHC, visWHC, visHHC, tickNow,
-                                                    (int) targetX, (int) targetY,
-                                                    (int) bestHX, (int) bestHY,
-                                                    ambX, ambY, ambSl, ambBfsL, ambBfsH, ambEnHp)) {
-                        targetX = ambX;
-                        targetY = ambY;
-                        source = "lair-ambush";
-                    } else {
-                        targetX = bestHX;
-                        targetY = bestHY;
-                        source = "discovered-enemy-heart";
-                    }
+                    targetX = bestHX;
+                    targetY = bestHY;
+                    source = "discovered-enemy-heart";
                 }
             }
         }
@@ -9168,19 +8908,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                 && isGridCellVisible(visR, visWR, visHR, ehx, ehy)
                 && isTileReachableByOpenGrid(cp, visR, visWR, visHR, (uint16_t) ehx, (uint16_t) ehy)) {
                 bestHeartCheb = ch;
-                uint16_t ambCX = 0, ambCY = 0;
-                int ambSlC = 0, ambBfsLC = 0, ambBfsHC = 0, ambEnHpC = 100;
-                if (tryFindFairLairAmbushTarget(cp, *tactics, visR, visWR, visHR, tick,
-                                                ctaX, ctaY, ehx, ehy,
-                                                ambCX, ambCY, ambSlC, ambBfsLC, ambBfsHC, ambEnHpC)) {
-                    goalRX = (int) ambCX;
-                    goalRY = (int) ambCY;
-                    rcSrc = "lair-ambush";
-                } else {
-                    goalRX = ehx;
-                    goalRY = ehy;
-                    rcSrc = "enemy-heart";
-                }
+                goalRX = ehx;
+                goalRY = ehy;
+                rcSrc = "enemy-heart";
             }
         }
 
@@ -9647,19 +9377,9 @@ int patch::smart_ai::tickFairCallToArmsMonitor(dk2::MyComputerPlayer *cp) {
                                 haveHeartGoal = true;
                                 bestHeartDSq = dSq;
                                 bestAge = 0u;
-                                uint16_t ambRX = 0, ambRY = 0;
-                                int ambSlR = 0, ambBfsLR = 0, ambBfsHR = 0, ambEnHpR = 100;
-                                if (tryFindFairLairAmbushTarget(cp, *tactics, visGrid, visW, visH, tick,
-                                                                ctaX, ctaY, tx, ty,
-                                                                ambRX, ambRY, ambSlR, ambBfsLR, ambBfsHR, ambEnHpR)) {
-                                    goalX = (int) ambRX;
-                                    goalY = (int) ambRY;
-                                    goalSrc = "lair-ambush";
-                                } else {
-                                    goalX = tx;
-                                    goalY = ty;
-                                    goalSrc = "enemy-heart";
-                                }
+                                goalX = tx;
+                                goalY = ty;
+                                goalSrc = "enemy-heart";
                             }
                         } else if (!haveHeartGoal) {
                             // v28.0 Phase F6 + F8 (#24): Follow NEAREST fresh fleeing-enemy trail strictly farther

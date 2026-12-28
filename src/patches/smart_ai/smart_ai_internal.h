@@ -2210,10 +2210,7 @@ namespace patch::smart_ai::detail {
         uint32_t backstabDefenseUntilTick = 0;
         uint16_t backstabTargetX = 0;
         uint16_t backstabTargetY = 0;
-        // v30.0 Wave E17: Lair-Ambush-Before-Heart, Treasury idle evict & flank-skip throttles (all reset on clearAllAiState!)
-        uint32_t lairAmbushUntilTick = 0u;
-        uint32_t lairAmbushCooldownUntil = 0u;
-        uint16_t lairAmbushRoomTag = 0u;
+        // v30.0 Wave E17: Treasury idle evict & flank-skip throttles (all reset on clearAllAiState!)
         uint32_t lastTreasuryEvictTick = 0u;
         uint32_t lastE17FlankSkipLogTick = 0u;
         uint32_t captureSnowballPauseUntilTick = 0;
