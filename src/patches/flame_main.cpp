@@ -16,6 +16,7 @@
 #include "gog_patch.h"
 #include "patches/inspect_tools.h"
 #include "patches/ai_sandbox.h"
+#include "patches/smart_ai.h"
 #include "patches/micro_patches.h"
 #include "patches/imp_haul_pathing.h"
 #include "patches/original_compatible.h"
@@ -33,16 +34,19 @@
 #include "dk2_functions.h"
 #include "dk2_globals.h"
 #include <dk2/CWorld.h>
+#include <dk2/CState.h>
 #include <dk2/world/map/MyMapElement.h>
 #include <dk2/entities/CPlayer.h>
 #include <dk2/entities/CCreature.h>
 #include <dk2/entities/CDoor.h>
 #include <dk2/entities/CRoom.h>
 #include <dk2/entities/data/MyTerrainDataObj.h>
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 
 extern flame_config::define_flame_option<std::string> o_tremor_effect_mode;
+extern flame_config::define_flame_option<bool> o_fix_angry_drop_needs;
 
 namespace {
 
@@ -703,6 +707,138 @@ namespace {
         }
     }
 
+    // v30.0 Wave E19: Engine fix `flame:fix-angry-drop-needs` (DKII-DX.EXE v1.70):
+    //   Hook A @ 0x00477229 (CState_476FC0): Prevent chooseAngryJob/chooseUnhappyJob from hijacking
+    //     Drop-Stun (0x4C), Temple (grp=12), funded Casino (grp=17 && goldHeld>0), and the short
+    //     0x01/0x59 landing window (droppedToDoJobId!=0 && lastDroppedCounter<40u).
+    //   Hook B @ 0x004727BF (CState_sub_472740 = 0xBD PayTakeGold, taken==0): When dropped onto an empty
+    //     Treasury/Heart tile while player actually has enough gold, redirect to 0xBB PayWalk instead of
+    //     incrementing paymentAttempts and triggering false payday anger!
+    //   Hook C @ 0x00478393 (CState_4782C0 = chooseUnhappyJob): Fix Bullfrog copy-paste offset
+    //     `mov [esi+0x101], eax` -> `mov [esi+0xF9], eax` (unhappyJobCooldown).
+    uint32_t g_e19AngryDropLogCount = 0u;
+    uint32_t g_e19AngryDropLastLogTick = 0u;
+
+    void logE19AngryDropFix(const dk2::CState *st, const char *kind, uint32_t sid, uint8_t grp) {
+        uint32_t tick = (st && st->world) ? st->world->getGameTick() : 0u;
+        bool allowLog = (g_e19AngryDropLogCount < 5u)
+                        || (tick < g_e19AngryDropLastLogTick)
+                        || (tick >= g_e19AngryDropLastLogTick && (tick - g_e19AngryDropLastLogTick) >= 600u);
+        if (!allowLog) return;
+        ++g_e19AngryDropLogCount;
+        g_e19AngryDropLastLogTick = tick;
+        const dk2::CCreature *cr = st ? st->creature : nullptr;
+        const dk2::CPlayer *pl = cr ? cr->f26_pPlayer_owner : nullptr;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "[engine_fixes] angry-drop-needs: player=%d tick=%u tag=%u kind=%s st=0x%02X grp=%u job=%d dropAge=%u [e19-angry-drop-fix]",
+                      pl ? (int) pl->f0_tagId : 0,
+                      tick,
+                      cr ? (unsigned) cr->f0_tagId : 0u,
+                      kind ? kind : "?",
+                      (unsigned) sid,
+                      (unsigned) grp,
+                      st ? st->droppedToDoJobId : 0,
+                      cr ? (unsigned) cr->lastDroppedCounter : 0u);
+        patch::smart_ai::logExternal(buf);
+    }
+
+    int __stdcall shouldDeferAngerOverride_477229(const dk2::CState *st) {
+        if (!st) return 0;
+        uint32_t sid = st->currentStateId;
+        if (sid >= 300u) return 0;
+        const uint8_t *entry = reinterpret_cast<const uint8_t *>(0x006DA8B0u + sid * 25u);
+        uint8_t f16 = entry[0x16];
+        uint8_t grp = entry[0x17];
+        // Stock vanilla shield (always preserved):
+        if (f16 == 7u) return 1;
+        if (!o_fix_angry_drop_needs.get()) return 0;
+        // Fix #1: Never hijack 0x4C Drop-Stun mid-air before landing & CCreature_4E8DA0 room-job assignment!
+        if (sid == 0x4Cu) {
+            logE19AngryDropFix(st, "drop-stun", sid, grp);
+            return 1;
+        }
+        // Fix #2a: Let Temple prayer (grp=12: 0x65..0x68) finish calming the creature!
+        if (grp == 12u) {
+            logE19AngryDropFix(st, "temple", sid, grp);
+            return 1;
+        }
+        // Fix #2b: Let funded Casino play (grp=17: 0x91..0x97) continue strictly while creature holds gold!
+        if (grp == 17u && st->creature && st->creature->goldHeld > 0) {
+            logE19AngryDropFix(st, "casino", sid, grp);
+            return 1;
+        }
+        // Fix #3: Protect short post-drop landing window (0x01/0x59) so droppedToDoJobId gets dispatched!
+        if ((sid == 0x01u || sid == 0x59u) && st->droppedToDoJobId != 0
+            && st->creature && st->creature->lastDroppedCounter < 40u) {
+            logE19AngryDropFix(st, "drop-job", sid, grp);
+            return 1;
+        }
+        return 0;
+    }
+
+    const uintptr_t kAngryDefer_477239 = 0x00477239u;
+    const uintptr_t kAngryRun_47723D   = 0x0047723Du;
+    __declspec(naked) void cState_477229_angryDropNeedsHook() {
+        __asm {
+            push ecx
+            push edx
+            push esi
+            call shouldDeferAngerOverride_477229
+            test eax, eax
+            pop edx
+            pop ecx
+            jnz defer_477239
+            jmp dword ptr [kAngryRun_47723D]
+        defer_477239:
+            jmp dword ptr [kAngryDefer_477239]
+        }
+    }
+
+    int __stdcall handlePayEmptyTile_4727BF(dk2::CState *st) {
+        if (!st || !st->creature) return 0;
+        dk2::CCreature *cr = st->creature;
+        if (o_fix_angry_drop_needs.get()
+            && cr->lastDroppedCounter < 60u
+            && cr->f26_pPlayer_owner
+            && cr->paymentNeeded > 0
+            && cr->f26_pPlayer_owner->money >= cr->paymentNeeded) {
+            cr->paymentAttempts = 0;
+            logE19AngryDropFix(st, "pay-empty-tile", st->currentStateId, 0u);
+            st->setCurrentState_476D30(0xBB, nullptr);
+            return 1;
+        }
+        ++cr->paymentAttempts;
+        return 0;
+    }
+
+    const uintptr_t kPayFail_4727D0 = 0x004727D0u;
+    const uintptr_t kPayOk_4727D2   = 0x004727D2u;
+    __declspec(naked) void cState_4727BF_payEmptyTileHook() {
+        __asm {
+            push esi
+            call handlePayEmptyTile_4727BF
+            test eax, eax
+            jnz ret1_4727D2
+            jmp dword ptr [kPayFail_4727D0]
+        ret1_4727D2:
+            jmp dword ptr [kPayOk_4727D2]
+        }
+    }
+
+    bool patchExactBytes(uintptr_t addr, const uint8_t *expected, const uint8_t *replacement, size_t len) {
+        if (!expected || !replacement || len == 0u) return false;
+        auto *dst = reinterpret_cast<uint8_t *>(addr);
+        if (std::memcmp(dst, expected, len) != 0) return false;
+        DWORD oldProt = 0;
+        if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+        std::memcpy(dst, replacement, len);
+        DWORD dummy = 0;
+        VirtualProtect(dst, len, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), dst, len);
+        return true;
+    }
+
     bool patchNByteJmp(uintptr_t addr, const uint8_t *expected, size_t len, void *target) {
         if (len < 5u) return false;
         auto *dst = reinterpret_cast<uint8_t *>(addr);
@@ -804,6 +940,7 @@ namespace {
         bool okCam4412 = patchNByteJmp(0x00441250u, kExpCam4412, sizeof(kExpCam4412), (void *) &cBridge_441250_fpsSafeCameraShake);
         bool okTrap76 = false, okAnger24 = false, okPay11 = false;
         bool okImpGoto4718 = false, okImpNav4D51 = false;
+        bool okAngryDrop = false, okPayDrop = false, okUnhapCd = false;
         if (!patch::original_compatible::enable) {
             okTrap76  = patchNByteJmp(0x004A9380u, kExpTrap76,  sizeof(kExpTrap76),  (void *) &cTrap_4A9350_unconsciousFix);
             okAnger24 = patchNByteJmp(0x00478B8Eu, kExpAnger24, sizeof(kExpAnger24), (void *) &cState_478B8E_enemyPrisonAngerFix);
@@ -812,12 +949,28 @@ namespace {
             static const uint8_t kExpNav4D5150[5]  = {0xE8, 0xBB, 0xBC, 0xFF, 0xFF};
             okImpGoto4718 = patchNByteCall(0x004718BBu, kExpGoto4718BB, sizeof(kExpGoto4718BB), (void *) &cState_4718BB_impGotoNextStateHook);
             okImpNav4D51  = patchNByteCall(0x004D5150u, kExpNav4D5150,  sizeof(kExpNav4D5150),  (void *) &myPilotNav_4D5150_impHaulPathHook);
+            static const uint8_t kExpAngryDrop477229[16] = {
+                0x8B, 0x46, 0x10, 0x8D, 0x04, 0x80, 0x80, 0xBC,
+                0x80, 0xC6, 0xA8, 0x6D, 0x00, 0x07, 0x75, 0x04
+            };
+            static const uint8_t kExpPayDrop4727BF[17] = {
+                0x8B, 0x76, 0x08, 0x8A, 0x86, 0x74, 0x04, 0x00,
+                0x00, 0xFE, 0xC0, 0x88, 0x86, 0x74, 0x04, 0x00, 0x00
+            };
+            static const uint8_t kExpUnhapCd478393[6] = {0x89, 0x86, 0x01, 0x01, 0x00, 0x00};
+            static const uint8_t kNewUnhapCd478393[6] = {0x89, 0x86, 0xF9, 0x00, 0x00, 0x00};
+            okAngryDrop = patchNByteJmp(0x00477229u, kExpAngryDrop477229, sizeof(kExpAngryDrop477229), (void *) &cState_477229_angryDropNeedsHook);
+            okPayDrop   = patchNByteJmp(0x004727BFu, kExpPayDrop4727BF,   sizeof(kExpPayDrop4727BF),   (void *) &cState_4727BF_payEmptyTileHook);
+            if (o_fix_angry_drop_needs.get()) {
+                okUnhapCd = patchExactBytes(0x00478393u, kExpUnhapCd478393, kNewUnhapCd478393, sizeof(kExpUnhapCd478393));
+            }
         }
-        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d cr469C=%d br5023=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d impGoto4718=%d impNav4D51=%d",
+        patch::log::dbg("[engine_guards] stock guards: leave195=%d sub512=%d task508=%d map454=%d room4E7=%d crea4D0=%d eff446=%d eff446E=%d eff446D=%d room4FC=%d map4545=%d map4549=%d st47B5=%d br43DA=%d br4484=%d cr469C=%d br5023=%d w5090=%d task507=%d task507B=%d cam4412=%d | fixes: trap76=%d anger24=%d pay11=%d impGoto4718=%d impNav4D51=%d angryDrop=%d payDrop=%d unhapCd=%d",
                         (int) okLeave, (int) okSub512, (int) okTask508, (int) okMap454, (int) okRoom4E7, (int) okCrea4D0,
                         (int) okEff446, (int) okEff446E, (int) okEff446D, (int) okRoom4FC, (int) okMap4545, (int) okMap4549, (int) okSt47B5,
                         (int) okBr43DA, (int) okBr4484, (int) okCr469C, (int) okBr5023, (int) okW5090, (int) okTask507, (int) okTask507B, (int) okCam4412,
-                        (int) okTrap76, (int) okAnger24, (int) okPay11, (int) okImpGoto4718, (int) okImpNav4D51);
+                        (int) okTrap76, (int) okAnger24, (int) okPay11, (int) okImpGoto4718, (int) okImpNav4D51,
+                        (int) okAngryDrop, (int) okPayDrop, (int) okUnhapCd);
     }
 
 }  // namespace
@@ -846,6 +999,11 @@ flame_config::define_flame_option<bool> o_skip_launcher(
     "Do not show flame launcher. Works only from command line\n"
     "DKII-DX.EXE -skip-launcher",
     false
+);
+flame_config::define_flame_option<bool> o_fix_angry_drop_needs(
+    "flame:fix-angry-drop-needs", flame_config::OG_Config,
+    "Prevent angry/unhappy creatures from ignoring room needs (eat/sleep/pay/temple/casino) when dropped by Hand\n",
+    true
 );
 
 
@@ -1042,6 +1200,8 @@ void patch::resetEngineGameplayFixes() {
     g_shakeOffX = 0;
     g_shakeOffY = 0;
     g_shakeTickAdvanced = false;
+    g_e19AngryDropLogCount = 0u;
+    g_e19AngryDropLastLogTick = 0u;
     patch::smart_imp_haul_pathing::reset();
 }
 
